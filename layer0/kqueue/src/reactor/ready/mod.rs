@@ -1,26 +1,16 @@
 use std::os::fd;
 
 use crate::{
-    reactor::read,
     store::{change::Interest, table::Files},
     table::{self, Error},
 };
 use dope_sys::io::reactor::ready::Failure;
 
 pub mod delivery;
-mod driver;
 mod poll;
-mod source;
-pub use source::Source;
 pub mod store;
 
-pub use driver::Driver;
 pub use poll::Poll;
-
-use delivery::entry;
-
-type Slots<C> = <<C as entry::Context>::Reader as read::Context>::Slots;
-type Key<C> = <<C as entry::Context>::Reader as read::Context>::Key;
 
 pub(crate) fn acquire<'a, S: table::Slots, P: Poll<S>, const FILTER: i16>(
     files: &'a mut Files<S>,

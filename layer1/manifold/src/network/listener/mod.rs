@@ -1,6 +1,7 @@
 use crate::{
     app::{env, receive},
     network::{
+        Signal, Wait,
         conn::{
             Stated,
             egress::{self, credit, exec, metadata, reserve::error, storage::Storage},
@@ -18,13 +19,10 @@ use dope_core::{
         route::{self, Identity},
         schedule::{
             self,
-            ready::{
-                self,
-                wake::{self, store, stream},
-            },
+            ready::{self, wake::stream},
         },
     },
-    executor::{self, drive, root, session},
+    executor::{self, drive, session},
     io::{
         event::net::accept,
         socket::{self, msg},
@@ -43,9 +41,7 @@ use o3::{
     mem::slot,
 };
 use runtime::{Dispatch, Owner, accept::Admission, control};
-use std::{
-    cell::Cell, convert::Infallible, marker::PhantomData, ops::ControlFlow, pin, task::Poll,
-};
+use std::{convert::Infallible, marker::PhantomData, ops::ControlFlow, pin};
 
 pub mod config;
 
@@ -248,10 +244,6 @@ impl<'watch, 'w, 'd: 'w, P: Spec<'w, 'd>> Listener<'watch, 'w, 'd, P> {
         &self.app
     }
 
-    pub fn capacity(&self) -> capacity::Count {
-        self.owner.pool.slab.capacity().count()
-    }
-
     pub fn len(&self) -> capacity::Count {
         self.owner.pool.slab.len()
     }
@@ -317,13 +309,8 @@ impl<'watch, 'w, 'd: 'w, P: Spec<'w, 'd>> Listener<'watch, 'w, 'd, P> {
 type Observed<T, X> = Result<(T, Option<session::Shutdown>), session::Error<Infallible, X>>;
 type DriveResult<T> = Result<ControlFlow<AcceptError, T>, drive::Error>;
 
-pub struct Watch<'d> {
-    error: Cell<Option<AcceptError>>,
-    wake: store::Slot<'d>,
-}
-
-#[must_use]
-pub struct Wait<'a, 'd>(&'a Watch<'d>);
+#[derive(Default)]
+pub struct Watch<'d>(Signal<'d, AcceptError>);
 
 #[derive(Debug)]
 pub enum ExecutionError {
@@ -334,34 +321,17 @@ pub enum ExecutionError {
     Drive(drive::Error),
 }
 
-impl Default for Watch<'_> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl<'d> Watch<'d> {
     pub const fn new() -> Self {
-        Self {
-            error: Cell::new(None),
-            wake: store::Slot::empty(),
-        }
+        Self(Signal::new())
     }
 
-    pub fn split(&mut self) -> (&Self, Wait<'_, 'd>) {
-        let watch: &Self = self;
-        (watch, Wait(watch))
-    }
-
-    fn record(&self, cause: AcceptError) {
-        if self.error.get().is_none() {
-            self.error.set(Some(cause));
-            self.wake.wake_once();
-        }
+    pub fn split(&mut self) -> (&Self, Wait<'_, 'd, AcceptError>) {
+        (self, Wait(&self.0))
     }
 
     pub fn error(&self) -> Option<AcceptError> {
-        self.error.get()
+        self.0.error()
     }
 
     pub fn finish<T, X>(
@@ -384,33 +354,6 @@ impl<'d> Watch<'d> {
     }
 }
 
-impl<'a, 'd> Wait<'a, 'd> {
-    pub fn poll(&mut self, wake: wake::Address<'d>) -> Poll<AcceptError> {
-        match self.0.error() {
-            Some(cause) => Poll::Ready(cause),
-            None => {
-                self.0.wake.set(wake);
-                Poll::Pending
-            }
-        }
-    }
-}
-
-impl<'d> root::Root<'d> for Wait<'_, 'd> {
-    type Output = AcceptError;
-
-    fn poll(context: root::Context<'_, 'd, Self>) -> Poll<Self::Output> {
-        let (root, target, _, _) = context.into_parts();
-        root.get_mut().poll(wake::Address::from(target))
-    }
-}
-
-impl Drop for Wait<'_, '_> {
-    fn drop(&mut self) {
-        self.0.wake.clear();
-    }
-}
-
 use crate::network::{wire, wire::domain};
 #[repr(transparent)]
 pub struct Control<'step, 'watch, 'w, 'd: 'w, P: Spec<'w, 'd>> {
@@ -418,10 +361,6 @@ pub struct Control<'step, 'watch, 'w, 'd: 'w, P: Spec<'w, 'd>> {
 }
 
 impl<'watch, 'w, 'd: 'w, P: Spec<'w, 'd>> Control<'_, 'watch, 'w, 'd, P> {
-    pub fn local_addr(&self) -> Local<P::Env> {
-        self.inner.local_addr()
-    }
-
     pub fn seal(&mut self, driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>) {
         self.inner.as_mut().seal(driver);
     }

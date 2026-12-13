@@ -66,6 +66,12 @@ impl State {
         sq::Pending::from_raw(self.cursor.tail.wrapping_sub(self.cursor.head))
     }
 
+    pub(crate) fn retire(&mut self) {
+        self.refresh_head();
+        self.cursor.published_tail = self.cursor.head;
+        self.cursor.tail = self.cursor.head.wrapping_add(self.axis.entries().get());
+    }
+
     pub(super) fn try_refresh(&mut self) -> Result<(), sq::Pending> {
         self.refresh_head();
         let pending = self.pending();

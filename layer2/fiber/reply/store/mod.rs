@@ -87,8 +87,8 @@ impl<'s, 'd, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize, P>
 }
 
 type Gate<'d> = region::Token<region::Identity<'d>>;
-type Single<'s, 'd, D, A, E, K, const N: usize, P> =
-    credit::Receipt<'s, 'd, P, reply::Record<'d, E, K, N>, Wake<'d>, 0, credit::Items<D, A, false>>;
+type Single<'s, 'd, D, A, E, K, P> =
+    credit::Receipt<'s, 'd, P, reply::Record<'d, E, K, 1>, Wake<'d>, 0, credit::Items<D, A, false>>;
 type PollResult<T, E> = task::Poll<Result<T, E>>;
 type PollItem<T, E> = PollResult<Option<T>, E>;
 type Tagged<'a, K, T> = Option<(K, &'a T)>;

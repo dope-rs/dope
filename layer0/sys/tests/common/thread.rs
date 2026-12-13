@@ -4,14 +4,10 @@ use dope_sys::thread;
 
 pub const STACK: NonZero<usize> = NonZero::<usize>::MIN.saturating_add(8 * 1024 * 1024 - 1);
 
-pub struct Write<'a>(pub &'a mut u64, pub u64);
-
-impl thread::Entry for Write<'_> {
-    type Output = u64;
-
-    fn run(self) -> u64 {
-        *self.0 = self.1;
-        self.1
+pub(crate) fn write(target: &mut u64, value: u64) -> impl FnOnce() -> u64 {
+    move || {
+        *target = value;
+        value
     }
 }
 

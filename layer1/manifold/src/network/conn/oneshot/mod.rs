@@ -2,12 +2,9 @@ use dope_core::driver::{
     result,
     route::{self, table::bounds},
 };
-use o3::{
-    depot::{
-        arena::slab::external::{self, errors},
-        heap::keyed,
-    },
-    mem::slot,
+use o3::depot::{
+    arena::slab::external::{self, errors},
+    heap::keyed,
 };
 use std::time;
 
@@ -51,5 +48,5 @@ pub mod raw;
 mod routes;
 
 type Index = external::Address<{ route::SLOT_MASK as u32 + 1 }>;
-type Deadlines<'d> = keyed::raw::Table<Index, routes::Due<'d>>;
-type Submission<'a, R> = Result<(), (slot::Occupied<'a, R>, Rejection)>;
+type Deadlines<'d> = keyed::Table<Index, routes::Due<'d>>;
+type Submission<S> = Result<(), (S, Rejection)>;

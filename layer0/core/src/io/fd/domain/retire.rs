@@ -1,10 +1,7 @@
 use std::{marker, mem, num::NonZero};
 
 use dope_sys::table::{reclaim::Kind, token::host};
-use o3::{
-    base::{marker::ThreadBound, num},
-    mem::{Lease, Return, lease::Open},
-};
+use o3::base::{marker::ThreadBound, num};
 use resident::{
     Entry, Phase, Side,
     retire::{Release, Retirement},
@@ -37,10 +34,6 @@ pub(crate) struct Completed(Option<NonZero<u64>>);
 
 impl Completed {
     pub(crate) const EMPTY: Self = Self(None);
-
-    fn new(inner: &Retirement) -> Self {
-        Self(NonZero::new(pack(inner) | PRESENT_BIT))
-    }
 }
 
 #[must_use = "a pending descriptor transaction must be submitted or left queued"]
@@ -55,24 +48,35 @@ pub struct Close<'d>(u64, marker::PhantomData<fn(&'d ()) -> &'d ()>, ThreadBound
 #[repr(transparent)]
 pub struct Retire<'d>(u64, marker::PhantomData<fn(&'d ()) -> &'d ()>, ThreadBound);
 
-pub(crate) enum Closed<'d> {
-    Ready(Echo<'d>),
+pub(crate) enum Rejected {
     Missing,
+    Outcome,
     Class {
-        echo: Echo<'d>,
         expected: handles::Retirement,
         observed: handles::Retirement,
     },
 }
 
-#[must_use = "a returned close echo must complete or retry its submitted retirement"]
-pub(crate) struct Echo<'d> {
-    inner: Lease<Retry<'d>, Open>,
+pub(crate) enum Decision {
+    Complete,
+    Retry,
+    Quarantine,
 }
 
-struct Bound(u64);
+enum Owner {
+    Accepted,
+    Outbound(route::Id),
+    Standalone,
+}
 
-struct Retry<'d>(View<'d>);
+impl Owner {
+    fn class(&self) -> handles::Retirement {
+        match self {
+            Self::Accepted | Self::Outbound(_) => handles::Retirement::Close,
+            Self::Standalone => handles::Retirement::Standalone,
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 #[repr(transparent)]
@@ -145,17 +149,13 @@ impl View<'_> {
         self.domain.closed.get()
     }
 
-    fn class(&self, inner: &Retirement) -> handles::Retirement {
-        let index = inner.index();
-        if self.domain.accept.contains(index) {
-            return handles::Retirement::Close;
+    fn owner(&self, inner: &Retirement, entry: &Entry<'_>) -> Owner {
+        if self.domain.accept.contains(inner.index()) {
+            return Owner::Accepted;
         }
-        let slot = handles::PhysicalSlot::from_index(index);
-        let state = self.domain.resident.lifecycle(slot).get();
-        if state.owner().is_some() {
-            handles::Retirement::Close
-        } else {
-            handles::Retirement::Standalone
+        match entry.lifecycle().get().owner() {
+            Some(id) => Owner::Outbound(id),
+            None => Owner::Standalone,
         }
     }
 }
@@ -184,8 +184,8 @@ impl<'d> Pending<'d> {
 
 impl<'d> View<'d> {
     pub(crate) fn pending(&self) -> Option<Pending<'d>> {
-        let inner = self.domain.resident.pending()?;
-        let class = self.class(&inner);
+        let (inner, entry) = self.domain.resident.pending()?;
+        let class = self.owner(&inner, &entry).class();
         Some(Pending::new(inner, class))
     }
 
@@ -193,47 +193,64 @@ impl<'d> View<'d> {
         !self.domain.resident.inflight.get().is_empty()
     }
 
-    pub(crate) fn bind(self, returned: Returned) -> Closed<'d> {
+    pub(crate) fn resolve(
+        self,
+        returned: Returned,
+        decision: Decision,
+    ) -> Result<handles::PhysicalSlot, Rejected> {
         let raw = returned.0;
         if raw & !(ITEM_MASK | RETIRE_BIT) != 0 {
-            return Closed::Missing;
+            return Err(Rejected::Missing);
         }
         let inner = unpack(raw & ITEM_MASK);
         let store = &self.domain.resident;
-        let Some(entry) = store.rows.get(inner.index()) else {
-            return Closed::Missing;
-        };
+        let entry = store.rows.get(inner.index()).ok_or(Rejected::Missing)?;
         let meta = entry.words.meta().get();
         let expected = resident::INFLIGHT_MASK | side(inner.side());
         if meta & resident::RETIREMENT_MASK != expected
             || entry.generation.submitted() != inner.generation()
         {
-            return Closed::Missing;
+            return Err(Rejected::Missing);
         }
-        entry.words.meta().set(meta | resident::BOUND_MASK);
+        store.consume(&entry);
         let observed = if raw & RETIRE_BIT == 0 {
             handles::Retirement::Close
         } else {
             handles::Retirement::Standalone
         };
-        let expected = self.class(&inner);
-        let class = if matches!(expected, handles::Retirement::Standalone) {
-            RETIRE_BIT
-        } else {
-            0
-        };
-        let echo = Echo {
-            inner: Lease::open(Retry(self), Bound(pack(&inner) | class)),
-        };
-        if expected == observed {
-            Closed::Ready(echo)
-        } else {
-            Closed::Class {
-                echo,
-                expected,
-                observed,
+        let owner = self.owner(&inner, &entry);
+        let expected = owner.class();
+        let (cause, phase) = match decision {
+            _ if expected != observed => {
+                (Rejected::Class { expected, observed }, Phase::QUARANTINED)
             }
+            Decision::Quarantine => (Rejected::Outcome, Phase::QUARANTINED),
+            Decision::Retry => (Rejected::Outcome, Phase::Pending),
+            Decision::Complete => {
+                let slot = handles::PhysicalSlot::from_index(inner.index());
+                if let Owner::Standalone = owner {
+                    self.standalone(entry, slot);
+                    return Ok(slot);
+                }
+                if is_current(&entry, inner.generation()) {
+                    entry.settle();
+                }
+                entry.promote(store, inner.index());
+                if let Owner::Outbound(id) = owner {
+                    Outbound::from(self.domain).complete(entry.lifecycle(), id);
+                } else {
+                    self.domain
+                        .closed
+                        .set(Completed(NonZero::new(raw | PRESENT_BIT)));
+                }
+                return Ok(slot);
+            }
+        };
+        if is_current(&entry, inner.generation()) {
+            entry.set_phase(phase);
         }
+        entry.promote(store, inner.index());
+        Err(cause)
     }
 
     fn dequeue(&self, token: &Retirement) -> Entry<'d> {
@@ -247,7 +264,7 @@ impl<'d> View<'d> {
     fn standalone(&self, entry: Entry<'_>, slot: handles::PhysicalSlot) {
         entry.settle();
         if !entry.is_exhausted() {
-            Outbound::from(self.domain).release_one(domain::Solo(slot));
+            Outbound::from(self.domain).restore(slot.into(), entry.lifecycle());
         }
     }
 
@@ -284,51 +301,6 @@ impl AsRef<u64> for Close<'_> {
 impl host::Retire for Retire<'_> {
     fn echo(&self) -> u64 {
         self.0 | RETIRE_BIT
-    }
-}
-
-impl Echo<'_> {
-    pub(crate) fn complete(self) -> handles::PhysicalSlot {
-        let (Retry(view), Bound(raw)) = self.inner.into_parts();
-        let inner = unpack(raw & ITEM_MASK);
-        let slot = handles::PhysicalSlot::from_index(inner.index());
-        if raw & RETIRE_BIT != 0 {
-            let entry = view.domain.resident.consume(&inner);
-            view.standalone(entry, slot);
-            return slot;
-        }
-        let accepted = view.domain.accept.contains(inner.index());
-        if accepted {
-            view.domain.closed.set(Completed::new(&inner));
-        }
-        let store = &view.domain.resident;
-        let entry = store.consume(&inner);
-        if is_current(&entry, inner.generation()) {
-            entry.settle();
-        }
-        entry.promote(store, inner.index());
-        if !accepted {
-            domain::Closures::from(view.domain).complete(slot);
-        }
-        slot
-    }
-
-    pub(crate) fn retry(self) {
-        drop(self);
-    }
-}
-
-impl Return for Retry<'_> {
-    type Item = Bound;
-
-    fn return_item(self, bound: Self::Item) {
-        let inner = unpack(bound.0 & ITEM_MASK);
-        let store = &self.0.domain.resident;
-        let entry = store.consume(&inner);
-        if is_current(&entry, inner.generation()) {
-            entry.set_phase(Phase::Pending);
-        }
-        entry.promote(store, inner.index());
     }
 }
 
@@ -369,7 +341,6 @@ const _: () = {
     assert!(mem::size_of::<Close<'_>>() == mem::size_of::<u64>());
     assert!(mem::size_of::<Retire<'_>>() == mem::size_of::<u64>());
     assert!(mem::size_of::<Kind<Close<'_>, Retire<'_>>>() == 2 * mem::size_of::<u64>());
-    assert!(mem::size_of::<Echo<'_>>() == mem::size_of::<(View<'_>, Retirement)>());
     assert!(mem::size_of::<View<'_>>() == mem::size_of::<usize>());
 };
 

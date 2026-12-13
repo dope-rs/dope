@@ -173,10 +173,6 @@ impl<'d, D: discard::Policy> Duplex<'d, D> {
         self.lifecycle.close(cause)
     }
 
-    pub fn cause(&self) -> Option<Cause> {
-        self.lifecycle.cause()
-    }
-
     pub(in crate::network::conn) fn settle_probe(
         &mut self,
         native: &impl setup::Native<'d>,

@@ -115,17 +115,6 @@ pub trait Spec: Sized {
     {
         Poll::Ready(Ok(()))
     }
-
-    /// Borrows the selected application protocol after negotiation completes.
-    /// Wires without protocol negotiation return `Ready(None)`.
-    fn protocol<'a, 'w, ID: route::Identity + 'w>(
-        _: &'a Self::Connection<'w, ID>,
-    ) -> Poll<Option<&'a [u8]>>
-    where
-        Self: 'w,
-    {
-        Poll::Ready(None)
-    }
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]

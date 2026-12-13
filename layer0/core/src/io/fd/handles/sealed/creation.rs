@@ -38,10 +38,13 @@ pub struct Creation<'d> {
 }
 
 impl<'d> Creation<'d> {
-    pub fn try_cancel(
+    pub fn try_cancel<'a>(
         &self,
-        driver: &mut driver::Local<'d>,
-    ) -> Result<(), admit::Error<crate::CancelRejection>> {
+        driver: impl Into<driver::Sender<'a, 'd>>,
+    ) -> Result<(), admit::Error<crate::CancelRejection>>
+    where
+        'd: 'a,
+    {
         self.flight.try_cancel(driver)?;
         Ok(())
     }

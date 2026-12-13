@@ -1,4 +1,4 @@
-use std::{mem, num};
+use std::{marker::PhantomData, mem, num};
 
 use o3::mem::Return;
 
@@ -6,7 +6,7 @@ use crate::{
     driver,
     driver::{
         route::indices,
-        schedule::{ready, ready::state},
+        schedule::ready::{self, DispatchKey, NodeKey, ReservedKey, TopologyKey, state},
     },
     io::fd::{handles, identity},
 };
@@ -18,26 +18,15 @@ use retained::Retained;
 pub(crate) use stored::Stored;
 
 #[repr(transparent)]
-pub(in crate::driver::schedule::ready) struct ReservedKey<'d>(ready::Key<'d>);
-
-#[repr(transparent)]
-pub(in crate::driver::schedule::ready) struct DispatchKey<'d, const STREAM: bool = false>(
-    ready::Key<'d>,
-);
+pub(super) struct Phase<'d, S>(ready::Key<'d>, PhantomData<S>);
 
 #[repr(transparent)]
 pub(super) struct Staged<'d>(ready::Key<'d>);
-
-#[repr(transparent)]
-pub(in crate::driver::schedule::ready) struct NodeKey<'d>(ready::Key<'d>);
 
 pub(in crate::driver::schedule::ready) struct Detached<'d> {
     pub(in crate::driver::schedule::ready) node: ReservedKey<'d>,
     pub(in crate::driver::schedule::ready) root: Option<ReservedKey<'d>>,
 }
-
-#[repr(transparent)]
-pub(in crate::driver::schedule::ready) struct TopologyKey<'d>(ready::Key<'d>);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
@@ -102,32 +91,8 @@ impl Index for Local {
     }
 }
 
-impl<const STREAM: bool> Index for &DispatchKey<'_, STREAM> {
-    type State = state::Dispatch<STREAM>;
-
-    fn code(self) -> num::NonZero<u32> {
-        self.0.raw().index_code()
-    }
-}
-
-impl Index for &ReservedKey<'_> {
-    type State = state::Reserved;
-
-    fn code(self) -> num::NonZero<u32> {
-        self.0.raw().index_code()
-    }
-}
-
-impl Index for &NodeKey<'_> {
-    type State = state::Node;
-
-    fn code(self) -> num::NonZero<u32> {
-        self.0.raw().index_code()
-    }
-}
-
-impl Index for &TopologyKey<'_> {
-    type State = state::Topology;
+impl<S> Index for &Phase<'_, S> {
+    type State = S;
 
     fn code(self) -> num::NonZero<u32> {
         self.0.raw().index_code()
@@ -176,17 +141,23 @@ impl QueueIndex for handles::OutboundSlot {
     }
 }
 
-impl<'d> ReservedKey<'d> {
-    pub(super) fn new(index: ready::FreeIndex, epoch: ready::Generation) -> Self {
-        Self(ready::Key::from_index(index.0, epoch))
-    }
-
+impl<'d, S> Phase<'d, S> {
     pub(super) fn key(&self) -> ready::Key<'d> {
         self.0
     }
 
+    pub(super) fn reserve(self) -> ReservedKey<'d> {
+        Phase(self.0, PhantomData)
+    }
+}
+
+impl<'d> Phase<'d, state::Reserved> {
+    pub(super) fn new(index: ready::FreeIndex, epoch: ready::Generation) -> Self {
+        Self(ready::Key::from_index(index.0, epoch), PhantomData)
+    }
+
     pub(super) fn dispatch<const STREAM: bool>(self) -> DispatchKey<'d, STREAM> {
-        DispatchKey(self.0)
+        Phase(self.0, PhantomData)
     }
 
     pub(super) fn stage(self) -> Staged<'d> {
@@ -194,21 +165,11 @@ impl<'d> ReservedKey<'d> {
     }
 
     pub(super) fn topology(self) -> TopologyKey<'d> {
-        TopologyKey(self.0)
+        Phase(self.0, PhantomData)
     }
 }
 
-impl<'d, const STREAM: bool> DispatchKey<'d, STREAM> {
-    pub(in crate::driver::schedule::ready) fn key(&self) -> ready::Key<'d> {
-        self.0
-    }
-
-    pub(super) fn reserve(self) -> ReservedKey<'d> {
-        ReservedKey(self.0)
-    }
-}
-
-impl<'d, const STREAM: bool> Return for DispatchKey<'d, STREAM> {
+impl<'d, const STREAM: bool> Return for Phase<'d, state::Dispatch<STREAM>> {
     type Item = driver::Reference<'d>;
 
     fn return_item(self, driver: Self::Item) {
@@ -216,7 +177,7 @@ impl<'d, const STREAM: bool> Return for DispatchKey<'d, STREAM> {
     }
 }
 
-impl<'d> Return for TopologyKey<'d> {
+impl<'d> Return for Phase<'d, state::Topology> {
     type Item = driver::Reference<'d>;
 
     fn return_item(self, driver: Self::Item) {
@@ -227,19 +188,11 @@ impl<'d> Return for TopologyKey<'d> {
 
 impl<'d> Staged<'d> {
     pub(super) fn attach(self) -> NodeKey<'d> {
-        NodeKey(self.0)
+        Phase(self.0, PhantomData)
     }
 }
 
-impl<'d> NodeKey<'d> {
-    pub(in crate::driver::schedule::ready) fn key(&self) -> ready::Key<'d> {
-        self.0
-    }
-
-    pub(super) fn reserve(self) -> ReservedKey<'d> {
-        ReservedKey(self.0)
-    }
-
+impl<'d> Phase<'d, state::Node> {
     pub(in crate::driver::schedule::ready) fn detach(
         self,
         slots: &'d ready::Slots,
@@ -251,17 +204,9 @@ impl<'d> NodeKey<'d> {
     }
 }
 
-impl<'d> TopologyKey<'d> {
+impl Phase<'_, state::Topology> {
     pub(super) fn new(index: ready::FreeIndex, epoch: ready::Generation) -> Self {
-        Self(ready::Key::from_index(index.0, epoch))
-    }
-
-    pub(in crate::driver::schedule::ready) fn key(&self) -> ready::Key<'d> {
-        self.0
-    }
-
-    pub(super) fn reserve(self) -> ReservedKey<'d> {
-        ReservedKey(self.0)
+        Self(ready::Key::from_index(index.0, epoch), PhantomData)
     }
 }
 

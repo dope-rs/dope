@@ -10,7 +10,7 @@ use crate::{
     client::attempt::Connection,
     service,
     service::{
-        health,
+        Exhausted, health,
         pool::{MemberKey, Target, dials},
         sync,
     },
@@ -30,8 +30,8 @@ const _: [(); mem::size_of::<Update>()] = [(); 1];
 mod entries;
 mod record;
 
-pub(super) use record::Demand;
-use record::{Exhausted, Phase, Ready, Record};
+pub(super) use record::{Demand, Generation};
+use record::{Phase, Ready, Record};
 
 type Records<I, A, B> = keyed::Fair<Record<I, A>, B>;
 type Queue<'d, B> = keyed::Priorities<clock::Deadline<'d>, B>;

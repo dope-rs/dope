@@ -122,7 +122,7 @@ impl<const MAX: usize> Connector<MAX> {
         self,
         baseline: settings::Config,
     ) -> Result<(settings::Config, Storage, Side<MAX>), PrepareError> {
-        let plan = plan::Plan::<KeyTag<0>, MAX, plan::Side>::try_new(MAX, self.spec()?)
+        let plan = plan::Plan::<KeyTag<0>, MAX, plan::Side>::new(MAX, self.spec()?)
             .map_err(PrepareError::Geometry)?;
         let layout = Storage(Capacity::fixed::<MAX>());
         let storage = Needs::from_tree(&layout).map_err(PrepareError::Config)?;

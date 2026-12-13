@@ -10,11 +10,6 @@ use crate::{
 };
 
 pub mod delay;
-mod resolve;
-pub(in crate::driver::schedule::clock::timer) use resolve::Resolve;
-
-pub trait Start<'d>: Resolve<'d> + Unpin {}
-impl<'d, T: Resolve<'d> + Unpin> Start<'d> for T {}
 
 pub(in crate::driver) struct Tag;
 
@@ -105,13 +100,13 @@ impl<'d> Alarm<'d> {
         &self,
         due: clock::Deadline<'d>,
         now: clock::Moment<'d>,
-        target: wake::Address<'d>,
+        target: &wake::Address<'d>,
     ) -> task::Poll<()> {
         if due <= now {
             self.clear();
             task::Poll::Ready(())
         } else {
-            self.arm(due, target);
+            self.arm(due, *target);
             task::Poll::Pending
         }
     }
@@ -133,17 +128,16 @@ impl<'d> Alarm<'d> {
     }
 
     pub fn poll(&self, now: clock::Moment<'d>, target: wake::Address<'d>) -> task::Poll<()> {
-        self.poll_start(&(), now, target)
+        self.ticket.poll(now.into_raw(), target.key().raw(), ())
     }
 
     pub fn poll_start(
         &self,
-        start: &impl Start<'d>,
+        start: &time::Duration,
         now: clock::Moment<'d>,
         target: wake::Address<'d>,
     ) -> task::Poll<()> {
-        self.ticket
-            .poll(now.into_raw(), target.key().raw(), start.input())
+        self.ticket.poll(now.into_raw(), target.key().raw(), *start)
     }
 
     pub fn clear(&self) {

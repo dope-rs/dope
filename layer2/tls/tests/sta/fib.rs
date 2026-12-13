@@ -1,0 +1,112 @@
+use dope::core::driver::route::KeyTag;
+use dope_fiber::session::Drive as _;
+use dope_tls::tls::Tls;
+use rustls::ServerConnection;
+type Wire = Tls<ServerConnection>;
+use dope::core::driver::settings::claim::Needs;
+use dope::core::executor::session::PROPAGATE;
+use dope_test::harness::scenario::TIMEOUT;
+use std::iter;
+
+use dope::core::driver::route::table::conn::Capacity;
+use dope::core::driver::route::{FrameworkTag, Tag, kind};
+use dope::core::io::transfer::Length as _;
+use dope::manifold::network::listener;
+use dope::manifold::network::wire::{domain, terminal};
+use dope::manifold::timing::Balanced;
+use dope::net::tcp::Tcp;
+use dope::runtime::random::HashState;
+use dope_fiber::net::server::{Listener, Plan};
+use dope_test::harness::{Executor, peer};
+use dope_test::reclaim::Reports;
+
+use crate::common::state;
+use o3::buffer::write::consume::Consume as _;
+
+use crate::common::fiber::*;
+
+fn run_client(socket: &peer::Stream<'_>, pubkey: [u8; 32]) -> Vec<u8> {
+    let mut peer = Peer::establish(socket, pubkey).expect("TLS handshake");
+    peer.tls
+        .refresh_traffic_keys()
+        .expect("refresh client traffic keys");
+    let mut wire = peer.seal(FIRST).expect("first TLS record");
+    wire.extend_from_slice(&peer.seal(SECOND).expect("second TLS record"));
+    for _ in 0..TAIL_RECORDS {
+        wire.extend_from_slice(&peer.seal(b"x").expect("retained TLS tail"));
+    }
+    peer.socket.write_all(&wire).expect("write TLS records");
+    peer.try_recv().expect("receive TLS reply")
+}
+
+#[test]
+fn records_share_cursors() {
+    {
+        let (end, pubkey) = Peer::try_server().expect("TLS fixture initialization");
+        let bound = Peer::bind().expect("reserve TLS listener");
+        let capacity = Capacity::fixed::<MAX_CONNECTIONS>();
+        let plan = Plan::new(capacity);
+        let owner = domain::Owner::<Wire, KeyTag<0>>::try_new(capacity).expect("listener storage");
+        let config = Needs::from_tree(&plan)
+            .and_then(|needs| needs.resolve::<Balanced>())
+            .expect("listener configuration");
+        let mut reports = Reports::<1>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+        Executor((),config.with_queues(state::QUEUES)).try_run(&mut reports, |core, domains, seed| {
+                let route = seed.split().1.split().1.rank::<0>();
+                let hash = HashState::new(core.driver(), listener::Domain::DEFAULT);
+                let store = plan.try_build(core.driver().storage()).expect("listener port must initialize");
+                let Ok(wire) = owner.bind(end);
+                let config = Peer::config(bound, MAX_CONNECTIONS, wire);
+                let addr = config.bound.local_addr();
+                let mut rejected = Vec::new();
+                let watch = listener::Watch::new();
+                let pool = Listener::<KeyTag<0>, Tcp, Wire, _>::adopt(
+                    &store,
+                    config,
+                    |cause| rejected.push(cause),
+                    hash, &watch, core.driver(),(route,domains)).expect("TLS listener must be adopted");
+                    {
+                        let accept = pool.handle();
+                        peer::Peer::at(addr).with(move |socket| run_client(socket, pubkey), |client| {
+                        let data = PROPAGATE.run(core, App { pool }, TIMEOUT, |app| {
+                                let stream = app.drive((), dope_fiber::fiber!('_ => async move {
+                                    accept.accept().await
+                                }))?;
+                                let stream = stream.ok().expect("accept TLS connection");
+                                app.drive((), dope_fiber::fiber!('_ => async move {
+                                    let mut stream = stream;
+                                    let want = FIRST.len() + SECOND.len() + TAIL_RECORDS;
+                                    let mut data = Vec::with_capacity(want);
+                                    while data.len() < want {
+                                        let lease = stream.read().await;
+                                        let mut lease = lease
+                                            .map_err(|cause| format!("{:?}", cause.map_ref(terminal::Error::causes))).expect("read TLS plaintext")
+                                            .expect("peer must supply retained TLS plaintext");
+                                        while !lease.is_empty() && data.len() < want {
+                                            let take = (data.len() % 3 + 1).min(want - data.len());
+                                            let head = lease.as_ref();
+                                            let amount = take.min(head.len());
+                                            data.extend_from_slice(&head[..amount]);
+                                            lease.try_consume(amount).expect("consume TLS plaintext");
+                                        }
+                                    }
+                                    let written = stream.write_all(b"!").await;
+                                    assert!(written.is_ok(), "write TLS reply");
+                                    data
+                                }))
+                            });
+                        let data = data.expect("enter retained plaintext scenario").expect("drive retained plaintext");
+
+                        let mut want = FIRST.to_vec();
+                        want.extend_from_slice(SECOND);
+                        want.extend(iter::repeat_n(b'x', TAIL_RECORDS));
+                        assert_eq!(data, want);
+                        let reply = (client.finish()).expect("finish TLS client");
+                        assert_eq!(reply, b"!");
+                        }).expect("spawn TLS client");
+                    }
+                assert!(rejected.is_empty(), "TLS open failed");
+            }).expect("listener port storage");
+        reports.assert_empty();
+    }
+}

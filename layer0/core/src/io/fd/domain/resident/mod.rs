@@ -28,8 +28,7 @@ const EXHAUSTED_SHIFT: u32 = LIFECYCLE_SHIFT + u16::BITS;
 const EXHAUSTED_MASK: u64 = 1_u64 << EXHAUSTED_SHIFT;
 pub(super) const INFLIGHT_MASK: u64 = EXHAUSTED_MASK << 1;
 pub(super) const SIDE_MASK: u64 = INFLIGHT_MASK << 1;
-pub(super) const BOUND_MASK: u64 = SIDE_MASK << 1;
-pub(super) const RETIREMENT_MASK: u64 = INFLIGHT_MASK | SIDE_MASK | BOUND_MASK;
+pub(super) const RETIREMENT_MASK: u64 = INFLIGHT_MASK | SIDE_MASK;
 const TARGET_WORDS: usize = 2;
 
 const LINK_BITS: u32 = route::SLOT_BITS + 1;
@@ -114,10 +113,7 @@ impl Store {
     pub(super) fn claim(&self, index: Index, state: states::SlotState) -> num::Generation {
         let entry = self.rows.at(index);
         entry.claim();
-        Lifecycle {
-            meta: entry.words.meta(),
-        }
-        .set(state);
+        entry.lifecycle().set(state);
         entry.generation.get()
     }
 
@@ -154,17 +150,11 @@ impl Store {
     }
 
     pub(in crate::io::fd) fn lifecycle(&self, slot: handles::PhysicalSlot) -> Lifecycle<'_> {
-        let entry = self.rows.at(slot);
-        Lifecycle {
-            meta: entry.words.meta(),
-        }
+        self.rows.at(slot).lifecycle()
     }
 
     pub(super) fn mapped(&self, index: Index) -> Lifecycle<'_> {
-        let entry = self.rows.at(index);
-        Lifecycle {
-            meta: entry.words.meta(),
-        }
+        self.rows.at(index).lifecycle()
     }
 
     fn current(&self, index: indices::SlotIndex, version: num::Generation) -> Option<Entry<'_>> {
@@ -174,7 +164,13 @@ impl Store {
     }
 }
 
-impl Entry<'_> {
+impl<'a> Entry<'a> {
+    pub(super) fn lifecycle(&self) -> Lifecycle<'a> {
+        Lifecycle {
+            meta: self.words.meta(),
+        }
+    }
+
     pub(super) fn phase(&self) -> Phase {
         let raw = ((self.words.meta().get() & PHASE_MASK) >> route::AUX_SHIFT) as u8;
         Phase::from_bits(raw & 1 != 0, raw & 2 != 0)
@@ -343,7 +339,7 @@ const _: () = {
     assert!(!Phase::QUARANTINED.is_inflight());
     assert!(Phase::Ready.can_claim(false, false));
     assert!(Phase::InFlight.can_claim(false, false));
-    assert!(BOUND_MASK < 1_u64 << (route::AUX_SHIFT + route::AUX_BITS));
+    assert!(RETIREMENT_MASK < 1_u64 << (route::AUX_SHIFT + route::AUX_BITS));
     assert!(EMPTY_LINK as u64 == route::SLOT_MASK + 1);
     assert!(mem::size_of::<Store>() == 4 * mem::size_of::<usize>());
     assert!(mem::size_of::<Entry<'static>>() == 2 * mem::size_of::<usize>());
@@ -362,7 +358,7 @@ impl Store {
         entry.queue(self, index);
     }
 
-    pub(in crate::io::fd::domain) fn pending(&self) -> Option<Retirement> {
+    pub(in crate::io::fd::domain) fn pending(&self) -> Option<(Retirement, Entry<'_>)> {
         let (index, side) = self.pending.front()?;
         let entry = self.rows.get(index)?;
         if entry.phase() != Phase::Pending {
@@ -373,16 +369,14 @@ impl Store {
         } else {
             entry.retired()?
         };
-        Some(Retirement::new(index, epoch, side))
+        Some((Retirement::new(index, epoch, side), entry))
     }
 
     /// Consumes the bound retirement independently of the current descriptor owner.
-    pub(super) fn consume(&self, token: &Retirement) -> Entry<'_> {
-        let entry = self.rows.at(token);
+    pub(super) fn consume(&self, entry: &Entry<'_>) {
         let meta = entry.words.meta().get() & !RETIREMENT_MASK;
         entry.words.meta().set(meta);
         self.inflight.set(self.inflight.get().finish());
-        entry
     }
 }
 

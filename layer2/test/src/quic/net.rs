@@ -235,10 +235,6 @@ impl Completion {
         self.outcomes.shutdown_operations
     }
 
-    pub const fn peak_bytes(self) -> usize {
-        self.peak_bytes
-    }
-
     /// Saved operations; every accepted operation carries at least one datagram.
     pub const fn saved_ops(self) -> usize {
         self.accepted.datagrams - self.accepted.operations

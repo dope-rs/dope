@@ -5,11 +5,7 @@ use dope_sys::io::socket::{
     route::{self, count},
 };
 use gso::{Mode, Source};
-use o3::{
-    base::num::bounded::Overflow,
-    buffer::{bytes::bounded, resident::Budget},
-    mem::Rejected,
-};
+use o3::{buffer::resident::Budget, mem::Rejected};
 
 use crate::{
     Backend,
@@ -114,28 +110,6 @@ impl Segments {
     }
 }
 
-/// Exact admission failure before an owner acquires a native GSO proof.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GsoError {
-    Unavailable,
-    Shape(Shape),
-}
-
-/// Exact reason a GSO segment layout could not be proven valid.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Shape {
-    Segments {
-        actual: usize,
-        minimum: usize,
-        maximum: usize,
-    },
-    Transfer(Overflow<{ bounded::MAX as u32 }>),
-    Batch {
-        actual: transfer::Len,
-        maximum: transfer::Len,
-    },
-}
-
 impl<M: Mode> GsoLimits
 where
     Backend: Source<Mode = M>,
@@ -160,7 +134,7 @@ pub const GSO_LIMITS: Option<GsoLimits> = GsoLimits::NATIVE;
 
 pub struct GsoSegment {
     size: num::NonZero<u16>,
-    gso: <<Backend as Source>::Mode as Mode>::Capability,
+    limits: GsoLimits,
 }
 
 #[repr(transparent)]
@@ -171,13 +145,7 @@ where
     Backend: Source<Mode = M>,
 {
     pub fn new(segment: GsoSegment) -> Self {
-        let GsoSegment { size, gso } = segment;
-        Self(M::control(gso, size))
-    }
-
-    pub fn into_segment(self) -> GsoSegment {
-        let (gso, size) = M::release(self.0);
-        GsoSegment { size, gso }
+        Self(M::control(segment.limits.0, segment.size))
     }
 }
 
@@ -197,14 +165,6 @@ pub struct Lease<'g> {
 impl<'g> Lease<'g> {
     pub const fn local_addr(&self) -> net::SocketAddr {
         *self.local
-    }
-
-    pub fn reborrow(&mut self) -> Lease<'_> {
-        Lease {
-            socket: self.socket,
-            local: self.local,
-            thread: self.thread,
-        }
     }
 
     pub fn shorten<'a>(self) -> Lease<'a>

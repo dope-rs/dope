@@ -11,17 +11,10 @@ pub use race::Race;
 use core::{convert, marker, pin, task::Poll};
 use dope::{
     core::driver::route::Identity,
-    manifold::{
-        client::attempt::queue::{self, mailbox},
-        file::read::{self, Opened, Request},
-    },
+    manifold::client::attempt::queue::{self, mailbox},
     net::Transport,
 };
-use o3::{
-    buffer,
-    depot::{array::Phase, queue::indexed::fifo::resident::Admission},
-    mem::{Rejected, Return},
-};
+use o3::depot::array::Phase;
 
 use crate::{
     signal,
@@ -95,26 +88,6 @@ impl<'d> Fiber<'d> for &mut signal::Wait<'_, 'd> {
     }
 }
 
-impl<'p, 'd, R: Return<Item: buffer::raw::Target>> Fiber<'d> for read::Opening<'p, 'd, R> {
-    type Output = Result<Opened<'p, 'd, R>, Admission>;
-
-    fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> Poll<Self::Output> {
-        let (this, cx) = call.into_parts();
-        this.get_mut().poll(cx.completion())
-    }
-}
-
-impl<'d, O: Request<R>, R: Return<Item: buffer::raw::Target>> Fiber<'d>
-    for read::Operation<'_, 'd, O, R>
-{
-    type Output = Result<O::Output, Rejected<O, Admission>>;
-
-    fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> Poll<Self::Output> {
-        let (this, cx) = call.into_parts();
-        this.get_mut().poll(cx.completion())
-    }
-}
-
 impl<'source, 'd, T: Transport, C, O, ID: Identity> Fiber<'d>
     for mailbox::Lease<'source, 'd, T, C, O, ID>
 {
@@ -166,23 +139,6 @@ impl<F> Task<F> {
 
     fn finish<T>(mut state: pin::Pin<&mut Option<F>>, result: Poll<T>) -> Poll<T> {
         if result.is_ready() {
-            state.set(None);
-        }
-        result
-    }
-
-    fn poll_stream<'d>(
-        mut state: pin::Pin<&mut Option<F>>,
-        context: &mut context::Context<'_, 'd>,
-    ) -> Poll<Option<F::Item>>
-    where
-        F: Stream<'d>,
-    {
-        let Some(fiber) = state.as_mut().as_pin_mut() else {
-            return Poll::Ready(None);
-        };
-        let result = F::poll_next(PollCall { fiber, context });
-        if matches!(result, Poll::Ready(None)) {
             state.set(None);
         }
         result

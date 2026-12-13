@@ -209,7 +209,7 @@ where
 {
     pub fn step(&mut self) -> Option<(D::View<'_>, crate::control::Step<'_, 'd>)>
     where
-        D: control::raw::Project<'d>,
+        D: control::Project<'d>,
     {
         let turn = self.turn.turn();
         let work = turn.app();

@@ -21,12 +21,6 @@ pub enum SubmitCause<F = crate::Reject> {
     Reactor(F),
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum OwnedAccept {
-    Unsupported,
-    Submit(SubmitError),
-}
-
 impl SubmitError {
     pub fn cause(self) -> SubmitCause {
         self.0

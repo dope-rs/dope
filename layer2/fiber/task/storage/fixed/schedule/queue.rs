@@ -14,21 +14,6 @@ use crate::{
     task::storage::fixed::schedule::{Ingress, Pool, entry::Node, ready::owned},
 };
 
-/// Number of tasks still bound to an owner during retirement.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(transparent)]
-pub struct Bound(num::NonZero<u64>);
-
-impl Bound {
-    pub(in crate::task::storage::fixed::schedule) const fn new(value: num::NonZero<u64>) -> Self {
-        Self(value)
-    }
-
-    pub const fn nonzero(self) -> num::NonZero<u64> {
-        self.0
-    }
-}
-
 #[repr(u8)]
 #[derive(Debug)]
 pub enum PrepareError {
@@ -112,16 +97,10 @@ pub enum OwnerError<Source> {
 }
 
 pub enum RetireError<Source> {
-    Foreign {
-        owner: owner::Owner<Source>,
-    },
-    Stale {
-        owner: owner::Owner<Source>,
-        current: Option<owner::Generation>,
-    },
+    Owner(OwnerError<Source>),
     Busy {
         owner: owner::Owner<Source>,
-        tasks: Bound,
+        tasks: num::NonZero<u64>,
     },
 }
 
@@ -135,9 +114,8 @@ pub enum OwnerCause {
 /// Exact reason one owner lane could not be retired, without the identity payload.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RetireCause {
-    Foreign,
-    Stale,
-    Busy { tasks: Bound },
+    Owner(OwnerCause),
+    Busy { tasks: num::NonZero<u64> },
 }
 
 impl<Source> OwnerError<Source> {
@@ -152,8 +130,7 @@ impl<Source> OwnerError<Source> {
 impl<Source> RetireError<Source> {
     pub const fn cause(&self) -> RetireCause {
         match self {
-            Self::Foreign { .. } => RetireCause::Foreign,
-            Self::Stale { .. } => RetireCause::Stale,
+            Self::Owner(error) => RetireCause::Owner(error.cause()),
             Self::Busy { tasks, .. } => RetireCause::Busy { tasks: *tasks },
         }
     }
@@ -179,15 +156,10 @@ impl<Source> From<node::Error> for Error<Source> {
 
 impl<Source> From<OwnerError<Source>> for RetireError<Source> {
     fn from(error: OwnerError<Source>) -> Self {
-        match error {
-            OwnerError::Foreign { owner } => Self::Foreign { owner },
-            OwnerError::Stale { owner, current } => Self::Stale { owner, current },
-        }
+        Self::Owner(error)
     }
 }
 
-const _: () = assert!(mem::size_of::<Bound>() == mem::size_of::<num::NonZero<u64>>());
-const _: () = assert!(mem::size_of::<Option<Bound>>() == mem::size_of::<Bound>());
 const _: () = assert!(mem::size_of::<PrepareError>() == 2 * mem::size_of::<alloc::Error>());
 const _: () = assert!(mem::align_of::<PrepareError>() == mem::align_of::<alloc::Error>());
 const _: () = assert!(mem::size_of::<Error<()>>() == 4 * mem::size_of::<usize>());

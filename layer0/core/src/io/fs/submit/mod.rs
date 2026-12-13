@@ -2,31 +2,20 @@ pub(super) mod open;
 pub(super) mod pending;
 pub(super) mod request;
 
-use std::os::fd::{AsFd as _, BorrowedFd};
+use std::os::fd::AsFd as _;
 
-use dope_sys::{
-    engine::admit,
-    io::{file, reactor::event::kind},
-};
+use dope_sys::{engine::admit, io::reactor::event::kind};
 use o3::{
-    buffer::{self, bytes::bounded::Value, write},
+    buffer,
     depot::queue::indexed::fifo::resident::{self, Domain, Loan},
     mem::{Rejected, Return},
 };
 
 use crate::{
     Vacancy,
-    driver::{
-        self,
-        life::native::Context,
-        result::SubmitError,
-        retained::flight::{self, Flight},
-        route,
-    },
+    driver::{self, life::native::Context, result::SubmitError, retained::flight, route},
     executor::session::Permit,
-    io::fs::{
-        Batch, File, Inspect, InspectError, Offset, OpenRequest, Pending, Read, Scratch, Watch,
-    },
+    io::fs::{Batch, File, Inspect, InspectError, OpenRequest, Pending, Read, Scratch, Watch},
 };
 
 pub(crate) struct Grant<'a, A>(Vacancy<'a>, A);
@@ -143,55 +132,5 @@ impl<'s, 'i, 'd, Tag: route::Tag> Submit<'s, 'i, 'd, Tag> {
         let (entry, host) = reserved.retain(Grant(slot, (grant.get().as_fd(), output)));
         admit::Retain::<Context>::metadata(entry);
         Ok(Pending::new(reserved, host, inspect))
-    }
-}
-
-impl<'d, Tag: route::Tag> Submit<'_, 'd, 'd, Tag> {
-    pub fn try_open_ref(
-        &self,
-        driver: &mut driver::Local<'d>,
-        request: &'d OpenRequest,
-        target: route::Target<'d, Tag>,
-    ) -> Result<Flight<'d, kind::Open>, SubmitError>
-    where
-        Tag: route::Select<kind::Open>,
-    {
-        let (slot, reserved) = self.slots.admit(driver, target.operation::<kind::Open>())?;
-        let (entry, _) = reserved.retain(Grant(slot, request.native()));
-        admit::Retain::<Context>::open(entry);
-        Ok(reserved.into())
-    }
-
-    pub fn try_read_ref(
-        &self,
-        driver: &mut driver::Local<'d>,
-        file: BorrowedFd<'d>,
-        output: Value<&'d mut write::Output>,
-        offset: Offset,
-        target: route::Target<'d, Tag>,
-    ) -> Result<Flight<'d, kind::Read>, SubmitError>
-    where
-        Tag: route::Select<kind::Read>,
-    {
-        let (slot, reserved) = self.slots.admit(driver, target.operation::<kind::Read>())?;
-        let (entry, _) = reserved.retain(Grant(slot, (file, output, offset.0)));
-        admit::Retain::<Context>::read_at(entry);
-        Ok(reserved.into())
-    }
-
-    pub fn try_sync_ref(
-        &self,
-        driver: &mut driver::Local<'d>,
-        file: BorrowedFd<'d>,
-        mode: file::Sync,
-        target: route::Target<'d, Tag>,
-    ) -> Result<Flight<'d, kind::Sync>, SubmitError>
-    where
-        Tag: route::Select<kind::Sync>,
-    {
-        let (slot, reserved) = self.slots.admit(driver, target.operation::<kind::Sync>())?;
-        let (entry, _) = reserved.retain(Grant(slot, (file, mode)));
-        admit::Retain::<Context>::sync(entry);
-        Ok(reserved.into())
     }
 }

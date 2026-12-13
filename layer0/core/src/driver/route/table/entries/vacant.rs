@@ -16,18 +16,12 @@ pub struct Entry<'a, T, Tag: route::Tag> {
 }
 
 impl<'a, T, Tag: route::Tag> Entry<'a, T, Tag> {
-    pub fn insert(self, value: T) {
-        self.inner.stage(value).publish();
+    pub fn insert(self, value: T) -> &'a mut T {
+        self.inner.stage(value).commit().into_mut()
     }
 
-    pub fn stage(self, value: T) -> Staged<'a, T, Tag> {
-        Staged {
-            inner: self.inner.stage(value),
-        }
-    }
-
-    pub fn key(&self) -> table::Key<Tag> {
-        table::Key::new(self.inner.key())
+    pub fn epoch(&self) -> route::Epoch {
+        self.inner.key().generation()
     }
 
     pub fn try_place<R, E>(
@@ -39,32 +33,5 @@ impl<'a, T, Tag: route::Tag> Entry<'a, T, Tag> {
     ) -> Result<(occupied::Entry<'a, T, Tag>, R), E> {
         let (entry, result) = self.inner.try_place(init)?;
         Ok((occupied::Entry(entry), result))
-    }
-}
-
-#[repr(transparent)]
-pub struct Staged<'a, T, Tag: route::Tag> {
-    inner: external::Occupied<
-        'a,
-        T,
-        route::Epoch,
-        Tag,
-        entries::Exclusive<true>,
-        { table::PARTITIONS },
-        true,
-    >,
-}
-
-impl<'a, T, Tag: route::Tag> Staged<'a, T, Tag> {
-    pub fn get_mut(&mut self) -> &mut T {
-        self.inner.get_mut()
-    }
-
-    pub fn publish(self) -> occupied::Entry<'a, T, Tag> {
-        occupied::Entry(self.inner.commit())
-    }
-
-    pub fn reject(self) -> T {
-        self.publish().remove()
     }
 }

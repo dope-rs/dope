@@ -20,7 +20,7 @@ use {
             },
         },
     },
-    dope_test::harness::signals::Gate,
+    dope_test::harness::signals::{Gate, LocalGateRef},
     o3::buffer::{
         bytes::TryRetain,
         resident, storage,
@@ -142,15 +142,10 @@ impl wire::Spec for Preamble {
     where
         Self: 'w,
     {
-        let used = input.remaining();
-        if wire.pending == HANDSHAKE.len()
-            && store.bytes.is_empty()
-            && store.bytes.available() > used
-        {
+        if wire.pending == HANDSHAKE.len() && store.bytes.is_empty() {
             assert_eq!(store.bytes.write_slice(&[PREFIX]), Ok(()));
-            for part in input.take(used) {
-                assert_eq!(store.bytes.write_slice(part.bytes()), Ok(()));
-            }
+            store.prepare(input);
+            assert!(input.is_empty());
             if let Some(wrote) = &wire.wrote {
                 wrote.hit();
             }
@@ -162,7 +157,7 @@ impl wire::Spec for Preamble {
 pub struct App<'a> {
     pub(crate) frames: &'a [&'a [u8]],
     pub(crate) gate: &'a Gate,
-    pub(crate) early: Option<(&'a Gate, &'a Gate)>,
+    pub(crate) early: Option<(LocalGateRef<'a>, LocalGateRef<'a>)>,
 }
 
 impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App<'_> {
@@ -220,16 +215,14 @@ impl<'w, 'd: 'w, ID: Identity> events::Activity<'w, 'd, ID, Self> for App<'_> {
                 let this = self.get_mut();
                 for frame in this.frames.iter().skip(usize::from(*state)) {
                     let mut backing = MaybeUninit::uninit();
-                    let admitted = match write::Turn::try_prefix(&mut conn, driver, &mut backing) {
-                        Ok(mut output) => {
+                    let result = write::Turn::try_prefix(&mut conn, driver, &mut backing).map(
+                        |mut output| {
                             assert_eq!(output.get_mut().header().write_slice(frame), Ok(()));
                             *state += 1;
                             drop(write::Turn::finish(output, write::End::Open));
-                            Ok(())
-                        }
-                        Err(cause) => Err(cause),
-                    };
-                    assert!(admitted.is_ok(), "{admitted:?}");
+                        },
+                    );
+                    assert!(result.is_ok(), "{result:?}");
                     if let Some((admitted, _)) = this.early {
                         admitted.hit();
                     }

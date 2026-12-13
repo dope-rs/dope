@@ -176,6 +176,6 @@ impl<'d> root::Root<'d> for Admitted {
     type Output = bool;
 
     fn poll(context: root::Context<'_, 'd, Self>) -> Poll<bool> {
-        Poll::Ready(context.into_poll().1.try_continue().is_some())
+        Poll::Ready(context.into_parts().2.permit().is_some())
     }
 }

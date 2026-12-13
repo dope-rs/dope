@@ -10,7 +10,7 @@ use crate::{
     Observed, Ring,
     reactor::{
         cq,
-        ring::{Checked, Phase, Probe, ProbeFault},
+        ring::{Checked, Probe, ProbeFault},
         sq,
     },
 };
@@ -22,25 +22,7 @@ mod range;
 pub(super) mod recovery;
 mod released;
 
-pub trait Owner {
-    type Token;
-    fn ring(&mut self) -> &mut Ring<Self::Token>;
-}
-
-impl<T> Owner for Ring<T> {
-    type Token = T;
-    fn ring(&mut self) -> &mut Ring<T> {
-        self
-    }
-}
-
-pub struct Waiting<S> {
-    pub(super) state: S,
-    pub(super) probe: Probe,
-}
-
 type Cancelled<T> = Result<(), Stopped<State<(), Probe>, ProbeFault<T>>>;
-type Completion<S, T> = Result<(S, Checked<T>), Stopped<S, ProbeFault<T>>>;
 
 pub(super) fn run<T: complete::Token>(
     ring: &mut Ring<T>,
@@ -137,44 +119,4 @@ pub(super) fn next<T: complete::Token>(
     let done = Checked::new(parts, probe).map_err(Cause::Check)?;
     head.commit();
     Ok(done)
-}
-
-impl<S: Owner<Token: complete::Token>> Waiting<S> {
-    pub fn submit(
-        mut state: S,
-        entry: &sq::Owned<S::Token>,
-        probe: Probe,
-    ) -> Result<Self, Stopped<S, ProbeFault<S::Token>>> {
-        if let Err(cause) = submit(state.ring(), entry, probe) {
-            return Err(Stopped { state, cause });
-        }
-        Ok(Self { state, probe })
-    }
-
-    pub fn resume(
-        stopped: Stopped<Self, ProbeFault<S::Token>>,
-    ) -> Result<Self, Stopped<Self, ProbeFault<S::Token>>> {
-        let Stopped { mut state, cause } = stopped;
-        let unread = cause.unread();
-        let result = match unread {
-            Some(observed) => acknowledge(state.state.ring(), state.probe, observed),
-            None => Ok(()),
-        };
-        Stopped::attach(state, result).map(|(state, ())| state)
-    }
-
-    pub fn finish(mut self) -> Completion<S, S::Token> {
-        let result = next(self.state.ring(), self.probe);
-        Stopped::attach(self.state, result)
-    }
-
-    pub fn next(mut self) -> Completion<Phase<S>, S::Token> {
-        let result = next(self.state.ring(), self.probe);
-        let (waiting, done) = Stopped::attach(self, result).map_err(Stopped::active)?;
-        let state = match done.meta().flow() {
-            Flow::Last => State::Idle(waiting.state),
-            Flow::More => State::Active(waiting),
-        };
-        Ok((state, done))
-    }
 }

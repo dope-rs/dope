@@ -45,11 +45,6 @@ impl<'a, const NONEMPTY: bool> View<'a, NONEMPTY> {
     pub const fn len(&self) -> transfer::Len {
         transfer::Len::from_bound(self.0.len())
     }
-
-    #[must_use]
-    pub const fn as_slice(&self) -> &'a [u8] {
-        self.0.as_slice()
-    }
 }
 
 impl<'a, const NONEMPTY: bool> Payload<'a> for View<'a, NONEMPTY> {

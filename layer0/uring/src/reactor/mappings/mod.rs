@@ -165,7 +165,11 @@ impl Retry for Unmap {
 
 impl From<&Unmap> for crate::Unmap {
     fn from(failed: &Unmap) -> Self {
-        Self::new(failed.region.ptr, failed.region.bytes, failed.cause.into())
+        Self {
+            address: failed.region.ptr,
+            len: failed.region.bytes,
+            error: failed.cause.into(),
+        }
     }
 }
 

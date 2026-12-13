@@ -68,17 +68,6 @@ pub(crate) fn sync_data(file: BorrowedFd<'_>) -> Result<(), Errno> {
     unsafe { kernel::raw::Status::new(fdatasync(file.as_raw_fd())).try_zero::<Backend, Errno>() }
 }
 
-pub(crate) fn peer_uid(fd: BorrowedFd<'_>) -> Result<u32, Errno> {
-    let mut uid = 0;
-    let mut gid = 0;
-    // SAFETY: the fd and both outputs are live; -1 leaves the failing errno on this thread.
-    unsafe {
-        let status = libc::getpeereid(fd.as_raw_fd(), &mut uid, &mut gid);
-        kernel::raw::Status::new(status).try_zero::<Backend, Errno>()?;
-    }
-    Ok(uid)
-}
-
 #[derive(Clone, Copy)]
 pub(crate) struct Peer(ptr::NonNull<addr::Storage>);
 
@@ -127,7 +116,7 @@ pub(crate) fn datagram(
         let raw = libc::recvmsg(file.as_raw_fd(), &mut header, 0);
         let received = kernel::raw::Status::from_count(raw)
             .try_count::<Backend, Errno>()?
-            .get();
+            .into_usize();
         prefix.as_mut_ptr().cast::<[u32; 4]>().write_unaligned([
             header.msg_namelen,
             0,

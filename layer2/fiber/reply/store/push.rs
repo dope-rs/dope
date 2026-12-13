@@ -131,20 +131,6 @@ impl<'a, 's: 'a, 'd, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: u
             },
         })
     }
-
-    pub fn try_fail(mut self, value: E) -> Result<order::Depth, usage::InsertError<E>>
-    where
-        E: Footprint,
-    {
-        let failure = match self.try_failure() {
-            Ok(failure) => failure,
-            Err(front) => return Err(usage::InsertError::Front { value, front }),
-        };
-        failure
-            .try_fail(value)
-            .map(Into::into)
-            .map_err(|(value, cause)| cause.insert(value))
-    }
 }
 
 struct Direct<V, D>(V, PhantomData<D>);

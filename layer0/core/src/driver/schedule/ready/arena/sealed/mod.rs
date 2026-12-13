@@ -10,10 +10,8 @@ use crate::driver::{
     schedule::{
         ready,
         ready::{
-            key::{
-                DispatchKey, FreeIndex, Index, Local, NodeIndex, NodeKey, ReservedKey, Staged,
-                TopologyKey,
-            },
+            DispatchKey, NodeKey, ReservedKey, TopologyKey,
+            key::{FreeIndex, Index, Local, NodeIndex, Staged},
             kind::Kind,
             state,
         },

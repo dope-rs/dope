@@ -90,66 +90,49 @@ where
                 let settled = match selected.route(packet, &mut loan) {
                     Err(cause) => Err(cause),
                     Ok(action) if reclaim => loan.complete::<false>(action, &mut selected),
-                    Ok(Action::Settled) => Ok(()),
-                    Ok(Action::Flight(bound, route)) => {
-                        let value = match bound.resolve(&mut selected, &loan.fds, output) {
-                            Ok(value) => value,
-                            Err(cause) => break 'route Err(cause),
-                        };
-                        break 'route Ok(Dispatch::new(value, route));
+                    Ok(Action::Settled) => continue 'poll,
+                    Ok(Action::Flight(bound)) => {
+                        match Dispatch::resolve(bound, &mut selected, &loan, output) {
+                            Ok(event) => break 'route event,
+                            Err(cause) => Err(cause),
+                        }
                     }
                     Ok(Action::Framework(mut packet, control)) => {
                         let packet = packet.get_mut();
                         match packet.parts.frame(control) {
-                            frame::Control::Shutdown => {
-                                if let Err(cause) = packet.parts.raw.outcome.shutdown() {
-                                    break 'route Err(packet.parts.reject(
-                                        fault::Subject::Control(control.control()),
-                                        fault::Violation::Outcome(cause),
-                                    ));
+                            frame::Control::Shutdown => match packet.parts.raw.outcome.shutdown() {
+                                Ok(()) => {
+                                    *loan.source = None;
+                                    status = observer.observed(executor::Requested::<Q>::new());
+                                    continue 'poll;
                                 }
-                                *loan.source = None;
-                                status = observer.observed(executor::Requested::<Q>::new());
-                                Ok(())
-                            }
+                                Err(cause) => Err(packet.parts.reject(
+                                    fault::Subject::Control(control.control()),
+                                    fault::Violation::Outcome(cause),
+                                )),
+                            },
                             frame::Control::Tuning(tune) => {
                                 let control = control.control();
-                                match packet
-                                    .parts
-                                    .advance(&mut loan.backend.tuning, tune, control)
-                                {
-                                    Ok(Some(state)) => {
-                                        break 'route packet.tuning(
-                                            state,
-                                            loan.flights,
-                                            &loan.fds,
-                                            control,
-                                            output,
-                                        );
+                                match loan.advance(&mut packet.parts, tune, control) {
+                                    Ok(Some(terminal)) => {
+                                        match packet.tuning(terminal, control, output) {
+                                            Ok(event) => break 'route event,
+                                            Err(cause) => Err(cause),
+                                        }
                                     }
-                                    Ok(None) => Ok(()),
+                                    Ok(None) => continue 'poll,
                                     Err(cause) => Err(cause),
                                 }
                             }
-                            frame::Control::ClosePrep => {
-                                packet.parts.close_prep(control, loan.report);
-                                continue 'poll;
-                            }
+                            frame::Control::ClosePrep => packet.parts.close_prep(control),
                             frame::Control::Unknown => Err(packet.parts.control(control)),
                         }
                     }
                 };
-                match settled {
-                    Ok(()) => continue 'poll,
-                    Err(cause) => Err(cause),
+                if let Err(cause) = settled {
+                    loan.fault(&mut selected, cause);
                 }
-            };
-            let event = match event {
-                Ok(event) => event,
-                Err(cause) => {
-                    selected.release(loan.backend, loan.fds.as_ref());
-                    break ControlFlow::Break(Err(fault::Dispatch::pending(cause).into()));
-                }
+                continue 'poll;
             };
             if let ControlFlow::Break(value) = mode.emit(event, work, pending) {
                 break ControlFlow::Break(Ok(value));

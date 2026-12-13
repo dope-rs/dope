@@ -1,11 +1,7 @@
 use {
     dope_core::io::transfer,
     dope_manifold::network::wire::send::{self, progress},
-    o3::{
-        base::marker::ThreadBound,
-        buffer::{storage::inline, write::Sink as _},
-        mem::slot,
-    },
+    o3::{base::marker::ThreadBound, buffer::storage::inline, mem::slot},
 };
 
 #[derive(Default)]
@@ -39,9 +35,16 @@ impl<const CAP: usize> send::Store for Buffer<CAP> {
 impl<const CAP: usize> send::Consume for Buffer<CAP> {}
 
 impl<const CAP: usize> Buffer<CAP> {
-    pub(crate) fn prepare<'a, I: send::Source<'a>>(&mut self, input: &mut progress::Input<'a, I>) {
-        for part in input.take(self.bytes.available()) {
-            assert!(self.bytes.write_slice(part.bytes()).is_ok());
-        }
+    pub(crate) fn prepare<'a, I: send::Source<'a>>(
+        &mut self,
+        input: &mut progress::Input<'a, I>,
+    ) -> usize {
+        let start = self.bytes.len();
+        let mut out = &mut self.bytes.backing_mut()[start..];
+        let Ok(n) = input.write_to(transfer::Len::MAX, &mut out) else {
+            unreachable!("slice")
+        };
+        self.bytes.fit(n).commit();
+        n
     }
 }

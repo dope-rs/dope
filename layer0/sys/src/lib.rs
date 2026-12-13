@@ -1,6 +1,6 @@
 use std::{convert, mem, num};
 
-use o3::base::time::Positive;
+use o3::base::{num::bounded, time::Positive};
 
 use crate::{io::fd, thread::timer};
 
@@ -12,6 +12,8 @@ pub mod ring;
 pub mod table;
 
 pub mod thread;
+
+type Count = bounded::raw::U32<0, { i32::MAX as u32 }>;
 
 /// A positive operating-system error number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

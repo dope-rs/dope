@@ -9,7 +9,6 @@ pub enum Native {
     Poll = 4,
     Socket = 5,
     Connect = 6,
-    AcceptFd = 8,
     Open = 11,
     Tuning = 25,
     Write = 28,
@@ -29,8 +28,6 @@ impl<K: Sealed> Flight for K {}
 
 #[derive(Clone, Copy)]
 pub enum Accept {}
-#[derive(Clone, Copy)]
-pub enum AcceptFd {}
 #[derive(Clone, Copy)]
 pub enum Poll {}
 #[derive(Clone, Copy)]
@@ -56,9 +53,6 @@ pub enum Read {}
 
 impl Sealed for Accept {
     const NATIVE: Native = Native::Accept;
-}
-impl Sealed for AcceptFd {
-    const NATIVE: Native = Native::AcceptFd;
 }
 impl Sealed for Poll {
     const NATIVE: Native = Native::Poll;
@@ -107,7 +101,6 @@ pub enum Shape {
     Socket(Witness<Socket>),
     Open(Witness<Open>),
     Accept(Witness<Accept>),
-    AcceptFd(Witness<AcceptFd>),
     Poll(Witness<Poll>),
     Recv(Witness<Recv>),
     Send(Witness<Send>),
@@ -125,7 +118,6 @@ impl From<Native> for Shape {
             Socket::FLIGHT => Self::Socket(Witness::NEW),
             Open::FLIGHT => Self::Open(Witness::NEW),
             Accept::FLIGHT => Self::Accept(Witness::NEW),
-            AcceptFd::FLIGHT => Self::AcceptFd(Witness::NEW),
             Poll::FLIGHT => Self::Poll(Witness::NEW),
             Recv::FLIGHT => Self::Recv(Witness::NEW),
             Send::FLIGHT => Self::Send(Witness::NEW),

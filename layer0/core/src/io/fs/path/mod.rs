@@ -11,7 +11,7 @@ use o3::{
     mem::{Rejected, rc},
 };
 
-use crate::io::fs::{self, metadata::Metadata, open};
+use crate::io::fs::{self, open};
 
 const MAX_COMPONENT_BYTES: usize = 255;
 const _: () = assert!(MAX_COMPONENT_BYTES == u8::MAX as usize);
@@ -46,12 +46,6 @@ pub struct Confined {
 pub enum ConfineError {
     Allocation(alloc::Error),
     Retain(rc::Error),
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ConcatError {
-    Length { length: usize, limit: usize },
-    Allocation(alloc::Error),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -124,19 +118,6 @@ impl<'a> Component<'a> {
 
     pub fn try_to_owned(self) -> Result<Owned, alloc::Error> {
         let bytes = name::copy(self.bytes.as_part(), EMPTY)?;
-        Ok(Owned { bytes })
-    }
-
-    pub fn try_concat(self, suffix: Component<'_>) -> Result<Owned, ConcatError> {
-        let base = self.bytes.as_part();
-        let length = base.len() + suffix.bytes.as_part().len();
-        if length > MAX_COMPONENT_BYTES {
-            return Err(ConcatError::Length {
-                length,
-                limit: MAX_COMPONENT_BYTES,
-            });
-        }
-        let bytes = name::copy(base, suffix.bytes).map_err(ConcatError::Allocation)?;
         Ok(Owned { bytes })
     }
 }
@@ -295,16 +276,6 @@ impl<'a> Entry<'a> {
 
     pub(crate) fn name(self) -> &'a std::ffi::CStr {
         self.name.as_c_str()
-    }
-
-    /// Reads this entry's metadata synchronously without following a final symlink.
-    pub fn metadata(self) -> Result<Metadata, crate::Errno> {
-        use std::os::fd::AsFd as _;
-
-        use dope_sys::io::file::File as _;
-
-        crate::Backend::metadata_at(Some(self.directory.as_fd()), self.name.as_c_str())
-            .map(Metadata::new)
     }
 }
 

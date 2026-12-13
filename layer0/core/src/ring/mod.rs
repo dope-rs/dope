@@ -11,7 +11,7 @@ use dope_sys::{
         shutdown::{self, Cause},
     },
     io::{
-        reactor::event::{Reclaimed, Report, fault, kind},
+        reactor::event::{Connect, Reclaimed, Report, fault, kind},
         request::Source,
         socket::Create,
     },
@@ -22,10 +22,10 @@ use dope_sys::{
 };
 
 use crate::{
-    Backend, Fault, Pool, Reject, Reported, Ring, Stopped, Token, Update, Vacancy,
+    Backend, Pool, Reject, Reported, Ring, Stopped, Token, Update, Vacancy,
     driver::{
         Shared,
-        life::{Lifecycle, native::Context},
+        life::{self, Lifecycle, native::Context},
         receive,
         result::poll::{self, fault::Observation},
         retained::{self, flight::Echo},
@@ -51,6 +51,7 @@ pub(crate) mod sealed;
 pub mod tuning;
 
 type Table = tuning::Table<Echo, MAX_STREAM_OPTIONS>;
+type Terminal<T> = (T, Result<(), Connect>);
 type Pending<'d, N = ()> = native::raw::Pending<'d, Clock<(Pool, Shared), ready::Stored>, N>;
 type Poll = <Backend as engine::raw::Native>::Poll;
 type Subject = fault::Subject<route::Token, route::Control, fault::Echo<Echo>, SlotIndex>;
@@ -128,6 +129,7 @@ pub struct Engine {
     ring: Ring,
     tuning: Table,
     authority: admit::Authority<Host>,
+    pub(crate) retired: Option<life::Failure>,
 }
 
 impl<H> engine::Install<handles::OwnedSlot, H> for Engine
@@ -186,11 +188,7 @@ impl Engine {
 
     pub(crate) fn try_stop(owner: slot::Occupied<'_, Self>, context: Pool) -> Result<(), Stopped> {
         let engine = owner.into_inner();
-        <Backend as engine::raw::Native>::try_stop(
-            engine.ring,
-            context,
-            engine.tuning.into_storage(),
-        )
+        <Backend as engine::raw::Native>::try_stop(engine.ring, context)
     }
 
     pub(crate) fn can_accept(&self) -> bool {
@@ -211,20 +209,21 @@ impl Engine {
     pub(crate) fn finish<'d, const STOP: bool, const RESUME: bool, R: Report<Event = Reported>>(
         life: &mut Lifecycle<'d, R>,
         _: shutdown::Mode<STOP, RESUME>,
-    ) -> Result<(), Cause<Fault, poll::Cause>> {
+    ) -> Result<(), Cause<poll::Cause>> {
         let mut loan = sealed::Loan::new(life);
         if STOP {
             loan.backend.tuning.cancel_all();
-            if let Err(cause) = loan.backend.ring.submit() {
-                return Err(loan.failed::<RESUME>(cause.into()));
-            }
+            loan.backend
+                .ring
+                .submit()
+                .map_err(|cause| Cause::File(cause.into()))?;
             if let Err((first, rest)) = loan.backend.ring.cancel_all() {
                 let cause = first.into();
                 loan.report.report(Reclaimed::Reactor(cause));
                 for other in rest.into_iter().flatten() {
                     loan.report.report(Reclaimed::Reactor(other.into()));
                 }
-                return Err(loan.failed::<RESUME>(cause));
+                return Err(Cause::File(cause));
             }
             loan.drain::<RESUME, true>()?;
             if !loan.backend.tuning.is_quiescent() {

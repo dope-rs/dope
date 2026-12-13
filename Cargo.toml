@@ -58,7 +58,7 @@ dope-fiber-gen = { path = "layer2/fiber/gen", version = "0.79.0" }
 dope-gen = { path = "layer1/gen", version = "0.79.0" }
 dope-tls = { path = "layer2/tls", version = "0.79.0" }
 engine = { package = "dope", path = "layer1/dope", version = "0.79.0" }
-o3 = { path = "../o3", version = "0.64" }
+o3 = "0.64.1"
 libc = "0.2.191"
 pin-project = "1.1.13"
 rustls = { version = "=0.23.48", default-features = false, features = ["std", "aws_lc_rs"] }

@@ -42,10 +42,6 @@ impl<'event, 'd, T, S: route::Selection> Member<'event, 'd, T, S> {
         self.value.take()
     }
 
-    pub fn route(&self) -> route::Route {
-        self.route.into_route()
-    }
-
     pub fn dispatch(self) -> Dispatch<'event, 'd, S>
     where
         Kind<'d>: From<T>,

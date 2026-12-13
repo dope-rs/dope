@@ -39,12 +39,6 @@ impl<'i, 'd> Permit<'i, 'd> {
     }
 }
 
-impl<'d> Permit<'d, 'd> {
-    pub const fn driver(_: driver::Reference<'d>) -> Self {
-        Self(marker::PhantomData)
-    }
-}
-
 const _: () = assert!(size_of::<Permit<'static, 'static>>() == 0);
 
 #[derive(Debug)]
@@ -150,6 +144,7 @@ where
         head: H,
         source: S,
     ) -> Result<Self, drive::Error> {
+        core.active()?;
         let start = clock::sample(core.driver_ref().clock(), source.start())?;
         Ok(Self {
             core,
@@ -207,11 +202,18 @@ where
                 app: head.join(app, Join(())),
                 park: Default::default(),
             }));
-            let (end, ended) =
-                Self::execute::<T, R>(core.install(start, backing.as_ref()), source, run);
-            (end, ended.unwrap_or_else(|cause| cause.terminate()))
+            Self::execute::<T, R>(core.install(start, backing.as_ref()), source, run)
         };
         let disarm = ended.complete(&mut core.lifecycle);
+        let end = match end {
+            End::Ready { output, .. } if core.lifecycle.local.backend.retired.is_some() => {
+                End::Forced {
+                    output,
+                    cause: drive::Error::Retired,
+                }
+            }
+            end => end,
+        };
         Completed {
             state: State::Installed { end, disarm },
             source: marker::PhantomData,
@@ -242,7 +244,7 @@ where
                 executor::failed(session.core.source);
                 let now = session.core.driver_ref().clock().now().into_raw();
                 retire::shutdown(&mut session, Sample::new(now));
-                (End::Refused(cause), retire::try_finish(session, true))
+                (End::Refused(cause), retire::finish(session, true))
             }
             Ok(()) => {
                 let output = run(&mut session);
@@ -257,7 +259,7 @@ where
                             .project_ref()
                             .park;
                         let cursor = H::save::<T>(plan);
-                        let ended = retire::try_finish(session, false);
+                        let ended = retire::finish(session, false);
                         (
                             End::Ready {
                                 cursor,
@@ -267,47 +269,11 @@ where
                             ended,
                         )
                     }
-                    Err(cause) => (
-                        End::Forced { output, cause },
-                        retire::try_finish(session, true),
-                    ),
+                    Err(cause) => (End::Forced { output, cause }, retire::finish(session, true)),
                 }
             }
         }
     }
-}
-
-/// Only a unit root has no application backing to release on a refused stop.
-pub(crate) fn run_empty<'d, Report: event::Report<Event = crate::Reported>, R>(
-    core: &mut life::Core<'d, 'd, (), Report>,
-    run: impl for<'app> FnOnce(&mut App<'app, 'd, 'd, (), Report>) -> R,
-) -> (Result<R, Error<R>>, Option<life::Failure>) {
-    let Install { core, start, .. } = match Install::start(core, (), ()) {
-        Ok(install) => install,
-        Err(error) => return (Err(error.into()), None),
-    };
-    let backing = pin::pin!(core.token.bind(executor::raw::Stored { app: (), park: () }));
-    let (end, ended) = Install::<'_, 'd, 'd, (), Report>::execute::<(), R>(
-        core.install(start, backing.as_ref()),
-        (),
-        run,
-    );
-    let (disarm, issue) = match ended.and_then(|end| end.try_complete(&mut core.lifecycle)) {
-        Ok(disarm) => (disarm, None),
-        Err(failure) => (None, Some(failure)),
-    };
-    let end = match (end, issue) {
-        (End::Ready { output, .. }, Some(_)) => End::Forced {
-            output,
-            cause: drive::Error::Retired,
-        },
-        (end, _) => end,
-    };
-    let done = Completed::<_, Infallible, _, _, _, Infallible> {
-        state: State::Installed { end, disarm },
-        source: marker::PhantomData,
-    };
-    (done.finish(PROPAGATE).map_err(Error::from), issue)
 }
 
 pub use sealed::mode::Mode;
@@ -316,7 +282,7 @@ pub(crate) use sealed::mode::Stopped;
 pub const PROPAGATE: Mode<false> = Mode;
 pub const OBSERVE: Mode<true> = Mode;
 
-type Retirement<C, R, T, X> = (End<C, R, T, X>, Result<Ended, life::Failure>);
+type Retirement<C, R, T, X> = (End<C, R, T, X>, Ended);
 
 enum End<C, R, T, X> {
     Ready { cursor: C, output: R, source: T },

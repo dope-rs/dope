@@ -164,7 +164,7 @@ type Server<'w, 'd, P> = Listener<'w, 'd, 'd, P>;
 
 pub enum CancelAt<'a, 'd> {
     Tuning(&'a mut Trace, LocalGateRef<'a>),
-    Send(&'a mut Option<(capacity::Count, usize)>),
+    Send(&'a mut Option<usize>),
     Retain(Retained<'d>, LocalGateRef<'a>),
 }
 
@@ -228,8 +228,7 @@ where
                 result
             }
             (Self::Send(sent), Kind::Send(_)) => {
-                let observed = (step.inspect().0.capacity(), step.turn().maint().remaining());
-                assert!(sent.replace(observed).is_none());
+                assert!(sent.replace(step.turn().maint().remaining()).is_none());
                 step.shutdown();
                 step.dispatch(done)
             }

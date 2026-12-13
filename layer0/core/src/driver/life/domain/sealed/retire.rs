@@ -68,18 +68,6 @@ where
     S: lending::Project<D>,
     Report: event::Report<Event = crate::Reported>,
 {
-    try_finish(app, forced).unwrap_or_else(|cause| cause.terminate())
-}
-
-pub(crate) fn try_finish<'app, 'env: 'd, 'd: 'app, D, S, Q, Report>(
-    app: session::App<'app, 'env, 'd, D, Report, Q, S>,
-    forced: bool,
-) -> Result<Ended, life::Failure>
-where
-    D: executor::raw::App<'d>,
-    S: lending::Project<D>,
-    Report: event::Report<Event = crate::Reported>,
-{
     let session::App {
         core,
         stored,
@@ -90,12 +78,12 @@ where
     if forced && D::WATCHDOG {
         core.lifecycle.refresh = None;
     }
-    let mut finish = Finish::try_new(&mut core.lifecycle, forced)?;
+    let mut finish = Finish::new(&mut core.lifecycle, forced);
     let fields = core.token.pin_mut(stored).project();
     D::finish(
         lending::Project::<D>::exclusive(fields.app),
         install,
         &mut finish,
     );
-    Ok(finish.disarm())
+    finish.disarm()
 }

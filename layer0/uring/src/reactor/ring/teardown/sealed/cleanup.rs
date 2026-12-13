@@ -8,9 +8,7 @@ use o3::mem::slot::Occupied;
 
 use crate::{
     BufferBuild, Fault, Primary,
-    reactor::ring::teardown::{
-        Closed, Open, Pending, Provided, Registration, Resources, State, close_buffers,
-    },
+    reactor::ring::teardown::{Closed, Open, Pending, Resources, State, close_buffers},
 };
 
 impl<T: complete::Token, L: Canary, P: Copy + From<Primary> + From<memory::Error>>
@@ -66,34 +64,24 @@ fn advance<T: complete::Token, P: Copy + From<Primary> + From<memory::Error>>(
                 Err(buffers) => Err(Pending::Open(Open { ring, buffers })),
             };
         }
-        Pending::Raw(Closed { primary, current }) => {
-            let (owner, _) = current.recover().into_parts();
-            return owner
-                .try_close()
-                .map(|()| primary)
-                .map_err(|current| Pending::Raw(Closed { primary, current }));
-        }
-        Pending::Provided(Provided {
+        Pending::Ring(Closed {
             primary,
             current,
             buffers,
         }) => {
             let (owner, _) = current.recover().into_parts();
             if let Err(current) = owner.try_close() {
-                return Err(Pending::Provided(Provided {
+                return Err(Pending::Ring(Closed {
                     primary,
                     current,
                     buffers,
                 }));
             }
-            (primary, buffers)
-        }
-        Pending::Registration(Registration { current, buffers }) => match current.retry() {
-            Ok(cause) => (Primary::Register(cause).into(), buffers),
-            Err(current) => {
-                return Err(Pending::Registration(Registration { current, buffers }));
+            match buffers {
+                Some(buffers) => (primary, buffers),
+                None => return Ok(primary),
             }
-        },
+        }
     };
     close_buffers(primary, buffers.try_close()).map_err(Pending::Buffers)
 }

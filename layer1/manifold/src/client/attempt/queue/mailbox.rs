@@ -210,20 +210,10 @@ where
         self,
         context: C,
         target: attempt::StreamTarget<T>,
+        wake: Option<wake::Address<'d>>,
     ) -> Lease<'source, 'd, T, C, O, ID> {
         Lease {
-            pending: self.vacant.publish(target, context, None),
-        }
-    }
-
-    pub fn start_wait(
-        self,
-        context: C,
-        target: attempt::StreamTarget<T>,
-        wake: wake::Address<'d>,
-    ) -> Lease<'source, 'd, T, C, O, ID> {
-        Lease {
-            pending: self.vacant.publish(target, context, Some(wake)),
+            pending: self.vacant.publish(target, context, wake),
         }
     }
 }

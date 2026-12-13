@@ -1,16 +1,13 @@
 use std::{iter, num};
 
-use dope_core::{
-    driver,
-    driver::{
-        route::{KeyTag, Operation, Tag, Target, indices::SlotIndex},
-        schedule::app,
-        settings,
-        settings::Schedule,
-    },
+use dope_core::driver::{
+    self,
+    route::{KeyTag, Operation, Tag, Target, indices::SlotIndex},
+    schedule::app,
+    settings::{self, Schedule, demands::slots},
 };
 use o3::base::{marker::ThreadBound, num::Epoch};
-use settings::demands::{Overflow, slots};
+use o3::depot::capacity;
 
 pub const ROUTE: u8 = 7;
 
@@ -51,14 +48,13 @@ impl<'d> Targets<'d> for driver::Reference<'d> {
 }
 
 pub trait Configure {
-    fn with_ready(self, slots: usize) -> Result<settings::Config, Overflow>;
+    fn with_ready(self, slots: usize) -> Result<settings::Config, capacity::Error>;
 }
 
 impl Configure for settings::Config {
-    fn with_ready(self, slots: usize) -> Result<settings::Config, Overflow> {
+    fn with_ready(self, slots: usize) -> Result<settings::Config, capacity::Error> {
         let slots = slots::Slots::try_from(slots)?;
-        let schedule = settings::Schedule::fixed::<0, 0>()
-            .resolve(Schedule::new(slots, self.schedule().timers()));
+        let schedule = Schedule::new(slots, self.schedule().timers());
         Ok(self.set_schedule(schedule))
     }
 }

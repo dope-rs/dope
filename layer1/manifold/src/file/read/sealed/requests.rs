@@ -17,8 +17,8 @@ use o3::{
 };
 
 use crate::file::read::{
-    Amount, Buffer, Details, Directory, Error, Inspect, LAST, Metadata, Observe, OpenResult, Read,
-    Release, Shape, Size, Watch, sealed::active::Running,
+    Amount, Buffer, Directory, Error, Inspect, LAST, Observe, OpenResult, Read, Release, Shape,
+    Size, Watch, sealed::active::Running,
 };
 
 pub(in crate::file::read) struct Domain<'d, R>(PhantomData<(&'d (), R)>);
@@ -69,7 +69,7 @@ impl<R: Return> Input<R> for fs::OpenRequest {
 
 impl<R: Return> Input<R> for Inspect {
     type Output = Either<(fs::OpenRequest, OpenResult), (fs::File, Size)>;
-    type Path = Right<Right<Left<()>>>;
+    type Path = Right<Right<()>>;
 
     fn prepare(self) -> fs::OpenRequest {
         self.0
@@ -131,18 +131,5 @@ impl<R: Return> Input<R> for Watch<R> {
             }
             Either::Right(batch) => Ok(Batch(batch)),
         }
-    }
-}
-
-impl<R: Return> Input<R> for Metadata {
-    type Output = (fs::File, Details);
-    type Path = Right<Right<Right<()>>>;
-
-    fn prepare(self) -> fs::File {
-        self.0
-    }
-
-    fn complete(done: Self::Output) -> Self::Output {
-        done
     }
 }

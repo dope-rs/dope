@@ -1,0 +1,135 @@
+use dope::core::executor::session::PROPAGATE;
+use dope_core::executor::root::Runner as _;
+use std::{cell::Cell, num::NonZero, pin, rc::Rc};
+
+use dope::core::driver::{
+    route::{KeyTag, indices::SlotIndex},
+    schedule::ready::node::owner,
+    settings::Config,
+};
+use dope_fiber::task::{
+    context::wake::RootWaker, storage::Scope, storage::fixed::schedule::Pool,
+    storage::fixed::schedule::result::Selection,
+};
+use dope_test::harness::Executor;
+use dope_test::{alloc::Tracker, harness::scenario::TIMEOUT};
+use o3::{
+    base::{cell::region, num::Epoch},
+    depot::capacity::Count,
+};
+
+use crate::common::{
+    runtime::profile,
+    schedule::tasks::fixtures::WakeProbe,
+    storage::policies::owner::{Parents, Resumed, Stamp, Tasks},
+};
+
+
+#[test]
+fn transfer_rearms_parent() {
+    Executor((), Config::for_profile::<profile::Tasks>())
+        .try_clean::<()>(|session, (), _| {
+            let view = session.driver().driver_ref();
+            let targets = view.targets::<KeyTag<0>>();
+            let routes = [0, 1].map(|index| {
+                targets
+                    .bind(SlotIndex::from(index), Epoch::INITIAL)
+                    .dispatch()
+            });
+            let roots = routes.map(|route| view.ready().make_slot(route).expect("parent slot"));
+            let owners =
+                [0, 1].map(|lane| owner::Owner::from(Stamp::try_new(lane, 0).expect("owner")));
+            let plane = Pool::<'_, WakeProbe<'_>, (), usize, Tasks>::try_owned(
+                Count::new(4),
+                owner::Capacity::new(NonZero::new(2).expect("owners")),
+            )
+            .expect("owner queue");
+            let mut plane = pin::pin!(plane);
+            let polls = [0, 1, 2, 3].map(|_| Rc::new(Cell::new(0)));
+            let wakes = [0, 1, 2, 3].map(|_| Rc::new(Cell::new(None)));
+            region::Seed::scope(&mut plane, |seed, source| {
+                let token = seed.token();
+                let source = source.as_mut();
+                let mut plane = Scope::new(source, token);
+                for owner in owners {
+                    assert!(
+                        plane.as_ref().owners().register(owner).is_ok(),
+                        "registration"
+                    );
+                }
+                let ids = [0, 1, 2, 3].map(|index| {
+                    let owner = usize::from(index != 2);
+                    plane
+                        .try_admit(owners[owner], RootWaker::from(roots[owner].target()))
+                        .ok()
+                        .expect("task admission")
+                        .insert((
+                            WakeProbe {
+                                polls: polls[index].clone(),
+                                wake: wakes[index].clone(),
+                            },
+                            index,
+                        ))
+                });
+                {
+                    let (_, context, control) = session.split();
+                    let turn = control.begin();
+                    let driver = context.context();
+                    for owner in [1, 1, 0] {
+                        let item = match plane
+                            .as_mut()
+                            .select(owner::Scope::Exact(owners[owner]), turn.turn().app())
+                        {
+                            Selection::Ready(item) => Some(item),
+                            Selection::Idle | Selection::Yielded => None,
+                        }
+                        .expect("initial task");
+                        let _ = item.poll(driver);
+                    }
+                    for root in &roots {
+                        let _ = root.take();
+                    }
+                }
+                roots[0].target().wake();
+                for wake in &wakes[..3] {
+                    wake.take().expect("task wake").wake();
+                }
+                let parents = Parents {
+                    plane: Cell::new(Some(&mut plane)),
+                    routes,
+                    owners,
+                    first: Cell::new(Ok(true)),
+                };
+                let (observed, alloc) = PROPAGATE
+                    .run(session, &parents, (), |app| {
+                        Tracker::usage(|| {
+                            app.run_turns(
+                                TIMEOUT,
+                                Resumed {
+                                    first: true,
+                                    polls: &polls[2],
+                                },
+                            )
+                        })
+                    })
+                    .expect("parent application");
+                assert_eq!(parents.first.get(), Ok(false), "first parent activation");
+                assert_eq!(alloc, (0, 0));
+                assert_eq!(
+                    observed.expect("bounded parent activation"),
+                    2,
+                    "foreign parent must dispatch after its ingress moved"
+                );
+                for id in ids {
+                    plane.entry(&id).expect("parent task").discard();
+                }
+                for owner in owners {
+                    assert!(
+                        plane.as_ref().owners().try_retire(owner).is_ok(),
+                        "retirement"
+                    );
+                }
+            });
+        })
+        .expect("native lifecycle");
+}

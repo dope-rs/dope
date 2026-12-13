@@ -1,33 +1,24 @@
 use std::{
     mem, net, num,
-    os::fd::{AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd},
+    os::fd::{AsRawFd as _, BorrowedFd, OwnedFd},
     ptr,
 };
 
 use dope_sys::{
     Errno,
-    engine::register,
     io::socket::{
-        self, accept, addr, gso,
-        msg::{self, source},
+        accept, addr, gso,
+        msg::source,
         route::install::{Error, Operation},
     },
     kernel,
 };
 use o3::{
-    base::{Either, num::bounded},
+    base::num::bounded,
     buffer::{bytes::bounded::MAX, storage::inline},
 };
 
-use crate::{
-    Backend,
-    reactor::{
-        buffers::GROUP,
-        op::{controls, sockets},
-        sq,
-        sq::Borrowed,
-    },
-};
+use crate::Backend;
 
 const LENGTH: usize = mem::size_of::<u16>();
 const HEADER: usize = mem::size_of::<libc::cmsghdr>();
@@ -73,10 +64,6 @@ impl gso::Mode for Control {
         Self(inline::Field::new(bytes, size))
     }
 
-    fn release(self) -> (Self::Capability, num::NonZero<u16>) {
-        (Permit(()), self.0.into_value())
-    }
-
     fn bytes(&mut self) -> &[u8] {
         self.0.as_ref()
     }
@@ -113,41 +100,8 @@ impl AsRef<[u8]> for Source {
     }
 }
 
-/// One source with its optional retained segmentation capability.
-#[repr(transparent)]
-pub struct Combined(Either<Source, Segmented>);
-
-type Segmented = inline::Record<SOURCE, inline::Field<HEADER>>;
-
-impl AsRef<[u8]> for Combined {
-    fn as_ref(&self) -> &[u8] {
-        match &self.0 {
-            Either::Left(source) => source.as_ref(),
-            Either::Right(control) => control.as_ref(),
-        }
-    }
-}
-
 impl source::Source for Backend {
     type Control = Source;
-    type Combined = Combined;
-
-    fn compose(source: Source, gso: Option<Control>) -> Combined {
-        Combined(match gso {
-            Some(gso) => Either::Right(gso.0.join(source.0)),
-            None => Either::Left(source),
-        })
-    }
-
-    fn release(control: Combined) -> (Source, Option<Control>) {
-        match control.0 {
-            Either::Left(source) => (source, None),
-            Either::Right(control) => {
-                let (field, source) = control.into_parts();
-                (Source(source), Some(Control(field)))
-            }
-        }
-    }
 }
 
 pub(super) fn attach(
@@ -206,7 +160,6 @@ const _: () = {
     assert!(mem::align_of::<Source>() >= mem::align_of::<libc::in6_pktinfo>());
     assert!(mem::size_of::<Source>() == 40);
     assert!(mem::size_of::<inline::Field<HEADER>>() == SPACE);
-    assert!(mem::size_of::<Segmented>() == SPACE + mem::size_of::<Source>());
 };
 
 #[derive(Clone, Copy)]
@@ -214,7 +167,6 @@ pub struct Batch;
 
 impl accept::Batch for Backend {
     type Select<Enabled, Disabled> = Enabled;
-    type Request<'a> = Borrowed<'a>;
     type Permit = Batch;
 
     fn batch() -> Option<Batch> {
@@ -230,27 +182,7 @@ impl accept::Batch for Backend {
         // SAFETY: accept4 borrows the listener and only writes the exclusive peer output.
         unsafe {
             let raw = libc::accept4(listener.as_raw_fd(), address, length, libc::SOCK_CLOEXEC);
-            let value = kernel::raw::Status::new(raw).try_value::<Backend, Errno>()?;
-            Ok(OwnedFd::from_raw_fd(value.get()))
+            kernel::raw::Status::try_owned::<Backend, Errno>(raw)
         }
-    }
-
-    fn poll(_: Batch, listener: BorrowedFd<'_>) -> Borrowed<'_> {
-        controls::poll::<false>(register::Source::new(
-            listener,
-            register::Interest::Readable,
-        ))
-    }
-
-    fn recv(_: Batch, stream: BorrowedFd<'_>) -> Borrowed<'_> {
-        Borrowed::new(sq::Entry::recv::<GROUP>(stream.into()))
-    }
-
-    fn send_msg<'a>(_: Batch, stream: BorrowedFd<'a>, msg: msg::Message<'a>) -> Borrowed<'a> {
-        Borrowed::new(sockets::send_msg(stream.into(), msg))
-    }
-
-    fn shutdown(_: Batch, stream: BorrowedFd<'_>) -> Borrowed<'_> {
-        Borrowed::new(sockets::shutdown(stream.into(), socket::How::WRITE))
     }
 }

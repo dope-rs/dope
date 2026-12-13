@@ -80,6 +80,6 @@ const _: () = {
     assert!(mem::align_of::<Timeout>() == 8);
     assert!(mem::size_of::<ring::ffi::Timespec>() == mem::size_of::<Timeout>());
     assert!(mem::align_of::<ring::ffi::Timespec>() == mem::align_of::<Timeout>());
-    assert!(mem::size_of::<Enter<'static, ()>>() == 16);
+    assert!(mem::size_of::<Enter<'static, ()>>() == 12);
     assert!(mem::align_of::<Enter<'static, ()>>() == 4);
 };

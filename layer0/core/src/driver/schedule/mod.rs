@@ -127,7 +127,7 @@ impl<'d> Waits<'d> {
 const _: () = assert!(mem::size_of::<Waits<'static>>() <= 24);
 
 pub(in crate::driver) struct State {
-    pub(in crate::driver) owner: storage::Owner<ready::Stored, credit::Wake, ready::Arena>,
+    pub(in crate::driver) owner: storage::Owner,
     clock: cell::Cell<time::Instant>,
 }
 

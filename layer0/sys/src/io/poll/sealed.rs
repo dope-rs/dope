@@ -12,6 +12,8 @@ pub(super) fn wait<S: errno::Source + ?Sized, E: From<Errno>>(
     // the exclusive slice retains every registration for the native call.
     unsafe {
         let result = libc::poll(entries.as_mut_ptr().cast(), entries.len() as _, timeout);
-        Ok(kernel::raw::Status::new(result).try_count::<S, E>()?.get())
+        Ok(kernel::raw::Status::new(result)
+            .try_count::<S, E>()?
+            .into_usize())
     }
 }

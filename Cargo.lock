@@ -254,6 +254,7 @@ version = "0.79.0"
 dependencies = [
  "dope-core",
  "dope-sys",
+ "dope-test",
  "libc",
  "o3",
 ]
@@ -485,7 +486,9 @@ dependencies = [
 
 [[package]]
 name = "o3"
-version = "0.64.0"
+version = "0.64.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8f8af83de4b195374bf6f2b4e3b43ecd680879399fb02cda44ca10377457e1b5"
 
 [[package]]
 name = "oid-registry"

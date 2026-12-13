@@ -28,8 +28,9 @@ impl Retention {
         let count = conns.entries().get();
         count
             .checked_mul(self.each)
-            .map(|cap| cap.max(self.min))
-            .map(domain::Retained::from)
+            .map(|cap| domain::Retained {
+                slots: cap.max(self.min),
+            })
             .ok_or(crate::ConfigError::RetainedReceiveCapacity {
                 connections: count,
                 each: self.each,

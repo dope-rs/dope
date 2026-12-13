@@ -5,7 +5,7 @@ use dope_sys::{
     io::{
         reactor::event::kind::{self, Native, Send},
         request::Source,
-        socket::{accept, addr},
+        socket::addr,
     },
 };
 use o3::{
@@ -35,7 +35,7 @@ use crate::{
         event::{Member, net::Owned},
         fd::handles,
         fs,
-        socket::{self, option, peer, pending},
+        socket::{self, option, pending},
     },
     ring::sealed::host,
 };
@@ -198,22 +198,6 @@ impl<'d, Tag: route::Tag + route::Select<kind::Send>> Slots<'d, Tag> {
     }
 }
 
-impl<'d, Tag: route::Tag> Slots<'d, Tag> {
-    pub fn accept_fd<const MULTI: bool>(
-        &self,
-        driver: &mut driver::Local<'d>,
-        listener: &handles::Descriptor<'d>,
-        target: route::Operation<'d, Tag, kind::AcceptFd>,
-    ) -> Result<flight::Flight<'d, kind::AcceptFd>, result::OwnedAccept> {
-        let permit = <Backend as accept::Batch>::batch().ok_or(result::OwnedAccept::Unsupported)?;
-        let (native, reserved) = self
-            .admit(driver, target)
-            .map_err(result::OwnedAccept::Submit)?;
-        Guard::<Context>::accept_fd::<MULTI>(native, permit, listener.slot(), (&reserved).into());
-        Ok(reserved.into())
-    }
-}
-
 impl<'d, Tag: route::Tag<Class = kind::Accept>> Slots<'d, Tag, addr::Storage> {
     pub(in crate::driver::retained) fn try_accept(
         &self,
@@ -254,18 +238,6 @@ impl<'d, Tag: route::Tag> Slots<'d, Tag> {
             fd,
             options,
         )
-    }
-
-    pub fn peer(
-        &self,
-        driver: &mut driver::Local<'d>,
-        target: route::Target<'d, Tag>,
-        fd: handles::Descriptor<'d>,
-    ) -> Result<peer::Query<'d>, pending::Rejection<'d>>
-    where
-        Tag: route::Select<kind::Tuning>,
-    {
-        host::peer(driver, (self, target.operation::<kind::Tuning>()), fd)
     }
 
     /// # Safety

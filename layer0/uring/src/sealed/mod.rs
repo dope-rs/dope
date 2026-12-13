@@ -4,7 +4,7 @@ mod source;
 
 use std::{
     mem,
-    os::fd::{AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd},
+    os::fd::{AsRawFd as _, BorrowedFd, OwnedFd},
 };
 
 use crate::{Backend, Errno, Issued, Metadata, ThreadBound, Watch, kernel, pipe};
@@ -43,8 +43,7 @@ pub(super) fn register(path: WatchPath<'_>) -> Result<Watch, Errno> {
     // SAFETY: init transfers one descriptor or leaves this thread's errno.
     let file = unsafe {
         let raw = libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC);
-        let value = kernel::raw::Status::new(raw).try_value::<Backend, Errno>()?;
-        OwnedFd::from_raw_fd(value.get())
+        kernel::raw::Status::try_owned::<Backend, Errno>(raw)?
     };
     let mut name;
     let (path, mask) = match path {
@@ -79,7 +78,7 @@ pub(super) fn register(path: WatchPath<'_>) -> Result<Watch, Errno> {
             path,
             mask | libc::IN_MOVED_TO | libc::IN_MOVE_SELF | libc::IN_DELETE_SELF | libc::IN_ONLYDIR,
         );
-        kernel::raw::Status::new(raw).try_value::<Backend, Errno>()?;
+        kernel::raw::Status::new(raw).try_count::<Backend, Errno>()?;
     }
     Ok(Watch {
         file,

@@ -1,6 +1,6 @@
 use crate::{
     Fault, Reported, Token,
-    driver::{self, receive, retained::flight::Complete, route::Route},
+    driver::{self, receive, retained::flight::Complete},
     io::fd::access::Access,
     ring::{
         Engine, Pending,
@@ -18,13 +18,13 @@ use dope_sys::{
 use o3::mem::slot;
 
 pub(in crate::ring::sealed) enum Action<'p, 'd> {
-    Flight(Bound<'p, 'd>, Route),
+    Flight(Bound<'p, 'd>),
     Framework(slot::Occupied<'p, Packet>, <Token as Codec>::Frame),
     Settled,
 }
 
 #[derive(Default)]
-pub(in crate::ring::sealed) struct Selection<'d>(pub(super) Option<Pending<'d, u32>>);
+pub(crate) struct Selection<'d>(pub(super) Option<Pending<'d, u32>>);
 
 impl<'d> Selection<'d> {
     pub(in crate::ring::sealed) fn release(
@@ -137,11 +137,10 @@ impl<'d> Selection<'d> {
                 );
                 return Err(fault);
             }
-            None if matches!(kind, Native::Open | Native::Accept | Native::AcceptFd) => {
+            None if matches!(kind, Native::Open | Native::Accept) => {
                 return Err(packet.parts.unbound());
             }
             Some(Native::Open) => packet.parts.plain().err(),
-            Some(Native::AcceptFd) if self.0.is_some() => Some(fault::Violation::Result),
             Some(Native::Accept) if self.0.is_some() => Some(fault::Violation::Buffer),
             _ => None,
         };
@@ -158,13 +157,10 @@ impl<'d> Selection<'d> {
             );
             return Err(Parts { raw }.reject_bound(flight, cause));
         }
-        Ok(Action::Flight(
-            Bound {
-                packet,
-                flight,
-                kind,
-            },
-            route,
-        ))
+        Ok(Action::Flight(Bound {
+            packet,
+            flight,
+            target: (kind, route),
+        }))
     }
 }

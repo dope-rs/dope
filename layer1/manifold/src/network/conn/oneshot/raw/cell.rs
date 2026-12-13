@@ -7,7 +7,7 @@ use dope_core::{
         transfer,
     },
 };
-use o3::base::time::Positive;
+use o3::base::{cell::region, time::Positive};
 use std::mem;
 
 #[repr(C)]
@@ -33,10 +33,16 @@ pub(super) enum State<'d> {
     ),
 }
 
-pub(in crate::network::conn::oneshot) struct Cell<'d, A: 'd, P: Prepared, B: 'd> {
+pub(super) struct Control<'d, A> {
     pub(super) authority: Option<A>,
-    pub(super) address: P,
     pub(super) phase: State<'d>,
+}
+
+impl<A> Unpin for Control<'_, A> {}
+
+pub(in crate::network::conn::oneshot) struct Cell<'d, A: 'd, P: Prepared, B: 'd> {
+    pub(super) control: region::Value<region::Identity<'d>, Control<'d, A>>,
+    pub(super) address: P,
     pub(super) payload: B,
 }
 

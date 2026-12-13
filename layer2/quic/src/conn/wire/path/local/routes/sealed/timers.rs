@@ -16,7 +16,7 @@ use o3::depot::{
 use std::time;
 
 pub(super) struct Timers {
-    pub(super) heap: keyed::raw::Table<
+    pub(super) heap: keyed::Table<
         links::Index,
         time::Instant,
         (),

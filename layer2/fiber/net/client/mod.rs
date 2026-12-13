@@ -44,7 +44,6 @@ use dope::manifold::network::conn::egress;
 use dope::manifold::network::conn::egress::metadata::Queue;
 use dope::manifold::network::conn::pool::change;
 use dope::manifold::network::wire;
-use dope::manifold::network::wire::domain;
 use dope::manifold::network::wire::failure;
 use dope::manifold::network::wire::open;
 use dope::manifold::network::wire::receive::Chunk;
@@ -107,19 +106,6 @@ pub struct Port<'w, 'd: 'w, T: net::Transport, W: wire::Spec, ID: Identity = Key
 impl<'w, 'd, T: net::Transport, W: wire::Spec, ID: Identity> Port<'w, 'd, T, W, ID> {
     pub fn connect(&self, addr: T::Addr) -> Connect<'_, 'w, 'd, T, W, ID> {
         Connect::new(self, addr)
-    }
-
-    pub fn machine<'scope>(
-        &'scope self,
-        driver: &mut driver::Local<'d>,
-        key: region::Seed<'d, (ID::Path, ())>,
-    ) -> Result<Machine<'scope, 'w, 'd, ID, T, W>, creation::Error>
-    where
-        ID: 'd,
-        W: wire::Spec + 'd,
-        W::Runtime<'w, 'd, ID>: Default,
-    {
-        self.machine_in(domain::Local::new(Default::default()), driver, key)
     }
 
     pub fn machine_in<'scope, R>(

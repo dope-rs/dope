@@ -79,10 +79,6 @@ impl Token {
         route::Route::from_bits((self.meta >> route::SHIFT) as u8)
     }
 
-    pub const fn kind(self) -> Result<kind::Kind, kind::Unknown> {
-        kind::Code::new((self.meta >> route::KIND_SHIFT) as u8).kind()
-    }
-
     pub const fn slot(self) -> indices::SlotIndex {
         SlotIndex::from_field(self.meta)
     }

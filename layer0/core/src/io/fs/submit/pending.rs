@@ -170,7 +170,7 @@ type Watched<'p, D, R, O> = Result<
 pub struct Batch<R: Return>(fs::Read<R, Watch, ()>, Authority);
 
 impl<R: Return<Item: buffer::raw::Target>> Batch<R> {
-    pub fn into_parts(self) -> (Watch, fs::Output<R>, ()) {
+    pub fn into_parts(self) -> (Watch, buffer::raw::Output<R>, ()) {
         self.0.into_parts()
     }
 
@@ -234,7 +234,6 @@ impl<'d, 'p, D: Domain, R: Return<Item: buffer::raw::Target>, O>
 type Output = <Backend as file::File>::Metadata;
 type Node = ManuallyDrop<tail::raw::Block<Link, MaybeUninit<()>>>;
 type Stat = Result<(file::Kind, Len), metadata::Error>;
-type Meta = Result<(file::Kind, Len, Option<metadata::Identity>), metadata::Error>;
 
 struct Link {
     output: Output,
@@ -292,29 +291,15 @@ impl<G> Inspect<G> {
 }
 
 impl<'d, G> Pending<'d, Inspect<G>, kind::Sync> {
-    fn measured(&mut self) -> admit::Issued<(), (), &Output> {
-        Complete(&self.grant.1.header_mut().output).issue(&self.host)
-    }
-
     pub fn stat<'e, S: route::Selection>(
         self,
         member: Sync<'e, 'd, S>,
         pool: &Scratch,
     ) -> Matched<Self, Sync<'e, 'd, S>, G, Stat> {
         let (mut pending, result) = self.matched(member)?;
-        let value = result
-            .map(|()| Output::try_kind_len(pending.measured()).map(|(kind, len)| (kind, Len(len))));
-        Ok((pending.grant.release(pool), value))
-    }
-
-    pub fn metadata<'e, S: route::Selection>(
-        self,
-        member: Sync<'e, 'd, S>,
-        pool: &Scratch,
-    ) -> Matched<Self, Sync<'e, 'd, S>, G, Meta> {
-        let (mut pending, result) = self.matched(member)?;
         let value = result.map(|()| {
-            Output::try_result(pending.measured()).map(|(kind, len, id)| (kind, Len(len), id))
+            let output = Complete(&pending.grant.1.header_mut().output).issue(&pending.host);
+            Output::try_kind_len(output).map(|(kind, len)| (kind, Len(len)))
         });
         Ok((pending.grant.release(pool), value))
     }

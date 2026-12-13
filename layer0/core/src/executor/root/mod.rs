@@ -3,7 +3,7 @@ use std::{pin, task::Poll};
 use crate::{
     driver::{
         self,
-        schedule::{app, ready},
+        schedule::{app, clock::Moment, ready},
     },
     executor::drive::{self, clock},
 };
@@ -22,6 +22,11 @@ pub struct Budget<'poll, 'd> {
     wake: ready::Target<'d>,
     work: app::Work<'poll, 'd>,
 }
+
+const _: () = {
+    assert!(size_of::<Budget<'static, 'static>>() == 3 * size_of::<usize>());
+    assert!(align_of::<Budget<'static, 'static>>() == align_of::<usize>());
+};
 
 impl<'poll, 'd, R> Context<'poll, 'd, R> {
     pub(crate) fn new(
@@ -48,16 +53,6 @@ impl<'poll, 'd, R> Context<'poll, 'd, R> {
     ) {
         (self.root, self.wake, self.work, self.driver)
     }
-
-    pub fn into_poll(
-        self,
-    ) -> (
-        pin::Pin<&'poll mut R>,
-        Budget<'poll, 'd>,
-        &'poll mut driver::Local<'d>,
-    ) {
-        (self.root, Budget::new(self.wake, self.work), self.driver)
-    }
 }
 
 impl<'poll, 'd> Budget<'poll, 'd> {
@@ -67,6 +62,10 @@ impl<'poll, 'd> Budget<'poll, 'd> {
 
     pub fn target(self) -> ready::Target<'d> {
         self.wake
+    }
+
+    pub fn now(self) -> Moment<'d> {
+        self.work.clock().now()
     }
 
     /// Reserves one more application transition, requeueing the root when its

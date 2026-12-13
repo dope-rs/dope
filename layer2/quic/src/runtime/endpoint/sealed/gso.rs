@@ -11,7 +11,7 @@ use o3::buffer::write;
 use std::{net::SocketAddr, num::NonZero};
 
 type Footer = write::raw::Footer<Contributor>;
-type Batch<'a> = GsoBatch<'a, write::raw::Entries<Contributor>>;
+type Batch<'a> = GsoBatch<'a, Contributor>;
 const _: () = {
     assert!(conn::MAX_BATCH_PACKETS <= u8::MAX as usize);
     assert!(Footer::extent(conn::MAX_BATCH_PACKETS as u8) < conn::MIN_INITIAL_LEN);

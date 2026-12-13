@@ -171,19 +171,11 @@ type Priority<'d, K> = (clock::Deadline<'d>, K);
 type LanePtr<L> = NonNull<MaybeUninit<L>>;
 
 pub(crate) struct Timers<'d, ID: Identity, K, L>(
-    keyed::raw::Table<
-        Stamp,
-        Priority<'d, K>,
-        MaybeUninit<L>,
-        LanePtr<L>,
-        capacity::Count,
-        true,
-        true,
-    >,
+    keyed::Table<Stamp, Priority<'d, K>, MaybeUninit<L>, LanePtr<L>, capacity::Count, true, true>,
     route::Space<'d, ID>,
 );
 pub(crate) struct TimerSlot<'a, 'd, ID: Identity, K, L, I = u32>(
-    keyed::raw::Row<
+    keyed::Row<
         'a,
         Stamp,
         Priority<'d, K>,
@@ -206,7 +198,7 @@ impl<'d, ID: Identity, K: Copy + Ord, L: Copy> Timers<'d, ID, K, L> {
         cap: capacity::Count,
         space: route::Space<'d, ID>,
     ) -> Result<Self, heap::Error> {
-        Ok(Self(keyed::raw::Table::try_lanes(cap)?, space))
+        Ok(Self(keyed::Table::try_lanes(cap)?, space))
     }
 
     pub(crate) fn entry(

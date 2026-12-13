@@ -201,11 +201,11 @@ impl<'w, 'd: 'w, ID: route::Identity> handler::Application<'w, 'd, ID> for Bound
     where
         'w: 'call,
     {
-        assert!(
+        assert_eq!(
             state
                 .as_ref()
-                .map(|body| data::Payload::extent::<true>(body).resident())
-                == Some(ResidentSize::ZERO)
+                .map(|body| data::Payload::extent::<true>(body).resident()),
+            Some(ResidentSize::new(0))
         );
         self.0.publish(state, &mut conn, driver);
         let mut backing = MaybeUninit::uninit();

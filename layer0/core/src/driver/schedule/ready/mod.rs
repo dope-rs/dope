@@ -7,10 +7,8 @@ use arena::{
     sealed::{Layout, Link, Renewal, Resident, Slots},
 };
 pub use key::retained::Retained;
-use key::{
-    DispatchKey, FreeIndex, NodeIndex, NodeKey, ReservedKey, RootIndex, Staged, TopologyKey,
-};
 pub(crate) use key::{DynamicIndex, QueueIndex, Stored};
+use key::{FreeIndex, NodeIndex, RootIndex, Staged};
 use kind::Kind;
 use node::topology::Root;
 use o3::{base::num::Generation, mem::Lease};
@@ -33,6 +31,11 @@ use crate::{
 mod arena;
 mod record;
 mod sealed;
+
+type ReservedKey<'d> = key::Phase<'d, state::Reserved>;
+type DispatchKey<'d, const STREAM: bool = false> = key::Phase<'d, state::Dispatch<STREAM>>;
+type NodeKey<'d> = key::Phase<'d, state::Node>;
+type TopologyKey<'d> = key::Phase<'d, state::Topology>;
 
 pub(super) enum Lane {}
 
@@ -98,7 +101,7 @@ pub mod wake;
 #[repr(transparent)]
 pub struct Key<'d> {
     stored: Stored,
-    arena: driver::Invariant<'d>,
+    arena: crate::LocalMarker<&'d ()>,
 }
 
 impl PartialEq for Key<'_> {
@@ -110,18 +113,18 @@ impl PartialEq for Key<'_> {
 impl Eq for Key<'_> {}
 
 impl<'d> Key<'d> {
-    pub(in crate::driver) const fn from_stored(
-        stored: Stored,
-        arena: driver::Invariant<'d>,
-    ) -> Self {
-        Self { stored, arena }
+    pub(in crate::driver) const fn from_stored(stored: Stored, _: driver::Invariant<'d>) -> Self {
+        Self {
+            stored,
+            arena: marker::PhantomData,
+        }
     }
 
     fn from_index(index: num::NonZero<u32>, epoch: Generation) -> Self {
-        Self::from_stored(
-            Stored::from_parts(index, epoch),
-            driver::Invariant(marker::PhantomData),
-        )
+        Self {
+            stored: Stored::from_parts(index, epoch),
+            arena: marker::PhantomData,
+        }
     }
 
     pub(in crate::driver) const fn raw(self) -> Stored {

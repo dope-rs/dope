@@ -19,9 +19,9 @@ impl<'step, 'd, D> Installed<'step, 'd, D> {
 
     pub fn view(self) -> D::View<'step>
     where
-        D: control::raw::Project<'d>,
+        D: control::Project<'d>,
     {
-        unsafe { D::root(self.0) }
+        D::project(control::Loan(self.0, self.1))
     }
 }
 

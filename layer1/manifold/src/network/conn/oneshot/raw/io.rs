@@ -53,12 +53,12 @@ where
             Entry<'d, kind::Socket, Result<handles::CreatedSlot<'d>, Failure>>,
         >,
     ) -> Progress<A> {
-        let Some(mut entry) = oneshot::raw::Entry::for_event(self.pool, done.token()) else {
+        let Some(entry) = oneshot::raw::Entry::for_event(self.pool, done.token()) else {
             drop(done);
             return Progress::Idle;
         };
         let driver = &mut *self.driver;
-        let cell = entry.current.get_mut();
+        let cell = entry.control(driver.context());
         let (socket, config) = match mem::take(&mut cell.phase) {
             oneshot::raw::State::Creating(socket, config) => (socket, config),
             other => {
@@ -104,12 +104,11 @@ where
         &mut self,
         done: Completion<'event, 'd, kind::Connect, Result<(), Connect>, K>,
     ) -> Result<Progress<A>, Completion<'event, 'd, kind::Connect, Result<(), Connect>, K>> {
-        let Some(mut entry) = oneshot::raw::Entry::for_event(self.pool, done.get().token()) else {
+        let Some(entry) = oneshot::raw::Entry::for_event(self.pool, done.get().token()) else {
             return Err(done);
         };
         let driver = &mut *self.driver;
-        let now = driver.driver_ref().clock().now();
-        let cell = entry.current.get_mut();
+        let cell = entry.control(driver.context());
         let (pending, window) = match mem::take(&mut cell.phase) {
             oneshot::raw::State::Connecting(pending, window) => (pending, window),
             other => {
@@ -130,7 +129,7 @@ where
         if let Err(error) = outcome {
             return Ok(entry.finish(Err(error.into()), fd, driver));
         }
-        let until = match now.try_add(window) {
+        let until = match driver.driver_ref().clock().now().try_add(window) {
             Ok(until) => until,
             Err(error) => {
                 return Ok(entry.finish(Err(Error::SendDeadlineOverflow(error)), fd, driver));
@@ -155,11 +154,11 @@ where
         done: Completion<'event, 'd, kind::Send, Result<transfer::Len, Errno>, K>,
     ) -> Result<Progress<A>, Completion<'event, 'd, kind::Send, Result<transfer::Len, Errno>, K>>
     {
-        let Some(mut entry) = oneshot::raw::Entry::for_event(self.pool, done.get().token()) else {
+        let Some(entry) = oneshot::raw::Entry::for_event(self.pool, done.get().token()) else {
             return Err(done);
         };
         let driver = &mut *self.driver;
-        let cell = entry.current.get_mut();
+        let cell = entry.control(driver.context());
         let (fd, bound, offset) = match mem::take(&mut cell.phase) {
             oneshot::raw::State::Sending(fd, flight, bound, offset)
                 if flight.matches(done.get().token()) =>
@@ -175,7 +174,7 @@ where
         if cell.authority.is_none() {
             return Ok(entry.release(Err(Error::Abandoned), fd, driver));
         }
-        let bytes = match done.get().outcome() {
+        let bytes = match *done.get().outcome() {
             Ok(bytes) => bytes,
             Err(error) => {
                 return Ok(entry.finish(Err(Error::Send(error)), fd, driver));

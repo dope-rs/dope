@@ -8,8 +8,8 @@ pub(crate) struct Capacity<'d>(marker::PhantomData<driver::Reference<'d>>);
 /// Datagram receive storage cannot hold one framed payload byte.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Error {
-    actual: transfer::NonZero,
-    required: transfer::NonZero,
+    pub actual: transfer::NonZero,
+    pub required: transfer::NonZero,
 }
 
 impl<'d> Capacity<'d> {
@@ -22,16 +22,6 @@ impl<'d> Capacity<'d> {
             return Err(Error { actual, required });
         }
         Ok(Self(marker::PhantomData))
-    }
-}
-
-impl Error {
-    pub const fn actual(&self) -> transfer::NonZero {
-        self.actual
-    }
-
-    pub const fn required(&self) -> transfer::NonZero {
-        self.required
     }
 }
 

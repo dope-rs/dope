@@ -1,0 +1,84 @@
+use std::{cell::Cell, convert::Infallible, time};
+
+use dope_core::{dope_sys::thread, executor::session::PROPAGATE};
+use dope_runtime::process::{STACK, Shutdown, control};
+use dope_test::harness::Executor;
+use dope_test::harness::{
+    scenario::{TIMEOUT, run},
+    server::Pair,
+};
+
+use crate::common::harness::{CONFIG, E2E_DEADLINE, LateFailure, STARTUP_TIMEOUT};
+
+fn assert_clean(source: Shutdown<'_>) {
+    Executor(source, CONFIG)
+        .try_clean::<()>(|core, (), _| {
+            PROPAGATE
+                .run(core, (), TIMEOUT, |app| {
+                    let _request = app.run(()).expect("application shutdown");
+                })
+                .expect("application teardown");
+        })
+        .expect("server executor");
+}
+
+#[test]
+fn startup_timeout_wins() {
+    for failed in [false, true] {
+        let harness = Pair::bind()
+            .and_then(|pair| pair.timeouts(STARTUP_TIMEOUT, E2E_DEADLINE))
+            .expect("bounded harness");
+        let started = Cell::new(false);
+        let error = harness.run_unbound(
+            |source| {
+                source
+                    .control()
+                    .wait_until(time::Instant::now() + E2E_DEADLINE)
+                    .expect("startup timeout requests shutdown");
+                if failed {
+                    return Err(LateFailure);
+                }
+                assert_clean(source);
+                Ok(())
+            },
+            |_| started.set(true),
+        );
+        let (timeout, elapsed) = match error {
+            Err(run::Error::Readiness(control::WaitError::Timeout { timeout, elapsed })) => {
+                Some((timeout, elapsed))
+            }
+            _ => None,
+        }
+        .expect("readiness deadline takes precedence over late installation and failure");
+        assert_eq!(timeout, STARTUP_TIMEOUT);
+        assert!(elapsed >= timeout);
+        assert!(!started.get(), "late startup must not invoke the client");
+    }
+}
+
+#[test]
+fn watchdogs_are_isolated() {
+    let mut group = thread::Builder::try_new(8).expect("parallel watchdog owners");
+    for _ in 0..8 {
+        group
+            .try_push(
+                || {
+                    Pair::bind().expect("parallel harness").run_unbound(
+                        |source| {
+                            assert_clean(source);
+                            Ok::<_, Infallible>(())
+                        },
+                        |addr| addr.ip().is_loopback(),
+                    )
+                },
+                (),
+            )
+            .expect("parallel watchdog input");
+    }
+    group.scope(|mut workers| {
+        workers.start(STACK).expect("parallel watchdog start");
+        for ((), result) in workers.finish() {
+            assert!(matches!(result, Ok(true)), "independent watchdog");
+        }
+    });
+}

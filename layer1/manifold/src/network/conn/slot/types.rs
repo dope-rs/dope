@@ -1,5 +1,3 @@
-use std::task::Poll;
-
 use dope_core::{driver::route::Identity, io::transfer};
 use receive::discard;
 
@@ -73,10 +71,6 @@ impl<'w, 'd: 'w, ID: Identity + 'w, W: wire::Spec + 'w> Fields<'w, 'd, ID, W> {
 
     pub(crate) fn is_recv_done(&self) -> bool {
         self.engine.is_closing() || self.terminal.is_read_done()
-    }
-
-    pub fn protocol(&self) -> Poll<Option<&[u8]>> {
-        W::protocol::<ID>(&self.wire)
     }
 
     pub fn is_closing(&self) -> bool {

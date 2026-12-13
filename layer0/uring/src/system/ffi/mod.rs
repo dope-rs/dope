@@ -3,7 +3,7 @@ mod timer;
 
 pub(crate) use timer::Timer;
 
-use std::{iter, mem, ops, os::fd, ptr};
+use std::{iter, mem, os::fd, ptr};
 
 use dope_sys::{
     Errno, kernel,
@@ -13,10 +13,7 @@ use dope_sys::{
     },
 };
 use linux_raw_sys::general;
-use o3::{
-    base::{marker::ThreadBound, num::bounded},
-    mem::slot,
-};
+use o3::{base::marker::ThreadBound, depot::array, mem::slot};
 
 use crate::Backend;
 
@@ -25,31 +22,56 @@ pub(crate) fn has_crc32() -> bool {
     (unsafe { libc::getauxval(libc::AT_HWCAP) } & (1 << 7)) != 0
 }
 
+type Word = general::__kernel_ulong_t;
+const WIDTH: usize = Word::BITS as usize;
+const WORDS: usize = size_of::<libc::cpu_set_t>() / size_of::<Word>();
+const ACTIVE: usize = libc::CPU_SETSIZE as usize / WIDTH;
+type Mask = [Word; WORDS];
+
+const _: () = {
+    assert!(size_of::<Mask>() == size_of::<libc::cpu_set_t>());
+    assert!(align_of::<Mask>() == align_of::<libc::cpu_set_t>());
+    assert!(ACTIVE * WIDTH == libc::CPU_SETSIZE as usize);
+    assert!(ACTIVE * WIDTH <= u16::MAX as usize);
+};
+
 pub struct Cpus {
-    mask: libc::cpu_set_t,
-    indices: ops::Range<u16>,
+    mask: Mask,
+    first: array::Index<WORDS>,
+    last: array::Index<WORDS>,
     remaining: u16,
 }
 
 impl Cpus {
-    const LIMIT: u16 = {
-        assert!(libc::CPU_SETSIZE > 0 && (libc::CPU_SETSIZE as usize) <= u16::MAX as usize);
-        libc::CPU_SETSIZE as u16
-    };
-
-    fn consume(&mut self, cpu: u16) -> affinity::raw::Cpu {
-        self.remaining -= 1;
-        // SAFETY: both ends of the mask iterator only yield admitted CPU indices.
-        unsafe { affinity::raw::Cpu::new(cpu) }
-    }
-
-    fn contains(mask: &libc::cpu_set_t, cpu: u16) -> bool {
-        // SAFETY: the iterator bounds every index by CPU_SETSIZE and current()
-        // initialized the mask.
-        unsafe {
-            let cpu = bounded::raw::U32::<0, { Self::LIMIT as u32 - 1 }>::from_proven(cpu.into());
-            libc::CPU_ISSET(cpu.into_usize(), mask)
+    fn pop<const BACK: bool>(
+        cursor: &mut array::Index<WORDS>,
+        mask: &mut Mask,
+        left: &mut u16,
+    ) -> Option<affinity::raw::Cpu> {
+        if *left == 0 {
+            return None;
         }
+        let mut word = cursor.get_mut(mask);
+        if *word == 0 {
+            let mut index = cursor.index();
+            *cursor = loop {
+                index = index.wrapping_add_signed(if BACK { -1 } else { 1 });
+                let slot = array::Index::new(index)?;
+                word = slot.get_mut(mask);
+                if *word != 0 {
+                    break slot;
+                }
+            };
+        }
+        let bit = if BACK {
+            Word::BITS - 1 - word.leading_zeros()
+        } else {
+            word.trailing_zeros()
+        };
+        *word ^= 1 << bit;
+        *left -= 1;
+        let cpu = cursor.index() * WIDTH + bit as usize;
+        Some(unsafe { affinity::raw::Cpu::new(cpu as u16) })
     }
 }
 
@@ -57,8 +79,7 @@ impl Iterator for Cpus {
     type Item = affinity::raw::Cpu;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let cpu = self.indices.find(|&cpu| Self::contains(&self.mask, cpu))?;
-        Some(self.consume(cpu))
+        Self::pop::<false>(&mut self.first, &mut self.mask, &mut self.remaining)
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -69,8 +90,7 @@ impl Iterator for Cpus {
 
 impl DoubleEndedIterator for Cpus {
     fn next_back(&mut self) -> Option<Self::Item> {
-        let cpu = self.indices.rfind(|&cpu| Self::contains(&self.mask, cpu))?;
-        Some(self.consume(cpu))
+        Self::pop::<true>(&mut self.last, &mut self.mask, &mut self.remaining)
     }
 }
 
@@ -107,8 +127,6 @@ impl signal::Receiver for Receiver {
         _: signal::Claim<Self>,
         vacant: slot::Vacant<'_, Self>,
     ) -> Result<slot::Occupied<'_, Self>, signal::Rejected<'_, Self>> {
-        use std::os::fd::FromRawFd as _;
-
         let mut mask = mem::MaybeUninit::<libc::sigset_t>::uninit();
         // SAFETY: libc initializes this set in place; both signals are valid.
         // signalfd transfers an fd or sets errno. Only native code reads the opaque mask.
@@ -117,10 +135,7 @@ impl signal::Receiver for Receiver {
             libc::sigaddset(mask.as_mut_ptr(), libc::SIGTERM);
             libc::sigaddset(mask.as_mut_ptr(), libc::SIGINT);
             let raw = libc::signalfd(-1, mask.as_ptr(), libc::SFD_CLOEXEC | libc::SFD_NONBLOCK);
-            let value = kernel::raw::Status::new(raw)
-                .try_value::<Backend, Errno>()
-                .map_err(Acquire::SignalFd)?;
-            fd::OwnedFd::from_raw_fd(value.get())
+            kernel::raw::Status::try_owned::<Backend, Errno>(raw).map_err(Acquire::SignalFd)?
         };
         let mut previous = mem::MaybeUninit::<libc::sigset_t>::uninit();
         // SAFETY: libc gets a full output object. Its kernel mask occupies the
@@ -128,7 +143,7 @@ impl signal::Receiver for Receiver {
         let previous = unsafe {
             let code = libc::pthread_sigmask(libc::SIG_BLOCK, mask.as_ptr(), previous.as_mut_ptr());
             kernel::raw::Status::new(code)
-                .try_pthread()
+                .try_direct()
                 .map_err(Acquire::MaskBlock)?;
             previous.as_ptr().cast::<SavedMask>().read()
         };
@@ -151,9 +166,7 @@ impl signal::Receiver for Receiver {
                 info.as_mut_ptr().cast(),
                 SIZE as usize,
             );
-            kernel::raw::Status::from_count(len)
-                .admit_exact::<SIZE>()
-                .try_admit::<Backend, Errno>()
+            kernel::raw::Status::from_count(len).try_exact::<SIZE, Backend, Errno>()
         }
     }
 
@@ -167,7 +180,7 @@ impl signal::Receiver for Receiver {
                 .cast::<SavedMask>()
                 .write(self.previous);
             let code = libc::pthread_sigmask(libc::SIG_SETMASK, previous.as_ptr(), ptr::null_mut());
-            kernel::raw::Status::new(code).try_pthread()
+            kernel::raw::Status::new(code).try_direct()
         }
         .map_err(signal::ReleaseFault::Mask)
     }

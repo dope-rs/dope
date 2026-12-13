@@ -1,7 +1,11 @@
 use {
-    dope_manifold::network::conn::egress::metadata::arena::{Arena, CreateError, Store},
-    dope_net::link::egress::{Admission, Config, Credit, Entries, lane::Lane},
+    dope_manifold::network::conn::egress::metadata::arena::{Arena, Store},
+    dope_net::link::egress::{
+        Admission, Config, Credit, Entries,
+        lane::{Capacity, Lane},
+    },
     o3::{
+        alloc,
         base::cell::region,
         buffer::{pool, write::consume},
     },
@@ -25,7 +29,7 @@ pub trait SingleLane {
     fn try_shared<'d, T>(
         self,
         token: &region::Token<region::Identity<'d>>,
-    ) -> Result<Arena<'d, T>, CreateError>;
+    ) -> Result<Arena<'d, T>, alloc::Error>;
 
     fn full(self) -> Admission;
 }
@@ -34,9 +38,9 @@ impl SingleLane for Credit {
     fn try_shared<'d, T>(
         self,
         token: &region::Token<region::Identity<'d>>,
-    ) -> Result<Arena<'d, T>, CreateError> {
-        let store = Store::try_new(Config::shared(self), NonZero::<usize>::MIN)?;
-        Arena::try_new(token, store).map_err(CreateError::Allocation)
+    ) -> Result<Arena<'d, T>, alloc::Error> {
+        let store = Store::try_lanes(Config::shared(self), Capacity::fixed::<1>())?;
+        Arena::try_new(token, store)
     }
 
     fn full(self) -> Admission {

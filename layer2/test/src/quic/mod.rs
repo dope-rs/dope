@@ -263,9 +263,15 @@ pub enum Violation {
     Duplicate { flow: usize, sequence: usize },
 }
 
+const BITS: usize = u64::BITS as usize;
+
+fn bit(index: usize) -> (usize, u64) {
+    (index / BITS, 1 << (index % BITS))
+}
+
 fn record(seen: &mut [u64], observed: Observation, index: usize) -> Result<(), Violation> {
-    let word = &mut seen[index / u64::BITS as usize];
-    let mask = 1_u64 << (index % u64::BITS as usize);
+    let (word, mask) = bit(index);
+    let word = &mut seen[word];
     if *word & mask != 0 {
         return Err(Violation::Duplicate {
             flow: observed.flow,
@@ -288,7 +294,7 @@ impl Oracle {
     pub fn new(scenario: Datagram) -> Self {
         Self {
             scenario,
-            seen: vec![0; scenario.total().div_ceil(u64::BITS as usize)].into_boxed_slice(),
+            seen: vec![0; scenario.total().div_ceil(BITS)].into_boxed_slice(),
             delivered: 0,
         }
     }
@@ -331,40 +337,24 @@ pub struct FlowOracle {
 }
 
 impl FlowOracle {
-    pub fn try_new(scenario: Datagram, flow: usize) -> Result<Self, Violation> {
-        if flow >= scenario.flows() {
-            return Err(Violation::Flow {
-                actual: Index::Native(flow),
-                count: scenario.flows(),
-            });
-        }
-        Ok(Self::from_valid(scenario, flow))
-    }
-
-    fn from_valid(scenario: Datagram, flow: usize) -> Self {
-        Self {
+    /// Binds a previously unassigned connection oracle to the flow encoded by
+    /// its first payload and records that payload in one validation pass.
+    pub fn bind(scenario: Datagram, payload: &[u8]) -> Result<(Self, Observation), Violation> {
+        let first = scenario.decode(payload)?;
+        let mut seen = vec![0; scenario.per_flow().div_ceil(BITS)].into_boxed_slice();
+        let (word, mask) = bit(first.sequence);
+        seen[word] = mask;
+        let oracle = Self {
             scenario,
-            flow,
-            seen: vec![0; scenario.per_flow().div_ceil(u64::BITS as usize)].into_boxed_slice(),
-            delivered: 0,
-        }
+            flow: first.flow,
+            seen,
+            delivered: 1,
+        };
+        Ok((oracle, first))
     }
 
     pub fn observe(&mut self, payload: &[u8]) -> Result<Observation, Violation> {
         let seen = self.scenario.decode(payload)?;
-        self.record(seen)
-    }
-
-    /// Binds a previously unassigned connection oracle to the flow encoded by
-    /// its first payload and records that payload in one validation pass.
-    pub fn bind(scenario: Datagram, payload: &[u8]) -> Result<(Self, Observation), Violation> {
-        let seen = scenario.decode(payload)?;
-        let mut oracle = Self::from_valid(scenario, seen.flow);
-        let seen = oracle.record(seen)?;
-        Ok((oracle, seen))
-    }
-
-    fn record(&mut self, seen: Observation) -> Result<Observation, Violation> {
         if seen.flow != self.flow {
             return Err(Violation::Flow {
                 actual: Index::Native(seen.flow),
@@ -376,17 +366,12 @@ impl FlowOracle {
         Ok(seen)
     }
 
-    pub const fn delivered(&self) -> usize {
-        self.delivered
-    }
-
     /// Returns the first missing identity without changing delivery state.
     pub fn missing(&self) -> Option<Observation> {
         (0..self.scenario.per_flow())
             .find(|&sequence| {
-                self.seen[sequence / u64::BITS as usize]
-                    & (1_u64 << (sequence % u64::BITS as usize))
-                    == 0
+                let (word, mask) = bit(sequence);
+                self.seen[word] & mask == 0
             })
             .map(|sequence| Observation {
                 flow: self.flow,

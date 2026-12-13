@@ -11,7 +11,7 @@ use std::{cell::Cell, ops::ControlFlow};
 use dope_core::{
     driver::{
         life::native::Context,
-        route::{indices::SlotIndex, table::Capacity},
+        route::{SLOT_BITS, indices::SlotIndex, table::Capacity},
     },
     io::fd::handles::{Accepted, PhysicalSlot},
 };
@@ -23,8 +23,8 @@ use dope_kqueue::{
 };
 use dope_sys::{
     engine::{
-        self, Local, Port as _, Queue as _, Rejected,
-        admit::{self, Chain, Retain},
+        self, Install as _, Local, Port as _, Queue as _, Rejected,
+        admit::{self, Chain, Guard, Retain},
         ring::config::Build,
     },
     io::{
@@ -40,7 +40,10 @@ use dope_sys::{
         buffer::{Canary, Release},
     },
     ring::cqe::{flags::Flags, outcome::Outcome},
-    table::token::Encoded,
+    table::{
+        Install,
+        token::{Codec as _, Encoded, host::Context as _},
+    },
 };
 pub use failure::Failure;
 use o3::{
@@ -64,6 +67,16 @@ pub enum ReceiveError {
     Missing(Parts<Token, Outcome, Flags>),
 }
 
+#[derive(Debug)]
+pub enum ArmError {
+    Create(Create),
+    Socket(socket::Error),
+    Install(Install<u32>),
+    Key,
+    Admission(admit::Error<Fault>),
+    Slot((SlotIndex, Capacity)),
+}
+
 struct Host;
 
 impl admit::Host for Host {
@@ -77,6 +90,23 @@ pub struct Native {
 }
 
 impl Native {
+    pub fn try_reading() -> Result<(Self, socket::Peer, Token, Token), ArmError> {
+        let mut owner = Self::try_new::<1>().map_err(ArmError::Create)?;
+        let (socket, peer) = socket::try_pair().map_err(ArmError::Socket)?;
+        owner
+            .ring
+            .install(Slot::ZERO, socket)
+            .map_err(ArmError::Install)?;
+        let key = Context::read_key(1 << SLOT_BITS).ok_or(ArmError::Key)?;
+        let target = Token::flight(key);
+        Guard::<Context>::recv(
+            owner.ring.try_one().map_err(ArmError::Admission)?,
+            Self::physical::<0>().map_err(ArmError::Slot)?,
+            target,
+        );
+        Ok((owner, peer, target, Token::cancel_key(key)))
+    }
+
     pub fn receive(&mut self, token: Token) -> Result<Option<Dequeued<Local>>, ReceiveError> {
         let receipt = self.ring.pop().ok_or(ReceiveError::Empty)?;
         let parts = receipt.raw.into_parts();

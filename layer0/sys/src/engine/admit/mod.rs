@@ -53,12 +53,18 @@ impl<V, K, A> Issued<V, K, A> {
     }
 }
 
+impl<V, K, A> AsRef<A> for Issued<V, K, A> {
+    fn as_ref(&self) -> &A {
+        &self.0.2
+    }
+}
+
 type Slot<C> = <<C as Context>::Native as request::Source<<C as Context>::Inputs>>::Target;
-type Request<'a, C> = <<C as Context>::Native as accept::Batch>::Request<'a>;
 type Options<C> = <<C as Context>::Native as file::File>::Options;
 type Metadata<C> = <<C as Context>::Native as file::File>::Metadata;
 type Watch<C> = <<C as Context>::Native as native::Dir>::Watch;
 type Permit<C> = <<C as Context>::Native as accept::Batch>::Permit;
+type Socket<'a, C> = (Permit<C>, BorrowedFd<'a>);
 type Input<'a> = Value<&'a [u8]>;
 type Output<'a> = Value<&'a mut write::Output>;
 type Values<'a, const N: usize> = &'a [Cell<std::ffi::c_int>; N];
@@ -70,8 +76,11 @@ pub trait Retain<C: Context>: Sized {
     fn send(issued: Entry<Self, C, (Slot<C>, Input<'_>)>);
     fn send_fd(issued: Entry<Self, C, (Permit<C>, BorrowedFd<'_>, Input<'_>)>);
     fn send_msg(issued: Entry<Self, C, (Slot<C>, msg::Message<'_>)>);
+    fn send_msg_fd(issued: Entry<Self, C, (Permit<C>, BorrowedFd<'_>, msg::Message<'_>)>);
     fn accept(issued: Entry<Self, C, (Slot<C>, &mut addr::Storage)>);
-    fn submit(issued: Entry<Self, C, Request<'_, C>>);
+    fn poll_fd(issued: Entry<Self, C, Socket<'_, C>>);
+    fn recv_fd(issued: Entry<Self, C, Socket<'_, C>>);
+    fn shutdown_fd(issued: Entry<Self, C, Socket<'_, C>>);
     fn open(issued: Entry<Self, C, (BorrowedFd<'_>, &std::ffi::CStr, &Options<C>)>);
     fn read_at(issued: Entry<Self, C, (BorrowedFd<'_>, Output<'_>, file::Offset)>);
     fn write_at(issued: Entry<Self, C, (BorrowedFd<'_>, Input<'_>, file::Offset)>);
@@ -89,7 +98,6 @@ pub trait Service<T: complete::Token>: Sized {
     fn cancel<const ALL: bool>(self, target: T, complete: T) -> Result<(), Self::Reject>;
     fn arm(issued: Issued<Self, T, register::Source<'_>>) -> Result<(), crate::Errno>;
     fn defer(issued: Issued<Self, T, socket::Deferred<Self::Slot>>);
-    fn peer<const N: usize>(issued: Issued<Self, T, (Self::Slot, Values<'_, N>)>);
 }
 
 pub trait Chain<T: complete::Token, const N: usize>: Sized {

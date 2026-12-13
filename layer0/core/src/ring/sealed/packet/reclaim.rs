@@ -17,16 +17,16 @@ use crate::{
         parts::Parts,
         sealed::{
             Loan,
-            packet::{Bound, FileKind, actions::Selection},
+            packet::{Bound, actions::Selection},
         },
     },
 };
 
-fn reclaim_fd<Op: FileKind>(
+fn reclaim_fd(
     report: &mut impl event::Report<Event = Reported>,
-    bound: Bound<'_, '_, kind::Witness<Op>>,
+    bound: Bound<'_, '_, kind::Witness<kind::Open>>,
 ) -> Result<Reported, Fault> {
-    let proof = bound.kind;
+    let proof = bound.target;
     let raw = bound.packet.parts.raw;
     let (flight, flow, opened) = bound.opened()?;
     let subject = fault::Subject::Target(flight.target(proof).into_token());
@@ -56,7 +56,7 @@ pub(in crate::ring::sealed) fn complete<'d, const RESUME: bool>(
     let Bound {
         mut packet,
         flight,
-        kind,
+        target: (kind, _),
     } = bound;
     if matches!(
         &packet.local,
@@ -102,15 +102,7 @@ pub(in crate::ring::sealed) fn complete<'d, const RESUME: bool>(
             Bound {
                 packet,
                 flight,
-                kind: proof,
-            },
-        )?,
-        kind::Shape::AcceptFd(proof) => reclaim_fd(
-            loan.report,
-            Bound {
-                packet,
-                flight,
-                kind: proof,
+                target: proof,
             },
         )?,
         kind::Shape::Accept(_) => {

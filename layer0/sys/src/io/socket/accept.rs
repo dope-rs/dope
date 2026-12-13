@@ -5,7 +5,7 @@ use std::{
 
 use crate::{
     Errno,
-    io::socket::{Setup, addr, msg},
+    io::socket::{Setup, addr},
     table::registry,
 };
 
@@ -27,7 +27,6 @@ pub trait Source {
 
 /// Native readiness and stream operations on ordinary descriptors.
 pub trait Batch {
-    type Request<'a>;
     type Select<Enabled, Disabled>;
     type Permit: Copy;
 
@@ -44,14 +43,6 @@ pub trait Batch {
         listener: BorrowedFd<'_>,
         peer: addr::Output<'_>,
     ) -> Result<OwnedFd, Errno>;
-    fn poll(permit: Self::Permit, listener: BorrowedFd<'_>) -> Self::Request<'_>;
-    fn recv(permit: Self::Permit, stream: BorrowedFd<'_>) -> Self::Request<'_>;
-    fn send_msg<'a>(
-        permit: Self::Permit,
-        stream: BorrowedFd<'a>,
-        message: msg::Message<'a>,
-    ) -> Self::Request<'a>;
-    fn shutdown(permit: Self::Permit, stream: BorrowedFd<'_>) -> Self::Request<'_>;
 }
 
 #[derive(Debug)]

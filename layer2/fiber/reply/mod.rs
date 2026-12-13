@@ -27,14 +27,12 @@ pub mod retain;
 pub mod store;
 pub mod usage;
 
-/// Number of entries currently held by a reply arena or completed batch.
+/// Number of entries currently held by a reply arena.
 #[derive(Clone, Copy, Default, Eq, Ord, PartialEq, PartialOrd, Debug)]
 #[repr(transparent)]
 pub struct Length(pub(in crate::reply) usize);
 
 impl Length {
-    pub const ZERO: Self = Self(0);
-
     pub(in crate::reply) const fn new(entries: usize) -> Self {
         Self(entries)
     }
@@ -65,12 +63,6 @@ impl<D, A: amount::Amount, E, K, P> Batch<'_, '_, D, A, E, K, P> {
     pub fn front(&mut self) -> Option<impl AsRef<D>> {
         let front = self.contents.as_mut()?.observe().2.front()?;
         Some(Head(Lease::new(front, ())))
-    }
-
-    pub fn len(&self) -> Length {
-        self.contents
-            .as_ref()
-            .map_or(Length::ZERO, |slot| Length::new(slot.view().queued()[0]))
     }
 
     pub fn usage(&self) -> usage::Usage {

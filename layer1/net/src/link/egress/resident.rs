@@ -34,13 +34,6 @@ impl Resident {
             }),
         }
     }
-
-    pub const fn checked_sub(self, removed: Self) -> Result<Self, egress::Deficit<Self>> {
-        match self.0.checked_sub(removed.0) {
-            Some(rest) => Ok(Self(rest)),
-            None => Err(egress::Deficit::new(self, removed)),
-        }
-    }
 }
 
 impl TryFrom<usize> for Resident {
@@ -48,7 +41,9 @@ impl TryFrom<usize> for Resident {
 
     fn try_from(bytes: usize) -> Result<Self, Self::Error> {
         if bytes > u32::MAX as usize {
-            return Err(egress::ResidentOut::new(bytes));
+            return Err(egress::ResidentOut {
+                actual: egress::ResidentSize::new(bytes),
+            });
         }
         Ok(Self(bytes as u32))
     }

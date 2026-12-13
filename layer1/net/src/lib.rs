@@ -83,22 +83,8 @@ pub enum BufferKind {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct BufferLayout {
-    kind: BufferKind,
-    cause: LayoutError,
-}
-
-impl BufferLayout {
-    pub const fn new(kind: BufferKind, cause: LayoutError) -> Self {
-        Self { kind, cause }
-    }
-
-    pub const fn kind(self) -> BufferKind {
-        self.kind
-    }
-
-    pub const fn cause(self) -> LayoutError {
-        self.cause
-    }
+    pub kind: BufferKind,
+    pub cause: LayoutError,
 }
 
 pub trait Transport: Sized {

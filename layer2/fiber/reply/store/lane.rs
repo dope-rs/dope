@@ -67,14 +67,6 @@ impl<'s, 'd, D, A: Amount, E, K, const ONE: bool, const KINDS: usize, P>
         cutoff.live(self.route.installed(), token)
     }
 
-    pub fn live_cutoff(
-        self,
-        cutoff: Cutoff<'d, P>,
-        token: &region::Token<region::Identity<'d>>,
-    ) -> Cutoff<'d, P> {
-        self.route.live_cutoff(cutoff, token)
-    }
-
     pub fn fail_one<C>(
         self,
         token: &mut region::Token<region::Identity<'d>>,

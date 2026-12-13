@@ -24,9 +24,9 @@ use crate::{
         buffers::{self, cleanup, probe::Canary},
         op::sockets,
         ring::{
-            Active, Probed, SetupSlot, Stage,
+            Probed, SetupSlot, Stage,
             teardown::Resources,
-            wait::{self, Owner, Released, recovery::Recovery},
+            wait::{self, Released, recovery::Recovery},
         },
         sq,
     },
@@ -46,9 +46,8 @@ pub struct Session<T, S, F = ()> {
     file: F,
 }
 
-impl<T, S, F> Owner for Session<T, S, F> {
-    type Token = T;
-    fn ring(&mut self) -> &mut Ring<T> {
+impl<T, S, F> Session<T, S, F> {
+    pub(super) fn ring(&mut self) -> &mut Ring<T> {
         &mut self.owner
     }
 }
@@ -64,14 +63,11 @@ impl<T: complete::Token, L: buffer::Canary> Session<T, Canary<L>> {
         use dope_sys::memory::buffer::canary::Storage as _;
         const {
             assert!(size_of::<Session<T, Canary<L>, Direct>>() == size_of::<Self>());
-            assert!(
-                size_of::<Active<T, cleanup::Pending, owned::Occupied>>()
-                    == size_of::<Session<T, cleanup::Pending, owned::Occupied>>()
-                        + align_of::<Session<T, cleanup::Pending, owned::Occupied>>()
-            );
+            assert!(size_of::<State<(), Probe>>() == size_of::<Probe>());
             assert!(
                 size_of::<Stage<T, cleanup::Pending, owned::Occupied>>()
-                    == size_of::<Active<T, cleanup::Pending, owned::Occupied>>()
+                    == size_of::<Session<T, cleanup::Pending, owned::Occupied>>()
+                        + align_of::<Session<T, cleanup::Pending, owned::Occupied>>()
             );
         }
         let canary = match Canary::new() {

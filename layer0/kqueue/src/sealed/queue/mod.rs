@@ -1,13 +1,9 @@
-use std::{
-    mem,
-    os::fd::{self, OwnedFd},
-    ptr,
-};
+use std::{mem, os::fd, ptr};
 
 use crate::table::change;
 use dope_sys::{Errno, io::reactor, kernel};
-use fd::{AsFd as _, AsRawFd as _, FromRawFd as _};
-use o3::base::marker::ThreadBound;
+use fd::{AsFd as _, AsRawFd as _};
+use o3::{base::marker::ThreadBound, depot::array};
 
 use crate::Backend;
 
@@ -23,12 +19,8 @@ impl Queue {
         use dope_sys::io::{fd::Fd as _, reactor::Create};
 
         // SAFETY: kqueue takes no pointers and returns a fresh descriptor or -1.
-        let file = unsafe {
-            let value = kernel::raw::Status::new(libc::kqueue())
-                .try_value::<Backend, Errno>()
-                .map_err(Create::Open)?;
-            OwnedFd::from_raw_fd(value.get())
-        };
+        let file = unsafe { kernel::raw::Status::try_owned::<Backend, Errno>(libc::kqueue()) }
+            .map_err(Create::Open)?;
         let queue = Self(file, ThreadBound::NEW);
         Backend::set_retry::<{ libc::F_SETFD }, Errno>(queue.0.as_fd(), libc::FD_CLOEXEC)
             .map_err(Create::Cloexec)?;
@@ -66,8 +58,10 @@ impl Queue {
                 slots,
                 timeout.map_or(ptr::null(), ptr::from_ref),
             );
-            let count = kernel::raw::Status::new(raw).try_count::<Backend, Errno>()?;
-            Ok(events.get_unchecked(..count.get()).assume_init_ref())
+            let Ok(count) = array::Len::<N>::try_from(raw as usize) else {
+                return Err(kernel::raw::Code::last::<Backend>().into());
+            };
+            Ok(count.prefix(events).assume_init_ref())
         }
     }
 }

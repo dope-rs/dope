@@ -26,12 +26,8 @@ impl<'fd, P, const PREFIX: usize> Set<'fd, P, PREFIX> {
         })
     }
 
-    pub const fn len(&self) -> usize {
+    pub const fn parent_count(&self) -> usize {
         self.parents.len()
-    }
-
-    pub const fn is_empty(&self) -> bool {
-        self.parents.is_empty()
     }
 
     pub fn poll(&mut self, timeout: i32) -> Result<Option<Ready<'_, 'fd, P>>, Errno> {

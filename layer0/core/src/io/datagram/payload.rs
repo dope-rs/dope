@@ -1,19 +1,15 @@
 use std::{net, num::NonZero};
 
-use dope_sys::io::socket::gso::{Mode, Source};
 use o3::{
     alloc,
     base::{Either, Zero, num::bounded},
     buffer::{self, bytes::bounded::Value, write},
-    mem::{self, Rejected},
+    mem,
 };
 
-use crate::{
-    Backend,
-    io::{
-        datagram::{GSO_LIMITS, GsoError, GsoLimits, GsoSegment, Segments, Shape},
-        transfer,
-    },
+use crate::io::{
+    datagram::{GsoLimits, GsoSegment, Segments},
+    transfer,
 };
 
 /// Failure to represent a requested datagram payload in one backend slot.
@@ -136,8 +132,8 @@ impl TryFrom<u32> for Len {
 const _: () = assert!(size_of::<Len>() == size_of::<u32>());
 
 /// One retained allocation and the segment shapes admitted on it.
-pub struct GsoBatch<'a, B = ()> {
-    bytes: write::raw::Batch<'a, B>,
+pub struct GsoBatch<'a, T> {
+    bytes: write::raw::Batch<'a, write::raw::Entries<T>>,
     shape: Option<GsoShape>,
     limits: GsoLimits,
 }
@@ -151,23 +147,11 @@ struct GsoShape {
 }
 
 /// An unpublished suffix and its exclusive batch-shape publication.
-pub struct GsoPacket<'packet, 'batch, B = ()> {
-    batch: &'packet mut GsoBatch<'batch, B>,
+pub struct GsoPacket<'packet, 'batch, T> {
+    batch: &'packet mut GsoBatch<'batch, T>,
 }
 
-impl<'batch> GsoBatch<'batch> {
-    pub fn new(limits: GsoLimits, bytes: &'batch mut Vec<u8>, wire: usize) -> Self {
-        let limit = transfer::Len::prefix(wire, limits.max_bytes());
-        Self::start(limits, write::raw::Batch::new(bytes, limit.into()))
-    }
-
-    /// Returns empty storage or the same admitted allocation for native submission.
-    pub fn finish(self) -> Result<Payload<Vec<u8>>, Vec<u8>> {
-        Payload::from_batch(self.bytes.finish(), self.shape, self.limits)
-    }
-}
-
-impl<'batch, T: Copy> GsoBatch<'batch, write::raw::Entries<T>> {
+impl<'batch, T: Copy> GsoBatch<'batch, T> {
     pub fn try_footer(
         limits: GsoLimits,
         bytes: &'batch mut Vec<u8>,
@@ -175,8 +159,11 @@ impl<'batch, T: Copy> GsoBatch<'batch, write::raw::Entries<T>> {
         peers: u8,
     ) -> Result<Self, (alloc::Error, usize)> {
         let limit = transfer::Len::prefix(wire, limits.max_bytes());
-        let batch = write::raw::Batch::try_footer(bytes, limit.into(), peers)?;
-        Ok(Self::start(limits, batch))
+        Ok(Self {
+            bytes: write::raw::Batch::try_footer(bytes, limit.into(), peers)?,
+            shape: None,
+            limits,
+        })
     }
 
     pub fn try_record(&mut self, value: T) -> Result<(), T> {
@@ -184,28 +171,26 @@ impl<'batch, T: Copy> GsoBatch<'batch, write::raw::Entries<T>> {
     }
 
     pub fn finish(self) -> Result<Payload<write::raw::Footer<T>>, Vec<u8>> {
-        Payload::from_batch(self.bytes.finish(), self.shape, self.limits)
-            .map_err(write::raw::Footer::into_inner)
-    }
-}
-
-impl<'batch, B> GsoBatch<'batch, B> {
-    fn start(limits: GsoLimits, bytes: write::raw::Batch<'batch, B>) -> Self {
-        Self {
-            bytes,
-            shape: None,
-            limits,
+        let payload = self.bytes.finish();
+        let Some(shape) = self.shape else {
+            return Err(payload.into_inner().into_inner());
+        };
+        let count = shape.packets.get();
+        if count == 1 {
+            Ok(Payload::from(payload))
+        } else {
+            let segment = GsoSegment {
+                size: shape.width,
+                limits: self.limits,
+            };
+            Ok(Payload {
+                payload,
+                gso: Some((segment, Segments::from_count(count))),
+            })
         }
     }
 
-    pub fn packets(&self) -> usize {
-        match self.shape {
-            Some(shape) => usize::from(shape.packets.get()),
-            None => 0,
-        }
-    }
-
-    pub fn reserve(&mut self, outer: u16, overhead: usize) -> Option<GsoPacket<'_, 'batch, B>> {
+    pub fn reserve(&mut self, outer: u16, overhead: usize) -> Option<GsoPacket<'_, 'batch, T>> {
         let outer = if let Some(shape) = self.shape {
             if shape.sealed || usize::from(shape.packets.get()) >= self.limits.capacity().count() {
                 return None;
@@ -230,80 +215,6 @@ pub struct Payload<P> {
 impl<P> From<Value<P>> for Payload<P> {
     fn from(payload: Value<P>) -> Self {
         Self { payload, gso: None }
-    }
-}
-
-impl<P: buffer::raw::Source, M: Mode> Payload<P>
-where
-    Backend: Source<Mode = M>,
-{
-    pub fn try_gso(payload: P, size: NonZero<u16>) -> Result<Self, Rejected<P, GsoError>> {
-        let Some(limits) = GSO_LIMITS else {
-            return Err(Rejected::new(payload, GsoError::Unavailable));
-        };
-        let payload = match Value::try_new(payload) {
-            Ok(payload) => payload,
-            Err(rejected) => {
-                let (payload, cause) = rejected.into_parts();
-                return Err(Rejected::new(
-                    payload,
-                    GsoError::Shape(Shape::Transfer(cause)),
-                ));
-            }
-        };
-        let bytes = transfer::Length::len(&payload);
-        let maximum = limits.max_bytes();
-        if bytes.is_greater(maximum) {
-            return Err(Rejected::new(
-                payload.into_inner(),
-                GsoError::Shape(Shape::Batch {
-                    actual: bytes,
-                    maximum,
-                }),
-            ));
-        }
-        let count = bytes.into_raw().div_ceil(usize::from(size.get()));
-        let maximum = limits.capacity().count();
-        if count < 2 || count > maximum {
-            return Err(Rejected::new(
-                payload.into_inner(),
-                GsoError::Shape(Shape::Segments {
-                    actual: count,
-                    minimum: 2,
-                    maximum,
-                }),
-            ));
-        }
-        Ok(Self::segmented(payload, size, count as u16, limits))
-    }
-
-    fn from_batch(
-        payload: Value<P>,
-        shape: Option<GsoShape>,
-        limits: GsoLimits,
-    ) -> Result<Self, P> {
-        let Some(shape) = shape else {
-            return Err(payload.into_inner());
-        };
-        let count = shape.packets.get();
-        Ok(if count == 1 {
-            Self::from(payload)
-        } else {
-            Self::segmented(payload, shape.width, count, limits)
-        })
-    }
-
-    fn segmented(payload: Value<P>, size: NonZero<u16>, count: u16, limits: GsoLimits) -> Self {
-        Self {
-            payload,
-            gso: Some((
-                GsoSegment {
-                    size,
-                    gso: limits.0,
-                },
-                Segments::from_count(count),
-            )),
-        }
     }
 }
 
@@ -371,11 +282,7 @@ impl<P: buffer::Residency> buffer::Residency for Payload<P> {
     }
 }
 
-impl<B> GsoPacket<'_, '_, B> {
-    pub fn capacity(&self) -> usize {
-        self.batch.bytes.capacity()
-    }
-
+impl<T> GsoPacket<'_, '_, T> {
     pub fn out(&mut self) -> write::raw::Spare<'_> {
         self.batch.bytes.spare()
     }
@@ -397,6 +304,6 @@ impl<B> GsoPacket<'_, '_, B> {
 }
 
 const _: () = {
-    assert!(size_of::<GsoBatch>() <= 4 * size_of::<usize>());
-    assert!(size_of::<GsoPacket<'static, 'static>>() == size_of::<usize>());
+    assert!(size_of::<GsoBatch<u8>>() <= 4 * size_of::<usize>());
+    assert!(size_of::<GsoPacket<'static, 'static, u8>>() == size_of::<usize>());
 };

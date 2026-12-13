@@ -58,11 +58,6 @@ impl Len {
         Self(bytes)
     }
 
-    /// Consumes a fixed destination's count without checking its value again.
-    pub const fn from_count<const MAX: usize>(bytes: bounded::Usize<MAX>) -> Self {
-        Self(bytes.into_u32())
-    }
-
     pub const fn from_nonzero(bytes: NonZero) -> Self {
         Self(bytes.bound().into_u32().widen())
     }
@@ -100,15 +95,6 @@ impl Len {
     #[must_use]
     pub const fn abs_diff(self, bytes: Self) -> Self {
         Self(self.0.abs_diff(bytes.0))
-    }
-
-    #[must_use]
-    pub const fn min(self, bytes: Self) -> Self {
-        if self.0.get() <= bytes.0.get() {
-            self
-        } else {
-            bytes
-        }
     }
 
     /// Classifies this exact count without treating zero as a failed conversion.

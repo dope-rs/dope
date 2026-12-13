@@ -36,7 +36,7 @@ pub enum Run {
 }
 
 pub struct Harness {
-    guard: Duration,
+    pub guard: Duration,
 }
 pub const TEST: Harness = Harness::new(GUARD);
 
@@ -48,10 +48,6 @@ impl Harness {
     pub fn try_root(driver: Reference<'_>) -> Result<ready::Slot<'_, KeyTag<0>>, ready::Capacity> {
         let root = driver.targets().bind(SlotIndex::ZERO, Epoch::INITIAL);
         driver.ready().make_slot(root.dispatch())
-    }
-
-    pub const fn guard(&self) -> Duration {
-        self.guard
     }
 
     pub fn try_wait<'d, G: Progress + ?Sized>(

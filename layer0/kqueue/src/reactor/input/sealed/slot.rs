@@ -5,7 +5,7 @@ use crate::{
 use o3::depot::map::keyed::{self, Cell, Homes, Probe};
 
 use crate::{
-    reactor::input::{File, Key, Kind},
+    reactor::input::{File, Key, Kind, Request},
     store::hash,
 };
 
@@ -13,7 +13,7 @@ use crate::{
 pub struct Slot<C: read::Context> {
     pub(in crate::reactor::input) file: File<C>,
     pub(in crate::reactor::input) key: C::Key,
-    pub(in crate::reactor::input) kind: Kind<(Option<C::Peer>, C::Flow), C::Datagram>,
+    pub(in crate::reactor::input) kind: Request<C>,
 }
 
 impl<C: read::Context> Cell for Slot<C> {

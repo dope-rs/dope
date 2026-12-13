@@ -7,7 +7,7 @@ use {
 
 use dope_core::{
     driver::{
-        life, result,
+        self, life, result,
         retained::flight,
         route::{self, Identity},
     },
@@ -153,13 +153,19 @@ where
         Ok(access.position.bind(current, epoch))
     }
 
+    fn control<'s>(&'s self, driver: &'s mut driver::Local<'d>) -> &'s mut cell::Control<'d, A> {
+        driver
+            .region_token()
+            .borrow_mut(&self.current.get().control)
+    }
+
     fn dial(
         mut self,
         fd: handles::Descriptor<'d>,
         config: cell::Config,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) -> Result<Progress<A>, result::SubmitError> {
-        let cell = self.current.get_mut();
+        let cell = self.current.get();
         let result = unsafe {
             self.flights.try_connect(
                 driver.context(),
@@ -169,16 +175,21 @@ where
                 &cell.address,
             )
         };
+        let phase = &mut driver
+            .context()
+            .region_token()
+            .borrow_mut(&cell.control)
+            .phase;
         match result {
             Ok(owner) => {
-                cell.phase = State::Connecting(owner, config.send_window);
+                *phase = State::Connecting(owner, config.send_window);
                 Ok(Progress::Pending)
             }
             Err(rejected) => {
                 let (fd, cause) = rejected.into_parts();
                 let error = match cause {
                     pending::Cause::Submit(error) if error.cause() == result::SubmitCause::Full => {
-                        cell.phase = State::ConnectRetry(fd, config);
+                        *phase = State::ConnectRetry(fd, config);
                         self.retry.schedule::<true>(self.local);
                         return Err(error);
                     }
@@ -206,7 +217,7 @@ where
     ) -> Result<Progress<A>, result::SubmitError> {
         use socket::{msg::Payload as _, raw::Endpoint as _};
 
-        let cell = self.current.get_mut();
+        let cell = self.current.get();
         let bytes = cell.payload.as_ref();
         let Some(tail) = bytes.get(offset..) else {
             let error = Error::SendOffset(depot::Bounds {
@@ -219,21 +230,16 @@ where
         let Some(bytes) = input.nonzero() else {
             return Ok(self.finish(Ok(()), fd, driver));
         };
-        let sent = unsafe {
-            fd.submit_send(
-                driver.context().into(),
-                self.flights,
-                self.local.physical(),
-                input,
-            )
-        };
+        let (token, sender) = driver.context().sender();
+        let phase = &mut token.borrow_mut(&cell.control).phase;
+        let sent = unsafe { fd.submit_send(sender, self.flights, self.local.physical(), input) };
         match sent {
             Ok(flight) => {
-                cell.phase = State::Sending(fd, flight, bytes, offset);
+                *phase = State::Sending(fd, flight, bytes, offset);
                 Ok(Progress::Pending)
             }
             Err(error) if error.cause() == result::SubmitCause::Full => {
-                cell.phase = State::SendRetry(fd, offset);
+                *phase = State::SendRetry(fd, offset);
                 self.retry.schedule::<true>(self.local);
                 Err(error)
             }
@@ -242,11 +248,12 @@ where
     }
 
     pub(super) fn cancel(
-        mut self,
+        self,
         reason: Cancellation,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) -> Progress<A> {
-        let Some(owner) = self.current.get_mut().authority.take() else {
+        let control = self.control(driver.context());
+        let Some(owner) = control.authority.take() else {
             return Progress::Idle;
         };
         let error = match self.stop(driver) {
@@ -263,15 +270,19 @@ where
         mut self,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) -> Result<(), admit::Error<crate::CancelReject>> {
-        let phase = &mut self.current.get_mut().phase;
+        let (token, sender) = driver.context().sender();
+        let phase = &mut token.borrow_mut(&self.current.get().control).phase;
         let result = match phase {
-            State::Creating(socket, _) => socket.try_cancel(driver.context()),
-            State::Connecting(owner, _) => owner.try_cancel(driver.context()),
-            State::Sending(_, flight, ..) => flight.try_cancel(driver.context()).map(drop),
-            State::ConnectRetry(..) | State::SendRetry(..) | State::Released => {
-                let retained = mem::take(phase);
-                self.detach();
-                driver.release(retained);
+            State::Creating(socket, _) => socket.try_cancel(sender),
+            State::Connecting(owner, _) => owner.try_cancel(sender),
+            State::Sending(_, flight, ..) => flight.try_cancel(sender).map(drop),
+            _ => {
+                let fd = match mem::take(phase) {
+                    State::ConnectRetry(fd, _) | State::SendRetry(fd, _) => fd,
+                    _ => unreachable!("phase"),
+                };
+                self.discard();
+                driver.release(fd);
                 return Ok(());
             }
         };
@@ -329,17 +340,21 @@ where
     }
 
     fn detach(mut self) -> Option<A> {
-        self.retry.unlink(self.local);
-        let value = self.current.get_mut().authority.take();
-        self.current.discard();
+        let value = self.current.get_mut().control.get_mut().authority.take();
+        self.discard();
         value
     }
 
+    fn discard(mut self) {
+        self.retry.unlink(self.local);
+        self.current.discard();
+    }
+
     pub(super) fn retry(
-        mut self,
+        self,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) -> Result<Progress<A>, result::SubmitError> {
-        let cell = self.current.get_mut();
+        let cell = self.control(driver.context());
         if cell.authority.is_none() {
             return match self.stop(driver) {
                 Err(admit::Error::Full(full)) => Err(full.into()),

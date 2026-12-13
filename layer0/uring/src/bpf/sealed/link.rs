@@ -1,22 +1,22 @@
 use crate::{Backend, bpf::sealed};
-use dope_sys::{Errno, kernel};
+use dope_sys::{Errno, io::socket::option::Source as _, kernel};
 use linux_raw_sys::general;
 use o3::base::marker::ThreadBound;
 use std::{
-    mem::size_of_val,
+    num::NonZero,
     os::fd::{AsRawFd as _, BorrowedFd, OwnedFd},
-    ptr,
 };
 impl Link {
     pub fn try_ingress(iface: &std::ffi::CStr, text: &[u8]) -> Result<Link, Errno> {
         // SAFETY: The iface is NUL-terminated and borrowed throughout the call.
-        let index = unsafe { libc::if_nametoindex(iface.as_ptr()) };
-        if index == 0 {
-            // SAFETY: if_nametoindex failed and set the current errno.
-            return Err(unsafe { kernel::raw::Code::last::<Backend>() }.into());
-        }
+        let index = unsafe {
+            match NonZero::new(libc::if_nametoindex(iface.as_ptr())) {
+                Some(index) => index,
+                None => return Err(kernel::raw::Code::last::<Backend>().into()),
+            }
+        };
         let program = sealed::load(text, 3, TCX_INGRESS, 0)?;
-        let attr = [program.as_raw_fd() as u32, index, TCX_INGRESS, 0];
+        let attr = [program.as_raw_fd() as u32, index.get(), TCX_INGRESS, 0];
         // SAFETY: TCX link creation consumes this fixed four-word input prefix.
         let fd = unsafe { sealed::create(LINK_CREATE, &attr) }?;
         Ok(Link {
@@ -27,18 +27,12 @@ impl Link {
 
     pub fn try_select(socket: BorrowedFd<'_>, text: &[u8]) -> Result<(), Errno> {
         let program = sealed::load(text, 21, 39, 0)?;
-        let fd = program.as_raw_fd();
-        // SAFETY: A live socket and program stay borrowed until setsockopt returns.
-        unsafe {
-            kernel::raw::Status::new(libc::setsockopt(
-                socket.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_ATTACH_REUSEPORT_EBPF,
-                ptr::from_ref(&fd).cast(),
-                size_of_val(&fd) as libc::socklen_t,
-            ))
-            .try_zero::<Backend, Errno>()
-        }
+        Backend::set_option(
+            socket,
+            libc::SOL_SOCKET,
+            libc::SO_ATTACH_REUSEPORT_EBPF,
+            &program.as_raw_fd(),
+        )
     }
 
     pub fn try_release() -> Result<(), Errno> {

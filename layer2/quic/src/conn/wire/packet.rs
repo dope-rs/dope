@@ -134,14 +134,9 @@ pub(crate) trait Sink<const RANGE: usize> {
     }
 }
 
-impl<'batch> Sink<0>
-    for (
-        &mut GsoBatch<'batch, write::raw::Entries<Contributor>>,
-        Contributor,
-    )
-{
+impl<'batch> Sink<0> for (&mut GsoBatch<'batch, Contributor>, Contributor) {
     type Packet<'a>
-        = GsoPacket<'a, 'batch, write::raw::Entries<Contributor>>
+        = GsoPacket<'a, 'batch, Contributor>
     where
         Self: 'a;
     type Target = u32;

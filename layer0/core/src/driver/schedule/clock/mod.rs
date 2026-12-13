@@ -1,5 +1,6 @@
 //! Driver-branded monotonic time sampled once per runtime turn.
 
+use o3::base::cell::region;
 use std::{borrow, cell, cmp, marker, mem, time};
 
 use crate::driver;
@@ -11,24 +12,28 @@ pub mod watchdog;
 
 pub use range::Range;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(transparent)]
+pub struct Scope<'d>(crate::LocalMarker<&'d ()>);
+
+impl<'d> Scope<'d> {
+    pub const fn new(_: region::Identity<'d>) -> Self {
+        Self(marker::PhantomData)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(C)]
 struct Point<'d> {
     at: time::Instant,
-    driver: driver::Invariant<'d>,
+    driver: Scope<'d>,
 }
 /// Read-only access to the monotonic sample installed for one driver turn.
 #[derive(Clone, Copy)]
 #[repr(transparent)]
 pub struct Clock<'turn, 'd> {
     source: &'turn cell::Cell<time::Instant>,
-    driver: driver::Invariant<'d>,
-}
-/// Generative monotonic domain for code running outside a runtime driver.
-///
-#[derive(Clone, Copy)]
-pub struct Scope<'d> {
-    proof: driver::Invariant<'d>,
+    driver: Scope<'d>,
 }
 /// Owned monotonic origin that accepts no foreign time-domain input.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -94,25 +99,6 @@ impl Sample {
     }
 }
 
-impl Scope<'_> {
-    /// Runs with a fresh time domain whose observations cannot escape.
-    pub fn run<R>(run: impl for<'d> FnOnce(Scope<'d>) -> R) -> R {
-        run(Scope::new())
-    }
-}
-
-impl<'d> Scope<'d> {
-    const fn new() -> Self {
-        Self {
-            proof: driver::Invariant(marker::PhantomData),
-        }
-    }
-
-    pub fn now(self) -> Moment<'d> {
-        Moment::new(time::Instant::now(), self.proof)
-    }
-}
-
 impl Origin {
     pub fn elapsed(self) -> time::Duration {
         self.0.elapsed()
@@ -120,7 +106,7 @@ impl Origin {
 }
 
 impl<'d> Point<'d> {
-    const fn new(at: time::Instant, driver: driver::Invariant<'d>) -> Self {
+    const fn new(at: time::Instant, driver: Scope<'d>) -> Self {
         Self { at, driver }
     }
 
@@ -157,7 +143,10 @@ impl<'turn, 'd> Clock<'turn, 'd> {
         source: &'turn cell::Cell<time::Instant>,
         driver: driver::Invariant<'d>,
     ) -> Self {
-        Self { source, driver }
+        Self {
+            source,
+            driver: driver.0,
+        }
     }
 
     /// Returns the one sample installed at the beginning of this turn.
@@ -172,7 +161,7 @@ impl<'turn, 'd> Clock<'turn, 'd> {
 }
 
 impl<'d> Moment<'d> {
-    const fn new(at: time::Instant, driver: driver::Invariant<'d>) -> Self {
+    pub const fn new(at: time::Instant, driver: Scope<'d>) -> Self {
         Self(Point::new(at, driver))
     }
 

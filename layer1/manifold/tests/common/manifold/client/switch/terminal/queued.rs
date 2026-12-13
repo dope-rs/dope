@@ -131,7 +131,7 @@ where
                     && *done.data() == state.error
                     && self
                         .pending
-                        .is_some_and(|pending| pending.matches(done.token()));
+                        .is_some_and(|pending| route::Token::from(pending) == done.token().into());
                 (member.dispatch(), replay.then_some(&state.queued))
             }
             (other, _) => (other.dispatch(), None),

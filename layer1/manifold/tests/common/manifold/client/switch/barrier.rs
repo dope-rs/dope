@@ -179,7 +179,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Application<'w, 'd, W> for Case<Barrie
 
 impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Connected<'w, 'd, W> for Case<Barrier<'d>> {
     fn register(&self, active: &conn::Activation<'_, 'd, KeyTag<0>>) -> app::Admission {
-        self.state.attempt.set(Some(active.attempt()));
+        self.state.attempt.set(Some(active.completion().id()));
         self.state.gates.output.target.set(Some(active.ready()));
         app::Admission::Attached
     }
@@ -192,7 +192,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Connected<'w, 'd, W> for Case<Barrier<
         _: Queue<'_, 'd, Shared>,
         _: &mut driver::Local<'d>,
     ) {
-        if self.state.attempt.get() != Some(active.attempt()) {
+        if self.state.attempt.get() != Some(active.completion().id()) {
             self.audit.faults.record(Switch(Error::AttemptMismatch));
         }
         self.audit
@@ -375,6 +375,6 @@ impl<'d> response::Resume<'d, Case<Barrier<'d>>, (), KeyTag<0>> for Pending {
         app.state.suffix = current.head.suffix;
         app.state.gates.mode.set(None);
         app.state.gates.head.hit();
-        pending.input();
+        *pending.take().1 = response::Pending::InputBlocked;
     }
 }

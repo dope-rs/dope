@@ -4,10 +4,7 @@ use dope_sys::io::reactor::{
 };
 use std::{marker, mem, pin, time};
 
-use dope_sys::{
-    engine::{register, shutdown},
-    kernel::Fatal,
-};
+use dope_sys::engine::{register, shutdown};
 use native::sealed;
 use o3::base::cell::{brand, region};
 
@@ -30,7 +27,7 @@ use crate::{
         event::{Retained, net::accept},
         transfer,
     },
-    ring::retire,
+    ring::{retire, sealed::Loan},
     topology::lending,
 };
 
@@ -45,14 +42,8 @@ pub struct Busy;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Failure {
-    pub cause: shutdown::Cause<crate::Fault, poll::Cause>,
-    pub release: Option<crate::Unmap>,
-}
-
-impl Failure {
-    pub(crate) fn terminate(self) -> ! {
-        Fatal::Retirement(format_args!("{:?}", self.cause)).terminate()
-    }
+    pub cause: shutdown::Cause<poll::Cause>,
+    pub release: Option<crate::Errno>,
 }
 
 pub(crate) enum Shutdown {
@@ -159,19 +150,21 @@ impl<'d, Report: event::Report<Event = Reported>> Lifecycle<'d, Report> {
         }
     }
 
-    fn try_finish<const STOP: bool, const RESUME: bool>(&mut self) -> Result<(), Failure> {
+    fn finish<const STOP: bool, const RESUME: bool>(&mut self) {
+        if self.local.backend.retired.is_some() {
+            return;
+        }
         sealed::reclaim(&mut self.local, usize::MAX);
-        Engine::finish(self, shutdown::Mode::<STOP, RESUME>).map_err(|cause| Failure {
-            cause,
-            release: None,
-        })
+        if let Err(cause) = Engine::finish(self, shutdown::Mode::<STOP, RESUME>) {
+            Loan::retire(self, cause);
+        }
     }
 
-    fn try_stop<const RESUME: bool>(&mut self) -> Result<Quiescent<'d>, Failure> {
-        self.try_finish::<true, RESUME>()?;
-        Ok(Quiescent {
+    fn stop<const RESUME: bool>(&mut self) -> Quiescent<'d> {
+        self.finish::<true, RESUME>();
+        Quiescent {
             _driver: self.local.driver.brand,
-        })
+        }
     }
 }
 
@@ -220,6 +213,7 @@ impl<'env, 'd, Q, Report: event::Report<Event = Reported>> Core<'env, 'd, Q, Rep
         R: boot::Root<'d>,
         Q: executor::Startup,
     {
+        self.active()?;
         let observer = self.source;
         let state = Boot::try_new(self).map_err(drive::Error::from);
         block::run_boot(state, root, observer)
@@ -233,10 +227,6 @@ impl<'env, 'd, Q, Report: event::Report<Event = Reported>> Core<'env, 'd, Q, Rep
         self.lifecycle.driver_ref()
     }
 
-    pub fn source(&self) -> &'d Q {
-        self.source
-    }
-
     pub fn split(
         &mut self,
     ) -> (
@@ -247,24 +237,19 @@ impl<'env, 'd, Q, Report: event::Report<Event = Reported>> Core<'env, 'd, Q, Rep
         (&mut self.token, &mut self.lifecycle, &mut self.work)
     }
 
+    pub(crate) fn active(&self) -> Result<(), drive::Error> {
+        match self.lifecycle.local.backend.retired {
+            Some(_) => Err(drive::Error::Retired),
+            None => Ok(()),
+        }
+    }
+
     pub fn try_boot(&self) -> Result<(), Busy> {
         if self.lifecycle.local.flights.is_pending() {
             Err(Busy)
         } else {
             Ok(())
         }
-    }
-
-    pub fn quiesce(&mut self) {
-        if let Err(failure) = self.try_quiesce() {
-            failure.terminate();
-        }
-    }
-
-    fn try_quiesce(&mut self) -> Result<(), Failure> {
-        let proof = self.lifecycle.try_stop::<true>()?;
-        self.lifecycle.local.flights.stop(proof);
-        self.lifecycle.try_finish::<false, true>()
     }
 
     fn run_storage<S, I, F, R, E, D>(
@@ -317,21 +302,14 @@ impl<'env, 'd, Q, Report: event::Report<Event = Reported>> Core<'env, 'd, Q, Rep
         }
     }
 
-    fn retire(self) -> epochs::Closed {
-        match self.try_retire() {
-            Ok(closed) => closed,
-            Err(failure) => failure.terminate(),
-        }
-    }
-
-    fn try_retire(mut self) -> Result<epochs::Closed, Failure> {
+    fn retire(mut self) -> epochs::Closed {
         self.pending = None;
         if let Some(Shutdown::Fresh) = self.lifecycle.pending.take() {
             self.lifecycle.report.report(Reclaimed::Shutdown);
         }
-        let proof = self.lifecycle.try_stop::<false>()?;
+        let proof = self.lifecycle.stop::<false>();
         self.lifecycle.local.flights.stop(proof);
-        Ok(epochs::Closed { _seal: () })
+        epochs::Closed { _seal: () }
     }
 }
 

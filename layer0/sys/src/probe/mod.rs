@@ -124,25 +124,6 @@ pub struct Stopped<S, E> {
 }
 
 impl<S, E> Stopped<S, E> {
-    pub fn attach<R>(state: S, result: Result<R, E>) -> Result<(S, R), Self> {
-        let cause = match result {
-            Ok(value) => return Ok((state, value)),
-            Err(cause) => cause,
-        };
-        Err(Self { state, cause })
-    }
-
-    pub fn map<T>(self, map: impl FnOnce(S) -> T) -> Stopped<T, E> {
-        Stopped {
-            state: map(self.state),
-            cause: self.cause,
-        }
-    }
-
-    pub fn active<I>(self) -> Stopped<State<I, S>, E> {
-        self.map(State::Active)
-    }
-
     pub fn convert<F: From<E>>(self) -> Stopped<S, F> {
         Stopped {
             state: self.state,

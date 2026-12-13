@@ -25,8 +25,6 @@ pub struct WireBytes(usize);
 pub struct ResidentSize(usize);
 
 impl WireBytes {
-    pub const ZERO: Self = Self(0);
-
     pub const fn get(self) -> usize {
         self.0
     }
@@ -37,8 +35,6 @@ impl WireBytes {
 }
 
 impl ResidentSize {
-    pub const ZERO: Self = Self(0);
-
     pub const fn get(self) -> usize {
         self.0
     }
@@ -102,49 +98,20 @@ const _: () = assert!(std::mem::size_of::<Invalid>() == 2 * std::mem::size_of::<
 pub struct Entries(u32);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Deficit<T> {
-    available: T,
-    requested: T,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResidentOut {
-    actual: ResidentSize,
+    pub actual: ResidentSize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Shortage {
-    Entries(Deficit<Entries>),
-    Resident(Deficit<Resident>),
-}
-
-impl<T> Deficit<T> {
-    pub const fn new(held: T, need: T) -> Self {
-        Self {
-            available: held,
-            requested: need,
-        }
-    }
-
-    pub const fn available(&self) -> &T {
-        &self.available
-    }
-
-    pub const fn requested(&self) -> &T {
-        &self.requested
-    }
-}
-
-impl ResidentOut {
-    const fn new(actual: usize) -> Self {
-        Self {
-            actual: ResidentSize::new(actual),
-        }
-    }
-
-    pub const fn actual(self) -> ResidentSize {
-        self.actual
-    }
+    Entries {
+        available: Entries,
+        requested: Entries,
+    },
+    Resident {
+        available: Resident,
+        requested: Resident,
+    },
 }
 
 impl Entries {
@@ -162,13 +129,6 @@ impl Entries {
 
     const fn floor(self, lanes: lane::Capacity) -> Self {
         Self(self.0 / lanes.position().get())
-    }
-
-    pub const fn checked_sub(self, removed: Self) -> Result<Self, Deficit<Self>> {
-        match self.0.checked_sub(removed.0) {
-            Some(rest) => Ok(Self(rest)),
-            None => Err(Deficit::new(self, removed)),
-        }
     }
 }
 

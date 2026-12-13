@@ -68,11 +68,6 @@ impl<'s, 'd, D, A: Amount, E, K, const ONE: bool, const KINDS: usize, P>
         )))
     }
 
-    pub fn usage(&self) -> usage::Usage {
-        let [_, values, bytes] = mem::raw::Amount::get(*self.0.item().amount());
-        usage::Usage::new(usage::Bytes::new(bytes), values)
-    }
-
     pub fn detach(self) -> credit::Debit<'d, P> {
         self.0.into_parts().1
     }

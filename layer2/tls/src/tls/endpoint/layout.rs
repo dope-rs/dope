@@ -7,7 +7,6 @@ use o3::{base::num::bounded, buffer::pool};
 use crate::{staging, tls::SendWidth};
 
 const DEFAULT_STAGED_RECORDS: usize = 64;
-const DEFAULT_CIPHERTEXT_SLOTS: usize = 128;
 const MAX_STAGED_RECORDS: u32 = u32::MAX - 1;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -22,10 +21,6 @@ pub struct Staged(bounded::raw::U32<0, MAX_STAGED_RECORDS>);
 impl Staged {
     pub const fn fixed<const COUNT: u32>() -> Self {
         Self(bounded::raw::U32::exact::<COUNT>())
-    }
-
-    const fn get(self) -> usize {
-        self.0.into_usize()
     }
 }
 
@@ -43,72 +38,32 @@ impl TryFrom<usize> for Staged {
     }
 }
 
-#[derive(Clone, Copy)]
-pub struct Plan {
+pub(in crate::tls) fn pools(
     staged: Option<Staged>,
     send: num::NonZero<usize>,
-}
-
-impl Plan {
-    pub(super) const fn new() -> Self {
-        Self {
-            staged: None,
-            send: num::NonZero::<usize>::MIN.saturating_add(DEFAULT_CIPHERTEXT_SLOTS - 1),
-        }
-    }
-
-    pub(super) const fn with_staged(mut self, max: Staged) -> Self {
-        self.staged = Some(max);
-        self
-    }
-
-    pub(super) const fn with_send(mut self, max: num::NonZero<usize>) -> Self {
-        self.send = max;
-        self
-    }
-
-    /// Staged counts and record-divided resident bytes leave room for one receive slot.
-    pub fn layout(self, limits: domain::Limits) -> Result<Layout, net::Resource> {
-        let cap = limits.connections().nonzero();
-        let held = match self.staged {
-            Some(staged) => staged.get(),
-            None => DEFAULT_STAGED_RECORDS.min(cap.get()).max(
-                limits
-                    .resident()
-                    .into_raw()
-                    .div_ceil(staging::MAX_PLAINTEXT),
-            ),
-        };
-        let recv = pool::Layout::new(held + 1, staging::MAX_PLAINTEXT).map_err(|cause| {
-            net::Resource::BufferLayout(net::BufferLayout::new(net::BufferKind::Receive, cause))
-        })?;
-        let send = SendWidth::new(self.send.min(cap).get()).map_err(|cause| {
-            net::Resource::BufferLayout(net::BufferLayout::new(net::BufferKind::Send, cause))
-        })?;
-        Ok(Layout { recv, send })
-    }
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub struct Layout {
-    pub(in crate::tls) recv: pool::Layout,
-    pub(in crate::tls) send: SendWidth,
-}
-
-impl Layout {
-    /// Returns the maximum pool payload bytes without allocator or pool metadata.
-    /// Growing receive pools allocate only their warm group when bound.
-    pub fn payload(self) -> usize {
-        self.recv.slots() as usize * staging::MAX_PLAINTEXT
-            + self.send.slots() as usize * staging::TLS_STAGING_CAP
-    }
+    limits: domain::Limits,
+) -> Result<(pool::Layout, SendWidth), net::Resource> {
+    let cap = limits.connections.nonzero();
+    let held = match staged {
+        Some(staged) => staged.0.into_usize(),
+        None => DEFAULT_STAGED_RECORDS
+            .min(cap.get())
+            .max(limits.resident.into_raw().div_ceil(staging::MAX_PLAINTEXT)),
+    };
+    let recv = pool::Layout::new(held + 1, staging::MAX_PLAINTEXT).map_err(|cause| {
+        net::Resource::BufferLayout(net::BufferLayout {
+            kind: net::BufferKind::Receive,
+            cause,
+        })
+    })?;
+    let send = SendWidth::new(send.min(cap).get()).map_err(|cause| {
+        net::Resource::BufferLayout(net::BufferLayout {
+            kind: net::BufferKind::Send,
+            cause,
+        })
+    })?;
+    Ok((recv, send))
 }
 
 const _: () = assert!(mem::size_of::<Staged>() == mem::size_of::<u32>());
-const _: () = {
-    assert!(staging::MAX_PLAINTEXT > 1);
-    assert!(
-        u32::MAX as u128 * (staging::MAX_PLAINTEXT as u128 + staging::TLS_STAGING_CAP as u128)
-            <= usize::MAX as u128
-    );
-};
+const _: () = assert!(staging::MAX_PLAINTEXT > 1);

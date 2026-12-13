@@ -74,7 +74,7 @@ impl<'scope, 'w, 'd, T: net::Transport, W: wire::Spec, ID: Identity> Fiber<'d>
                 let target = attempt::StreamTarget::new(addr, option::Set::EMPTY);
                 this.stage = Stage::Ticket(None);
                 let wake = admit.into_context().completion();
-                this.stage = Stage::Ticket(Some(vacant.start_wait((), target, wake)));
+                this.stage = Stage::Ticket(Some(vacant.start((), target, Some(wake))));
                 return task::Poll::Pending;
             }
         };

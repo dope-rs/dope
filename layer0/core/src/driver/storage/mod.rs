@@ -189,37 +189,6 @@ impl<T: Create> Build for T {
 /// Builds storage without contributing driver-resource claims.
 pub trait Claimless: Plan {}
 
-#[repr(transparent)]
-pub struct Value<T>(T);
-
-impl<T> Value<T> {
-    pub const fn new(value: T) -> Self {
-        Self(value)
-    }
-}
-
-impl<T> Plan for Value<T> {
-    type Output<'p, 'd>
-        = T
-    where
-        'd: 'p,
-        Self: 'd;
-}
-
-impl<T> Claimless for Value<T> {}
-
-impl<T> Create for Value<T> {
-    type Error = Infallible;
-
-    fn try_build<'p, 'd>(self, _: Context<'_, 'd>) -> Result<Self::Output<'p, 'd>, Self::Error>
-    where
-        'd: 'p,
-        Self: 'd,
-    {
-        Ok(self.0)
-    }
-}
-
 impl Plan for () {
     type Output<'p, 'd>
         = ()
@@ -297,7 +266,4 @@ impl<A: Claimless, B: Claimless> Claimless for (A, B) {}
 const _: () = {
     assert!(std::mem::size_of::<Context<'static, 'static>>() == std::mem::size_of::<usize>());
     assert!(std::mem::align_of::<Context<'static, 'static>>() == std::mem::align_of::<usize>());
-    assert!(std::mem::size_of::<Value<usize>>() == std::mem::size_of::<usize>());
-    assert!(std::mem::align_of::<Value<usize>>() == std::mem::align_of::<usize>());
-    assert!(std::mem::needs_drop::<Value<String>>() == std::mem::needs_drop::<String>());
 };

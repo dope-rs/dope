@@ -2,7 +2,7 @@
 
 use o3::{
     base::{cell::region, marker::ThreadBound, num::Epoch},
-    depot::queue::{indexed::fifo::forward, links},
+    depot::queue::links,
 };
 use std::{convert::Infallible, marker};
 
@@ -23,10 +23,9 @@ use dope_sys::{
     ring::cqe::{flags::Flags, outcome::Outcome},
     table::{permit, token},
 };
-use driver::{life::native::Context, retained::flight::Echo};
-use io::socket::option::MAX_STREAM_OPTIONS;
+use driver::life::native::Context;
 pub use o3;
-use ring::{Engine, Spec, tuning};
+use ring::{Engine, Spec};
 
 type LocalMarker<T> = marker::PhantomData<(fn(T) -> T, ThreadBound)>;
 type Regions<'d> = (
@@ -37,10 +36,8 @@ type Token = token::Encoded<Context>;
 type Observed = complete::Parts<Token, Outcome, Flags>;
 type Pool = <Backend as engine::raw::Native>::Pool<Receive>;
 type Ring = <Backend as engine::raw::Native>::Ring<Token, Receive>;
-type Occupied<'a> = tuning::Occupied<'a, Echo, MAX_STREAM_OPTIONS>;
 type Reject = <Ring as Port<Token>>::Reject;
-type Keep = forward::Row<tuning::Record<Echo>, tuning::Values<MAX_STREAM_OPTIONS>>;
-type Stopped = <Backend as engine::raw::Native>::Stopped<Token, Receive, Keep>;
+type Stopped = <Backend as engine::raw::Native>::Stopped<Token, Receive>;
 type Vacancy<'a> = <<Ring as Port<Token>>::Queue<'a> as engine::Queue<'a, Token>>::Vacancy;
 type Update = <Backend as engine::raw::Native>::Update;
 type Primary = <Backend as engine::raw::Native>::Refuse<Token, Receive>;

@@ -1,11 +1,7 @@
 use std::{cell::Cell, marker, ops::ControlFlow, pin::Pin};
 
 use dope_core::{
-    Errno,
-    dope_sys::{
-        engine::admit,
-        io::{file::metadata, reactor::event::Report},
-    },
+    dope_sys::{engine::admit, io::reactor::event::Report},
     driver::{
         self,
         life::{self, finish::Finish},
@@ -97,13 +93,6 @@ fn notify(notice: Notice<'_>) -> ControlFlow<()> {
 fn completed<B>(notice: Notice<'_>) -> ControlFlow<B> {
     let _ = notify(notice);
     ControlFlow::Continue(())
-}
-
-fn metadata<T>(result: Result<Result<T, metadata::Error>, Errno>) -> Result<T, MetadataError> {
-    match result {
-        Ok(value) => value.map_err(MetadataError::Value),
-        Err(cause) => Err(MetadataError::Operation(Error::System(cause))),
-    }
 }
 
 impl<'d, ID: Identity, R: Return<Item: buffer::raw::Target>> executor::Observer<'d>
@@ -312,12 +301,13 @@ impl<'d, ID: Identity, R: Return<Item: buffer::raw::Target>> executor::Observer<
                     return ControlFlow::Break(member.dispatch());
                 };
                 let (flight, member) = match flight {
-                    Active::Metadata(op) => match op.metadata(member, &app.free) {
-                        Ok((grant, result)) => return completed(grant.complete(metadata(result))),
-                        Err((op, member)) => (Active::Metadata(op), member),
-                    },
                     Active::Stat(op) => match op.stat(member, &app.free) {
-                        Ok((grant, result)) => return completed(grant.complete(metadata(result))),
+                        Ok((grant, result)) => {
+                            return completed(grant.complete(match result {
+                                Ok(value) => value.map_err(MetadataError::Value),
+                                Err(cause) => Err(MetadataError::Operation(Error::System(cause))),
+                            }));
+                        }
                         Err((op, member)) => (Active::Stat(op), member),
                     },
                     other => (other, member),

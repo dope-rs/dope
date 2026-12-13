@@ -17,12 +17,12 @@ use crate::{
 use crate::{
     reactor::{
         ready::{Poll as _, store::Create},
-        retry::{self, Occupied as _, State as _},
+        retry::{self, State as _},
     },
     table::{
         Files as _,
-        change::{self, Changes as _, Delete as _, Interest as _, Write as _},
-        registry::{self, Entry as _, Occupied as _},
+        change::{self, Changes as _, Delete as _},
+        registry,
     },
 };
 use dope_sys::{
@@ -120,19 +120,12 @@ impl<T: complete::Token, L: buffer::Receive> State<T, L> {
     }
 
     pub(crate) fn cancel(&mut self, key: usize) -> Result<bool, Fault> {
-        if let Some(owner) = self.reads.by_token(key) {
-            if let Some(interest) = self.files.read(owner.get().file())? {
-                interest.delete();
-            }
-            owner.remove();
+        if let Some(owner) = self.reads.occupied(key) {
+            owner.cancel(&mut self.files)?;
             return Ok(true);
         }
         if let Some(owner) = self.retries.occupied(key) {
-            let id = <Pending<Slots> as retry::Entry>::file(owner.record());
-            if let Some(interest) = self.files.write(id)? {
-                interest.cancel();
-            }
-            owner.remove();
+            owner.cancel(&mut self.files)?;
             return Ok(true);
         }
         Ok(false)

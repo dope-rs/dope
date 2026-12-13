@@ -1,6 +1,5 @@
 use std::{cell::Cell, marker, num::NonZero, ops::ControlFlow};
 
-use dope_sys::io::socket::addr;
 use o3::{
     alloc::{self, tail},
     base::num::{Epoch, Step as _},
@@ -11,7 +10,6 @@ use crate::driver::{
     schedule::ready::{self, Arena, Capacity, DispatchKey, DynamicIndex, Stale},
     settings,
 };
-use crate::io::socket;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Root {
@@ -37,17 +35,6 @@ impl Row {
             meta: Cell::new(Self::FRESH),
             root: Cell::new(Root::Free(ready::Generation::INITIAL)),
         }
-    }
-
-    fn admit(&self, epoch: Epoch) -> Result<(), Error> {
-        let meta = self.meta.get();
-        if meta < Self::FRESH {
-            return Err(Error::Occupied);
-        }
-        if meta == Self::VACANT && self.epoch.get() >= epoch {
-            return Err(Error::Stale);
-        }
-        Ok(())
     }
 
     fn is_live(&self, epoch: Epoch) -> bool {
@@ -190,38 +177,6 @@ impl<'d, Tag: route::App> Range<'d, Tag> {
     pub const fn count(self) -> usize {
         self.rows.len()
     }
-
-    pub(crate) fn try_accept(
-        self,
-        target: route::Operation<'d, Tag>,
-        listener: &socket::raw::Listener<'d, Tag>,
-        peer: addr::Output<'_>,
-    ) -> Result<(Lease<'d>, socket::raw::Accepted), socket::raw::AcceptError> {
-        let vacant = self
-            .admit(target)
-            .map_err(socket::raw::AcceptError::Ready)?;
-        let socket = listener.try_tuned(peer)?;
-        Ok((vacant.install(), socket))
-    }
-
-    fn admit(self, target: route::Operation<'d, Tag>) -> Result<Vacant<'d>, Error> {
-        let token = target.into_token();
-        let slot = token.slot().raw();
-        let driver = self.driver;
-        let row = self.rows.get(slot as usize).ok_or(Error::Capacity)?;
-        let index = DynamicIndex::from_code(self.first.saturating_add(slot));
-        let epoch = token.epoch();
-        row.admit(epoch)?;
-        Ok(Vacant {
-            target: Target {
-                driver,
-                epoch,
-                index,
-                row,
-            },
-            meta: token.metadata(),
-        })
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -240,11 +195,6 @@ pub struct Target<'d> {
 }
 
 impl<'d> Target<'d> {
-    pub fn wake(self) -> Result<(), Stale> {
-        let arena = self.driver.ready().arena();
-        self.row.wake(arena, self.index, self.epoch)
-    }
-
     pub(in crate::driver) fn parts(self) -> (driver::Reference<'d>, NonZero<u32>, Epoch) {
         (self.driver, self.index.0, self.epoch)
     }
@@ -259,26 +209,33 @@ pub struct Lease<'d> {
     root: Option<DispatchKey<'d, true>>,
 }
 
-struct Vacant<'d> {
-    target: Target<'d>,
-    meta: u64,
-}
-
-impl<'d> Vacant<'d> {
-    fn install(self) -> Lease<'d> {
-        let target = self.target;
-        target.row.epoch.set(target.epoch);
-        target.row.meta.set(self.meta);
-        Lease { target, root: None }
-    }
-}
-
 impl<'d> Lease<'d> {
     pub fn try_new<Tag: route::App>(
         range: Range<'d, Tag>,
-        target: route::Operation<'d, Tag>,
+        target: route::Target<'d, Tag>,
     ) -> Result<Self, Error> {
-        Ok(range.admit(target)?.install())
+        let parts = target.parts();
+        let slot = parts.slot().raw();
+        let row = range.rows.get(slot as usize).ok_or(Error::Capacity)?;
+        let meta = row.meta.get();
+        if meta < Row::FRESH {
+            return Err(Error::Occupied);
+        }
+        let epoch = parts.epoch();
+        if meta == Row::VACANT && row.epoch.get() >= epoch {
+            return Err(Error::Stale);
+        }
+        row.epoch.set(epoch);
+        row.meta.set(route::Token::from_parts(parts).metadata());
+        Ok(Self {
+            target: Target {
+                driver: range.driver,
+                epoch,
+                index: DynamicIndex::from_code(range.first.saturating_add(slot)),
+                row,
+            },
+            root: None,
+        })
     }
 
     pub const fn target(&self) -> Target<'d> {

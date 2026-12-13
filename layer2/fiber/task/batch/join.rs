@@ -5,7 +5,7 @@ use o3::depot::array;
 use crate::{
     driver::schedule::{
         app,
-        ready::node::{binding::phase, pool},
+        ready::node::{binding, pool},
     },
     task::context,
     task::{Fiber, Ready},
@@ -22,8 +22,9 @@ pub struct Join<'pool, 'd, F, const N: usize>
 where
     F: Fiber<'d>,
 {
+    bank: &'pool Pool<'d, N>,
     #[pin]
-    rows: phase::Phase<'pool, 'd, F, F::Output, N>,
+    rows: array::Phases<F, F::Output, binding::Child<'d>, N>,
     root: Option<pool::Root<'d>>,
 }
 
@@ -31,14 +32,6 @@ impl<'pool, 'd, F, const N: usize> Join<'pool, 'd, F, N>
 where
     F: Fiber<'d>,
 {
-    /// Builds an empty fixed-capacity batch.
-    pub fn new(pool: &'pool mut Pool<'d, N>) -> Self {
-        Self {
-            rows: phase::Phase::new(&mut pool.0),
-            root: None,
-        }
-    }
-
     /// Builds a batch containing every fiber in array order.
     pub fn from_array(pool: &'pool mut Pool<'d, N>, fibers: [F; N]) -> Self {
         Self::from_map(pool, fibers, convert::identity)
@@ -50,38 +43,39 @@ where
         input: [P; N],
         make: impl FnMut(P) -> F,
     ) -> Self {
-        Self {
-            rows: phase::Phase::from_map(&mut pool.0, input, make),
-            root: None,
-        }
+        Self::new(pool, array::Phases::from_map(input, make))
     }
 
     /// Builds a full batch without materializing an intermediate fiber array.
     pub fn from_fn(
         pool: &'pool mut Pool<'d, N>,
-        make: impl FnMut(array::Index<N, NonZero<u16>>) -> F,
+        mut make: impl FnMut(array::Index<N, NonZero<u16>>) -> F,
     ) -> Self {
+        Self::new(pool, array::Phases::from_fn(|slot| make((&slot).into())))
+    }
+
+    fn new(
+        bank: &'pool mut Pool<'d, N>,
+        rows: array::Phases<F, F::Output, binding::Child<'d>, N>,
+    ) -> Self {
+        const { assert!(N > 0 && N <= u16::MAX as usize) };
         Self {
-            rows: phase::Phase::from_fn(&mut pool.0, make),
+            bank,
+            rows,
             root: None,
         }
     }
 
-    pub fn try_push(&mut self, fiber: F) -> Result<(), F> {
-        self.rows.try_push(fiber)
+    fn cancel(
+        bank: &Pool<'d, N>,
+        rows: pin::Pin<&mut array::Phases<F, F::Output, binding::Child<'d>, N>>,
+    ) {
+        for (child, live) in rows.drain() {
+            let claim = bank.reclaim(child);
+            live.discard();
+            drop(claim);
+        }
     }
-}
-
-fn poll_slot<'d, F: Fiber<'d>>(
-    mut slot: impl phase::Active<'d, F, F::Output>,
-    context: &mut context::Context<'_, 'd>,
-) -> Poll<()> {
-    let (fiber, parent) = slot.parts();
-    let Poll::Ready(output) = slots::poll(fiber, context, parent) else {
-        return Poll::Pending;
-    };
-    slot.complete(output);
-    Poll::Ready(())
 }
 
 impl<'d, F, const N: usize> Fiber<'d> for Join<'_, 'd, F, N>
@@ -114,24 +108,32 @@ where
             }
 
             let mut initial = true;
-            while let Some(fresh) = this.rows.as_mut().fresh() {
+            let bank = *this.bank;
+            let nodes = &bank.nodes;
+            while let Some(mut row) = this.rows.as_mut().fresh() {
                 if initial {
                     initial = false;
                 } else if matches!(context.try_continue(), context::Continue::Exhausted) {
                     return Poll::Pending;
                 }
-                let slot = match fresh.try_bind(root) {
-                    Ok(slot) => slot,
+                let child = match bank.try_bind(root, row.position().into()) {
+                    Ok(child) => child,
                     Err(error) => break 'complete Err(Error::Task(error)),
                 };
-                if poll_slot(slot, context).is_ready()
-                    && let Some(done) = this.rows.as_mut().completed()
-                {
+                let Poll::Ready(output) = slots::poll(row.pin(), context, nodes.target(&child))
+                else {
+                    row.pending(child);
+                    continue;
+                };
+                let claim = bank.reclaim(child);
+                row.complete(output);
+                drop(claim);
+                if let Some(done) = this.rows.as_mut().completed() {
                     break 'complete Ok(done);
                 }
             }
 
-            let ready = this.rows.ready();
+            let ready = &bank.ready;
             let Some(mut drain) = ready.drain() else {
                 return Poll::Pending;
             };
@@ -153,12 +155,24 @@ where
                         }
                     }
                 };
-                let Some(slot) = this.rows.as_mut().resume(wake) else {
+                let Some(mut row) = this
+                    .rows
+                    .as_mut()
+                    .registered(array::Vacancy::from(wake.local()))
+                else {
                     continue;
                 };
-                if poll_slot(slot, context).is_ready()
-                    && let Some(done) = this.rows.as_mut().completed()
-                {
+                let Some(parent) = nodes.resume(wake, row.key()) else {
+                    continue;
+                };
+                let Poll::Ready(output) = slots::poll(row.pin(), context, parent) else {
+                    continue;
+                };
+                let (child, row) = row.detach();
+                let claim = bank.reclaim(child);
+                row.complete(output);
+                drop(claim);
+                if let Some(done) = this.rows.as_mut().completed() {
                     break 'complete Ok(done);
                 }
             }
@@ -175,7 +189,7 @@ where
             }
             Err(error) => {
                 if this.root.take().is_some() {
-                    this.rows.cancel();
+                    Self::cancel(this.bank, this.rows);
                 }
                 Poll::Ready(Err(error))
             }
@@ -190,7 +204,8 @@ where
 {
     fn drop(self: pin::Pin<&mut Self>) {
         if self.root.is_some() {
-            self.project().rows.cancel();
+            let this = self.project();
+            Self::cancel(this.bank, this.rows);
         }
     }
 }

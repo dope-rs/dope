@@ -1,17 +1,18 @@
-use o3::mem::{Lease, Return};
+use o3::mem::Return;
 use std::{mem, num};
 
 use crate::{
     driver,
     driver::schedule::{
         ready,
-        ready::node::{self, binding},
+        ready::node::{
+            self, binding,
+            topology::{self, local},
+        },
     },
 };
 
-/// A driver-scoped lease of `N` node admissions without a stored parent.
-#[doc(hidden)]
-pub struct Pool<'d, const N: usize> {
+pub struct Chain<'d> {
     driver: driver::Reference<'d>,
     chain: ready::Chain,
 }
@@ -38,23 +39,15 @@ impl<'d> Root<'d> {
     }
 }
 
-impl<'d, const N: usize> Pool<'d, N> {
-    pub fn try_new(parent: node::Parent<'d>) -> Result<Self, node::Error> {
-        let Some(count) = num::NonZero::<usize>::new(N) else {
-            return Err(node::Error::Capacity {
-                requested: num::NonZero::<usize>::MIN,
-                available: 0,
-            });
-        };
+impl<'d> Chain<'d> {
+    pub fn try_take(
+        parent: node::Parent<'d>,
+        count: num::NonZero<usize>,
+    ) -> Result<Self, node::Error> {
         let driver = parent.driver();
         let entries = &driver.ready().arena().entries;
         let chain = entries.pool.try_take(&entries.slots, count)?;
         Ok(Self { driver, chain })
-    }
-
-    pub fn try_rooted(parent: node::Parent<'d>) -> Result<(Self, Root<'d>), node::Error> {
-        let root = Root::try_new(parent)?;
-        Ok((Self::try_new(parent)?, root))
     }
 
     pub fn parent(&self, root: Root<'d>) -> node::Parent<'d> {
@@ -75,42 +68,41 @@ impl<'d, const N: usize> Pool<'d, N> {
         Ok(binding::Lease::new(self.parent(root), child, chain))
     }
 
-    pub(super) fn waker(&self, key: ready::Key<'d>) -> node::Parent<'d> {
+    fn waker(&self, key: ready::Key<'d>) -> node::Parent<'d> {
         node::Parent(ready::Address::new(self.driver, key))
     }
 
-    pub(super) fn reclaim(&self, key: ready::NodeKey<'d>) -> node::Reclaim<'_, 'd, N> {
-        let arena = self.driver.ready().arena();
-        match arena.reclaim_node(key) {
-            ready::Renewal::Reusable(child) => {
-                node::Reclaim::Reusable(Lease::new(Credit { pool: self, child }, ()))
-            }
-            ready::Renewal::Retired => node::Reclaim::Retired,
-        }
+    pub fn target(&self, child: &binding::Child<'d>) -> node::Parent<'d> {
+        self.waker(child.0.key())
+    }
+
+    pub fn resume<I: local::Index>(
+        &self,
+        wake: topology::Wake<'d, I>,
+        child: &binding::Child<'d>,
+    ) -> Option<node::Parent<'d>> {
+        Some(self.waker(wake.identify(&child.0)?))
     }
 }
 
-pub struct Credit<'a, 'd, const N: usize> {
-    pool: &'a Pool<'d, N>,
-    child: ready::ReservedKey<'d>,
-}
+#[must_use = "a renewed node must be returned"]
+pub struct Credit<'d>(pub(super) ready::ReservedKey<'d>);
 
-impl<const N: usize> Return for Credit<'_, '_, N> {
-    type Item = ();
+impl<'d> Return for &Chain<'d> {
+    type Item = Credit<'d>;
 
-    fn return_item(self, (): ()) {
-        let slots = &self.pool.driver.ready().arena().entries.slots;
-        self.pool.chain.restore(slots, self.child);
+    fn return_item(self, credit: Self::Item) {
+        let entries = &self.driver.ready().arena().entries;
+        self.chain.restore(&entries.slots, credit.0);
     }
 }
 
-impl<const N: usize> Drop for Pool<'_, N> {
+impl Drop for Chain<'_> {
     fn drop(&mut self) {
         let entries = &self.driver.ready().arena().entries;
         entries.pool.restore(&entries.slots, &self.chain);
     }
 }
 
-const _: () = assert!(mem::size_of::<Pool<'static, 0>>() == 3 * mem::size_of::<usize>());
-const _: () = assert!(mem::size_of::<Pool<'static, 4096>>() == mem::size_of::<Pool<'static, 0>>());
+const _: () = assert!(mem::size_of::<Chain<'static>>() == 3 * mem::size_of::<usize>());
 const _: () = assert!(mem::size_of::<Root<'static>>() == mem::size_of::<usize>());

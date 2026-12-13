@@ -22,8 +22,7 @@ pub use outcome::Outcome;
 pub use ready::Ready;
 pub use session::Session;
 use teardown::Resources;
-use wait::Range;
-use wait::{Released, Waiting};
+use wait::{Range, Released};
 
 use crate::{
     Probe, ProbeFault, Register, Removed, SetupError, Update, error,
@@ -40,9 +39,7 @@ pub(crate) mod ffi;
 mod map;
 
 type Checked<T> = Outcome<T, Probe>;
-type Active<T, S, F> = Waiting<Session<T, S, F>>;
-type Phase<S> = probe::State<S, Waiting<S>>;
-type Stage<T, S, F> = Phase<Session<T, S, F>>;
+type Stage<T, S, F> = (Session<T, S, F>, probe::State<(), Probe>);
 type Stored<'p, T, L, P> = Result<P, Occupied<'p, Resources<T, L, P>>>;
 type SetupSlot<T, L, P, Q> = engine::raw::Recovery<Resources<T, L, P>, Released<T, L, Removed>, Q>;
 
@@ -112,8 +109,7 @@ impl<T: complete::Token> Ring<T> {
                 )));
             }
         };
-        let entry =
-            sockets::accept::<true, true>(state.range.fixed()).user_data(probe.token::<T>());
+        let entry = sockets::accept::<true>(state.range.fixed()).user_data(probe.token::<T>());
         let (active, done) = match Accepted::submit(&mut state.ring, &entry, probe) {
             Ok(done) => done,
             Err(cause) => {
@@ -228,12 +224,6 @@ impl<T> Ring<T> {
             auth,
             local: self.local,
         }
-    }
-
-    /// Publishes the current SQ tail, refreshes the kernel-consumed head, and
-    /// returns a one-shot snapshot for exactly one enter operation.
-    pub(crate) fn enter_for<'a>(&'a mut self, auth: &'a register::Authority) -> Enter<'a, T> {
-        Enter::new(&mut self.mapped.sq, ffi::Binding::registered(auth))
     }
 }
 
@@ -355,7 +345,7 @@ impl<T> Ring<T> {
     pub fn enter(&mut self) -> Enter<'_, T> {
         Enter::new(&mut self.mapped.sq, self.fd.target())
     }
-    pub fn registry(&mut self) -> Register<'_, T> {
+    pub fn registry(&mut self) -> Register<'_> {
         Register::new(&self.fd)
     }
     pub fn try_register<'p>(

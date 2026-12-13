@@ -296,7 +296,7 @@ impl<'a, 'd: 'a, ID: Identity, P: Mode, R: 'a> Deferred<'a, 'd, ID, P, R> {
 impl<'a, 'd: 'a, T, ID: Identity, S, P: Mode, R: 'a> Grant<'a, 'd, T, ID, S, P, R> {
     pub(crate) fn reserve(self, keys: Keyspace<'d, ID>) -> Reserved<'a, 'd, T, ID, S, P, R> {
         let (entry, columns) = self.0.reserve_row();
-        let (tail, recv) = Deferred::split(columns, keys, entry.key().epoch());
+        let (tail, recv) = Deferred::split(columns, keys, entry.epoch());
         Reserved { entry, tail, recv }
     }
 }
@@ -312,7 +312,7 @@ impl<'a, 'd: 'a, T, ID: Identity, S: tail::Store, P: Mode, R: 'a> Reserved<'a, '
     }
 
     pub(crate) fn insert(self, value: T) -> &'a mut T {
-        self.entry.stage(value).publish().into_mut()
+        self.entry.insert(value)
     }
 
     pub(crate) fn try_place<U, E>(

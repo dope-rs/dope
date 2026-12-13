@@ -1,13 +1,11 @@
 use crate::driver::route::indices;
 use o3::base::num::Epoch;
 mod capacity;
-mod overflow;
 mod scope;
 
 use std::{marker, mem, num};
 
 pub use capacity::Capacity;
-pub use overflow::Overflow;
 pub use scope::Scope;
 
 /// Exact lane selected by an external node-owner identity.
@@ -23,11 +21,6 @@ impl Lane {
     /// Nonzero position retained by this admitted lane.
     pub const fn position(self) -> num::NonZero<u32> {
         self.0
-    }
-
-    /// Mechanical index used only when selecting external backing storage.
-    pub const fn index(self) -> usize {
-        self.0.get() as usize - 1
     }
 }
 
@@ -74,10 +67,6 @@ pub enum Error {
 }
 
 impl Generation {
-    pub const fn nonzero(self) -> num::NonZero<u64> {
-        self.0
-    }
-
     pub const fn from_u32(raw: u32) -> Self {
         Self(num::NonZero::<u64>::MIN.saturating_add(raw as u64))
     }

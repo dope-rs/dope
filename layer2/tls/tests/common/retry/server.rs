@@ -34,7 +34,7 @@ use o3::{
     },
     mem::{self, slot},
 };
-use std::{convert::Infallible, marker::PhantomData, mem::MaybeUninit, pin::Pin, task::Poll};
+use std::{convert::Infallible, marker::PhantomData, mem::MaybeUninit, pin::Pin};
 
 type Path = <Route as route::Identity>::Path;
 type Ctx<'a, 'w, 'd, P> = conn::Ctx<'a, 'w, 'd, conn::Bundle<'d, Route, Wire<P>, Body<'d>, u8>>;
@@ -141,9 +141,6 @@ impl<'w, 'd: 'w, P: ReceivePool + 'd> handler::Application<'w, 'd, Route> for Se
     {
         let seen = self.seen;
         let index = conn.id().index().into_usize();
-        if conn.control().protocol() != Poll::Ready(None) {
-            seen.fail(Error::Receive);
-        }
         while let Some(head) = input {
             let bytes = head.input();
             let bytes = bytes.as_ref();
@@ -251,9 +248,6 @@ impl<'w, 'd: 'w, P: ReceivePool + 'd> events::Activity<'w, 'd, Route, Self> for 
                     }
                     this.seen.pressure.admitted.set(admitted);
                 }
-                if conn.control().protocol() != Poll::Ready(None) {
-                    this.seen.fail(Error::Receive);
-                }
                 conn.shutdown();
                 *used = this.seen.case != Case::Close || link.output.started.handle().hits() != 0;
                 link.output.started.handle().hit();
@@ -328,9 +322,6 @@ impl<'a, 'w, 'd: 'w, P: ReceivePool + 'd> failures::Policy<'w, 'd, Server<'a, 'd
         error: terminal::Error<'w, Wire<P>>,
     ) {
         if app.seen.case != Case::Failed || conn.id().index().into_usize() != 0 {
-            app.seen.fail(Error::Receive);
-        }
-        if conn.control().protocol() != Poll::Ready(None) {
             app.seen.fail(Error::Receive);
         }
         match error.into_parts() {

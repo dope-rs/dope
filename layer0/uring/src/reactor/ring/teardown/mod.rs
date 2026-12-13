@@ -1,9 +1,8 @@
-use crate::reactor::register::owned;
 use dope_sys::{
     io::{Close, reactor::complete},
     kernel,
-    memory::{self, Cleanup as _, Failure as _, buffer, buffer::provided},
-    ring::{create, map, map::Unmap as _},
+    memory::{self, Failure as _, buffer, buffer::provided},
+    ring::{create, map::Unmap as _},
 };
 use o3::mem::slot;
 use std::marker::PhantomData;
@@ -12,7 +11,7 @@ use crate::{
     BufferBuild, Fault, Primary, Ring, error,
     reactor::{
         buffers::{self, cleanup, probe::Canary},
-        mappings, register,
+        mappings,
         ring::{self, Stored, wait::recovery::Recovery},
     },
 };
@@ -36,9 +35,7 @@ enum State<T: complete::Token, L: buffer::Canary, P> {
 enum Pending<T, P> {
     Buffers(BufferBuild<P>),
     Open(Open<T, P>),
-    Raw(Closed<T, P>),
-    Provided(Provided<T, P>),
-    Registration(Registration<T>),
+    Ring(Closed<T, P>),
 }
 
 struct Open<T, P> {
@@ -49,17 +46,7 @@ struct Open<T, P> {
 struct Closed<T, P> {
     primary: P,
     current: ring::Closing<T>,
-}
-
-struct Provided<T, P> {
-    primary: P,
-    current: owned::Retained<T>,
-    buffers: mappings::Region,
-}
-
-struct Registration<T> {
-    current: register::Cleanup<T>,
-    buffers: mappings::Region,
+    buffers: Option<mappings::Region>,
 }
 
 impl<T: complete::Token, L: buffer::Canary, P> Resources<T, L, P> {
@@ -75,7 +62,11 @@ impl<T: complete::Token, L: buffer::Canary, P> Resources<T, L, P> {
     }
 
     pub(crate) fn raw(primary: P, current: ring::Closing<T>) -> Self {
-        Self(State::Unbound(Pending::Raw(Closed { primary, current })))
+        Self(State::Unbound(Pending::Ring(Closed {
+            primary,
+            current,
+            buffers: None,
+        })))
     }
 }
 
@@ -130,32 +121,19 @@ impl<T: complete::Token, L: buffer::Canary, P: Copy + From<Primary> + From<memor
         })))
     }
 
-    pub(crate) fn registration(
-        state: register::Attempt<T>,
-        buffers: buffers::Producer<L>,
-    ) -> Build<T, L, P> {
-        let buffers = buffers.into_region();
-        let result = match state.try_close() {
-            Ok(error) => close_buffers(Primary::Register(error).into(), buffers.try_close())
-                .map_err(Pending::Buffers),
-            Err(current) => Err(Pending::Registration(Registration { current, buffers })),
-        };
-        Build(result, PhantomData)
-    }
-
     pub(crate) fn provided(
         cause: kernel::Errno<error::Register<22>>,
-        ring: owned::Registered<T>,
+        ring: Ring<T>,
         buffers: buffers::Producer<L>,
     ) -> Build<T, L, P> {
         let buffers = buffers.into_region();
         let primary = Primary::Provided(cause).into();
         let result = match ring.try_close() {
             Ok(()) => close_buffers(primary, buffers.try_close()).map_err(Pending::Buffers),
-            Err(current) => Err(Pending::Provided(Provided {
+            Err(current) => Err(Pending::Ring(Closed {
                 primary,
                 current,
-                buffers,
+                buffers: Some(buffers),
             })),
         };
         Build(result, PhantomData)
@@ -193,12 +171,7 @@ impl<T: complete::Token, P: Copy + From<Primary> + From<memory::Error>> Pending<
         match self {
             Self::Buffers(state) => *state.error(),
             Self::Open(Open { buffers, .. }) => *buffers.error(),
-            Self::Raw(Closed { primary, .. }) | Self::Provided(Provided { primary, .. }) => {
-                *primary
-            }
-            Self::Registration(Registration { current, .. }) => {
-                Primary::Register(current.primary()).into()
-            }
+            Self::Ring(Closed { primary, .. }) => *primary,
         }
     }
 
@@ -206,20 +179,18 @@ impl<T: complete::Token, P: Copy + From<Primary> + From<memory::Error>> Pending<
         match self {
             Self::Buffers(state) => create::Failure::Memory(state.value().failure()),
             Self::Open(Open { buffers, .. }) => create::Failure::Memory(buffers.value().failure()),
-            Self::Raw(Closed { current, .. }) => create::Failure::Storage(current.failure()),
-            Self::Provided(Provided { current, .. }) => create::Failure::Storage(current.failure()),
-            Self::Registration(Registration { current, .. }) => {
-                create::Failure::Storage(map::Storage::Ring(current.failure()))
-            }
+            Self::Ring(Closed { current, .. }) => create::Failure::Storage(current.failure()),
         }
     }
-}
 
-impl<T: complete::Token, P: Copy + From<Primary> + From<memory::Error>> Pending<T, P> {
     fn close_raw(ring: ring::Release<T, ()>, primary: P) -> Result<P, Self> {
         match ring.try_close() {
             Ok(()) => Ok(primary),
-            Err(current) => Err(Self::Raw(Closed { primary, current })),
+            Err(current) => Err(Self::Ring(Closed {
+                primary,
+                current,
+                buffers: None,
+            })),
         }
     }
 }

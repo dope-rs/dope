@@ -4,6 +4,7 @@
 
 use dope::core;
 use dope::core::{Errno, driver, executor::signal};
+pub mod file;
 pub mod session;
 pub mod task;
 use crate::task::context;

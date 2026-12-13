@@ -1,4 +1,4 @@
-use std::{borrow::BorrowMut, convert::Infallible, os::fd};
+use std::{convert::Infallible, os::fd};
 
 use dope_sys::{
     engine::{self, register, shutdown},
@@ -31,10 +31,9 @@ impl<Q> Default for Place<Q> {
     }
 }
 
-pub mod launch;
 pub(crate) mod sealed;
 
-type Outcome<T, E, Q = (), F = Infallible> = Result<T, Error<E, T, Q, F>>;
+type Outcome<T, E, Q> = Result<T, Error<E, T, Q>>;
 
 impl<Q> Generation<'_, Q> {
     pub fn run<'env, S, I, F, R, Report, D>(
@@ -117,7 +116,6 @@ impl<Q> Generation<'_, Q> {
         )
     }
 
-    /// Lends application storage until this generation ends all native access.
     pub fn scope<'env, A, I, F, R, Report, D>(
         self,
         arenas: &'env mut A,
@@ -148,19 +146,22 @@ impl<Q> Generation<'_, Q> {
 }
 
 /// Storage and generation-finalization failures preserved without erasure.
-pub enum Error<E, T, Q = (), F = Infallible> {
+pub enum Error<E, T, Q = ()> {
     Storage(E),
-    Close(Closing<E, T, Q, F>),
-    Retired { result: Result<T, E>, failure: F },
+    Retired {
+        result: Result<T, E>,
+        failure: life::Failure,
+    },
+    Close(Closing<E, T, Q>),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Failure<F = Infallible> {
+pub enum Failure {
+    Retired(life::Failure),
     Close {
         unmap: crate::Unmap,
-        retired: Option<F>,
+        retired: Option<life::Failure>,
     },
-    Retired(F),
 }
 
 /// Exact preflight failure paired with the operation that has not run.
@@ -194,39 +195,49 @@ impl<Q: executor::Startup, E, Op> Refuse<Q, Op> for Rejected<E, Op> {
     }
 }
 
-impl<E, T, Q, F: Copy> Error<E, T, Q, F> {
+impl<E, T, Q> Error<E, T, Q> {
     /// Borrows all failures while retaining the application output and retry ownership.
-    pub fn cause(&self) -> Cause<&E, F> {
-        match self {
-            Self::Storage(error) => Cause::Storage(error),
-            Self::Close(state) => Cause::Close {
-                storage: state.result.as_ref().err(),
-                failure: Failure::Close {
-                    unmap: state.failure(),
-                    retired: state.retired(),
-                },
-            },
-            Self::Retired { result, failure } => Cause::Close {
-                storage: result.as_ref().err(),
-                failure: Failure::Retired(*failure),
-            },
-        }
+    pub fn cause(&self) -> Cause<&E> {
+        self.diagnostic().0
     }
 
-    pub fn map_storage<U>(self, map: impl FnOnce(E) -> U) -> Error<U, T, Q, F> {
+    pub fn diagnostic(&self) -> (Cause<&E>, Option<&T>) {
+        let (result, failure) = match self {
+            Self::Storage(error) => return (Cause::Storage(error), None),
+            Self::Retired { result, failure } => (result, Failure::Retired(*failure)),
+            Self::Close(state) => (
+                state.result(),
+                Failure::Close {
+                    unmap: state.failure(),
+                    retired: state.retired,
+                },
+            ),
+        };
+        let (storage, output) = match result {
+            Ok(value) => (None, Some(value)),
+            Err(error) => (Some(error), None),
+        };
+        (Cause::Close { storage, failure }, output)
+    }
+
+    pub fn map_storage<U>(self, map: impl FnOnce(E) -> U) -> Error<U, T, Q> {
         match self {
             Self::Storage(error) => Error::Storage(map(error)),
-            Self::Close(state) => Error::Close(state.map_storage(map)),
             Self::Retired { result, failure } => Error::Retired {
                 result: result.map_err(map),
                 failure,
             },
+            Self::Close(state) => Error::Close(Closing {
+                result: state.result.map_err(map),
+                stopped: state.stopped,
+                retired: state.retired,
+            }),
         }
     }
 }
 
-impl<T, Q, F: Copy> Error<Infallible, T, Q, F> {
-    pub fn failure(&self) -> Failure<F> {
+impl<T, Q> Error<Infallible, T, Q> {
+    pub fn failure(&self) -> Failure {
         match self.cause() {
             Cause::Storage(never) => match *never {},
             Cause::Close { failure, .. } => failure,
@@ -236,8 +247,8 @@ impl<T, Q, F: Copy> Error<Infallible, T, Q, F> {
     pub fn output(&self) -> &T {
         let result = match self {
             Self::Storage(never) => match *never {},
-            Self::Close(state) => state.result(),
             Self::Retired { result, .. } => result,
+            Self::Close(state) => state.result(),
         };
         match result {
             Ok(value) => value,
@@ -247,10 +258,10 @@ impl<T, Q, F: Copy> Error<Infallible, T, Q, F> {
 }
 
 /// Generation result and source retained until backend teardown completes.
-pub struct Closing<E, T, Q, F = Infallible> {
+pub struct Closing<E, T, Q> {
     result: Result<T, E>,
     stopped: Stopped<Q, crate::Stopped>,
-    retired: Option<F>,
+    retired: Option<life::Failure>,
 }
 
 impl<'p> Generation<'p> {
@@ -259,14 +270,6 @@ impl<'p> Generation<'p> {
         place: &'p mut Place,
     ) -> Result<Self, executor::Error<'p>> {
         sealed::open(&config, (), ((), ()), place)
-    }
-
-    pub fn try_seed(
-        config: settings::Config,
-        seed: Seed,
-        place: &'p mut Place,
-    ) -> Result<Self, executor::Error<'p>> {
-        sealed::open(&config, seed, ((), ()), place)
     }
 }
 
@@ -288,51 +291,18 @@ impl<E, T, Q> Closing<E, T, Q> {
         result: Result<T, E>,
         source: Q,
         closed: Result<(), crate::Stopped>,
+        retired: Option<life::Failure>,
     ) -> Outcome<T, E, Q> {
-        Self::settle(result, source, closed, None)
-    }
-}
-
-impl<E, T, Q, F> Closing<E, T, Q, F> {
-    pub(super) fn retire(
-        result: Result<T, E>,
-        source: Q,
-        closed: Result<(), crate::Stopped>,
-        mut retired: Option<F>,
-    ) -> Outcome<T, E, Q, F>
-    where
-        F: BorrowMut<life::Failure>,
-    {
-        if let (Some(failure), Err(cause)) = (&mut retired, &closed) {
-            failure.borrow_mut().release = Some(shutdown::Cleanup::failure(cause));
-        }
-        Self::settle(result, source, closed, retired)
-    }
-
-    fn settle(
-        result: Result<T, E>,
-        source: Q,
-        closed: Result<(), crate::Stopped>,
-        retired: Option<F>,
-    ) -> Outcome<T, E, Q, F> {
-        match Stopped::attach(source, closed) {
-            Ok(_) => match retired {
+        match stopped(source, closed) {
+            None => match retired {
                 Some(failure) => Err(Error::Retired { result, failure }),
                 None => result.map_err(Error::Storage),
             },
-            Err(stopped) => Err(Error::Close(Self {
+            Some(stopped) => Err(Error::Close(Self {
                 result,
-                stopped,
                 retired,
+                stopped,
             })),
-        }
-    }
-
-    pub fn map_storage<U>(self, map: impl FnOnce(E) -> U) -> Closing<U, T, Q, F> {
-        Closing {
-            result: self.result.map_err(map),
-            stopped: self.stopped,
-            retired: self.retired,
         }
     }
 
@@ -344,17 +314,19 @@ impl<E, T, Q, F> Closing<E, T, Q, F> {
         shutdown::Cleanup::failure(&self.stopped.cause)
     }
 
-    pub fn retired(&self) -> Option<F>
-    where
-        F: Copy,
-    {
+    pub fn retired(&self) -> Option<life::Failure> {
         self.retired
     }
 
-    pub fn try_close(self) -> Outcome<T, E, Q, F> {
+    pub fn try_close(self) -> Outcome<T, E, Q> {
         let (source, closed) = retry(self.stopped);
-        Self::settle(self.result, source, closed, self.retired)
+        Self::finish(self.result, source, closed, self.retired)
     }
+}
+
+fn stopped<Q, C>(state: Q, closed: Result<(), C>) -> Option<Stopped<Q, C>> {
+    let cause = closed.err()?;
+    Some(Stopped { state, cause })
 }
 
 fn retry<Q, C: shutdown::Cleanup>(stopped: Stopped<Q, C>) -> (Q, Result<(), C>) {
@@ -364,17 +336,17 @@ fn retry<Q, C: shutdown::Cleanup>(stopped: Stopped<Q, C>) -> (Q, Result<(), C>) 
 
 /// Every native cause borrowed without taking the stored application output or source.
 #[derive(Debug)]
-pub enum Cause<E, F = Infallible> {
+pub enum Cause<E> {
     Storage(E),
     Close {
         storage: Option<E>,
-        failure: Failure<F>,
+        failure: Failure,
     },
 }
 
-impl<E, F> Cause<E, F> {
+impl<E> Cause<E> {
     /// Projects only the storage cause; generation output and retry owners stay borrowed.
-    pub fn map_storage<U>(self, map: impl FnOnce(E) -> U) -> Cause<U, F> {
+    pub fn map_storage<U>(self, map: impl FnOnce(E) -> U) -> Cause<U> {
         match self {
             Self::Storage(error) => Cause::Storage(map(error)),
             Self::Close { storage, failure } => Cause::Close {

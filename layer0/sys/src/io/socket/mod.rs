@@ -5,13 +5,10 @@ use std::{
     os::fd::{AsFd, BorrowedFd, OwnedFd},
 };
 
-use o3::{
-    base::num::bounded,
-    buffer::bytes::bounded::{MAX, Value},
-};
+use o3::buffer::bytes::bounded::Value;
 use option::fast;
 
-use crate::{Cloexec, Errno, Nonblock, kernel::errno};
+use crate::{Cloexec, Count, Errno, Nonblock, kernel::errno};
 
 pub mod accept;
 pub mod addr;
@@ -20,7 +17,7 @@ pub mod msg;
 pub mod option;
 mod sealed;
 
-pub use sealed::{Deferred, Pending, Source};
+pub use sealed::requests::{Deferred, Pending, Source};
 pub mod record;
 pub mod route;
 
@@ -350,7 +347,7 @@ pub trait Socket: errno::Source {
     fn recv_bounded<E: From<Errno>>(
         file: BorrowedFd<'_>,
         output: Value<&mut [u8]>,
-    ) -> Result<bounded::raw::U32<0, { MAX as u32 }>, E> {
+    ) -> Result<Count, E> {
         sealed::recv_bounded::<Self, E>(file, output)
     }
 

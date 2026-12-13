@@ -24,7 +24,6 @@ mod addr;
 pub mod install;
 pub mod msg;
 pub mod option;
-pub mod peer;
 pub mod pending;
 pub mod raw;
 mod sealed;

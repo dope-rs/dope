@@ -48,12 +48,11 @@ impl Open<Kept, Freed> {
 pub enum Pair {
     Socket(io::Error),
     Install(<Backend as engine::raw::Native>::Update),
-    Occupied,
 }
 
 pub struct Owner {
     pub ring: Ready<Token, Receive>,
-    pub tuning: Tuning,
+    tuning: Tuning,
     storage: Storage,
 }
 
@@ -70,13 +69,13 @@ impl Owner {
         }
     }
 
-    pub fn try_open() -> Result<Self, Box<Open<Kept, Freed>>> {
+    pub fn try_open(config: Build<Receive>) -> Result<Self, Box<Open<Kept, Freed>>> {
         let tuning =
             Tuning::try_new(NonZero::<u32>::MIN.saturating_add(1)).map_err(Open::Tuning)?;
         let mut recovery = engine::raw::Recovery::default();
         // SAFETY: storage remains owned until this backend completes native shutdown.
         let (ring, storage, _) = unsafe {
-            <Backend as engine::raw::Native>::try_new::<Token, _, ()>(Self::config(), &mut recovery)
+            <Backend as engine::raw::Native>::try_new::<Token, _, ()>(config, &mut recovery)
         }
         .map_err(|error| match error {
             Rejected::Refused(cause) => Open::Refused(cause),
@@ -92,33 +91,11 @@ impl Owner {
     }
 
     pub fn try_ready() -> Result<Self, impl Debug> {
-        Self::try_open().map_err(|error| error.kind())
-    }
-
-    pub fn try_occupied(&mut self) -> Result<net::UnixStream, Pair> {
-        let peer = self.try_pair()?;
-        self.try_occupy(NonZero::<u64>::MIN)?;
-        Ok(peer)
+        Self::try_open(Self::config()).map_err(|error| error.kind())
     }
 
     pub fn try_stop(self) -> Result<(), impl shutdown::Cleanup> {
-        <Backend as engine::raw::Native>::try_stop(
-            self.ring,
-            self.storage,
-            self.tuning.into_storage(),
-        )
-    }
-
-    pub fn try_occupy(&mut self, target: NonZero<u64>) -> Result<(), Pair> {
-        self.tuning
-            .vacant(1)
-            .ok_or(Pair::Occupied)?
-            .begin(target, NonZero::<u32>::MIN, None);
-        Ok(())
-    }
-
-    pub fn bind(&mut self) -> Option<tuning::Occupied<'_, NonZero<u64>, 7>> {
-        self.tuning.bind(1)
+        <Backend as engine::raw::Native>::try_stop(self.ring, self.storage)
     }
 
     pub fn queued(&mut self) -> u32 {
@@ -149,7 +126,6 @@ impl Owner {
         &mut self,
         echo: u64,
         fill: u32,
-        cancels: u32,
     ) -> Result<(), <Backend as engine::raw::Native>::Poll> {
         self.ring.submit()?;
         let mut seen = [0; 3];
@@ -176,10 +152,7 @@ impl Owner {
             }
         }
         assert_eq!((seen[0], seen[2]), (fill, 1));
-        assert!(
-            seen[1] <= cancels,
-            "successful cancel-all skips its completion"
-        );
+        assert!(seen[1] <= 1, "successful cancel-all skips its completion");
         Ok(())
     }
 }

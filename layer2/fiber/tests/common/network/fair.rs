@@ -1,4 +1,4 @@
-use std::{cell::Cell, convert::Infallible, option, rc::Rc};
+use std::{convert::Infallible, option};
 
 use crate::common::network::Cursor;
 use dope::manifold::network::wire;
@@ -11,34 +11,27 @@ use dope_test::harness::signals::Gate;
 use o3::buffer::{
     pool,
     pool::state,
-    storage::{self, Shared, provided},
+    storage::{Shared, provided},
     write::consume,
 };
 
 pub const MAX_CONN: usize = 2;
 pub const QUEUE_CAP: usize = 256;
 
-#[derive(Default)]
-pub struct PooledWire;
-
-pub struct Bootstrap;
-
-pub struct Endpoint {
-    pub(crate) pool: pool::Pool,
-    pub(crate) seen: Gate,
-    pub(crate) limits: Rc<Cell<Option<domain::Limits>>>,
+pub struct PooledWire {
+    pool: pool::Pool,
+    seen: Gate,
 }
 
-impl Endpoint {
+impl PooledWire {
     pub fn try_new(seen: Gate) -> Result<Self, pool::CreateError> {
         Ok(Self {
             pool: pool::Pool::<state::Uninit>::try_new(QUEUE_CAP + 1, 1)?,
             seen,
-            limits: Rc::new(Cell::new(None)),
         })
     }
 
-    pub fn try_retain(&self, bytes: &[u8]) -> Result<Option<storage::Shared>, consume::Error> {
+    fn try_retain(&self, bytes: &[u8]) -> Result<Option<Shared>, consume::Error> {
         let Some(value) = self.pool.try_copy_mut(bytes)? else {
             return Ok(None);
         };
@@ -48,35 +41,11 @@ impl Endpoint {
         }
         Ok(Some(value))
     }
-}
 
-impl<'w, 'd: 'w, ID: Identity + 'w> open::Runtime<'w, 'd, PooledWire, ID> for &'w Endpoint {
-    fn try_open(&mut self) -> Result<Option<(&'w Endpoint, ())>, open::Error<'w, PooledWire>> {
-        Ok(Some((*self, ())))
-    }
-}
-
-impl domain::Bootstrap<PooledWire> for Bootstrap {
-    fn try_runtime<'w, 'd, ID: Identity + 'w>(
-        limits: domain::Limits,
-        owner: <PooledWire as wire::Spec>::Binding<'w, ID>,
-    ) -> Result<<PooledWire as wire::Spec>::Runtime<'w, 'd, ID>, net::Resource>
-    where
-        PooledWire: 'w,
-        'd: 'w,
-    {
-        owner.limits.set(Some(limits));
-        Ok(owner)
-    }
-}
-
-pub struct Ingress;
-
-impl Ingress {
     fn finish<'w, 'd: 'w>(
-        chunk: Result<Option<storage::Shared>, consume::Error>,
+        chunk: Result<Option<Shared>, consume::Error>,
         end: terminal::Both<'_, 'd, terminal::Error<'w, PooledWire>, impl Target<'d>>,
-    ) -> Option<storage::Shared> {
+    ) -> Option<Shared> {
         match chunk {
             Ok(chunk) => chunk,
             Err(cause) => {
@@ -87,11 +56,29 @@ impl Ingress {
     }
 }
 
-impl receive::Policy<PooledWire> for Ingress {
-    type Batch<'a>
-        = option::IntoIter<storage::Shared>
+impl<'w, 'd: 'w, ID: Identity + 'w> open::Runtime<'w, 'd, PooledWire, ID> for &'w PooledWire {
+    fn try_open(&mut self) -> Result<Option<(&'w PooledWire, ())>, open::Error<'w, PooledWire>> {
+        Ok(Some((*self, ())))
+    }
+}
+
+impl domain::Bootstrap<PooledWire> for PooledWire {
+    fn try_runtime<'w, 'd, ID: Identity + 'w>(
+        limits: domain::Limits,
+        owner: &'w Self,
+    ) -> Result<&'w Self, net::Resource>
     where
-        Self: 'a;
+        PooledWire: 'w,
+        'd: 'w,
+    {
+        assert!(limits.retained.slots >= QUEUE_CAP);
+        assert_eq!(limits.receive_len.into_nonzero().get(), 1);
+        Ok(owner)
+    }
+}
+
+impl receive::Policy<PooledWire> for PooledWire {
+    type Batch<'a> = option::IntoIter<Shared>;
     type Cursor<'w, 'd>
         = Cursor<Shared>
     where
@@ -107,7 +94,7 @@ impl receive::Policy<PooledWire> for Ingress {
     type Publication = publish::Raw;
 
     fn process<'a, 'input, 'w, 'd, ID: Identity + 'w>(
-        pool: &'a mut &'w Endpoint,
+        pool: &'a mut &'w Self,
         bytes: &'input mut [u8],
         end: terminal::Both<'_, 'd, terminal::Error<'w, PooledWire>, impl Target<'d>>,
     ) -> Self::Batch<'input>
@@ -120,7 +107,7 @@ impl receive::Policy<PooledWire> for Ingress {
     }
 
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
-        pool: &'a mut &'w Endpoint,
+        pool: &'a mut &'w Self,
         bytes: crate::common::Received<'d>,
         end: terminal::Both<'_, 'd, terminal::Error<'w, PooledWire>, impl Target<'d>>,
     ) -> Option<Self::Native<'w, 'd>>
@@ -144,26 +131,25 @@ impl failure::Errors<failure::Terminal> for PooledWire {
 }
 
 impl wire::Spec for PooledWire {
-    type Connection<'d, ID: Identity + 'd> = &'d Endpoint;
-    type Storage<ID: Identity> = Endpoint;
-    type Binding<'d, ID: Identity + 'd> = &'d Endpoint;
+    type Connection<'d, ID: Identity + 'd> = &'d Self;
+    type Storage<ID: Identity> = Self;
+    type Binding<'d, ID: Identity + 'd> = &'d Self;
     type Runtime<'w, 'd, ID: Identity + 'w>
-        = &'w Endpoint
+        = &'w Self
     where
-        Self: 'w,
         'd: 'w;
     type SendStorage<'d> = ();
     type OpenFailure = failure::Never;
     type TerminalFailure = failure::Possible;
 
-    type Bootstrap = Bootstrap;
-    type Receive = Ingress;
+    type Bootstrap = Self;
+    type Receive = Self;
 }
 
 impl<ID: Identity> domain::Plan<PooledWire, ID> for () {
     type Error = Infallible;
 
-    fn bind<'d>(self, owner: &'d Endpoint) -> Result<&'d Endpoint, Self::Error>
+    fn bind<'d>(self, owner: &'d PooledWire) -> Result<&'d PooledWire, Self::Error>
     where
         PooledWire: 'd,
         ID: 'd,

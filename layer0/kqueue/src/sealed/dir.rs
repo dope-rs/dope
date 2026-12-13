@@ -1,5 +1,4 @@
 use std::{
-    convert::Infallible,
     iter,
     os::fd::{AsRawFd as _, BorrowedFd, IntoRawFd as _, OwnedFd},
     ptr, slice,
@@ -14,7 +13,7 @@ use dope_sys::{
     kernel,
 };
 
-use crate::Backend;
+use crate::{Backend, Unsupported};
 
 #[derive(Debug)]
 pub struct Dir(ptr::NonNull<libc::DIR>);
@@ -34,7 +33,7 @@ impl Drop for Dir {
 impl native::Dir for Backend {
     type Stream = Dir;
     type Cursor<'a> = Cursor<'a>;
-    type Watch = Infallible;
+    type Watch = Unsupported;
     type Events<'a> = iter::Empty<Event<'a>>;
 
     fn watch_events<'a>(watch: &Self::Watch, _: Records<'a>) -> Self::Events<'a> {
@@ -84,10 +83,8 @@ impl native::Dir for Backend {
             match ptr::NonNull::new(libc::readdir(stream.0.as_ptr())) {
                 Some(entry) => entry,
                 None => {
-                    return match kernel::raw::Code::from_native(errno.read() as libc::intptr_t) {
-                        Some(error) => Err(error.into()),
-                        None => Ok(None),
-                    };
+                    kernel::raw::Status::new(errno.read()).try_direct()?;
+                    return Ok(None);
                 }
             }
         };

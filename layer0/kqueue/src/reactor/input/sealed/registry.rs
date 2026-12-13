@@ -3,7 +3,7 @@ use crate::{
     table::{
         Files as _,
         change::{self, Id as _, Interest as _},
-        registry::{self, Entry as _, Query},
+        registry::{self, Entry as _, Occupied as _, Query},
     },
 };
 use dope_sys::{
@@ -45,12 +45,6 @@ struct Exact(Key);
 struct Echo<K>(K);
 
 #[derive(Clone, Copy)]
-struct Echoed<K> {
-    echo: K,
-    family: read::Family,
-}
-
-#[derive(Clone, Copy)]
 struct Fd(fd::RawFd);
 
 pub struct Vacancy<'a, C: read::Context> {
@@ -74,16 +68,6 @@ impl<C: read::Context> Probe<Slot<C>> for Echo<C::Key> {
 
     fn same(self, item: &Slot<C>) -> Option<&Slot<C>> {
         (item.echo() == self.0).then_some(item)
-    }
-}
-
-impl<C: read::Context> Probe<Slot<C>> for Echoed<C::Key> {
-    fn hash(self) -> u64 {
-        hash(self.echo.into())
-    }
-
-    fn same(self, item: &Slot<C>) -> Option<&Slot<C>> {
-        (item.echo() == self.echo && item.family() == self.family).then_some(item)
     }
 }
 
@@ -135,10 +119,9 @@ impl<C: read::Context> Reads<C> {
         Ok(Vacancy { slot: vacant })
     }
 
-    pub fn occupied(&mut self, echo: C::Key, family: read::Family) -> Option<Occupied<'_, C>> {
-        let slot = self.table.occupied(Echoed { echo, family })?;
+    pub fn occupied(&mut self, key: C::Key) -> Option<Occupied<'_, C>> {
         Some(Occupied {
-            slot,
+            slot: self.table.occupied(Echo(key))?,
             resume: &self.resume,
         })
     }
@@ -164,15 +147,6 @@ impl<C: read::Context> Reads<C> {
         Ok(Some(slot.echo()))
     }
 
-    pub fn find(
-        &self,
-        echo: C::Key,
-        family: read::Family,
-    ) -> Option<<Slot<C> as registry::Entry>::File> {
-        let slot = self.table.get(Echoed { echo, family })?;
-        Some(slot.file())
-    }
-
     pub(crate) fn next(&mut self, free: bool) -> Option<Key> {
         if free && let Some((_, _, key)) = self.resume.queue::<1>().pop_front() {
             return Some(key);
@@ -190,13 +164,6 @@ impl<C: read::Context> Reads<C> {
 }
 
 impl<C: read::Context> Reads<C> {
-    pub(crate) fn by_token(&mut self, key: C::Key) -> Option<Occupied<'_, C>> {
-        Some(Occupied {
-            slot: self.table.occupied(Echo(key))?,
-            resume: &mut self.resume,
-        })
-    }
-
     pub(crate) fn has_fd(&self, raw: fd::RawFd) -> bool {
         self.table.get(Fd(raw)).is_some()
     }
@@ -241,6 +208,19 @@ fn remove<C: read::Context>(slot: Slot<C>, resume: &Resume) -> Slot<C> {
         }
     }
     slot
+}
+
+impl<C: read::Context> Occupied<'_, C> {
+    pub fn cancel(
+        self,
+        files: &mut Files<C::Slots>,
+    ) -> Result<(), Index<<C::Slots as change::Slots>::Index>> {
+        if let Some(interest) = files.read(self.get().file())? {
+            interest.delete();
+        }
+        self.remove();
+        Ok(())
+    }
 }
 
 impl<C: read::Context> registry::Occupied for Occupied<'_, C> {

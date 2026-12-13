@@ -2,7 +2,7 @@ use std::{net, os::fd::AsFd as _};
 
 use crate::{
     Errno,
-    io::socket::{self, Domain, Kind, addr, gso},
+    io::socket::{self, Domain, Kind, addr},
 };
 
 /// A concrete source IP and scope with the endpoint's requested port.
@@ -31,19 +31,11 @@ pub enum Error {
 }
 
 /// Selects the native ancillary encoding for a fixed datagram source.
-pub trait Source: socket::Prepare + addr::Source + gso::Source + Sized {
+pub trait Source: socket::Prepare + addr::Source {
     type Control: Copy + AsRef<[u8]> + From<Address>;
-    /// Owns the selected source and exactly the optional segmentation capability supplied.
-    type Combined: AsRef<[u8]>;
-
-    fn compose(source: Self::Control, gso: Option<<Self as gso::Source>::Mode>) -> Self::Combined;
-    fn release(control: Self::Combined) -> (Self::Control, Option<<Self as gso::Source>::Mode>);
 
     /// Preserves an explicit source; resolves wildcard binds once on a separate socket.
-    fn source(
-        bind: net::SocketAddr,
-        peer: net::SocketAddr,
-    ) -> Result<(Address, Self::Control), Error> {
+    fn source(bind: net::SocketAddr, peer: net::SocketAddr) -> Result<Self::Control, Error> {
         if bind.is_ipv4() != peer.is_ipv4() {
             return Err(Error::Family { bind, peer });
         }
@@ -72,6 +64,6 @@ pub trait Source: socket::Prepare + addr::Source + gso::Source + Sized {
         } else {
             Address(bind)
         };
-        Ok((local, Self::Control::from(local)))
+        Ok(Self::Control::from(local))
     }
 }

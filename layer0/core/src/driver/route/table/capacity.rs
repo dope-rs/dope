@@ -2,15 +2,9 @@ use std::num;
 
 use o3::{base::num::bounded, depot::capacity};
 
-use crate::driver::{
-    route,
-    route::{
-        indices,
-        table::{
-            Iter, bounds,
-            bounds::{Outside, Slot},
-        },
-    },
+use crate::driver::route::{
+    self, indices,
+    table::{Iter, bounds},
 };
 
 /// Maximum live slot count in one route table.
@@ -59,20 +53,6 @@ impl Capacity {
             None
         } else {
             Some(bounds::Excluded::new(index, self))
-        }
-    }
-
-    pub fn slot(self, index: usize) -> Result<indices::SlotIndex, Slot> {
-        let slot = indices::SlotIndex::try_from(index).map_err(|outside| {
-            Slot::Abi(Outside::new(
-                outside.actual(),
-                route::SLOT_MASK as usize + 1,
-            ))
-        })?;
-        if self.contains(slot) {
-            Ok(slot)
-        } else {
-            Err(Slot::Capacity(Outside::new(index, self.raw() as usize)))
         }
     }
 }

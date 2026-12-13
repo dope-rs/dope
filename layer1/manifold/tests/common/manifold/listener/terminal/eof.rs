@@ -13,7 +13,7 @@ use dope_manifold::{
         handler::{self, Application, events, failures},
     },
 };
-use dope_test::harness::signals::{Gate, Progress as _};
+use dope_test::harness::signals::{LocalGateRef, Progress as _};
 use o3::buffer::bytes::TryRetain;
 use o3::buffer::hold::limits;
 use o3::buffer::storage::Shared;
@@ -25,10 +25,10 @@ use crate::common::manifold::listener::terminal::{
 
 pub struct Probe<'a, const CONTROL: bool> {
     pub(crate) wire: &'a wire::Probe,
-    pub(crate) ready: &'a Gate,
-    pub(crate) release: &'a Gate,
-    pub(crate) eof: &'a Gate,
-    pub(crate) finish: &'a Gate,
+    pub(crate) ready: LocalGateRef<'a>,
+    pub(crate) release: LocalGateRef<'a>,
+    pub(crate) eof: LocalGateRef<'a>,
+    pub(crate) finish: LocalGateRef<'a>,
 }
 
 #[derive(Clone, Copy)]

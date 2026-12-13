@@ -31,8 +31,8 @@ pub(crate) struct Probe {
 }
 
 impl Probe {
-    pub(crate) fn acquire<T>(
-        registry: &mut Register<'_, T>,
+    pub(crate) fn acquire(
+        registry: &mut Register<'_>,
     ) -> Result<Self, kernel::Errno<error::Register<8>>> {
         use crate::reactor::ring::ffi;
 

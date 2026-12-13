@@ -62,11 +62,6 @@ pub trait Event {
     fn is_terminal(&self) -> bool;
 }
 
-/// Exact native completion evidence retained by a host decoder.
-pub trait Observe<T: Copy + Eq = (), S: Copy + Eq = (), F: Copy + Eq = ()> {
-    type Observation: Copy + Eq;
-}
-
 /// Exact native completion fields retained before semantic interpretation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(C)]

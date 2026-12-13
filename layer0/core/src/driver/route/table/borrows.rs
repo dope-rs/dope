@@ -34,12 +34,6 @@ impl<'a, 'd, P, T, Tag: route::Tag, F, C> Access<'a, T, Tag, Paired<'d, P, F, C>
     }
 }
 
-impl<'a, T, Tag: route::Tag> Access<'a, T, Tag> {
-    pub fn try_reserve(self) -> Result<vacant::Entry<'a, T, Tag>, slab::Vacancy> {
-        Ok(Grant(self.0.try_grant()?).reserve())
-    }
-}
-
 impl<'a, T, Tag: route::Tag, C> Access<'a, T, Tag, C> {
     pub fn get(self, parts: table::Parts<Tag>) -> Option<&'a mut T> {
         Some(self.occupied(parts)?.into_mut())
@@ -94,12 +88,6 @@ impl<'a, T, Tag: route::Tag, C> Access<'a, T, Tag, C> {
 pub struct Grant<'a, T, Tag: route::Tag, C = ()>(
     sibling::Grant<'a, external::Grant<'a, T, route::Epoch, Tag, { table::PARTITIONS }>, C>,
 );
-
-impl<'a, T, Tag: route::Tag> Grant<'a, T, Tag> {
-    pub fn reserve(self) -> vacant::Entry<'a, T, Tag> {
-        self.reserve_row().0
-    }
-}
 
 impl<'a, T, Tag: route::Tag, C> Grant<'a, T, Tag, C> {
     pub fn reserve_row(self) -> (vacant::Entry<'a, T, Tag>, sibling::Row<'a, C>) {

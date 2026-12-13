@@ -117,7 +117,7 @@ impl Attempt {
     {
         let target = attempt::StreamTarget::new(&self.address, tcp::Tcp::options(self.stream));
         let slot = source.try_reserve().map_err(Failure::Attempt)?;
-        let attempt = slot.start((), target);
+        let attempt = slot.start((), target, None);
         let engine = engine::Machine::prepare(
             binding,
             ((), failures::Root, app),
@@ -362,7 +362,9 @@ impl<'d, C, O> Mail<'d, C, O> {
         source: &'s mailbox::Domain<'d, tcp::Tcp, C, O>,
         context: C,
     ) -> Result<mailbox::Lease<'s, 'd, tcp::Tcp, C, O>, mailbox::Error<'d>> {
-        Ok(source.try_reserve()?.start(context, Loopback(0).target()))
+        Ok(source
+            .try_reserve()?
+            .start(context, Loopback(0).target(), None))
     }
 }
 

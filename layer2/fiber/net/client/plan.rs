@@ -10,11 +10,10 @@ use crate::manifold::client::attempt::queue::mailbox;
 use crate::net::client;
 use crate::net::port;
 use crate::net::port::table::Table;
-use crate::net::read;
 use dope::core::driver::route::Identity;
 use dope::core::driver::route::KeyTag;
 use dope::manifold::network::wire;
-use dope::manifold::network::wire::domain;
+use dope::manifold::network::wire::domain::{self, Allocate};
 use dope::net;
 use std::marker;
 pub struct Plan<T: net::Transport, W: wire::Spec, ID: Identity = KeyTag<0>> {
@@ -25,24 +24,23 @@ pub struct Plan<T: net::Transport, W: wire::Spec, ID: Identity = KeyTag<0>> {
 
 impl<T: net::Transport, W: wire::Spec, ID: Identity> Plan<T, W, ID> {
     pub fn new(capacity: Capacity, storage: W::Storage<ID>) -> Self {
-        Self::finish(port::Plan::new(capacity), domain::Owner::new(storage))
+        Self {
+            layout: port::Plan::new(capacity),
+            domain: domain::Owner::new(storage),
+            _kind: marker::PhantomData,
+        }
     }
 
     pub fn try_new(capacity: Capacity) -> Result<Self, creation::Error>
     where
-        W::Bootstrap: domain::Allocate<W>,
+        W::Bootstrap: Allocate<W>,
     {
-        let domain = domain::Owner::try_new(capacity)?;
-        Ok(Self::finish(port::Plan::new(capacity), domain))
+        let storage = W::Bootstrap::try_storage::<ID>(capacity)?;
+        Ok(Self::new(capacity, storage))
     }
 
     pub fn wire_domain(&self) -> &domain::Owner<W, ID> {
         &self.domain
-    }
-
-    pub fn with_receive(mut self, receive: read::Config) -> Result<Self, read::Capacity> {
-        self.layout = self.layout.with_receive(receive)?;
-        Ok(self)
     }
 
     pub fn try_build<'w, 'd: 'w>(
@@ -54,14 +52,6 @@ impl<T: net::Transport, W: wire::Spec, ID: Identity> Plan<T, W, ID> {
             Table::try_new(self.layout, ctx.region()).map_err(creation::Error::Allocation)?;
         let pending = mailbox::Domain::try_new(slots)?;
         Ok(client::Port { conns, pending })
-    }
-
-    fn finish(layout: port::Plan, domain: domain::Owner<W, ID>) -> Self {
-        Self {
-            layout,
-            domain,
-            _kind: marker::PhantomData,
-        }
     }
 }
 

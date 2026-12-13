@@ -5,13 +5,10 @@ use crate::{
         self,
         app::{Application, resume},
         attempt,
-        conn::{
-            Id,
-            engine::{
-                Bundle, Control, Drive, Found, Input, Peers, Receipt, Record, Spec, State, Storage,
-                liveness::{self, Links},
-                shutdown::state,
-            },
+        conn::engine::{
+            Bundle, Control, Drive, Found, Input, Peers, Receipt, Record, Spec, State, Storage,
+            liveness::{self, Links},
+            shutdown::state,
         },
         session,
         side::{self, mode::Mode, startup::Startup},
@@ -148,13 +145,6 @@ impl<'w, 'd: 'w, P: Spec<'w, 'd>> Machine<'w, 'd, P> {
 
     pub fn control(self: pin::Pin<&mut Self>) -> Control<'_, 'w, 'd, P> {
         Control(self.project().peers)
-    }
-
-    pub fn is_active(&self, conn: Id<'d, P::Id>) -> bool {
-        matches!(
-            self.peers.links.pool.slab.get(conn.key().parts()),
-            Some((_, (_, Some(_))))
-        )
     }
 }
 

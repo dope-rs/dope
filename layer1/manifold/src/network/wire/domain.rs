@@ -116,73 +116,24 @@ pub trait Reconfigure {
 /// Bounds shared by connection, receive-retention, and receive-buffer owners.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
-    connections: conn::Capacity,
-    retained: Retained,
-    resident: Resident,
-    len: transfer::NonZero,
+    pub connections: conn::Capacity,
+    pub retained: Retained,
+    pub resident: Resident,
+    pub receive_len: transfer::NonZero,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
-pub struct Retained(usize);
+pub struct Retained {
+    pub slots: usize,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
 pub struct Resident(usize);
 
-impl Limits {
-    pub(crate) const fn new(
-        cap: conn::Capacity,
-        retained: Retained,
-        resident: Resident,
-        len: transfer::NonZero,
-    ) -> Self {
-        Self {
-            connections: cap,
-            retained,
-            resident,
-            len,
-        }
-    }
-
-    pub const fn fixed<
-        const CONNECTIONS: usize,
-        const RETAINED: usize,
-        const RESIDENT: usize,
-        const RECEIVE_LEN: u32,
-    >() -> Self {
-        Self {
-            connections: conn::Capacity::fixed::<CONNECTIONS>(),
-            retained: Retained(RETAINED),
-            resident: Resident(RESIDENT),
-            len: transfer::NonZero::fixed::<RECEIVE_LEN>(),
-        }
-    }
-
-    pub const fn connections(self) -> conn::Capacity {
-        self.connections
-    }
-
-    pub const fn retained(self) -> Retained {
-        self.retained
-    }
-
-    pub const fn resident(self) -> Resident {
-        self.resident
-    }
-
-    pub const fn receive_len(self) -> transfer::NonZero {
-        self.len
-    }
-}
-
 impl Retained {
-    pub const ZERO: Self = Self(0);
-
-    /// Lowers this exact retained-byte limit at the allocation boundary.
-    pub const fn into_raw(self) -> usize {
-        self.0
-    }
+    pub const ZERO: Self = Self { slots: 0 };
 }
 
 impl Resident {
@@ -195,12 +146,6 @@ impl Resident {
     /// Lowers this exact resident-byte limit at the allocation boundary.
     pub const fn into_raw(self) -> usize {
         self.0
-    }
-}
-
-impl From<usize> for Retained {
-    fn from(count: usize) -> Self {
-        Self(count)
     }
 }
 

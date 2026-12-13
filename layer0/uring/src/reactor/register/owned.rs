@@ -1,4 +1,4 @@
-use std::{mem, ops};
+use std::{mem, ops, os::fd::OwnedFd};
 
 use dope_sys::{
     engine::shutdown,
@@ -14,7 +14,7 @@ use o3::{
 
 use crate::{
     Register, Ring, error,
-    reactor::{Held, mappings, register::Authority, ring, ring::enter::Enter, sq},
+    reactor::{mappings, register::Authority, ring, sq},
 };
 
 type Unregister = kernel::Errno<register::Unregister>;
@@ -40,9 +40,9 @@ pub(crate) struct Buffered<P, const GROUP: u16, R> {
 }
 
 #[derive(Debug)]
-pub struct Registered<T> {
+pub struct Registered<T, A = Authority> {
     pub(crate) ring: Ring<T>,
-    pub(crate) auth: Authority,
+    auth: A,
     publication: Publication,
 }
 
@@ -83,13 +83,30 @@ impl<P, const GROUP: u16, R> Buffered<P, GROUP, R> {
     }
 }
 
-impl<T> Registered<T> {
-    pub(crate) const fn new(ring: Ring<T>, auth: Authority) -> Self {
+impl<T, A> Registered<T, A> {
+    pub(crate) const fn new(ring: Ring<T>, auth: A) -> Self {
         Self {
             ring,
             auth,
             publication: Publication::Clean,
         }
+    }
+}
+
+impl<T> Registered<T, Option<OwnedFd>> {
+    pub(crate) fn retire(&mut self) -> Option<dope_sys::Errno> {
+        let reader = self.auth.take()?;
+        self.publish();
+        self.ring.fd.retire(reader)
+    }
+}
+
+impl<T> io::Close for Registered<T, Option<OwnedFd>> {
+    type State = ring::Closing<T>;
+
+    fn try_close(mut self) -> Result<(), Self::State> {
+        self.publication.publish(&mut self.ring);
+        self.ring.try_close()
     }
 }
 
@@ -191,17 +208,14 @@ impl Occupied {
     }
 }
 
-impl<T> Registered<T> {
+impl<T, A> Registered<T, A> {
     pub fn sq(&mut self) -> sq::Queue<'_, T>
     where
         T: complete::Token,
     {
         self.ring.sq()
     }
-    pub fn enter(&mut self) -> Enter<'_, T> {
-        self.ring.enter_for(&self.auth)
-    }
-    pub fn registry(&mut self) -> Register<'_, T> {
+    pub fn registry(&mut self) -> Register<'_> {
         self.ring.registry()
     }
     pub fn acquire(&mut self) {
@@ -298,7 +312,7 @@ where
     }
 }
 
-impl<R: map::Unmap, K> shutdown::Cleanup for Closing<mappings::Region, Held<R, K>> {
+impl<R: map::Unmap> shutdown::Cleanup for Closing<mappings::Region, R> {
     type Error = R::Error;
 
     fn failure(&self) -> shutdown::Failure<Self::Error> {

@@ -1,0 +1,107 @@
+use dope_core::executor::session::PROPAGATE;
+use dope_test::turn::{Reach as _, replay::Observed};
+
+use std::{io::Write as _, net::TcpStream, rc::Rc, time::Duration};
+
+use crate::common::{
+    manifold::listener::{
+        finish::{close::control::Control, scoped},
+        trace::One,
+    },
+    observed::State,
+    scenario::case::Listener,
+};
+use dope_core::driver::route::{FrameworkTag, KeyTag, Tag, kind};
+use dope_manifold::network::wire::{Identity, domain};
+use dope_manifold::{
+    app::env::Bundle,
+    network::listener::{self, topology},
+    timing::Throughput,
+};
+use dope_net::tcp::Tcp;
+use dope_runtime::random;
+use dope_test::harness::Executor;
+use dope_test::{
+    harness::{observe::Trace, peer::Peer, signals::Gate},
+    reclaim::Reports,
+};
+
+#[test]
+fn replays_owner() {
+    let closed = Gate::new();
+    let done = Gate::new();
+    let seen = Rc::new(Trace::new());
+    let setup = Listener::new::<4>(Default::default());
+    setup
+        .run::<Bundle<Tcp, Identity, Throughput>, _, _, _>(
+            scoped::App {
+                closed: closed.clone(),
+                retired: done.clone(),
+                seen: Rc::clone(&seen),
+            },
+            Identity,
+            |case| {
+                Peer::at(case.inspect().local_addr())
+                    .exchange(b"one receive owner".to_vec(), |peer| {
+                        case.reach(&closed, 1);
+                        case.reach(&done, 1);
+                        let reply = peer.finish().expect("peer finish").expect("peer I/O");
+                        assert!(reply.is_empty());
+                    })
+                    .expect("peer spawn");
+            },
+        )
+        .expect("listener lifecycle");
+    let seen = seen.values().expect("scoped observations");
+    assert!(
+        matches!(&*seen, [
+        scoped::Event::Chunk(first), scoped::Event::Chunk(replay), scoped::Event::Consumed,
+    ] if first == replay && first == b"one receive owner"),
+        "scoped receive events: {seen:?}"
+    );
+}
+
+#[test]
+fn replay_preserves_wake() {
+    let state = State::default();
+
+    let config = One::driver().expect("listener layout");
+    let mut reports = Reports::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+
+    Executor((), config)
+        .try_run(&mut reports, |scope, domains, seed| {
+            let hash = random::HashState::new(scope.driver(), listener::Domain::DEFAULT);
+            let install = topology::Install::<KeyTag<0>, Bundle<Tcp, Control, Throughput>, _>::new(
+                One::config(),
+                domain::Local::new(()),
+            );
+            let watch = listener::Watch::new();
+            let prepared = install
+                .prepare::<_, _, _>(hash, scope.driver(), crate::common::route(seed))
+                .expect("install listener");
+            let listener = prepared
+                .build(&state, &watch, scope.driver(), domains)
+                .expect("install listener");
+            let addr = listener.local_addr();
+            let result = PROPAGATE.run(
+                scope,
+                Observed::new(listener, &state),
+                Duration::from_secs(2),
+                |app| {
+                    let mut peer = TcpStream::connect(addr).expect("connect peer");
+                    peer.write_all(b"A").expect("write parked receive");
+                    app.reach(&state.received, 2);
+                    assert_eq!(state.bytes.get(), 1);
+                },
+            );
+            assert!(result.is_ok(), "finish replay application");
+        })
+        .expect("native lifecycle");
+
+    reports.closed().expect("reclaimed close operations");
+    assert_eq!(
+        state.early.get(),
+        0,
+        "receive must follow the exhausted replay"
+    );
+}

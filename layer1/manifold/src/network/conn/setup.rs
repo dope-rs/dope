@@ -88,12 +88,8 @@ pub trait Native<'d>: Sized {
     }
     fn is_connected(&self) -> bool;
 
-    fn stream<'a>(_: &'a Self::Fd) -> Option<&'a socket::raw::Stream<'d>> {
-        None
-    }
-
     fn cancel(
-        &mut self,
+        &self,
         receiver: <Self::Fd as socket::raw::Endpoint<'d>>::Receiver,
         close: &mut state::Close,
         driver: &mut driver::Local<'d>,
@@ -114,10 +110,6 @@ impl<'d> Native<'d> for Owned<'d> {
         Some(&self.0)
     }
 
-    fn stream<'a>(fd: &'a Self::Fd) -> Option<&'a socket::raw::Stream<'d>> {
-        Some(fd)
-    }
-
     fn ready(
         &self,
     ) -> (
@@ -132,7 +124,7 @@ impl<'d> Native<'d> for Owned<'d> {
     }
 
     fn cancel(
-        &mut self,
+        &self,
         _: <Self::Fd as socket::raw::Endpoint<'d>>::Receiver,
         _: &mut state::Close,
         _: &mut driver::Local<'d>,
@@ -181,12 +173,12 @@ impl<'d> Native<'d> for Setup<'d> {
     }
 
     fn cancel(
-        &mut self,
+        &self,
         receiver: ready::Handle<'d>,
         close: &mut state::Close,
         driver: &mut driver::Local<'d>,
     ) -> Result<Poll<ready::Handle<'d>>, admit::Error<crate::CancelReject>> {
-        let result = match &mut self.0 {
+        let result = match &self.0 {
             Some(Phase::Tuning(owner)) if close.can_cancel() => owner.try_cancel(driver),
             Some(Phase::Connecting(owner)) if close.can_cancel() => owner.try_cancel(driver),
             Some(Phase::Tuning(_) | Phase::Connecting(_)) => return Ok(Poll::Pending),
@@ -240,7 +232,7 @@ const _: () = {
 
 pub(crate) fn tuned<'d>(
     state: &mut Setup<'d>,
-    done: &Entry<'d, kind::Tuning, Result<u32, dope_core::Errno>>,
+    done: &Entry<'d, kind::Tuning, Result<(), dope_core::Errno>>,
     closing: bool,
 ) -> Completion {
     let Some((phase, space)) = state.take() else {
@@ -267,14 +259,14 @@ pub(crate) fn connected<'d>(
     complete(space, result, false)
 }
 
-fn complete<'d, V, E>(
+fn complete<'d, E>(
     space: Space<'_, 'd>,
-    outcome: Result<(handles::Descriptor<'d>, Result<V, E>), State<'d>>,
+    outcome: Result<(handles::Descriptor<'d>, Result<(), E>), State<'d>>,
     closing: bool,
 ) -> Completion<E> {
     let (next, result) = match outcome {
-        Ok((fd, Ok(_))) if !closing => (Phase::Connected(fd), Completion::Ready),
-        Ok((fd, Ok(_))) => (Phase::Idle(fd), Completion::Cancelled),
+        Ok((fd, Ok(()))) if !closing => (Phase::Connected(fd), Completion::Ready),
+        Ok((fd, Ok(()))) => (Phase::Idle(fd), Completion::Cancelled),
         Ok((fd, Err(cause))) => (Phase::Idle(fd), Completion::Failed(cause)),
         Err(stale) => (stale, Completion::Stale),
     };
@@ -286,7 +278,7 @@ pub(crate) fn try_install<'p, 'd: 'p, ID: Identity, B>(
     place: slot::Vacant<'p, Owned<'d>, B>,
     listener: &socket::raw::Listener<'d, ID>,
     socket: socket::raw::Accepted,
-    target: route::Operation<'d, ID>,
+    target: route::Target<'d, ID>,
 ) -> Result<slot::Occupied<'p, Owned<'d>, B>, (listener::AcceptError, Option<dope_core::Errno>)> {
     region::Seed::scope(&mut (), |seed, ()| {
         let (stream, root, join) = place.split(seed);

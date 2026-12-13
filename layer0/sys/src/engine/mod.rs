@@ -168,6 +168,7 @@ pub trait Port<T: complete::Token>: buffer::Release {
         &mut self,
     ) -> Result<Option<<Self::Queue<'_> as Queue<'_, T>>::Vacancy>, Self::Error>;
     fn cancel_all(&mut self) -> Result<(), (Self::Error, Self::Rest)>;
+    fn retire(&mut self) -> Option<crate::Errno>;
     fn can_accept(&self) -> bool;
 }
 

@@ -21,7 +21,9 @@ impl delivery::Event for &Event {
             return None;
         }
         // SAFETY: only the kernel initializes these records. EV_ERROR carries zero or errno.
-        unsafe { kernel::raw::Code::from_native(self.0.data) }.map(Into::into)
+        unsafe { kernel::raw::Status::new(self.0.data as libc::c_int) }
+            .try_direct()
+            .err()
     }
 
     fn is_eof(&self) -> bool {

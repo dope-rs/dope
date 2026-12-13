@@ -7,7 +7,7 @@ use crate::driver::schedule::{ready, ready::key::DynamicIndex};
 /// Lifetime-free exact key retained only by a driver-owned adapter.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
-pub struct Stored(Value, ThreadBound);
+pub(crate) struct Stored(Value, ThreadBound);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(C, align(8))]

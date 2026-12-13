@@ -1,6 +1,6 @@
 use std::{cell::Cell, mem, pin::Pin, ptr::NonNull, rc::Rc, task::Poll};
 
-use dope_fiber::task::{Fiber, Stream, context::PollCall};
+use dope_fiber::task::{Fiber, context::PollCall};
 
 pub struct Domain;
 
@@ -59,22 +59,4 @@ impl Fiber<'_> for Complete {
 pub enum Deferred {
     Live(#[pin] Option<Complete>),
     Head(Option<DropOutput>),
-}
-
-impl Stream<'_> for Deferred {
-    type Item = Result<(), ()>;
-
-    fn poll_next(call: PollCall<'_, '_, '_, Self>) -> Poll<Option<Self::Item>> {
-        let (mut this, admit) = call.into_admit();
-        let DeferredProjection::Live(fiber) = this.as_mut().project() else {
-            return Poll::Ready(Some(Err(())));
-        };
-        match admit.poll_slot(fiber) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(output) => {
-                this.set(Self::Head(Some(output)));
-                Poll::Ready(Some(Ok(())))
-            }
-        }
-    }
 }

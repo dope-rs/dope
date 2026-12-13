@@ -6,7 +6,7 @@ use std::{
 };
 
 use dope::core::driver::route::KeyTag;
-use dope::manifold::network::wire::domain::{Bootstrap as _, Limits};
+use dope::manifold::network::wire::domain::Bootstrap as _;
 use dope::net::Resource;
 use dope_test::alloc::Observe;
 use dope_tls::tls::{
@@ -60,7 +60,7 @@ impl Observe for Reentrant {
                 let owner = owner.try_borrow().map_err(Error::Borrow)?;
                 let owner = owner.as_ref().ok_or(Error::Missing)?;
                 Tls::<ServerConnection>::try_runtime::<KeyTag<0>>(
-                    Limits::fixed::<1, 0, 0, { 64 * 1024 }>(),
+                    crate::common::limits::<1>(),
                     endpoint::Config::from(owner.config.clone())
                         .with_staged(Staged::fixed::<0>())
                         .bind(&owner.sessions),

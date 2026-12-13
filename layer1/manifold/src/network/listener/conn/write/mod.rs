@@ -10,8 +10,7 @@ use crate::network::{
     },
     wire,
 };
-use dope_core::driver::{self, route::Identity, schedule::ready};
-use o3::mem::Rejected;
+use dope_core::driver::{self, route::Identity};
 
 pub mod body;
 pub mod error;
@@ -78,11 +77,6 @@ impl<'turn, 'a, 'w, 'd, X: Spec<'d>> Context<'turn, 'a, 'w, 'd, X> {
             &mut send.homes,
         )
     }
-}
-
-pub(super) fn defer<T>(value: T, target: ready::Target<'_>) -> Rejected<T, body::Error> {
-    target.wake();
-    Rejected::new(value, body::Error::Deferred(Deferred::Turn))
 }
 
 impl End {

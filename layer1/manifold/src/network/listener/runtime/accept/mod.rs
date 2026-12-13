@@ -162,7 +162,7 @@ impl<'n, 'd, ID: Identity, N: native::Policy, C: Capture> Accept<'n, 'd, ID, N, 
 
 impl<'d, ID: Identity, N: native::Policy, C: Capture> Accept<'_, 'd, ID, N, C> {
     pub(in crate::network::listener) fn failed(self: Pin<&mut Self>, error: AcceptError) {
-        self.watch.record(error);
+        self.watch.0.record(error);
     }
 
     pub(in crate::network::listener) fn stop_accept(

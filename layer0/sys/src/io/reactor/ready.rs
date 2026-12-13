@@ -26,6 +26,7 @@ pub trait Failure: Copy + From<Cause> + From<Index<Self::Index>> {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Fault {
+    Retired,
     Queue(Cause),
     Backing(Index<u32>),
     Revoke {

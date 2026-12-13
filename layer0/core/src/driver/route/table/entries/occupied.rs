@@ -4,7 +4,7 @@ use o3::depot::arena::slab::{
 };
 
 use crate::driver::{
-    route::table::{self, PARTITIONS},
+    route::table::PARTITIONS,
     route::{self, Epoch},
 };
 
@@ -14,14 +14,6 @@ pub struct Entry<'a, T, Tag: route::Tag>(
 );
 
 impl<'a, T, Tag: route::Tag> Entry<'a, T, Tag> {
-    pub fn key(&self) -> table::Key<Tag> {
-        table::Key::new(self.0.key())
-    }
-
-    pub fn index(&self) -> u32 {
-        self.0.key().index()
-    }
-
     pub fn is_full(&self) -> bool {
         self.0.is_full()
     }
@@ -44,10 +36,5 @@ impl<'a, T, Tag: route::Tag> Entry<'a, T, Tag> {
 
     pub fn retire(self) -> external::Withdrawn<'a, T, Epoch, PARTITIONS> {
         self.0.retire()
-    }
-
-    /// Destroys the occupied value in place before returning its exact slot.
-    pub fn discard(self) {
-        self.0.discard();
     }
 }

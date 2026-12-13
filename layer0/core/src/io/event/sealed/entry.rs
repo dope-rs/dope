@@ -26,7 +26,7 @@ impl<'d, K: kind::Flight, V> Entry<'d, K, V> {
         self.target
     }
 
-    pub const fn value(&self) -> &V {
+    pub const fn outcome(&self) -> &V {
         &self.value
     }
 
@@ -48,12 +48,6 @@ impl<'d, K: kind::Flight> Entry<'d, K, ()> {
             target: self.target,
             value,
         }
-    }
-}
-
-impl<K: kind::Flight, V: Copy> Entry<'_, K, V> {
-    pub const fn outcome(&self) -> V {
-        self.value
     }
 }
 

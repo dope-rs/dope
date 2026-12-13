@@ -1,6 +1,6 @@
 use o3::depot::capacity;
 
-use crate::driver::{route::table::conn, schedule::ready::node::owner, settings::demands};
+use crate::driver::{route::table::conn, schedule::ready::node::owner};
 
 /// Scheduler-owned index capacity matching ready and timer slot indices.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -12,12 +12,6 @@ pub struct Slots(u32);
 pub struct Sum {
     current: Slots,
     added: Slots,
-}
-
-impl Sum {
-    pub const fn parts(&self) -> (&Slots, &Slots) {
-        (&self.current, &self.added)
-    }
 }
 
 impl Slots {
@@ -53,7 +47,7 @@ impl Slots {
 }
 
 impl TryFrom<usize> for Slots {
-    type Error = demands::Overflow;
+    type Error = capacity::Error;
 
     fn try_from(slots: usize) -> Result<Self, Self::Error> {
         Ok(Self(capacity::Count::try_from(slots)?.raw()))

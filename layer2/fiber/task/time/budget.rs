@@ -1,6 +1,6 @@
 //! One absolute time budget backed by one reusable driver timer slot.
 
-use core::{pin, task};
+use core::task::{Poll, ready};
 use std::{mem, time};
 
 use crate::{
@@ -40,57 +40,59 @@ pub struct Scope<'budget, 'd: 'budget> {
     elapsed: Elapsed,
 }
 
-#[pin_project::pin_project(PinnedDrop)]
+#[pin_project::pin_project]
 #[doc(hidden)]
 #[must_use = "a fiber does nothing unless it is driven"]
 pub struct Timeout<'scope, 'd, F, L = Elapsed> {
-    alarm: &'scope mut timer::Alarm<'d>,
-    deadline: Deadline<'d>,
-    limit: L,
-    state: State,
+    timer: Timer<'scope, 'd, L>,
     #[pin]
     fiber: F,
 }
 
-#[repr(u8)]
-enum State {
-    Idle,
+#[doc(hidden)]
+#[must_use = "a fiber does nothing unless it is driven"]
+pub struct Sleep<'scope, 'd>(Timer<'scope, 'd, time::Duration>);
+
+struct Timer<'scope, 'd, L> {
+    alarm: &'scope mut timer::Alarm<'d>,
+    deadline: Deadline<'d>,
+    state: State<L>,
+}
+
+enum State<L> {
+    New(L),
     Armed(Elapsed),
     Settled,
 }
 
-#[doc(hidden)]
-#[must_use = "a fiber does nothing unless it is driven"]
-pub struct Sleep<'scope, 'd> {
-    alarm: &'scope timer::Alarm<'d>,
-    deadline: clock::Deadline<'d>,
-    state: SleepState,
+enum Limit {
+    Absolute(Elapsed),
+    Relative(time::Duration),
 }
 
-enum SleepState {
-    New(time::Duration, Elapsed),
-    Armed(Result<(), Elapsed>),
-    Settled,
-}
-
-trait Limit {
-    fn resolve<'d>(&self, deadline: Deadline<'d>, now: Moment<'d>) -> (Deadline<'d>, Elapsed);
-}
-
-impl Limit for Elapsed {
-    fn resolve<'d>(&self, deadline: Deadline<'d>, _: Moment<'d>) -> (Deadline<'d>, Elapsed) {
-        (deadline, *self)
+impl From<Elapsed> for Limit {
+    fn from(elapsed: Elapsed) -> Self {
+        Self::Absolute(elapsed)
     }
 }
 
-impl Limit for time::Duration {
-    fn resolve<'d>(&self, deadline: Deadline<'d>, now: Moment<'d>) -> (Deadline<'d>, Elapsed) {
-        let limit = now.try_add(*self).unwrap_or(deadline);
-        if limit < deadline {
-            (limit, Elapsed::Limit)
-        } else {
-            (deadline, Elapsed::Budget)
-        }
+impl From<time::Duration> for Limit {
+    fn from(duration: time::Duration) -> Self {
+        Self::Relative(duration)
+    }
+}
+
+fn resolve<'d>(
+    limit: impl Into<Limit>,
+    deadline: Deadline<'d>,
+    now: Moment<'d>,
+) -> (Deadline<'d>, Elapsed) {
+    match limit.into() {
+        Limit::Absolute(elapsed) => (deadline, elapsed),
+        Limit::Relative(duration) => match now.try_add(duration) {
+            Ok(due) if due < deadline => (due, Elapsed::Limit),
+            _ => (deadline, Elapsed::Budget),
+        },
     }
 }
 
@@ -121,7 +123,7 @@ impl<'d> Budget<'d> {
 
     /// Narrows this budget without reserving another timer slot.
     pub fn limit(&mut self, now: clock::Moment<'d>, duration: time::Duration) -> Scope<'_, 'd> {
-        let (deadline, elapsed) = duration.resolve(self.deadline, now);
+        let (deadline, elapsed) = resolve(duration, self.deadline, now);
         Scope {
             deadline,
             alarm: &mut self.alarm,
@@ -145,7 +147,7 @@ impl<'d> Budget<'d> {
 
     /// Waits without reserving another timer slot.
     pub fn sleep(&mut self, duration: time::Duration) -> Sleep<'_, 'd> {
-        Sleep::new(&mut self.alarm, self.deadline, Elapsed::Budget, duration)
+        Sleep(Timer::new(&mut self.alarm, self.deadline, duration))
     }
 }
 
@@ -159,24 +161,48 @@ impl<'d> Scope<'_, 'd> {
     pub fn timeout<F: Fiber<'d>>(&mut self, fiber: F) -> Timeout<'_, 'd, F> {
         Timeout::new(self.alarm, self.deadline, self.elapsed, fiber)
     }
-
-    /// Waits without reserving another timer slot.
-    pub fn sleep(&mut self, duration: time::Duration) -> Sleep<'_, 'd> {
-        Sleep::new(&mut *self.alarm, self.deadline, self.elapsed, duration)
-    }
 }
 
-impl<'scope, 'd> Sleep<'scope, 'd> {
-    fn new(
-        alarm: &'scope mut timer::Alarm<'d>,
-        deadline: clock::Deadline<'d>,
-        elapsed: Elapsed,
-        duration: time::Duration,
-    ) -> Self {
+impl<'scope, 'd, L> Timer<'scope, 'd, L> {
+    fn new(alarm: &'scope mut timer::Alarm<'d>, deadline: Deadline<'d>, limit: L) -> Self {
         Self {
             alarm,
             deadline,
-            state: SleepState::New(duration, elapsed),
+            state: State::New(limit),
+        }
+    }
+}
+
+impl<'d, L: Copy + Into<Limit>> Timer<'_, 'd, L> {
+    fn poll_open(&mut self, context: &mut context::Context<'_, 'd>) -> Poll<Result<(), Elapsed>> {
+        let now = context.driver().driver_ref().clock().now();
+        let alarm = &self.alarm;
+        let elapsed = match self.state {
+            State::New(limit) => {
+                let (due, elapsed) = resolve(limit, self.deadline, now);
+                if alarm.arm_and_poll(due, now, context.as_ref()).is_pending() {
+                    self.state = State::Armed(elapsed);
+                    return Poll::Ready(Ok(()));
+                }
+                elapsed
+            }
+            State::Armed(elapsed) => {
+                if alarm.poll(now, context.completion()).is_pending() {
+                    return Poll::Ready(Ok(()));
+                }
+                elapsed
+            }
+            State::Settled => return Poll::Pending,
+        };
+        self.state = State::Settled;
+        Poll::Ready(Err(elapsed))
+    }
+}
+
+impl<L> Drop for Timer<'_, '_, L> {
+    fn drop(&mut self) {
+        if matches!(self.state, State::Armed(_)) {
+            self.alarm.clear();
         }
     }
 }
@@ -184,38 +210,12 @@ impl<'scope, 'd> Sleep<'scope, 'd> {
 impl<'d> Fiber<'d> for Sleep<'_, 'd> {
     type Output = Result<(), Elapsed>;
 
-    fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> task::Poll<Self::Output> {
+    fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> Poll<Self::Output> {
         let (this, context) = call.into_parts();
-        let this = this.get_mut();
-        let now = context.driver().driver_ref().clock().now();
-        let wake = context.completion();
-        let (outcome, polled) = match this.state {
-            SleepState::New(duration, elapsed) => {
-                let limited = now.try_add(duration).unwrap_or(this.deadline);
-                let (next, outcome) = if limited < this.deadline {
-                    (limited, Ok(()))
-                } else {
-                    (this.deadline, Err(elapsed))
-                };
-                this.state = SleepState::Armed(outcome);
-                (outcome, this.alarm.arm_and_poll(next, now, wake))
-            }
-            SleepState::Armed(outcome) => (outcome, this.alarm.poll(now, wake)),
-            SleepState::Settled => return task::Poll::Pending,
-        };
-        if polled.is_pending() {
-            task::Poll::Pending
-        } else {
-            this.state = SleepState::Settled;
-            task::Poll::Ready(outcome)
-        }
-    }
-}
-
-impl Drop for Sleep<'_, '_> {
-    fn drop(&mut self) {
-        if matches!(self.state, SleepState::Armed(_)) {
-            self.alarm.clear();
+        match ready!(this.get_mut().0.poll_open(context)) {
+            Err(Elapsed::Limit) => Poll::Ready(Ok(())),
+            Err(Elapsed::Budget) => Poll::Ready(Err(Elapsed::Budget)),
+            Ok(()) => Poll::Pending,
         }
     }
 }
@@ -228,70 +228,33 @@ impl<'scope, 'd, F, L> Timeout<'scope, 'd, F, L> {
         fiber: F,
     ) -> Self {
         Self {
-            alarm,
-            deadline,
-            limit,
-            state: State::Idle,
+            timer: Timer::new(alarm, deadline, limit),
             fiber,
         }
     }
 }
 
-impl<'d, F: Fiber<'d>, L: Limit> Fiber<'d> for Timeout<'_, 'd, F, L> {
+impl<'d, F: Fiber<'d>, L: Copy + Into<Limit>> Fiber<'d> for Timeout<'_, 'd, F, L> {
     type Output = Result<F::Output, Elapsed>;
 
-    fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> task::Poll<Self::Output> {
-        use core::task::Poll;
-
+    fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> Poll<Self::Output> {
         let (this, context) = call.into_parts();
         let this = this.project();
-        let now = context.driver().driver_ref().clock().now();
-        let wake = context.completion();
-        match *this.state {
-            State::Idle => {
-                let (due, elapsed) = this.limit.resolve(*this.deadline, now);
-                if this.alarm.arm_and_poll(due, now, wake).is_ready() {
-                    *this.state = State::Settled;
-                    return Poll::Ready(Err(elapsed));
-                }
-                *this.state = State::Armed(elapsed);
-            }
-            State::Armed(elapsed) => {
-                if this.alarm.poll(now, wake).is_ready() {
-                    *this.state = State::Settled;
-                    return Poll::Ready(Err(elapsed));
-                }
-            }
-            State::Settled => return Poll::Pending,
-        }
-        match F::poll(context::PollCall {
+        ready!(this.timer.poll_open(context))?;
+        let output = ready!(F::poll(context::PollCall {
             fiber: this.fiber,
             context,
-        }) {
-            Poll::Ready(output) => {
-                this.alarm.clear();
-                *this.state = State::Settled;
-                Poll::Ready(Ok(output))
-            }
-            Poll::Pending => Poll::Pending,
-        }
-    }
-}
-
-#[pin_project::pinned_drop]
-impl<F, L> PinnedDrop for Timeout<'_, '_, F, L> {
-    fn drop(self: pin::Pin<&mut Self>) {
-        let this = self.project();
-        if matches!(*this.state, State::Armed(_)) {
-            this.alarm.clear();
-        }
+        }));
+        this.timer.alarm.clear();
+        this.timer.state = State::Settled;
+        Poll::Ready(Ok(output))
     }
 }
 
 const _: () = {
     assert!(mem::size_of::<Error>() <= mem::size_of::<clock::Range>() + mem::size_of::<usize>());
     assert!(mem::size_of::<Elapsed>() == 1);
-    assert!(mem::size_of::<State>() == 2);
+    assert!(mem::size_of::<State<Elapsed>>() == 2);
     assert!(
         mem::size_of::<Budget<'static>>()
             == mem::size_of::<time::Instant>() + mem::size_of::<timer::Alarm<'static>>()

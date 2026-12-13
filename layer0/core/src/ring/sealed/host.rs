@@ -21,10 +21,7 @@ use crate::{
     driver::{
         Local,
         life::{
-            domain::{
-                launch::Joined,
-                sealed::{Opened, Registered},
-            },
+            domain::sealed::{Opened, Registered},
             native::Context,
         },
         result::Refused,
@@ -40,28 +37,11 @@ use crate::{
         fd::handles::{Descriptor, PhysicalSlot},
         socket::{
             option::{self, MAX_STREAM_OPTIONS, Tuning},
-            peer::Query,
             pending::{Cause, Rejection},
         },
     },
     ring::{Engine, Grant, Host, Pending, Table},
 };
-
-pub(crate) fn try_end(joined: Joined<'_>) -> Result<(), crate::Stopped> {
-    let (owner, shared, ended) = joined.into_parts();
-    let pool = shared.into_pool();
-    let engine = owner.into_inner();
-    // SAFETY: the issuer has joined. The two mappings and tuning owner stay
-    // together through teardown or transfer to the retained cleanup suffix.
-    unsafe {
-        <Backend as engine::raw::Native>::try_end(
-            engine.ring,
-            pool,
-            engine.tuning.into_storage(),
-            ended,
-        )
-    }
-}
 
 pub(crate) fn try_new<'p, Q>(
     plan: &settings::Plan<'_>,
@@ -99,6 +79,7 @@ pub(crate) fn try_new<'p, Q>(
         ring,
         tuning,
         authority: auth,
+        retired: None,
     };
     Ok(Opened::new(engine, pool, receive, ready))
 }
@@ -151,8 +132,9 @@ where
     let slot = <Backend as Source<Context>>::target(slot);
     let terminal = terminal
         .map(|address| socket::Deferred::new(backend.authority.issue(Grant((), slot, address))));
-    let state = backend.tuning.admitted(slot);
-    let values = state.begin(Echo::from(&reserved), count.count(), terminal);
+    let values = backend
+        .tuning
+        .begin(slot, Echo::from(&reserved), count.count(), terminal);
     let grant = Grant(ready, token, (values, options, slot));
     admit::Chain::submit(backend.authority.issue(grant));
     Ok(reserved.into())
@@ -190,29 +172,4 @@ pub(crate) fn tune<'d, T: route::Tag + route::Select<kind::Tuning>>(
         Ok(flight) => Ok((fd, flight).into()),
         Err(cause) => Err((fd, cause).into()),
     }
-}
-
-pub(crate) fn peer<'d, T: route::Tag + route::Select<kind::Tuning>>(
-    driver: &mut Local<'d>,
-    (slots, op): Input<'_, 'd, T, kind::Tuning>,
-    fd: Descriptor<'d>,
-) -> Result<Query<'d>, Rejection<'d>> {
-    let fd = (fd, driver.driver.brand);
-    let backend = &mut *driver.backend;
-    let ready = match backend.ring.submission().try_one() {
-        Ok(ready) => ready,
-        Err(full) => return Err((fd, Cause::Submit(full.retry(&mut driver.retry).into())).into()),
-    };
-    let reserved = match slots.try_reserve(op, &driver.flights) {
-        Ok(reserved) => reserved,
-        Err(cause) => return Err((fd, Cause::Submit(cause)).into()),
-    };
-    let slot = fd.0.slot();
-    let token = Token::tuning(<Token as Codec>::Tuning::new(SlotIndex::from(slot)));
-    let slot = <Backend as Source<Context>>::target(slot);
-    let state = backend.tuning.admitted(slot);
-    let output = state.peer(Echo::from(&reserved));
-    let grant = Grant(ready, token, (slot, output));
-    admit::Service::peer(backend.authority.issue(grant));
-    Ok((fd, Flight::from(reserved)).into())
 }

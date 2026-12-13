@@ -1,7 +1,7 @@
 use std::{mem, task, time};
 
 use crate::{
-    driver::schedule::clock::{self, timer, timer::delay::Error},
+    driver::schedule::clock::{timer, timer::delay::Error},
     task::{Fiber, context},
 };
 
@@ -16,9 +16,9 @@ impl<'d> TimerExt<'d> for timer::Timer<'d> {
 }
 
 #[must_use = "a fiber does nothing unless it is driven"]
-pub struct Sleep<'d, T = time::Duration> {
+pub struct Sleep<'d> {
     alarm: timer::Alarm<'d>,
-    start: T,
+    start: time::Duration,
 }
 
 impl<'d> Sleep<'d> {
@@ -29,18 +29,6 @@ impl<'d> Sleep<'d> {
         })
     }
 
-    pub fn until(
-        timer: timer::Timer<'d>,
-        deadline: clock::Deadline<'d>,
-    ) -> Result<Sleep<'d, clock::Deadline<'d>>, Error> {
-        Ok(Sleep {
-            alarm: timer.try_alarm()?,
-            start: deadline,
-        })
-    }
-}
-
-impl<'d, T: timer::Start<'d>> Sleep<'d, T> {
     /// Polls one admitted transition; its owner ends polling on Ready.
     pub fn poll_sleep(&mut self, context: &mut context::Context<'_, 'd>) -> task::Poll<()> {
         let now = context.driver().driver_ref().clock().now();
@@ -49,7 +37,7 @@ impl<'d, T: timer::Start<'d>> Sleep<'d, T> {
     }
 }
 
-impl<'d, T: timer::Start<'d>> Fiber<'d> for Sleep<'d, T> {
+impl<'d> Fiber<'d> for Sleep<'d> {
     type Output = ();
 
     fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> task::Poll<()> {
@@ -62,12 +50,3 @@ const _: () = assert!(mem::size_of::<Sleep<'static>>() == 4 * mem::size_of::<usi
 const _: () = assert!(mem::size_of::<Error>() == 3 * mem::size_of::<usize>());
 const _: () =
     assert!(mem::size_of::<Result<Sleep<'static>, Error>>() == 4 * mem::size_of::<usize>());
-const _: () = {
-    assert!(
-        mem::size_of::<Sleep<'static, clock::Deadline<'static>>>() == 4 * mem::size_of::<usize>()
-    );
-    assert!(
-        mem::size_of::<Result<Sleep<'static, clock::Deadline<'static>>, Error>>()
-            == 4 * mem::size_of::<usize>()
-    );
-};

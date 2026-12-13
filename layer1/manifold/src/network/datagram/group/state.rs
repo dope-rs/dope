@@ -134,12 +134,6 @@ impl<'d, ID: Identity> State<'d, ID> {
         self.project().sender
     }
 
-    pub fn local_addr(&self, slot: SlotIndex) -> Option<SocketAddr> {
-        self.members
-            .get(slot.index().get())
-            .map(|member| member.addr)
-    }
-
     pub fn submit(
         mut self: pin::Pin<&mut Self>,
         work: app::Work<'_, 'd>,

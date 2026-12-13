@@ -95,9 +95,4 @@ impl<'d> Terminal<'d> {
     pub(crate) fn value(&self) -> Target {
         self.inner.value()
     }
-
-    pub(crate) fn token<K: kind::Flight>(&self) -> route::Erased<'d, K> {
-        self.value()
-            .bind(self.driver, flight::Echo::from_inner(self.inner.wire()))
-    }
 }

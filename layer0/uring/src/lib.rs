@@ -12,7 +12,7 @@ use dope_sys::{
     io::{
         file::{self, metadata, watch::Event},
         pipe,
-        reactor::{complete, complete::Observe, submit},
+        reactor::{complete, submit},
         socket::{self, accept, gso, option, option::fast, record},
     },
     kernel,
@@ -31,7 +31,7 @@ use dope_sys::{
 };
 use o3::{base::marker::ThreadBound, buffer::storage, mem::Rejected};
 use reactor::{
-    register::Register,
+    register::{Register, Sentinel},
     ring::{Ring, teardown::Resources, wait::Released},
     sq,
 };
@@ -65,27 +65,10 @@ impl Metadata {
     pub fn try_kind_len(
         issued: Issued<(), (), &Self>,
     ) -> Result<(file::Kind, file::Offset), metadata::Error> {
-        Self::kind_len(sealed::completed(issued))
-    }
-
-    pub fn try_result(
-        issued: Issued<(), (), &Self>,
-    ) -> Result<(file::Kind, file::Offset, Option<metadata::Identity>), metadata::Error> {
         Self::decode(sealed::completed(issued))
     }
 
-    pub fn decode(
-        raw: &libc::statx,
-    ) -> Result<(file::Kind, file::Offset, Option<metadata::Identity>), metadata::Error> {
-        let (kind, len) = Self::kind_len(raw)?;
-        let identity = (raw.stx_mask & libc::STATX_INO != 0).then(|| metadata::Identity {
-            device: libc::makedev(raw.stx_dev_major, raw.stx_dev_minor),
-            inode: raw.stx_ino,
-        });
-        Ok((kind, len, identity))
-    }
-
-    fn kind_len(raw: &libc::statx) -> Result<(file::Kind, file::Offset), metadata::Error> {
+    pub fn decode(raw: &libc::statx) -> Result<(file::Kind, file::Offset), metadata::Error> {
         if let Some(missing) = NonZero::new(Self::MASK & !raw.stx_mask) {
             return Err(metadata::Error::Missing(missing));
         }
@@ -169,7 +152,7 @@ type BufferBuild<P> = Rejected<Cleanup, P>;
 
 type Primary = create::Primary<
     create::Cause<kernel::Errno<error::Setup>, kernel::Errno<error::Map>>,
-    kernel::Errno<error::Register<20>>,
+    Sentinel,
     kernel::Errno<error::Register<22>>,
 >;
 type Fault<T> = create::Failure<map::Storage<kernel::Errno<error::Unmap>>, ProbeFault<T>>;

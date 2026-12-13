@@ -1,4 +1,4 @@
-use std::{marker, mem, ptr};
+use std::{mem, ptr};
 
 use dope_sys::{
     engine::{Inputs, admit},
@@ -84,7 +84,7 @@ pub(crate) struct Shared {
 /// Keeps every derived capability in the exact driver lifetime that issued it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 #[repr(transparent)]
-pub(crate) struct Invariant<'d>(crate::LocalMarker<&'d ()>);
+pub(crate) struct Invariant<'d>(clock::Scope<'d>);
 
 #[must_use = "application binding must be consumed during startup"]
 pub struct Binding<'d> {
@@ -129,10 +129,10 @@ impl<'d> Reference<'d> {
         arena.descriptors().accept_cap()
     }
 
-    fn new(shared: ReceiveRoot<'d>, _: region::Identity<'d>) -> Self {
+    fn new(shared: ReceiveRoot<'d>, identity: region::Identity<'d>) -> Self {
         Self {
             shared,
-            brand: Invariant(marker::PhantomData),
+            brand: Invariant(clock::Scope::new(identity)),
         }
     }
 
@@ -246,6 +246,23 @@ impl<'a, 'd> From<&'a mut Local<'d>> for Sender<'a, 'd> {
 }
 
 impl<'a, 'd> Sender<'a, 'd> {
+    pub(crate) fn cancel(
+        self,
+        flight: &flight::Flight<'d, impl Class, impl Copy + 'd>,
+        fd: Option<&handles::Descriptor<'d>>,
+    ) -> Result<admit::Cancelled, admit::Error<crate::CancelRejection>> {
+        if !flight.is_pending() {
+            return Ok(admit::Cancelled::Completed);
+        }
+        let echo = flight.key();
+        let slot = fd.map(handles::Descriptor::slot);
+        let result = self.backend.try_cancel(echo, flight.native(), slot);
+        if matches!(result, Err(admit::Error::Full(_))) {
+            *self.retry = true;
+        }
+        result.map_err(|error| error.with_target(echo))
+    }
+
     fn try_admit(self) -> Result<(Vacancy<'a>, &'a flight::Installed<'d>), result::SubmitError> {
         let native = self
             .backend
@@ -291,22 +308,5 @@ impl<'d> Local<'d> {
 
     pub fn driver_ref(&self) -> Reference<'d> {
         self.driver
-    }
-
-    pub(crate) fn cancel(
-        &mut self,
-        flight: &flight::Flight<'d, impl Class, impl Copy + 'd>,
-        fd: Option<&handles::Descriptor<'d>>,
-    ) -> Result<admit::Cancelled, admit::Error<crate::CancelRejection>> {
-        if !flight.is_pending() {
-            return Ok(admit::Cancelled::Completed);
-        }
-        let echo = flight.key();
-        let slot = fd.map(handles::Descriptor::slot);
-        let result = self.backend.try_cancel(echo, flight.native(), slot);
-        if matches!(result, Err(admit::Error::Full(_))) {
-            self.retry = true;
-        }
-        result.map_err(|error| error.with_target(echo))
     }
 }

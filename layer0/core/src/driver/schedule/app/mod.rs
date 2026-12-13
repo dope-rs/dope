@@ -17,19 +17,6 @@ pub struct Work<'turn, 'd> {
     pub(in crate::driver::schedule) state: &'turn state::Core<'d>,
 }
 
-#[must_use]
-#[repr(transparent)]
-pub struct Reservation<'turn, 'd> {
-    quota: mem::Lease<Return<'turn, Domain<'d>, usize>>,
-}
-
-impl<'d> Reservation<'_, 'd> {
-    pub fn permit(&mut self) -> Option<Permit<'_, 'd>> {
-        self.quota.take()?.commit();
-        Some(Permit::new())
-    }
-}
-
 #[must_use = "an application permit represents one admitted transition"]
 pub struct Permit<'turn, 'd> {
     proof: marker::PhantomData<(&'turn mut (), crate::driver::Invariant<'d>)>,
@@ -104,11 +91,10 @@ impl<'turn, 'd> Work<'turn, 'd> {
         }
     }
 
-    pub fn share<const N: usize>(self) -> Reservation<'turn, 'd> {
+    #[must_use]
+    pub fn share<const N: usize>(self) -> impl Sized + 'turn {
         let ledger = &self.state.lanes.app;
-        Reservation {
-            quota: ledger.lease_up(lanes::share::<N>(ledger.remaining(), 0)),
-        }
+        ledger.lease_up::<Domain<'d>>(lanes::share::<N>(ledger.remaining(), 0))
     }
 }
 

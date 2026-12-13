@@ -105,10 +105,6 @@ impl Backpressure {
             available: free,
         }
     }
-
-    pub const fn into_parts(self) -> (Resource, usize, usize) {
-        (self.resource, self.required, self.available)
-    }
 }
 
 const _: [(); size_of::<Backpressure>()] = [(); 3 * size_of::<usize>()];

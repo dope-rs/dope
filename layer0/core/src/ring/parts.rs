@@ -6,7 +6,7 @@ use dope_sys::{
         complete::flags::Flow,
         event::{Reclaimed, Report, fault},
     },
-    ring::cqe::outcome::Returned,
+    ring::cqe::outcome::{Outcome, Returned},
     table::closed::File,
     table::token::{
         Codec, Tuning as _,
@@ -16,17 +16,20 @@ use dope_sys::{
 };
 
 use crate::{
-    Fault, Observed, Occupied, Token,
+    Fault, Observed, Token,
     driver::{
         receive,
         retained::flight::{self, Complete},
-        route::Control,
     },
     io::{
-        fd::{self, access::Access, domain::retire::Closed},
+        fd::{
+            self,
+            access::Access,
+            domain::retire::{Decision, Rejected},
+        },
         transfer::Len,
     },
-    ring::{Decoded, Subject, Table, Violation, tuning::Missing},
+    ring::{Decoded, Subject, Table, Violation},
 };
 
 type Tune = <Token as Codec>::Tuning;
@@ -68,17 +71,13 @@ impl Parts {
         )
     }
 
-    pub(super) fn close_prep(
-        &self,
-        frame: Frame,
-        report: &mut impl Report<Event = crate::Reported>,
-    ) {
-        if let Err(cause) = self.raw.outcome.aborted() {
-            let fault = self.reject(
+    pub(super) fn close_prep(&self, frame: Frame) -> Result<(), Fault> {
+        match self.raw.outcome.aborted() {
+            Ok(()) => Ok(()),
+            Err(cause) => Err(self.reject(
                 fault::Subject::Control(frame.control()),
                 fault::Violation::Outcome(cause),
-            );
-            report.report(Reclaimed::Fault(fault));
+            )),
         }
     }
 
@@ -119,70 +118,22 @@ impl Parts {
         Ok(())
     }
 
-    pub(super) fn tuning_value(
-        &self,
-        state: &Occupied<'_>,
-        control: Control,
-    ) -> Result<Result<u32, Errno>, Fault> {
-        let (expected, value) = state.output();
-        let cause = match self.raw.outcome.bytes() {
-            Ok(Ok(actual)) if actual.get() as usize == expected => return Ok(Ok(value)),
-            Ok(Ok(actual)) => Returned::value(actual),
-            Ok(Err(error)) => return Ok(Err(error)),
-            Err(error) => error,
-        };
-        Err(self.reject(
-            fault::Subject::Control(control),
-            fault::Violation::Outcome(cause),
-        ))
-    }
-
-    pub(super) fn advance<'a>(
-        &mut self,
-        table: &'a mut Table,
-        tune: Tune,
-        control: Control,
-    ) -> Result<Option<Occupied<'a>>, Fault> {
-        match table.complete(tune.slot().raw(), &mut self.raw.outcome) {
-            Ok(state) => Ok(state),
-            Err(missing) => {
-                let cause = match missing {
-                    Missing::Slot => fault::Violation::Slot,
-                    Missing::Vacant => fault::Violation::Control,
-                };
-                Err(self.reject(fault::Subject::Control(control), cause))
-            }
-        }
-    }
-
     pub(super) fn reject_raw(
         &self,
         fds: &Access<'_>,
         cause: fault::Raw<receive::Selection>,
     ) -> Fault {
-        let closed = match self.raw.token.closed() {
-            Some(returned) => fds.retirement().bind(returned),
-            None => Closed::Missing,
-        };
-        let failure = match closed {
-            Closed::Class {
-                echo,
+        let failure = if let Some(returned) = self.raw.token.closed()
+            && let Err(Rejected::Class { expected, observed }) =
+                fds.retirement().resolve(returned, Decision::Quarantine)
+        {
+            fault::Violation::RawClass {
+                cause,
                 expected,
                 observed,
-            } => {
-                echo.retry();
-                fault::Violation::RawClass {
-                    cause,
-                    expected,
-                    observed,
-                }
             }
-            other => {
-                if let Closed::Ready(echo) = other {
-                    echo.retry();
-                }
-                fault::Violation::Raw(cause)
-            }
+        } else {
+            fault::Violation::Raw(cause)
         };
         self.reject(fault::Subject::Unbound, failure)
     }
@@ -193,34 +144,37 @@ impl Parts {
         fds: &Access<'_>,
         report: &mut impl Report<Event = crate::Reported>,
     ) -> Result<(), Fault> {
-        let failure = match fds.retirement().bind(returned) {
-            Closed::Ready(echo) => {
-                if self.plain().is_ok() && self.raw.outcome.is_zero() {
-                    echo.complete();
-                    return Ok(());
-                }
-                if <crate::Backend as engine::raw::Native>::SYNC_CLOSE
-                    && let Ok(Err(errno)) = self.unit()
-                {
+        const SYNC: bool = <crate::Backend as engine::raw::Native>::SYNC_CLOSE;
+        let outcome = self.raw.outcome;
+        let mut error = None;
+        let decision = if self.plain().is_err() {
+            Decision::Quarantine
+        } else if outcome.is_zero() {
+            Decision::Complete
+        } else if SYNC && let Ok(Err(errno)) = outcome.unit() {
+            error = Some(errno);
+            Decision::Complete
+        } else if !SYNC && outcome == Outcome::from_error(Errno::CANCELED) {
+            Decision::Retry
+        } else {
+            Decision::Quarantine
+        };
+        let failure = match fds.retirement().resolve(returned, decision) {
+            Ok(slot) => {
+                if let Some(errno) = error {
                     report.report(Reclaimed::Close {
-                        slot: echo.complete(),
+                        slot,
                         file: File::Closed(Err(errno)),
                         reactor: Ok(()),
                     });
-                    return Ok(());
                 }
-                echo.retry();
-                fault::Violation::Close
+                return Ok(());
             }
-            Closed::Class {
-                echo,
-                expected,
-                observed,
-            } => {
-                echo.retry();
+            Err(Rejected::Outcome) => fault::Violation::Close,
+            Err(Rejected::Class { expected, observed }) => {
                 fault::Violation::Class { expected, observed }
             }
-            Closed::Missing => return Err(self.unbound()),
+            Err(Rejected::Missing) => return Err(self.unbound()),
         };
         Err(self.reject(fault::Subject::Unbound, failure))
     }

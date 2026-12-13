@@ -79,15 +79,15 @@ pub(super) fn emit(
             (quote::quote!(#typeargs), quote::quote!())
         };
         decl.extend(quote::quote! {
-            // SAFETY: only the unchanged pinned owner projects its exact fields.
-            unsafe impl #impls #core::control::raw::Project<#lifetime> for #name #args #bounds {
+            impl #impls #core::control::Project<#lifetime> for #name #args #bounds {
                 type View<#step> = #helper #types
                 where Self: #step, #lifetime: #step;
 
-                unsafe fn root<#step>(#owner: ::core::pin::Pin<&#step mut Self>) -> Self::View<#step>
+                fn project<#step>(#owner: #core::control::Loan<#step, #lifetime, Self>) -> Self::View<#step>
                 where #lifetime: #step,
                 {
-                    let #view = #owner.project();
+                    // SAFETY: only the unchanged pinned owner projects its exact fields.
+                    let #view = unsafe { #core::control::raw::Project::root(#owner) }.project();
                     #helper { #idle #values }
                 }
             }

@@ -79,12 +79,6 @@ impl Flags {
 }
 
 impl Buffer {
-    pub const ZERO: Self = Self(0);
-
-    pub fn advance(&mut self) {
-        self.0 = self.0.wrapping_add(1);
-    }
-
     pub fn address(self, base: *const u8, stride: num::NonZero<u32>) -> *mut u8 {
         base.wrapping_add((u64::from(self.0) * u64::from(stride.get())) as usize)
             .cast_mut()

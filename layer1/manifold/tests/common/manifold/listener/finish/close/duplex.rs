@@ -15,16 +15,14 @@ use {
             },
         },
     },
-    dope_test::harness::{peer, signals::Gate},
+    dope_test::harness::{peer, signals::LocalGateRef},
     o3::buffer::{bytes::TryRetain, resident, storage},
     std::{convert, pin::Pin},
 };
 
 pub const REPLY: &[u8] = b"<<EOF-REPLY>>";
 
-pub struct Fence {
-    pub(crate) close: Gate,
-}
+pub struct Fence<'a>(pub(crate) LocalGateRef<'a>);
 
 #[derive(Clone, Copy, Debug)]
 pub enum Phase<'d> {
@@ -33,7 +31,7 @@ pub enum Phase<'d> {
     Held(clock::Moment<'d>),
 }
 
-impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for Fence {
+impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for Fence<'_> {
     type Conn = Phase<'d>;
     type Build = convert::Infallible;
     type Wire = Wire;
@@ -79,7 +77,7 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for Fence {
     }
 }
 
-impl<'w, 'd: 'w, ID: Identity> events::Activity<'w, 'd, ID, Self> for Fence {
+impl<'w, 'd: 'w, ID: Identity> events::Activity<'w, 'd, ID, Self> for Fence<'_> {
     fn wake(
         self: Pin<&mut Self>,
         state: &mut Phase<'d>,
@@ -87,49 +85,34 @@ impl<'w, 'd: 'w, ID: Identity> events::Activity<'w, 'd, ID, Self> for Fence {
         driver: &mut driver::Local<'d>,
         reason: events::Wake,
     ) {
-        match reason {
-            events::Wake::Sent => {
-                assert!(
-                    match *state {
-                        Phase::Held(input) => {
-                            assert!(input <= driver.driver_ref().clock().now());
-                            *state = Phase::Seen(input);
-                            true
-                        }
-                        _ => false,
-                    },
-                    "send after EOF"
-                );
+        match (reason, *state) {
+            (events::Wake::Sent, Phase::Held(input)) => {
+                assert!(input <= driver.driver_ref().clock().now());
+                *state = Phase::Seen(input);
             }
-            events::Wake::Eof(_) => {
-                assert!(
-                    match *state {
-                        Phase::Seen(input) => {
-                            *state = Phase::Held(input);
-                            try_reply(&mut conn, driver, REPLY, write::End::Open).is_ok()
-                        }
-                        _ => false,
-                    },
-                    "EOF after input and prefix admission"
-                );
+            (events::Wake::Eof(_), Phase::Seen(input)) => {
+                *state = Phase::Held(input);
+                let result = try_reply(&mut conn, driver, REPLY, write::End::Open);
+                assert!(result.is_ok(), "{result:?}");
             }
-            _ => {}
+            (other, _) => assert!(
+                matches!(other, events::Wake::Activate | events::Wake::Discarded),
+                "unexpected wake in {state:?}"
+            ),
         }
     }
 }
 
-impl<'w, 'd: 'w, ID: Identity> events::Closing<'w, 'd, ID, Self> for Fence {
+impl<'w, 'd: 'w, ID: Identity> events::Closing<'w, 'd, ID, Self> for Fence<'_> {
     fn closing(self: Pin<&mut Self>, state: &mut Phase<'d>, end: events::End<'_, 'd, ID>) {
         if let events::End::Closing { .. } = end {
             assert!(matches!(state, Phase::Seen(_)));
-            self.as_ref().get_ref().close.hit();
+            self.0.hit();
         }
     }
 }
 
-pub struct Duplex {
-    pub(crate) close: Gate,
-}
+pub struct Duplex<'a>(pub(crate) LocalGateRef<'a>);
 
 #[derive(Clone, Copy, Debug)]
 pub enum Stage {
@@ -145,7 +128,7 @@ pub enum Flow {
     Shutdown(peer::Error),
 }
 
-impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for Duplex {
+impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for Duplex<'_> {
     type Conn = Stage;
     type Build = convert::Infallible;
     type Wire = Wire;
@@ -192,11 +175,11 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for Duplex {
     }
 }
 
-impl<'w, 'd: 'w, ID: Identity> events::Closing<'w, 'd, ID, Self> for Duplex {
+impl<'w, 'd: 'w, ID: Identity> events::Closing<'w, 'd, ID, Self> for Duplex<'_> {
     fn closing(self: Pin<&mut Self>, state: &mut Stage, end: events::End<'_, 'd, ID>) {
         if let events::End::Closing { .. } = end {
             assert!(matches!(state, Stage::Seen));
-            self.as_ref().get_ref().close.hit();
+            self.0.hit();
         }
     }
 }

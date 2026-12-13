@@ -15,9 +15,9 @@ use {
             },
         },
     },
-    dope_test::harness::{observe::Trace, signals::Gate},
+    dope_test::harness::{observe::Trace, signals::LocalGateRef},
     o3::buffer::{bytes::TryRetain, resident, storage, write::Sink as _},
-    std::{array, convert, mem, pin::Pin, rc::Rc, task::Poll},
+    std::{array, convert, mem, pin::Pin, task::Poll},
 };
 
 pub const OUTPUT: &[u8] = b"<<CONTROL>>";
@@ -172,12 +172,12 @@ pub enum State<'d> {
     Seen(clock::Moment<'d>),
 }
 
-pub struct App {
-    pub(crate) close: Gate,
-    pub(crate) received: Rc<Trace<u8, 16>>,
+pub struct App<'a> {
+    pub(crate) close: LocalGateRef<'a>,
+    pub(crate) received: &'a Trace<u8, 16>,
 }
 
-impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App {
+impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App<'_> {
     type Conn = State<'d>;
     type Build = convert::Infallible;
     type Wire = Control;
@@ -214,7 +214,7 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App {
     }
 }
 
-impl<'w, 'd: 'w, ID: Identity> events::Activity<'w, 'd, ID, Self> for App {
+impl<'w, 'd: 'w, ID: Identity> events::Activity<'w, 'd, ID, Self> for App<'_> {
     fn wake(
         self: Pin<&mut Self>,
         state: &mut State<'d>,
@@ -231,12 +231,11 @@ impl<'w, 'd: 'w, ID: Identity> events::Activity<'w, 'd, ID, Self> for App {
     }
 }
 
-impl<'w, 'd: 'w, ID: Identity> events::Closing<'w, 'd, ID, Self> for App {
+impl<'w, 'd: 'w, ID: Identity> events::Closing<'w, 'd, ID, Self> for App<'_> {
     fn closing(self: Pin<&mut Self>, state: &mut State<'d>, end: events::End<'_, 'd, ID>) {
         if let events::End::Closing { .. } = end {
-            let this = self.get_mut();
             assert!(matches!(state, State::Seen(_)));
-            this.close.hit();
+            self.close.hit();
         }
     }
 }

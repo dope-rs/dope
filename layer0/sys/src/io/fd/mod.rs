@@ -4,6 +4,8 @@ use crate::{Errno, io::file::metadata, kernel::errno};
 
 pub(in crate::io) mod sealed;
 
+pub const NOFILE: u8 = libc::RLIMIT_NOFILE as u8;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(i32)]
 pub enum Output {
@@ -34,8 +36,9 @@ pub trait Flags: Sized {
 
 /// Native descriptor operations using the calling thread's exact error slot.
 pub trait Fd: errno::Source {
-    fn try_limit() -> Result<(libc::rlim_t, libc::rlim_t), Errno> {
-        sealed::try_limit::<Self>()
+    fn try_limit<const RESOURCE: u8>() -> Result<libc::rlimit, Errno> {
+        const { assert!(RESOURCE == NOFILE || RESOURCE == libc::RLIMIT_FSIZE as u8) };
+        sealed::try_limit::<Self, RESOURCE>()
     }
 
     /// Adds a descriptor flag, retrying only each interrupted native attempt.

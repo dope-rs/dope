@@ -102,20 +102,6 @@ impl Outbound {
     }
 }
 
-impl TryFrom<usize> for Accept {
-    type Error = Overflow;
-    fn try_from(value: usize) -> Result<Self, Self::Error> {
-        Ok(Self(capacity::Count::try_from(value)?.raw()))
-    }
-}
-
-impl TryFrom<usize> for Outbound {
-    type Error = Overflow;
-    fn try_from(value: usize) -> Result<Self, Self::Error> {
-        Ok(Self::new(capacity::Count::try_from(value)?))
-    }
-}
-
 /// Additive receive-pool demand. Entries compose by addition while buffer
 /// length composes by maximum because every slot uses the largest framing.
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -129,12 +115,6 @@ pub struct Receive {
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
 #[repr(transparent)]
 pub struct Entries(u32);
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(transparent)]
-pub struct Overflow {
-    actual: usize,
-}
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
 #[repr(transparent)]
@@ -192,29 +172,11 @@ impl Entries {
     }
 }
 
-impl From<capacity::Count> for Entries {
-    fn from(count: capacity::Count) -> Self {
-        Self(count.raw())
-    }
-}
-
 impl TryFrom<usize> for Entries {
-    type Error = Overflow;
+    type Error = capacity::Error;
 
     fn try_from(value: usize) -> Result<Self, Self::Error> {
         Ok(Self(capacity::Count::try_from(value)?.raw()))
-    }
-}
-
-impl From<capacity::Error> for Overflow {
-    fn from(error: capacity::Error) -> Self {
-        Self::new(error.requested())
-    }
-}
-
-impl Overflow {
-    pub(in crate::driver::settings) const fn new(actual: usize) -> Self {
-        Self { actual }
     }
 }
 

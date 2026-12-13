@@ -1,4 +1,4 @@
-use std::{cell::Cell, option, rc::Rc};
+use std::{cell::Cell, option};
 
 use crate::common::{Received, network::Cursor};
 use dope::core::io::transfer;
@@ -8,60 +8,68 @@ use dope::manifold::network::wire::receive::{eof, mode, publish};
 use dope::manifold::network::wire::terminal::Terminal;
 use dope::manifold::network::wire::{failure, open, receive, terminal};
 use dope_core::driver::{receive::Target, route::Identity};
-use dope_test::harness::signals;
+use dope_test::harness::signals::LocalGate;
 use o3::buffer::storage::provided;
 
 #[derive(Default)]
 pub struct Probe {
     pub(crate) released: Cell<usize>,
-    pub(crate) established: signals::Gate,
-    pub(crate) eof: signals::Gate,
-    pub(crate) retained: signals::Gate,
-    pub(crate) retired: signals::Gate,
+    pub(crate) established: LocalGate,
+    pub(crate) eof: LocalGate,
+    pub(crate) retained: LocalGate,
+    pub(crate) retired: LocalGate,
 }
 
-pub struct Wire {
-    pub(crate) established: bool,
-    pub(crate) probe: Rc<Probe>,
+pub struct Conn<'w> {
+    established: bool,
+    probe: &'w Probe,
 }
 
-impl Drop for Wire {
-    fn drop(&mut self) {
-        self.probe.retired.hit();
+impl<'w> Conn<'w> {
+    fn receive(&mut self) -> Option<&'w Probe> {
+        if self.established {
+            return Some(self.probe);
+        }
+        self.established = true;
+        self.probe.established.handle().hit();
+        None
     }
 }
 
-pub struct Release(Rc<Probe>);
-
-impl Drop for Release {
+impl Drop for Conn<'_> {
     fn drop(&mut self) {
-        self.0.released.set(self.0.released.get() + 1);
+        self.probe.retired.handle().hit();
     }
 }
 
-impl<'w, 'd: 'w> receive::Source<'w, 'd> for Cursor<Received<'d>, Release> {
-    type Billed<A: provided::raw::Bill + 'w> = Cursor<Received<'d, A>, Release, A>;
+pub struct Release<'w>(&'w Cell<usize>);
+
+impl Drop for Release<'_> {
+    fn drop(&mut self) {
+        self.0.set(self.0.get() + 1);
+    }
+}
+
+impl<'w, 'd: 'w> receive::Source<'w, 'd> for Cursor<Received<'d>, Release<'w>> {
+    type Billed<A: provided::raw::Bill + 'w> = Cursor<Received<'d, A>, Release<'w>, A>;
 
     fn bill<A: provided::raw::Bill + 'w, G>(self, guard: G) -> (Self::Billed<A>, G) {
         (Cursor::new(self.view.bill(), self.guard), guard)
     }
 }
 
-impl<A: provided::raw::Bill> transfer::Length for Cursor<Received<'_, A>, Release, A> {
+impl<A: provided::raw::Bill> transfer::Length for Cursor<Received<'_, A>, Release<'_>, A> {
     fn len(&self) -> transfer::Len {
         Length::len(&self.view)
     }
 }
 
-pub struct Recv;
+pub struct Wire;
 
-impl receive::Policy<Wire> for Recv {
-    type Batch<'a>
-        = option::IntoIter<&'a [u8]>
-    where
-        Self: 'a;
+impl receive::Policy<Wire> for Wire {
+    type Batch<'a> = option::IntoIter<&'a [u8]>;
     type Cursor<'w, 'd>
-        = Cursor<Received<'d>, Release>
+        = Cursor<Received<'d>, Release<'w>>
     where
         'd: 'w;
     type Native<'w, 'd>
@@ -75,7 +83,7 @@ impl receive::Policy<Wire> for Recv {
     type Publication = publish::Decoded;
 
     fn process<'a, 'input, 'w, 'd, ID: Identity + 'w>(
-        wire: &'a mut Wire,
+        wire: &'a mut Conn<'w>,
         bytes: &'input mut [u8],
         _: terminal::Both<'_, 'd, terminal::Error<'w, Wire>, impl Target<'d>>,
     ) -> Self::Batch<'input>
@@ -84,18 +92,12 @@ impl receive::Policy<Wire> for Recv {
         'd: 'w,
         'w: 'a + 'input,
     {
-        if !wire.established {
-            wire.established = true;
-            wire.probe.established.hit();
-            None.into_iter()
-        } else {
-            Some(&*bytes).into_iter()
-        }
+        wire.receive().and(Some(&*bytes)).into_iter()
     }
 
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
-        wire: &'a mut Wire,
-        bytes: crate::common::Received<'d>,
+        wire: &'a mut Conn<'w>,
+        bytes: Received<'d>,
         _: terminal::Both<'_, 'd, terminal::Error<'w, Wire>, impl Target<'d>>,
     ) -> Option<Self::Native<'w, 'd>>
     where
@@ -103,51 +105,46 @@ impl receive::Policy<Wire> for Recv {
         'd: 'w,
         'w: 'a,
     {
-        if !wire.established {
-            wire.established = true;
-            wire.probe.established.hit();
-            return None;
-        }
-        let held = Cursor::new(bytes, Release(Rc::clone(&wire.probe)));
-        wire.probe.retained.hit();
+        let probe = wire.receive()?;
+        let held = Cursor::new(bytes, Release(&probe.released));
+        probe.retained.handle().hit();
         Some(receive::Chunk::from_raw(held))
     }
 }
 
-impl eof::Eof<Wire> for Recv {
+impl eof::Eof<Wire> for Wire {
     fn eof<'w, 'd: 'w, ID: Identity + 'w>(
-        wire: &mut Wire,
+        wire: &mut Conn<'w>,
         end: terminal::Send<'_, 'd, terminal::Error<'w, Wire>, impl Target<'d>>,
     ) where
         Wire: 'w,
     {
-        wire.probe.eof.hit();
+        wire.probe.eof.handle().hit();
         end.terminal(Terminal::Clean)
     }
 }
 
 impl wire::Spec for Wire {
-    type Connection<'d, ID: Identity + 'd> = Self;
+    type Connection<'d, ID: Identity + 'd> = Conn<'d>;
     type Storage<ID: Identity> = ();
-    type Binding<'d, ID: Identity + 'd> = Rc<Probe>;
+    type Binding<'d, ID: Identity + 'd> = &'d Probe;
     type Runtime<'w, 'd, ID: Identity + 'w>
-        = Rc<Probe>
+        = &'w Probe
     where
-        Self: 'w,
         'd: 'w;
     type SendStorage<'d> = ();
     type OpenFailure = failure::Never;
     type TerminalFailure = failure::Never;
 
     type Bootstrap = Self;
-    type Receive = Recv;
+    type Receive = Self;
 }
 
-impl<'w, 'd: 'w, ID: Identity + 'w> open::Runtime<'w, 'd, Wire, ID> for Rc<Probe> {
-    fn try_open(&mut self) -> Result<Option<(Wire, ())>, open::Error<'w, Wire>> {
-        let wire = Wire {
+impl<'w, 'd: 'w, ID: Identity + 'w> open::Runtime<'w, 'd, Wire, ID> for &'w Probe {
+    fn try_open(&mut self) -> Result<Option<(Conn<'w>, ())>, open::Error<'w, Wire>> {
+        let wire = Conn {
             established: false,
-            probe: Rc::clone(self),
+            probe: self,
         };
         Ok(Some((wire, ())))
     }

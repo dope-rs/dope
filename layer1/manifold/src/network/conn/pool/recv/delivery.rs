@@ -14,7 +14,7 @@ use crate::network::{
         terminal,
     },
 };
-use dope_core::driver::receive::credit::error::Arm;
+use dope_core::driver::receive::credit::Arm;
 use dope_core::driver::{receive::credit, route::Identity, schedule::ready};
 
 use crate::network::wire::receive::Policy;

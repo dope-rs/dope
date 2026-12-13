@@ -6,7 +6,7 @@ use crate::{
     driver::schedule::ready::node::owner,
     task::storage::fixed::schedule::{
         Ingress,
-        queue::{Bound, OwnerError, RetireError, Wake},
+        queue::{OwnerError, RetireError, Wake},
     },
 };
 
@@ -87,10 +87,7 @@ impl<'a, 'd, S> Queue<'a, 'd, S> {
         let state = self.lane(owner)?.state();
         state.current(owner)?;
         if let Some(tasks) = NonZero::new(state.bound.get()) {
-            return Err(RetireError::Busy {
-                owner,
-                tasks: Bound::new(tasks),
-            });
+            return Err(RetireError::Busy { owner, tasks });
         }
         state.generation.set(None);
         Ok(())

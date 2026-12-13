@@ -1,14 +1,15 @@
 pub(super) mod complete;
+pub(super) mod offset;
 
 use std::{
     borrow::BorrowMut,
     mem::MaybeUninit,
-    os::fd::{AsRawFd, BorrowedFd, FromRawFd as _, OwnedFd, RawFd},
+    os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd},
 };
 
 use o3::buffer::{bytes::bounded::Value, storage, write};
 
-use crate::{Errno, engine::admit::Issued, io, kernel};
+use crate::{Count, Errno, engine::admit::Issued, io, kernel};
 use io::file::{self, metadata::Metadata};
 use kernel::errno;
 
@@ -50,8 +51,7 @@ pub(super) fn open<S: errno::Source + ?Sized, E: From<Errno>>(
             Some(dir) => libc::openat(dir.as_raw_fd(), path.as_ptr(), flags, mode),
             None => libc::open(path.as_ptr(), flags, mode),
         };
-        let value = kernel::raw::Status::new(result).try_value::<S, E>()?;
-        Ok(OwnedFd::from_raw_fd(value.get()))
+        kernel::raw::Status::try_owned::<S, E>(result)
     }
 }
 
@@ -112,25 +112,6 @@ pub(super) fn read<'a, E: From<Errno>>(
     Ok(output.into_mut())
 }
 
-pub(super) fn read_count<S: errno::Source + ?Sized, E: From<Errno>>(
-    file: BorrowedFd<'_>,
-    output: Value<&mut write::Output>,
-    offset: file::Offset,
-) -> Result<kernel::raw::Count, E> {
-    use kernel::raw::Status;
-
-    let output = output.into_inner();
-    unsafe {
-        let count = libc::pread(
-            file.as_raw_fd(),
-            output.as_mut_ptr().cast(),
-            output.len(),
-            offset.get() as libc::off_t,
-        );
-        Status::from_count(count).try_count::<S, E>()
-    }
-}
-
 pub(super) fn mkdir<S: errno::Source + ?Sized, E: From<Errno>>(
     path: &std::ffi::CStr,
     mode: file::Mode,
@@ -171,7 +152,7 @@ pub(super) fn write_at<S: errno::Source + ?Sized, E: From<Errno>>(
     file: BorrowedFd<'_>,
     input: Value<&[u8]>,
     offset: file::Offset,
-) -> Result<kernel::raw::Count, E> {
+) -> Result<Count, E> {
     let input = input.as_slice();
     // SAFETY: the admitted input bounds a completed write to i32::MAX and the offset fits off_t.
     unsafe {

@@ -1,16 +1,13 @@
 use std::{convert::Infallible, time};
 
-use crate::{
-    driver::schedule::clock,
-    executor::drive::{self, regress::Regression},
-};
+use crate::{driver::schedule::clock, executor::drive};
 
 pub(crate) struct Elapsed;
 
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
 pub struct Range {
-    origin: time::Instant,
-    duration: time::Duration,
+    pub origin: time::Instant,
+    pub duration: time::Duration,
 }
 
 impl Range {
@@ -20,14 +17,12 @@ impl Range {
             None => Err(Self { origin, duration }),
         }
     }
+}
 
-    pub const fn origin(self) -> time::Instant {
-        self.origin
-    }
-
-    pub const fn duration(self) -> time::Duration {
-        self.duration
-    }
+#[derive(Eq, PartialEq, Debug)]
+pub struct Regression {
+    pub requested: time::Instant,
+    pub current: time::Instant,
 }
 
 pub trait Input<'d> {
@@ -134,7 +129,10 @@ pub(crate) fn sample<'d>(
 pub(crate) fn check(now: time::Instant, current: clock::Clock<'_, '_>) -> Result<(), Regression> {
     let current = current.now().into_raw();
     if now < current {
-        Err(Regression::new(now, current))
+        Err(Regression {
+            requested: now,
+            current,
+        })
     } else {
         Ok(())
     }

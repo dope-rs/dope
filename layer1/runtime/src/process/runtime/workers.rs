@@ -207,7 +207,7 @@ fn count(len: usize) -> NonZeroU32 {
 
 impl<I, E, X> Poll<Active> for (Buses<'_, '_, I, E, X, 1>, &signal::Source<'_, Backend>) {
     fn workers(&self) -> NonZeroU32 {
-        count(self.0.entries.len())
+        count(self.0.entries.parent_count())
     }
 
     fn poll(&mut self, timeout: i32) -> Result<Option<Active>, Errno> {
@@ -245,7 +245,7 @@ impl<I, E: Entry<I, X>, X> Buses<'_, '_, I, E, X, 1> {
 
 impl<I, E, X> Poll<Message> for Buses<'_, '_, I, E, X, 0> {
     fn workers(&self) -> NonZeroU32 {
-        count(self.entries.len())
+        count(self.entries.parent_count())
     }
 
     fn poll(&mut self, timeout: i32) -> Result<Option<Message>, Errno> {

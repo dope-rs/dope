@@ -94,20 +94,20 @@ impl<'d> Record<Row<'d>> for CopyRow<'_, 'd> {
     }
 }
 
-pub struct Scalar<'a> {
-    pub(crate) bytes: [u8; 32],
+pub struct Scalar<'a, B = [u8; 32]> {
+    pub(crate) bytes: B,
     pub(crate) drops: &'a Drops,
 }
 
-impl usage::Footprint for Scalar<'_> {
+impl<B: AsRef<[u8]>> usage::Footprint for Scalar<'_, B> {
     type Amount = Bytes;
 
     fn footprint(&self) -> Bytes {
-        Bytes::new(self.bytes.len())
+        Bytes::new(self.bytes.as_ref().len())
     }
 }
 
-impl Drop for Scalar<'_> {
+impl<B> Drop for Scalar<'_, B> {
     fn drop(&mut self) {
         self.drops.record();
     }

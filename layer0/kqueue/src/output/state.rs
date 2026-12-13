@@ -1,6 +1,14 @@
 use std::{num::NonZero, os::fd};
 
-use crate::{reactor::retry, table::change::Id as _};
+use crate::{
+    reactor::retry::{self, Occupied as _},
+    store::table::Files,
+    table::{
+        Files as _,
+        change::{self, Id as _, Write as _},
+    },
+};
+use dope_sys::table::change::Index;
 use o3::{
     alloc,
     depot::map::{
@@ -136,6 +144,19 @@ impl<C: retry::Context> State<Pending<C>> {
 
 pub struct Removal<'a, E: retry::Entry> {
     row: linked::Occupied<'a, Dense<Row<E>>, Links, (), 1>,
+}
+
+impl<C: retry::Context> Removal<'_, Pending<C>> {
+    pub fn cancel(
+        self,
+        files: &mut Files<C::Slots>,
+    ) -> Result<(), Index<<C::Slots as change::Slots>::Index>> {
+        if let Some(interest) = files.write(self.record().file)? {
+            interest.cancel();
+        }
+        self.remove();
+        Ok(())
+    }
 }
 
 impl<E: retry::Entry> retry::Occupied for Removal<'_, E> {

@@ -11,10 +11,6 @@ impl<P, O> Failure<P, O> {
     pub const fn new(probe: P, check: Check<O>) -> Self {
         Self { probe, check }
     }
-
-    pub fn into_parts(self) -> (P, Check<O>) {
-        (self.probe, self.check)
-    }
 }
 
 impl<P, O: Copy> Failure<P, O> {

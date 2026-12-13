@@ -290,7 +290,7 @@ impl Source for Ordinary {
         if matches!(result, arm::Disposition::Discard) {
             return ControlFlow::Break(member.dispatch());
         }
-        match (result, done.outcome()) {
+        match (result, *done.outcome()) {
             (arm::Disposition::Retiring, Ok(_)) => accept.retire(driver),
             (arm::Disposition::Retiring, Err(error)) if error.is_canceled() => {
                 accept.retire(driver)

@@ -159,16 +159,11 @@ pub enum ReleaseFault {
 #[must_use = "the signal policy must be restored before another scope can start"]
 pub struct Release<B: Thread> {
     pub fault: ReleaseFault,
-    receiver: B::Receiver,
+    _receiver: B::Receiver,
     _thread: ThreadBound,
 }
 
 impl<B: Thread> Release<B> {
-    pub fn retry(self) -> Result<(), Self> {
-        let mut storage = mem::MaybeUninit::uninit();
-        Self::finish(slot::Vacant::new(&mut storage).insert(self.receiver))
-    }
-
     fn finish(receiver: slot::Occupied<'_, B::Receiver>) -> Result<(), Self> {
         match Receiver::restore(&*receiver) {
             Ok(()) => {
@@ -178,7 +173,7 @@ impl<B: Thread> Release<B> {
             }
             Err(fault) => Err(Self {
                 fault,
-                receiver: receiver.into_inner(),
+                _receiver: receiver.into_inner(),
                 _thread: ThreadBound::NEW,
             }),
         }

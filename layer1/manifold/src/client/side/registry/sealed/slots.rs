@@ -16,7 +16,7 @@ use o3::{
         map::{self, keyed::exact},
         queue::indexed::lanes::entry,
     },
-    mem::quota,
+    mem::{quota, slot},
 };
 
 use crate::{
@@ -66,20 +66,10 @@ pub enum Cause<'d, ID: Identity = KeyTag<0>> {
 
 #[must_use]
 pub struct Rejected<'d, B, ID: Identity = KeyTag<0>> {
-    target: conn::Id<'d, ID>,
-    payload: B,
-    waiter: wake::Address<'d>,
-    cause: Cause<'d, ID>,
-}
-
-impl<'d, B, ID: Identity> Rejected<'d, B, ID> {
-    pub const fn cause(&self) -> &Cause<'d, ID> {
-        &self.cause
-    }
-
-    pub fn into_parts(self) -> (conn::Id<'d, ID>, B, wake::Address<'d>) {
-        (self.target, self.payload, self.waiter)
-    }
+    pub target: conn::Id<'d, ID>,
+    pub payload: B,
+    pub waiter: wake::Address<'d>,
+    pub cause: Cause<'d, ID>,
 }
 
 pub struct Table<'d, B: data::StableOwner<'d> + 'd, ID: Identity = KeyTag<0>> {
@@ -301,22 +291,16 @@ impl<'d, B: data::StableOwner<'d> + 'd, ID: Identity> Table<'d, B, ID> {
             }
         };
         let before = <side::Enabled<&Self> as liveness::Schedule<'d, ID, _>>::earliest(liveness);
-        let result = liveness.io.io.submit(
-            fds,
-            target.key().lane(),
+        let mut storage = mem::MaybeUninit::uninit();
+        let request = slot::Vacant::new(&mut storage).insert(oneshot::Request {
+            address,
+            options,
+            authority: side::Ticket { target },
             offer,
-            driver,
-            |_offer| address.stream_spec(),
-            |offer| oneshot::Request {
-                address: *address,
-                options: *options,
-                authority: side::Ticket { target },
-                payload: offer.submit(),
-                connect_deadline: until,
-                send_window: <E::Timing as timing::Policy>::SEND_DEADLINE,
-            },
-        );
-        let Err((offer, cause)) = result else {
+            connect_deadline: until,
+            send_window: <E::Timing as timing::Policy>::SEND_DEADLINE,
+        });
+        let Err((request, cause)) = liveness.io.io.submit(fds, request, driver) else {
             liveness.sync(before, backoff);
             return quota::Admission::Item(Ok(()));
         };
@@ -326,7 +310,7 @@ impl<'d, B: data::StableOwner<'d> + 'd, ID: Identity> Table<'d, B, ID> {
             oneshot::Rejection::Rejected(cause) => side::Error::Delivery(cause),
             oneshot::Rejection::Outside(cause) => side::Error::Route(cause),
         };
-        let (queued, waiter) = offer.reject(Err(cause));
+        let (queued, waiter) = request.into_inner().offer.reject(Err(cause));
         if let Some(waiter) = waiter {
             waiter.wake();
         }

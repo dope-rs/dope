@@ -1,9 +1,6 @@
 use crate::reply::{
     Batch, Response,
-    store::{
-        Arena, Gate, Node, PollItem, PollResult, Receiver, Replies, Single,
-        receiver::{first, stream},
-    },
+    store::{Arena, Gate, Node, PollItem, PollResult, Receiver, Replies, Single},
     usage::{ValueAmount, amount::Amount},
 };
 use dope::core::driver::schedule::ready::wake::Address;
@@ -11,7 +8,10 @@ use o3::{
     depot::queue::pool::fair::credit,
     mem::{rc, slot},
 };
-use std::{ops::ControlFlow, task::Poll};
+use std::{
+    ops::ControlFlow,
+    task::{Poll, ready},
+};
 
 pub struct Pending<R: Replies, const N: usize = 0>(pub(in crate::reply) R::Pending<N>);
 
@@ -127,7 +127,7 @@ impl<'s, 'd, D, A: Amount, E, K, P, const N: usize>
 }
 
 fn observe<'s, 'd, D, A: credit::Positive, E, K, P, F>(
-    command: &Single<'s, 'd, D, A, E, K, 1, P>,
+    command: &Single<'s, 'd, D, A, E, K, P>,
     token: &mut Gate<'d>,
 ) -> Result<Node<'s, 'd, D, A>, F>
 where
@@ -190,7 +190,15 @@ impl<'s, 'd, D, A: ValueAmount, E, K, P> Pending<&'s Arena<'d, D, A, E, K, false
         let Some(terminal) = self.0.get() else {
             return Poll::Pending;
         };
-        first(terminal, token, wake)
+        let (state, _, mut queue) = terminal.observe(token);
+        let _ = ready!(state.end(&mut queue, wake))?;
+        Poll::Ready(
+            queue
+                .front()
+                .map(credit::Front::try_node::<false>)
+                .transpose()
+                .map_err(F::from),
+        )
     }
 
     pub fn poll_stream<F: From<E> + From<rc::Error>>(
@@ -201,6 +209,13 @@ impl<'s, 'd, D, A: ValueAmount, E, K, P> Pending<&'s Arena<'d, D, A, E, K, false
         let Some(terminal) = self.0.get() else {
             return Poll::Pending;
         };
-        stream(terminal, token, wake)
+        let (state, _, queue) = terminal.observe(token);
+        match queue.into_front() {
+            Ok(front) => Poll::Ready(Ok(Some(front.try_node::<true>()?))),
+            Err(mut queue) => {
+                let _ = ready!(state.end(&mut queue, wake))?;
+                Poll::Ready(Ok(None))
+            }
+        }
     }
 }

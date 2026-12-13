@@ -19,7 +19,7 @@ use dope_core::{
 };
 
 type Tuning<'event, 'd, K> =
-    Member<'event, 'd, Entry<'d, kind::Tuning, Result<u32, dope_core::Errno>>, K>;
+    Member<'event, 'd, Entry<'d, kind::Tuning, Result<(), dope_core::Errno>>, K>;
 use std::{ops::ControlFlow, pin};
 
 pub(in crate::network::listener) fn tune<

@@ -1,7 +1,4 @@
-use std::{
-    borrow::Borrow as _, marker::PhantomData, mem::MaybeUninit, net::SocketAddr, num::NonZero,
-    ops::ControlFlow,
-};
+use std::{marker::PhantomData, mem::MaybeUninit, net::SocketAddr, num::NonZero, ops::ControlFlow};
 
 use dope_core::{
     dope_sys::io::reactor::event::kind::Send,
@@ -44,6 +41,19 @@ pub struct Sender<'d, ID: Identity, B = pool::Cursor, M: send::Mode = send::Plai
         flight::raw::Backing<'d, Tag<ID, Send>, Flight<'d, B, M>>,
     pub(in crate::network::datagram) space: route::Space<'d, Tag<ID, Send>>,
     pub(in crate::network::datagram) phase: send::Phase,
+}
+
+impl<'d, ID: Identity, B: buffer::raw::Source> Sender<'d, ID, B> {
+    pub fn queue_to<P>(
+        &mut self,
+        data: P,
+        addr: SocketAddr,
+    ) -> Result<owners::Queued<'d, ID>, Rejected<P>>
+    where
+        P: buffer::Residency + buffer::raw::Source + mem::raw::Convert<B>,
+    {
+        self.buffer(data, addr, None)
+    }
 }
 
 impl<ID: Identity, B: buffer::Residency + buffer::raw::Source> Sender<'_, ID, B, send::Sourced> {
@@ -167,38 +177,6 @@ impl<'d, ID: Identity, B: buffer::raw::Source, M: send::Mode> Sender<'d, ID, B, 
     {
         let ((entry, charge), value) = self.pending.admit_buffer(self.phase, value)?;
         Ok(entry.push(value.into_storage(), addr, control, charge))
-    }
-
-    pub fn queue_to<P>(
-        &mut self,
-        data: P,
-        addr: M::Address,
-    ) -> Result<owners::Queued<'d, ID>, Rejected<P>>
-    where
-        M: send::Segmented,
-        P: buffer::Residency + buffer::raw::Source + mem::raw::Convert<B>,
-    {
-        self.buffer(data, *addr.borrow(), M::control(addr, None))
-    }
-
-    pub fn payload<P, T>(
-        &mut self,
-        value: P,
-        addr: M::Address,
-    ) -> Result<owners::Queued<'d, ID>, Rejected<P>>
-    where
-        M: send::Segmented,
-        P: buffer::Residency + mem::raw::Convert<Payload<T>>,
-        T: mem::raw::Convert<B>,
-    {
-        let address = *addr.borrow();
-        let (entry, charge) = match self.pending.admit(self.phase, &value) {
-            Ok(parts) => parts,
-            Err(cause) => return Err(Rejected::new(value, cause)),
-        };
-        let value: Payload<T> = mem::raw::Convert::into(value);
-        let (payload, segment) = value.into_queue::<B>();
-        Ok(entry.push(payload, address, M::control(addr, segment), charge))
     }
 
     pub fn complete<'event>(

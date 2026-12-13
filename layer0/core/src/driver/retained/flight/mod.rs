@@ -334,11 +334,6 @@ impl<'d, C: Class, B: Copy> Flight<'d, C, B> {
         Echo::from_inner(self.flight.wire())
     }
 
-    pub fn target(&self) -> route::Erased<'d, C> {
-        let target = self.flight.value();
-        target.bind(self.driver, self.key())
-    }
-
     pub fn matches(&self, target: route::Erased<'d, C, impl route::Selection>) -> bool {
         target.flight == Some(self.key())
     }
@@ -380,10 +375,13 @@ const _: () = {
 
 impl<'d, C: Class, B: Copy> Flight<'d, C, B> {
     /// Submits cancellation for this exact flight without releasing its owners.
-    pub fn try_cancel(
+    pub fn try_cancel<'a>(
         &self,
-        driver: &mut driver::Local<'d>,
-    ) -> Result<admit::Cancelled, admit::Error<crate::CancelRejection>> {
-        driver.cancel(self, None)
+        driver: impl Into<driver::Sender<'a, 'd>>,
+    ) -> Result<admit::Cancelled, admit::Error<crate::CancelRejection>>
+    where
+        'd: 'a,
+    {
+        driver.into().cancel(self, None)
     }
 }

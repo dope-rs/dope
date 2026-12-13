@@ -1,8 +1,16 @@
+use crate::harness::scenario::process::Entry;
 use dope_core::{Backend, Errno, dope_sys::kernel::errno::Source as _};
 
 pub(super) mod action;
 pub(super) mod native;
 pub(super) mod request;
+
+pub(super) fn on_exit<E: Entry>() -> Result<(), libc::c_int> {
+    match unsafe { libc::atexit(E::run) } {
+        0 => Ok(()),
+        code => Err(code),
+    }
+}
 
 fn try_zero(status: libc::c_int) -> Result<(), Errno> {
     if status == 0 {

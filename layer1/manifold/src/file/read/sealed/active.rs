@@ -14,8 +14,8 @@ use o3::{
 };
 
 use crate::file::read::{
-    Amount, Details, Directory, Domain, Error, Events, LAST, MetadataError, Notice, Observe,
-    OpenResult, Shape, Size, Stat,
+    Amount, Directory, Domain, Error, Events, LAST, MetadataError, Notice, Observe, OpenResult,
+    Shape, Size, Stat,
 };
 
 type Grant<'p, 'd, R, I, O, N = ()> = Loan<'p, Domain<'d, R>, I, O, N>;
@@ -30,7 +30,6 @@ pub(in crate::file::read) enum Active<'p, 'd, R: Return> {
     Inspect(Open<'d, Grant<'p, 'd, R, fs::OpenRequest, OpenResult, Stat>>),
     Read(Transfer<'d, Grant<'p, 'd, R, fs::Read<R>, Amount>>),
     Watch(Transfer<'d, Grant<'p, 'd, R, Observe<R>, Error, Events<R>>>),
-    Metadata(Inspect<'d, Grant<'p, 'd, R, fs::File, Details>>),
     Stat(Inspect<'d, Grant<'p, 'd, R, fs::File, Size>>),
 }
 
@@ -119,20 +118,14 @@ impl<'p, 'd, R: Return<Item: buffer::raw::Target>> Active<'p, 'd, R> {
                         .map(Self::Directory)
                         .map_err(refused),
                 },
-                Either::Right(info) => match info.split() {
-                    Either::Left(check) => match check.loan() {
-                        Either::Left(open) => submit
-                            .try_open(driver, open, target)
-                            .map(Self::Inspect)
-                            .map_err(refused),
-                        Either::Right(stat) => submit
-                            .try_metadata(driver, stat, target, pool)
-                            .map(Self::Stat)
-                            .map_err(refused),
-                    },
-                    Either::Right(meta) => submit
-                        .try_metadata(driver, meta.loan(), target, pool)
-                        .map(Self::Metadata)
+                Either::Right(check) => match check.loan() {
+                    Either::Left(open) => submit
+                        .try_open(driver, open, target)
+                        .map(Self::Inspect)
+                        .map_err(refused),
+                    Either::Right(stat) => submit
+                        .try_metadata(driver, stat, target, pool)
+                        .map(Self::Stat)
                         .map_err(refused),
                 },
             },
@@ -150,14 +143,9 @@ impl<'p, 'd, R: Return<Item: buffer::raw::Target>> Active<'p, 'd, R> {
                     Either::Left(file) => file.loan().complete(Err(cause)),
                     Either::Right(dir) => dir.loan().complete(Err(cause)),
                 },
-                Either::Right(info) => match info.split() {
-                    Either::Left(check) => match check.loan() {
-                        Either::Left(open) => open.complete(Err(cause)),
-                        Either::Right(stat) => stat.complete(Err(MetadataError::Operation(cause))),
-                    },
-                    Either::Right(meta) => {
-                        meta.loan().complete(Err(MetadataError::Operation(cause)))
-                    }
+                Either::Right(check) => match check.loan() {
+                    Either::Left(open) => open.complete(Err(cause)),
+                    Either::Right(stat) => stat.complete(Err(MetadataError::Operation(cause))),
                 },
             },
         }
@@ -173,7 +161,6 @@ impl<'p, 'd, R: Return<Item: buffer::raw::Target>> Active<'p, 'd, R> {
             Self::Inspect(op) => op.try_cancel(driver),
             Self::Read(op) => op.try_cancel(driver),
             Self::Watch(op) => op.try_cancel(driver),
-            Self::Metadata(op) => op.try_cancel(driver),
             Self::Stat(op) => op.try_cancel(driver),
         }
     }
@@ -190,10 +177,6 @@ impl<'p, 'd, R: Return<Item: buffer::raw::Target>> Active<'p, 'd, R> {
             Self::Inspect(op) => op.finish(finish).complete(Err(cause)),
             Self::Read(op) => op.finish(finish).complete(Err(cause)),
             Self::Watch(op) => op.finish(finish).complete(cause),
-            Self::Metadata(op) => op
-                .finish(finish)
-                .release(pool)
-                .complete(Err(MetadataError::Operation(cause))),
             Self::Stat(op) => op
                 .finish(finish)
                 .release(pool)

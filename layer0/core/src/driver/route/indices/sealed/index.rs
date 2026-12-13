@@ -18,9 +18,6 @@ impl From<SlotIndex> for num::NonZero<u32> {
 
 impl SlotIndex {
     pub const ZERO: Self = Self(bounded::raw::NonZeroU32::exact::<1>());
-    pub const MAX: Self = Self(bounded::raw::NonZeroU32::exact::<
-        { route::SLOT_MASK as u32 + 1 },
-    >());
 
     pub const fn fixed<const RAW: u32>() -> Self {
         Self::from_index(Index::exact::<RAW>())

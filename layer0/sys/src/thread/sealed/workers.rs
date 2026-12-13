@@ -12,7 +12,7 @@ use o3::{
     mem::{self, slot},
 };
 
-use crate::{Errno, kernel, thread};
+use crate::{Errno, kernel};
 
 /// A single owned input transferred into a worker and returned as an output.
 pub trait Entry: Send {
@@ -191,16 +191,23 @@ impl<'scope, O> Join<'scope, O> {
         stack: NonZero<usize>,
         run: impl for<'a> FnOnce(Join<'a, O>) -> R,
     ) -> Result<R, Error> {
-        let mut value = prepare(entry);
-        let mut worker = mem::raw::Storage::new(());
-        let result = match launch(&mut value, &mut worker, stack) {
-            Ok(join) => run(join),
-            Err((error, entry)) => {
+        let value = prepare(entry);
+        let mut storage = MaybeUninit::uninit();
+        let handle = match Attrs::with_stack(&mut storage, stack)
+            .map_err(Error::Attributes)
+            .and_then(|attrs| attrs.spawn(&value).map_err(Error::Create))
+        {
+            Ok(handle) => handle,
+            Err(error) => {
                 drop(run);
-                drop(entry);
+                unsafe { value.get().cast::<T>().drop_in_place() };
                 return Err(error);
             }
         };
+        let mut worker = mem::raw::Storage::new(());
+        let result = run(Join {
+            worker: worker.insert((handle, ptr::NonNull::from(&value).cast())),
+        });
         if let Some(worker) = worker.occupied() {
             drop(Join { worker }.reap());
         }
@@ -208,15 +215,13 @@ impl<'scope, O> Join<'scope, O> {
     }
 
     pub fn finish(self) -> O {
-        self.reap().1.into_inner()
+        self.reap().into_inner()
     }
 
-    fn reap(self) -> (thread::raw::Ended, slot::Occupied<'scope, O>) {
+    fn reap(self) -> slot::Occupied<'scope, O> {
         let ((handle, output), _) = self.worker.take();
-        let ended = handle.join();
-        (ended, unsafe {
-            slot::raw::Guard::occupied(output.as_ptr())
-        })
+        drop(handle);
+        unsafe { slot::raw::Guard::occupied(output.as_ptr()) }
     }
 }
 
@@ -231,7 +236,7 @@ impl<T, O, P> Group<T, O, P> {
         let mut slots = take(&mut self.slots);
         let started = take(&mut self.started);
         for slot in slots.iter().take(started) {
-            unsafe { (*slot.0.thread.as_ptr()).assume_init_read() }.join();
+            drop(unsafe { (*slot.0.thread.as_ptr()).assume_init_read() });
         }
         slots.truncate(started);
         let (base, len, cap) = ManuallyDrop::into_inner(slots).into_raw_parts();
@@ -253,28 +258,6 @@ fn prepare<T, O>(entry: T) -> Value<T, O> {
     UnsafeCell::new(value)
 }
 
-trait Program {
-    type Output;
-    fn execute(self) -> Self::Output;
-}
-
-impl<T: Entry> Program for T {
-    type Output = T::Output;
-
-    fn execute(self) -> Self::Output {
-        self.run()
-    }
-}
-
-impl<I, O, F: FnOnce(I) -> O> Program for thread::raw::Frame<I, F> {
-    type Output = O;
-
-    fn execute(self) -> O {
-        let (input, entry) = self.parts();
-        entry(input)
-    }
-}
-
 /// Native thread attributes carrying one validated stack extent.
 #[repr(transparent)]
 struct Attrs(libc::pthread_attr_t);
@@ -288,18 +271,18 @@ impl Attrs {
         let mut raw = slot::Vacant::new(storage);
         unsafe {
             kernel::raw::Status::new(libc::pthread_attr_init(raw.as_mut_ptr().cast()))
-                .try_pthread()?;
+                .try_direct()?;
             let mut attr = slot::raw::Guard::assume_init(raw);
             kernel::raw::Status::new(libc::pthread_attr_setstacksize(
                 &mut attr.get_mut().0,
                 stack.get(),
             ))
-            .try_pthread()?;
+            .try_direct()?;
             Ok(attr)
         }
     }
 
-    fn spawn<T: Program>(&self, value: &Value<T, T::Output>) -> Result<Handle, Errno> {
+    fn spawn<T: Entry>(&self, value: &Value<T, T::Output>) -> Result<Handle, Errno> {
         let mut thread = MaybeUninit::uninit();
         unsafe {
             kernel::raw::Status::new(libc::pthread_create(
@@ -308,7 +291,7 @@ impl Attrs {
                 run::<T>,
                 value.get().cast(),
             ))
-            .try_pthread()?;
+            .try_direct()?;
             Ok(Handle(thread.assume_init(), ThreadBound::NEW))
         }
     }
@@ -328,61 +311,23 @@ impl Drop for Attrs {
 #[repr(transparent)]
 struct Handle(libc::pthread_t, ThreadBound);
 
-impl Handle {
-    fn join(self) -> thread::raw::Ended {
-        drop(self);
-        thread::raw::Ended(ThreadBound::NEW)
-    }
-}
-
 impl Drop for Handle {
     fn drop(&mut self) {
         // SAFETY: successful spawn created this unique joinable handle, retained
         // by its creating thread. pthread_join returns zero or a positive error
         // code, which is checked before the owner can reclaim worker storage.
         if let Err(cause) = unsafe {
-            kernel::raw::Status::new(libc::pthread_join(self.0, ptr::null_mut())).try_pthread()
+            kernel::raw::Status::new(libc::pthread_join(self.0, ptr::null_mut())).try_direct()
         } {
             kernel::Fatal::Join(cause).terminate()
         }
     }
 }
 
-extern "C" fn run<T: Program>(context: *mut std::ffi::c_void) -> *mut std::ffi::c_void {
+extern "C" fn run<T: Entry>(context: *mut std::ffi::c_void) -> *mut std::ffi::c_void {
     unsafe {
         let input = context.cast::<T>().read();
-        context.cast::<T::Output>().write(input.execute());
+        context.cast::<T::Output>().write(input.run());
     }
     ptr::null_mut()
-}
-
-fn launch<'a, T: Program>(
-    value: &'a mut Value<T, T::Output>,
-    worker: &'a mut mem::raw::Storage<(Handle, ptr::NonNull<T::Output>)>,
-    stack: NonZero<usize>,
-) -> Result<Join<'a, T::Output>, (Error, slot::Occupied<'a, T>)> {
-    let mut storage = MaybeUninit::uninit();
-    let result = Attrs::with_stack(&mut storage, stack)
-        .map_err(Error::Attributes)
-        .and_then(|attrs| attrs.spawn(value).map_err(Error::Create));
-    match result {
-        Ok(handle) => Ok(Join {
-            worker: worker.insert((handle, ptr::NonNull::from(&*value).cast())),
-        }),
-        Err(error) => Err((error, unsafe {
-            slot::raw::Guard::occupied(value.get().cast())
-        })),
-    }
-}
-
-pub(in crate::thread) fn stage<I, O, F: FnOnce(I) -> O>(
-    frame: thread::raw::Frame<I, F>,
-    stack: NonZero<usize>,
-) -> Result<(thread::raw::Ended, O), (Error, I)> {
-    let mut value = prepare(frame);
-    let mut worker = mem::raw::Storage::new(());
-    let join = launch(&mut value, &mut worker, stack)
-        .map_err(|(error, frame)| (error, frame.into_inner().parts().0))?;
-    let (ended, output) = join.reap();
-    Ok((ended, output.into_inner()))
 }

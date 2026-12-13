@@ -50,10 +50,6 @@ impl<Q> Report<Q> {
         Self { request, outcome }
     }
 
-    pub const fn outcome(&self) -> Outcome {
-        self.outcome
-    }
-
     pub fn into_parts(self) -> (executor::Requested<Q>, Outcome) {
         (self.request, self.outcome)
     }

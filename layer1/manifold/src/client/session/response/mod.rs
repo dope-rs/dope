@@ -114,8 +114,4 @@ impl<'a, P> Ready<'a, P> {
     pub fn clear(self) {
         *self.0 = Pending::Idle;
     }
-
-    pub fn input(self) {
-        *self.0 = Pending::InputBlocked;
-    }
 }

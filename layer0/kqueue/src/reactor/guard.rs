@@ -51,10 +51,6 @@ where
         self.vacant.push(Event::sync(key, result).with(detail));
     }
 
-    fn accept_fd<const MULTI: bool>(self, permit: crate::Unsupported, _: Target<C>, _: C::Key) {
-        match permit {}
-    }
-
     fn accept_multi(self, listener: Target<C>, key: C::Key) {
         self.state.read().accept_many(
             key.encode() as usize,

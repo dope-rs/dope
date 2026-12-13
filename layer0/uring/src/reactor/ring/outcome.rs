@@ -72,10 +72,6 @@ impl<T: complete::Token, P: Copy> Outcome<T, P> {
         }
     }
 
-    pub fn probe(&self) -> P {
-        self.probe
-    }
-
     pub fn meta(&self) -> Meta {
         self.meta
     }

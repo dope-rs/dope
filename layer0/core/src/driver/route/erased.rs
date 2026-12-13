@@ -31,10 +31,6 @@ impl<'d> Erased<'d, kind::Any> {
 }
 
 impl<'d, C, S: Selection> Erased<'d, C, S> {
-    pub fn matches(self, target: Self) -> bool {
-        self.token == target.token
-    }
-
     pub const fn route(self) -> Route {
         match S::FIXED {
             Some(route) => route,

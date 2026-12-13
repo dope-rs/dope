@@ -22,9 +22,5 @@ dope-test.workspace = true
 dope-core.workspace = true
 libc.workspace = true
 
-[[test]]
-name = "signal"
-harness = false
-
 [lints]
 workspace = true

@@ -5,7 +5,10 @@ use std::{
 };
 
 use dope_sys::{
-    engine::admit::{self, Context, Issued},
+    engine::{
+        admit::{self, Context, Issued},
+        register::Interest,
+    },
     io::{
         file::{self, native},
         reactor::complete,
@@ -17,13 +20,15 @@ use o3::buffer::{bytes::bounded::Value, write};
 use crate::{
     Backend,
     reactor::{
-        op::{files, sockets},
+        buffers::GROUP,
+        op::{controls, files, sockets},
         sq::{self, entry::Command},
         types::OpenHow,
     },
 };
 
 type Input<'a> = Value<&'a [u8]>;
+type Permit = <Backend as Batch>::Permit;
 type Output<'a> = Value<&'a mut write::Output>;
 
 impl<C, T> admit::Retain<C> for sq::Vacancy<'_, T>
@@ -36,29 +41,54 @@ where
         vacancy.push_send(sq::Descriptor::Fixed(slot), input, key);
     }
 
-    fn send_fd(issued: Issued<Self, T, (<Backend as Batch>::Permit, BorrowedFd<'_>, Input<'_>)>) {
+    fn send_fd(issued: Issued<Self, T, (Permit, BorrowedFd<'_>, Input<'_>)>) {
         let (vacancy, key, (_, fd, input)) = issued.into_parts();
         vacancy.push_send(fd.into(), input, key);
     }
 
     fn send_msg(issued: Issued<Self, T, (sq::Fixed, msg::Message<'_>)>) {
         let (vacancy, key, (slot, message)) = issued.into_parts();
-        vacancy.push(sockets::send_msg(sq::Descriptor::Fixed(slot), message), key);
+        vacancy.push_msg(sq::Descriptor::Fixed(slot), message, key);
+    }
+
+    fn send_msg_fd(issued: Issued<Self, T, (Permit, BorrowedFd<'_>, msg::Message<'_>)>) {
+        let (vacancy, key, (_, fd, message)) = issued.into_parts();
+        vacancy.push_msg(fd.into(), message, key);
     }
 
     fn accept(issued: Issued<Self, T, (sq::Fixed, &mut addr::Storage)>) {
         let (vacancy, key, (listener, peer)) = issued.into_parts();
         let (address, length) = peer.prepare();
-        let mut entry = sockets::accept::<true, false>(listener);
+        let mut entry = sockets::accept::<false>(listener);
         let fields = entry.fields();
         fields.command.address = ptr::from_mut(address) as u64;
         fields.command.offset = (ptr::from_mut(length) as u64).to_ne_bytes();
         vacancy.push(entry, key);
     }
 
-    fn submit(issued: Issued<Self, T, sq::Borrowed<'_>>) {
-        let (vacancy, key, request) = issued.into_parts();
-        vacancy.push(request.0, key);
+    fn poll_fd(issued: Issued<Self, T, (Permit, BorrowedFd<'_>)>) {
+        let (vacancy, key, (_, fd)) = issued.into_parts();
+        let command = Command {
+            options: controls::options(Interest::Readable),
+            ..Command::default()
+        };
+        vacancy.push_file(
+            controls::POLL,
+            fd.as_raw_fd(),
+            sq::Flags::NONE,
+            key,
+            command,
+        );
+    }
+
+    fn recv_fd(issued: Issued<Self, T, (Permit, BorrowedFd<'_>)>) {
+        let (vacancy, key, (_, fd)) = issued.into_parts();
+        vacancy.push(sq::Entry::recv::<GROUP>(fd.into()), key);
+    }
+
+    fn shutdown_fd(issued: Issued<Self, T, (Permit, BorrowedFd<'_>)>) {
+        let (vacancy, key, (_, fd)) = issued.into_parts();
+        vacancy.shut_write(fd.into(), key);
     }
 
     fn open(issued: Issued<Self, T, (BorrowedFd<'_>, &std::ffi::CStr, &OpenHow)>) {
@@ -108,7 +138,7 @@ where
             key,
             Command {
                 address: c"".as_ptr() as u64,
-                length: crate::Metadata::MASK | libc::STATX_INO,
+                length: crate::Metadata::MASK,
                 offset: (output.0.as_mut_ptr() as u64).to_ne_bytes(),
                 options: libc::AT_EMPTY_PATH as u32,
                 ..Command::default()

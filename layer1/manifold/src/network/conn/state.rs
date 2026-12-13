@@ -80,7 +80,11 @@ impl Lifecycle {
             held => held,
         };
         self.closing.set(held | Cause::IMMEDIATE);
-        self.cause().unwrap_or(cause)
+        let class = usize::from(held & !Cause::IMMEDIATE);
+        Cause::ALL
+            .get(class.wrapping_sub(1))
+            .copied()
+            .unwrap_or(cause)
     }
 
     pub(in crate::network::conn) fn is_draining(&self) -> bool {
@@ -99,11 +103,6 @@ impl Lifecycle {
             1..Cause::IMMEDIATE => Some(Closing::Drain),
             _ => Some(Closing::Immediate),
         }
-    }
-
-    pub(crate) fn cause(&self) -> Option<Cause> {
-        let class = usize::from(self.closing.get() & !Cause::IMMEDIATE);
-        Cause::ALL.get(class.wrapping_sub(1)).copied()
     }
 }
 

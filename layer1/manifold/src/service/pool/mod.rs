@@ -46,7 +46,7 @@ type MemberKey<B> = keyed::Ticket<B>;
 #[derive(Clone, Copy)]
 pub(super) struct Target<B> {
     member: MemberKey<B>,
-    health: health::Generation,
+    health: members::Generation,
 }
 
 pub struct Pool<

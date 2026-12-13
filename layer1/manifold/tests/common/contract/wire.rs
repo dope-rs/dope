@@ -1,6 +1,7 @@
 use {
     crate::common::Buffer,
     dope_core::driver::{self, Seed, route::Identity},
+    dope_core::io::transfer,
     dope_manifold::{
         app::receive::{Borrowed, Delivery, Outcome},
         network::{
@@ -28,7 +29,7 @@ use {
         buffer::bytes::TryRetain,
         mem::{self, slot},
     },
-    std::{convert::Infallible, pin::Pin, ptr, task::Poll},
+    std::{convert::Infallible, io, pin::Pin, ptr, task::Poll},
 };
 
 pub struct Output<'a, 'body, const COPY: bool, const REJECT: bool> {
@@ -81,7 +82,7 @@ impl<const COPY: bool, const REJECT: bool> wire::Spec for Wire<COPY, REJECT> {
             if COPY {
                 store.prepare(input);
             } else {
-                for _ in input.take(usize::MAX) {}
+                assert!(input.write_to(transfer::Len::MAX, &mut io::sink()).is_ok());
             }
             Ok(())
         };

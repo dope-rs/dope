@@ -32,7 +32,7 @@ pub(super) fn lifecycle(app: &Spec, project: bool) -> syn::Generics {
             bounds.push(syn::parse_quote! { #inner: #core::topology::lending::Resume<#lifetime> });
         }
         if project && owner.is_control() {
-            bounds.push(syn::parse_quote! { #inner: #core::control::raw::Project<#lifetime> });
+            bounds.push(syn::parse_quote! { #inner: #core::control::Project<#lifetime> });
         } else if !owner.is_loan() {
             bounds.push(syn::parse_quote! { #inner: #core::executor::raw::App<#lifetime> });
         }

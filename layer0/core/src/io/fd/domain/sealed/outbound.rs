@@ -57,11 +57,23 @@ impl Outbound<'_> {
 
 impl Outbound<'_> {
     pub(in crate::io::fd) fn release_slot(&self, slot: handles::OutboundSlot) {
-        let owner = slot.owner();
-        self.0
-            .resident
-            .lifecycle(slot.into())
-            .set(states::SlotState::route(states::Phase::MAPPED, owner));
+        self.release(self.0.resident.lifecycle(slot.into()), slot.owner());
+    }
+
+    pub(in crate::io::fd::domain) fn complete(
+        &self,
+        state: resident::Lifecycle<'_>,
+        owner: route::Id,
+    ) {
+        if state.get().phase() == states::Phase::CLOSING_ZERO {
+            self.release(state, owner);
+        } else {
+            state.set(states::SlotState::route(states::Phase::CLOSED_ONE, owner));
+        }
+    }
+
+    fn release(&self, state: resident::Lifecycle<'_>, owner: route::Id) {
+        state.set(states::SlotState::route(states::Phase::MAPPED, owner));
         if let Some(left) = self.0.retiring[owner.raw() as usize].get() {
             self.settle(owner, left.get() - 1);
         }
@@ -99,7 +111,7 @@ impl<'a> Outbound<'a> {
         self.restore(released.0.into(), self.0.resident.lifecycle(released.0));
     }
 
-    fn restore(&self, index: Index, state: resident::Lifecycle<'_>) {
+    pub(in crate::io::fd::domain) fn restore(&self, index: Index, state: resident::Lifecycle<'_>) {
         let Ok(()) = self.0.outbound.try_restore(index) else {
             unreachable!("retire")
         };

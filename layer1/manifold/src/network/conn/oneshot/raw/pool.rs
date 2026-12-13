@@ -30,9 +30,10 @@ use o3::{
         },
         map,
     },
+    mem::slot::Occupied,
 };
 
-use o3::mem::slot;
+type Source<'p, 'a, 'd, A, P, B, W, R> = Occupied<'p, Request<'a, 'd, A, P, B, W, R>>;
 
 pub struct Pool<'d, ID: Identity, A: 'd, Address: socket::Prepared, B: 'd>
 where
@@ -96,34 +97,15 @@ where
         })
     }
 
-    pub fn try_send<'req>(
+    pub fn submit<'p, 'a, W: Copy, R: Copy>(
         &mut self,
         fds: &outbound::Reserved<'d, ID>,
-        local: indices::SlotIndex,
-        stored: slot::Occupied<'req, Request<'d, A, Address, B>>,
+        source: Source<'p, 'a, 'd, A, Address, B, W, R>,
         driver: &mut driver::Local<'d>,
-    ) -> Submission<'req, Request<'d, A, Address, B>> {
-        self.submit(
-            fds,
-            local,
-            stored,
-            driver,
-            |request| request.address.stream_spec(),
-            slot::Occupied::into_inner,
-        )
-    }
-
-    pub(crate) fn submit<S>(
-        &mut self,
-        fds: &outbound::Reserved<'d, ID>,
-        index: indices::SlotIndex,
-        source: S,
-        driver: &mut driver::Local<'d>,
-        spec: impl FnOnce(&S) -> socket::StreamSpec,
-        take: impl FnOnce(S) -> Request<'d, A, Address, B>,
-    ) -> Result<(), (S, Rejection)> {
+    ) -> Submission<Source<'p, 'a, 'd, A, Address, B, W, R>> {
         use crate::network::conn::oneshot::raw::cell;
 
+        let index = indices::SlotIndex::from_index(source.offer.key().0);
         let oneshot::raw::Access { slot, position } = match self.try_access(index) {
             Ok(Some(access)) => access,
             Ok(None) => return Err((source, Rejection::Rejected(Error::Position(index)))),
@@ -151,7 +133,8 @@ where
             Ok(map::Entry::Occupied(_)) => return Err((source, Rejection::Busy(Busy::Slot))),
             Err(error) => return Err((source, Rejection::Rejected(Error::Deadline(error)))),
         };
-        let open = match handles::Creation::try_new(driver, position.flights, fd, spec(&source)) {
+        let spec = source.address.stream_spec();
+        let open = match handles::Creation::try_new(driver, position.flights, fd, spec) {
             Ok(open) => open,
             Err(error) => {
                 let cause = match error.cause() {
@@ -163,22 +146,25 @@ where
                 return Err((source, cause));
             }
         };
-        let request = take(source);
+        let source = source.into_inner();
+        let payload = source.offer.submit();
         row.insert(routes::Due::Connect {
             epoch: local.parts().epoch(),
-            at: request.connect_deadline,
+            at: source.connect_deadline,
         });
         vacant.insert(oneshot::raw::Cell {
-            authority: Some(request.authority),
-            address: request.address,
-            phase: cell::State::Creating(
-                open,
-                cell::Config {
-                    send_window: request.send_window,
-                    options: request.options,
-                },
-            ),
-            payload: request.payload,
+            control: driver.region_token().bind(cell::Control {
+                authority: Some(source.authority),
+                phase: cell::State::Creating(
+                    open,
+                    cell::Config {
+                        send_window: source.send_window,
+                        options: *source.options,
+                    },
+                ),
+            }),
+            address: *source.address,
+            payload,
         });
         Ok(())
     }

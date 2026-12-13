@@ -69,28 +69,6 @@ impl Plan {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-#[repr(transparent)]
-pub(crate) struct Generation(u64);
-
-pub(crate) enum Next {
-    Advanced(Generation),
-    Exhausted,
-}
-
-impl Generation {
-    pub(crate) const INITIAL: Self = Self(0);
-    pub(crate) const LAST: Self = Self(u64::MAX);
-
-    pub(crate) const fn next(self) -> Next {
-        if self.0 == Self::LAST.0 {
-            Next::Exhausted
-        } else {
-            Next::Advanced(Self(self.0 + 1))
-        }
-    }
-}
-
 #[repr(transparent)]
 pub struct Failures<const LIMIT: u8 = 32>(u8);
 

@@ -1,0 +1,146 @@
+use dope_fiber::session::Drive as _;
+use rustls::ClientConnection;
+use std::{
+    io::{self, Read as _, Write as _},
+    sync::Arc,
+};
+
+use dope::core::driver::{
+    route::{Id, table::conn::Capacity},
+    settings::claim::Needs,
+};
+use dope::core::executor::session::PROPAGATE;
+use dope::core::io::transfer::Length as _;
+use dope::manifold::network::wire::{open, terminal};
+use dope::manifold::timing::Balanced;
+use dope::net::tcp::Tcp;
+use dope_fiber::net::{client::Plan, error::read};
+use dope_test::{
+    harness::{Executor, peer::AcceptScript, scenario::TIMEOUT},
+    reclaim::Reports,
+};
+use dope_tls::{
+    config::keys::Identity,
+    rustls,
+    tls::{Tls, endpoint},
+};
+use o3::buffer::write::consume::Consume as _;
+
+use crate::common::{
+    fiber::client::{ACK, KEY_SEED, PING, PONG},
+    native, state,
+};
+
+#[test]
+fn reconnects() {
+    for mutual in [false, true] {
+        let server = Identity::from_seed(&KEY_SEED).expect("server identity");
+        let client = Identity::from_seed(&[0x6b; 32]).expect("client identity");
+        let pin = mutual.then(|| client.public_key());
+        let config = if mutual {
+            client.mutual(server.public_key())
+        } else {
+            Identity::client(server.public_key())
+        }
+        .expect("client policy");
+        let config = endpoint::Config::from((Arc::new(config), state::name()));
+
+        AcceptScript::with(
+            move |accept| {
+                for _ in 0..2 {
+                    let socket = accept.accept().map_err(native::Error::Peer)?;
+                    let key = Identity::from_seed(&KEY_SEED).expect("server identity");
+                    let config = match pin {
+                        Some(pin) => key.server_auth(pin),
+                        None => key.server(),
+                    }
+                    .expect("server policy");
+                    let mut tls = rustls::ServerConnection::new(Arc::new(config))
+                        .map(rustls::Connection::Server)
+                        .expect("native server connection");
+                    let mut got = Vec::new();
+                    let mut replied = false;
+                    for _ in 0..64 {
+                        native::write(&mut tls, &socket)?;
+                        match tls.reader().read_to_end(&mut got) {
+                            Ok(_) => {}
+                            Err(cause) if cause.kind() == io::ErrorKind::WouldBlock => {}
+                            Err(cause) => return Err(native::Error::Io(cause)),
+                        }
+                        if !replied && got.len() >= PING.len() {
+                            assert_eq!(got, PING);
+                            tls.refresh_traffic_keys().expect("request key update");
+                            tls.writer().write_all(PONG).map_err(native::Error::Io)?;
+                            replied = true;
+                            continue;
+                        }
+                        if got.len() == PING.len() + ACK.len() {
+                            break;
+                        }
+                        native::read(&mut tls, &socket)?;
+                    }
+                    assert_eq!(got, [PING, ACK].concat());
+                }
+                Ok::<_, native::Error>(())
+            },
+            |server| {
+                let addr = server.addr();
+                let plan = Plan::<Tcp, Tls<ClientConnection>>::try_new(Capacity::fixed::<1>())
+                    .expect("client storage");
+                let needs = Needs::from_tree(&plan).expect("client requirements");
+                let driver = needs.resolve::<Balanced>().expect("driver configuration");
+                let mut reports = Reports::<1>::new(driver, [Id::fixed::<0>()]);
+                Executor((),driver.with_queues(state::QUEUES)).try_run(&mut reports, |core, _: &mut (), seed| {
+                        let route = seed.split().1.split().1.rank::<0>();
+                        let Ok(wire) = plan.wire_domain().bind(config);
+                        let store = plan.try_build(core.driver().storage()).expect("client port storage");
+                        let handle = &store;
+                        let machine = store.machine_in(wire, core.driver(), route.split().1).expect("TLS machine");
+                        let result = PROPAGATE.run(core, machine, TIMEOUT, |app| {
+                                for _ in 0..2 {
+                                    let stream = app.drive((), dope_fiber::fiber!('_ => async move {
+                                        handle.connect(addr).await
+                                    }));
+                                    let mut stream = stream.expect("drive TLS connect")
+                                        .map_err(|cause| format!("{:?}", cause.map_ref(open::Error::cause)))
+                                        .expect("connect TLS peer");
+                                    let result = app.drive((), dope_fiber::fiber!('_ => async move {
+                                        assert!(stream.write_all(PING).await.is_ok(), "write request");
+                                        let mut bytes = Vec::with_capacity(PONG.len());
+                                        while bytes.len() < PONG.len() {
+                                            let lease = stream.read().await;
+                                            let mut lease = lease
+                                                .map_err(|cause| format!("{:?}", cause.map_ref(terminal::Error::causes)))
+                                                .expect("read TLS reply")
+                                                .expect("peer reply");
+                                            while !lease.is_empty() {
+                                                let head = lease.as_ref();
+                                                let count = head.len();
+                                                bytes.extend_from_slice(head);
+                                                lease.try_consume(count).expect("consume reply");
+                                            }
+                                        }
+                                        assert_eq!(bytes, PONG);
+                                        assert!(stream.write_all(ACK).await.is_ok(), "write after key update");
+                                        let tail = stream.read().await;
+                                        let cause = match tail {
+                                            Err(read::Read::Edge(read::Edge::Wire(cause))) => Some(cause),
+                                            _ => None,
+                                        }.expect("abrupt native peer EOF must preserve truncation");
+                                        let (cause, closing) = cause.into_parts();
+                                        assert!(closing.is_none());
+                                        assert!(matches!(cause, dope_tls::Error::Io(cause)
+                                            if cause.kind() == io::ErrorKind::UnexpectedEof));
+                                    }));
+                                    assert!(result.is_ok(), "drive TLS round trip");
+                                }
+                        });
+                        assert!(result.is_ok(), "client machine and shutdown");
+                    }).expect("client route");
+                    reports.assert_empty();
+                server.finish().expect("join native TLS peer").expect("native TLS peer");
+            },
+        )
+        .expect("spawn native TLS peer");
+    }
+}

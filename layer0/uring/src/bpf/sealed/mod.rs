@@ -3,7 +3,7 @@ use dope_sys::{Errno, kernel};
 use std::{
     mem::size_of,
     num::NonZero,
-    os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd},
+    os::fd::{AsRawFd as _, OwnedFd, RawFd},
     ptr,
 };
 
@@ -50,8 +50,7 @@ unsafe fn create<A>(command: u32, attr: &A) -> Result<OwnedFd, Errno> {
     // live pointees. These commands return a new descriptor or -1 with errno.
     unsafe {
         let raw = libc::syscall(libc::SYS_bpf, command, ptr::from_ref(attr), size_of::<A>());
-        let value = kernel::raw::Status::new(raw as RawFd).try_value::<Backend, Errno>()?;
-        Ok(OwnedFd::from_raw_fd(value.get()))
+        kernel::raw::Status::try_owned::<Backend, Errno>(raw as RawFd)
     }
 }
 

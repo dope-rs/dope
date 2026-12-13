@@ -86,11 +86,6 @@ impl<'a, 'd, ID: Identity, R> Activation<'a, 'd, ID, R> {
         }
     }
 
-    /// Returns the exact connection attempt being activated.
-    pub const fn attempt(&self) -> attempt::Id<'d, ID> {
-        self.attempt.id()
-    }
-
     pub const fn completion(&self) -> &attempt::Completion<'a, 'd, ID, R> {
         &self.attempt
     }

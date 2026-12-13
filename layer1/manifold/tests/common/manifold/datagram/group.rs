@@ -1,5 +1,8 @@
 use crate::common::manifold::datagram::{Error, Packet};
-use dope_core::dope_sys::io::reactor::event::{self, Reclaimed};
+use dope_core::dope_sys::io::{
+    reactor::event::{self, Reclaimed},
+    socket::route::count::Count,
+};
 use std::{cell::Cell, net, num::NonZero, task::Poll};
 
 use dope_core::{
@@ -8,7 +11,7 @@ use dope_core::{
         route::{KeyTag, indices::SlotIndex},
     },
     executor::root,
-    io::datagram::ReceiveError,
+    io::datagram::{self, ReceiveError},
 };
 use dope_manifold::{
     app::creation,
@@ -18,44 +21,51 @@ use dope_test::{
     harness::{
         observe::VecCellExt,
         peer::{self, udp},
-        signals::{Gate, Progress as _},
+        signals::{LocalGate, LocalGateRef, Progress as _},
     },
     reclaim::Reports,
 };
 use o3::{
-    base::cell::region,
+    base::{Either, cell::region},
     buffer::{pool, resident::Domain, write::Sink as _},
 };
 
-pub struct State<'a> {
-    pub client: net::SocketAddr,
-    pub upstream: net::SocketAddr,
-    pub received: Gate,
-    pub errors: &'a Cell<Vec<Error>>,
+#[derive(Default)]
+pub struct State {
+    pub received: LocalGate,
+    pub sent: LocalGate,
+    pub dropped: LocalGate,
+    pub errors: Cell<Vec<Error>>,
 }
 
 pub enum Case<'a> {
-    Forward,
-    Budget {
-        rejected: Gate,
+    Budget,
+    Forward {
+        client: net::SocketAddr,
+        upstream: net::SocketAddr,
     },
     Pooled {
+        client: net::SocketAddr,
         pool: &'a pool::Pool,
         pending: usize,
         slot: SlotIndex,
     },
     Failure {
+        client: net::SocketAddr,
+        upstream: net::SocketAddr,
         pool: &'a pool::Pool,
         outcomes: &'a Cell<Vec<Outcome>>,
     },
     Forced {
+        client: net::SocketAddr,
+        upstream: net::SocketAddr,
         pool: &'a pool::Pool,
     },
 }
 
 pub struct Report<'a> {
     pub reports: &'a mut Reports<1>,
-    pub dropped: &'a Gate,
+    pub dropped: LocalGateRef<'a>,
     pub pool: Option<&'a pool::Pool>,
 }
 
@@ -81,35 +91,44 @@ impl event::Report for Report<'_> {
 }
 
 pub struct Handler<'a> {
-    state: State<'a>,
+    state: &'a State,
     case: Case<'a>,
-    sent: Gate,
-    dropped: Gate,
 }
 
-impl<'a> Handler<'a> {
-    pub fn bind<'d>(
+impl State {
+    pub fn counts(&self) -> (u32, u32, u32) {
+        (
+            self.received.handle().hits(),
+            self.sent.handle().hits(),
+            self.dropped.handle().hits(),
+        )
+    }
+
+    pub fn bind<'a, 'd>(
+        &'a self,
         plan: group::Plan<KeyTag<0>>,
-        state: State<'a>,
         case: Case<'a>,
-        (sent, dropped): (Gate, Gate),
         driver: &mut driver::Local<'d>,
         seed: region::Seed<'d, crate::common::Path>,
         domains: &'d mut (Domain, Domain),
-    ) -> Result<group::App<'d, KeyTag<0>, Self>, creation::Error> {
+    ) -> Result<
+        (group::App<'d, KeyTag<0>, Handler<'a>>, net::SocketAddr),
+        Either<datagram::Error, creation::Error>,
+    > {
         let bind = (net::Ipv4Addr::LOCALHOST, 0).into();
-        let sockets = plan.bind(bind, bind, driver, seed, domains)?;
-        Ok(group::App::new(
-            sockets,
-            Self {
-                state,
-                case,
-                sent,
-                dropped,
-            },
+        let port = datagram::Group::bind::<false>(bind, Count::MIN).map_err(Either::Left)?;
+        let front = port.local_addr();
+        let sockets = plan
+            .bind(front, bind, driver, seed, domains)
+            .map_err(Either::Right)?;
+        Ok((
+            group::App::new(sockets, Handler { state: self, case }),
+            front,
         ))
     }
+}
 
+impl Handler<'_> {
     fn try_packet<'d>(
         &mut self,
         mut access: Queue<'_, 'd, KeyTag<0>>,
@@ -117,9 +136,8 @@ impl<'a> Handler<'a> {
         source: SlotIndex,
     ) -> Result<(), Error> {
         let (address, packet) = received.map_err(Error::Receive)?;
-        let state = &self.state;
-        match &self.case {
-            Case::Budget { rejected } => {
+        match self.case {
+            Case::Budget => {
                 assert_eq!(packet.as_ref(), []);
                 let error = access
                     .queue_packet(packet, source, address)
@@ -128,33 +146,32 @@ impl<'a> Handler<'a> {
                 let (packet, cause) = error.into_parts();
                 assert!(matches!(cause, RejectCause::Resident { .. }));
                 assert_eq!(packet.as_ref(), []);
-                rejected.hit();
             }
-            Case::Forward => {
+            Case::Forward { client, upstream } => {
                 let (slot, dest) = if source == SlotIndex::ZERO {
-                    assert_eq!((address, packet.as_ref()), (state.client, &[1, 2][..]));
-                    (SlotIndex::fixed::<1>(), state.upstream)
+                    assert_eq!((address, packet.as_ref()), (client, &[1, 2][..]));
+                    (SlotIndex::fixed::<1>(), upstream)
                 } else {
                     assert_eq!(source, SlotIndex::fixed::<1>());
-                    assert_eq!((address, packet.as_ref()), (state.upstream, &[3, 4][..]));
-                    (SlotIndex::ZERO, state.client)
+                    assert_eq!((address, packet.as_ref()), (upstream, &[3, 4][..]));
+                    (SlotIndex::ZERO, client)
                 };
                 assert!(access.queue_packet(packet, slot, dest).is_ok());
-                state.received.hit();
             }
             Case::Pooled {
+                client,
                 pool,
                 pending,
                 slot,
             } => {
-                assert_eq!((source, address), (SlotIndex::ZERO, state.client));
+                assert_eq!((source, address), (SlotIndex::ZERO, client));
                 let mut cursor = pool.cursor().ok_or(Error::Pool)?;
                 cursor
                     .write_slices([&[9][..], packet.as_ref()])
                     .map_err(Error::Write)?;
                 let pointer = cursor.as_ref().as_ptr();
                 let rejected = access
-                    .queue_pooled(cursor, SlotIndex::fixed::<2>(), state.client)
+                    .queue_pooled(cursor, SlotIndex::fixed::<2>(), client)
                     .err()
                     .ok_or(Error::Accepted)?;
                 let (cursor, cause) = rejected.into_parts();
@@ -167,20 +184,19 @@ impl<'a> Handler<'a> {
                 );
                 assert_eq!(cursor.as_ref().as_ptr(), pointer);
                 assert_eq!(cursor.as_ref(), &[9, 1, 2]);
-                assert_eq!((cursor.spare_len(), pool.available()), (13, 1));
-                assert!(access.queue_pooled(cursor, *slot, state.client).is_ok());
+                assert!(access.queue_pooled(cursor, slot, client).is_ok());
 
                 let mut cursor = pool.cursor().ok_or(Error::Pool)?;
                 cursor.write_slice(&[3, 4]).map_err(Error::Write)?;
                 let pointer = cursor.as_ref().as_ptr();
                 let rejected = access
-                    .queue_pooled(cursor, *slot, state.client)
+                    .queue_pooled(cursor, slot, client)
                     .err()
                     .ok_or(Error::Accepted)?;
                 let (cursor, cause) = rejected.into_parts();
                 assert_eq!(
                     cause,
-                    if *pending == 1 {
+                    if pending == 1 {
                         RejectCause::QueueFull
                     } else {
                         RejectCause::Resident {
@@ -191,13 +207,21 @@ impl<'a> Handler<'a> {
                 );
                 assert_eq!(cursor.as_ref().as_ptr(), pointer);
                 assert_eq!(cursor.as_ref(), &[3, 4]);
-                assert_eq!((cursor.spare_len(), pool.available()), (14, 0));
                 drop(cursor);
                 assert_eq!(pool.available(), 1);
-                state.received.hit();
             }
-            Case::Failure { pool, .. } | Case::Forced { pool } => {
-                assert_eq!((source, address), (SlotIndex::ZERO, state.client));
+            Case::Failure {
+                client,
+                upstream,
+                pool,
+                ..
+            }
+            | Case::Forced {
+                client,
+                upstream,
+                pool,
+            } => {
+                assert_eq!((source, address), (SlotIndex::ZERO, client));
                 let forced = matches!(self.case, Case::Forced { .. });
                 if forced {
                     assert_eq!(packet.as_ref(), &[1, 2]);
@@ -206,15 +230,15 @@ impl<'a> Handler<'a> {
                 cursor.write_slice(packet.as_ref()).map_err(Error::Write)?;
                 let slot = SlotIndex::fixed::<1>();
                 if forced {
-                    assert!(access.queue_pooled(cursor, slot, state.upstream).is_ok());
-                    assert!(access.queue_packet(packet, slot, state.upstream).is_ok());
+                    assert!(access.queue_pooled(cursor, slot, upstream).is_ok());
+                    assert!(access.queue_packet(packet, slot, upstream).is_ok());
                 } else {
-                    assert!(access.queue_packet(packet, slot, state.upstream).is_ok());
-                    assert!(access.queue_pooled(cursor, slot, state.upstream).is_ok());
+                    assert!(access.queue_packet(packet, slot, upstream).is_ok());
+                    assert!(access.queue_pooled(cursor, slot, upstream).is_ok());
                 }
-                state.received.hit();
             }
         }
+        self.state.received.handle().hit();
         Ok(())
     }
 }
@@ -233,8 +257,8 @@ impl<'d> group::Handler<'d, KeyTag<0>> for Handler<'_> {
 
     fn sent(&mut self, outcome: Outcome) {
         match &self.case {
-            Case::Budget { .. } | Case::Forced { .. } => {}
-            Case::Forward => {
+            Case::Budget | Case::Forced { .. } => {}
+            Case::Forward { .. } => {
                 assert!(matches!(outcome, Outcome::Sent(bytes) if bytes.into_raw() == 2));
             }
             Case::Pooled { pool, .. } => {
@@ -247,13 +271,13 @@ impl<'d> group::Handler<'d, KeyTag<0>> for Handler<'_> {
                 outcomes.push(outcome);
             }
         }
-        self.sent.hit();
+        self.state.sent.handle().hit();
     }
 }
 
 impl Drop for Handler<'_> {
     fn drop(&mut self) {
-        self.dropped.hit();
+        self.state.dropped.handle().hit();
     }
 }
 

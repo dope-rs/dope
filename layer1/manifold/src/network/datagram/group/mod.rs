@@ -107,10 +107,6 @@ impl<ID: Identity> Plan<ID> {
         })
     }
 
-    pub const fn capacity(&self) -> usize {
-        self.sockets.into_usize()
-    }
-
     pub const fn claim(&self) -> claim::Claim {
         claim::Claim::new(settings::Routes::singleton::<ID>())
             .files(demands::Files::only_out(demands::Outbound::new(
@@ -158,12 +154,12 @@ impl<ID: Identity> Plan<ID> {
                 (members, None)
             };
             let config = Config::<false>::for_datagram(reuse);
-            let (fd, addr) = Install::bind_udp(driver, addr, config)
+            let (fd, _) = Install::bind_udp(driver, addr, config)
                 .map_err(dope_net::BindingError::Bootstrap)
                 .map_err(creation::Error::Binding)?;
             let target = fd.driver().targets().bind(slot, Epoch::INITIAL);
             let receive = Receive::new(target, &fd);
-            storage = place.insert(Member { receive, fd, addr }, ());
+            storage = place.insert(Member { receive, fd }, ());
         };
         members.first().mark();
         Ok(State {
@@ -186,5 +182,4 @@ impl<ID: Identity> Plan<ID> {
 pub(in crate::network::datagram) struct Member<'d, ID: Identity> {
     pub(in crate::network::datagram) receive: Receive<'d, ID>,
     pub(in crate::network::datagram) fd: handles::Datagram<'d>,
-    pub(in crate::network::datagram) addr: net::SocketAddr,
 }

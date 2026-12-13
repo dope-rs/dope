@@ -1,7 +1,5 @@
 use dope_core::io::transfer;
-use dope_net::link::egress::{
-    self, Admission, Credit, Deficit, Entries, Rejection, Resident, lane::Lane,
-};
+use dope_net::link::egress::{self, Admission, Credit, Entries, Rejection, Resident, lane::Lane};
 use o3::{
     base::cell::region,
     depot::{arena::linked::row, queue::pool::fair::credit::Shortage},
@@ -41,13 +39,17 @@ impl<'queue, 'token, 'd, T, M: credit::Access<'d>> Draft<'queue, 'token, 'd, T, 
         };
         let charge = load.charge();
         let cause = match shortage {
-            Shortage::Entries => {
-                egress::Shortage::Entries(Deficit::new(Entries::new(0), Entries::new(1)))
-            }
+            Shortage::Entries => egress::Shortage::Entries {
+                available: Entries::new(0),
+                requested: Entries::new(1),
+            },
             Shortage::Resident {
                 requested: need,
                 available: have,
-            } => egress::Shortage::Resident(Deficit::new(Resident::new(have), Resident::new(need))),
+            } => egress::Shortage::Resident {
+                available: Resident::new(have),
+                requested: Resident::new(need),
+            },
             Shortage::Storage { available: free } => {
                 let cause = Admission::Storage {
                     lane: Lane::at(self.0.index()),

@@ -6,7 +6,6 @@ pub mod bounds;
 mod capacity;
 pub mod conn;
 pub mod entries;
-mod key;
 mod slab;
 
 use std::{hash, marker};
@@ -84,7 +83,6 @@ impl<Tag: route::Tag> hash::Hash for Parts<Tag> {
 }
 
 pub use capacity::Capacity;
-pub use key::Key;
 pub use slab::Slab;
 
 const _: () = {

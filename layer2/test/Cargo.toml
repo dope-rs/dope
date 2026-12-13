@@ -17,9 +17,5 @@ dope-runtime.workspace = true
 o3.workspace = true
 pin-project.workspace = true
 
-[[test]]
-name = "watchdog"
-harness = false
-
 [lints]
 workspace = true

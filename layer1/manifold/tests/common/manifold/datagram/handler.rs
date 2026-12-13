@@ -20,16 +20,13 @@ use {
             settings,
         },
         executor::{self, session::Permit},
-        io::{
-            datagram::{ReceiveError, payload},
-            event::Dispatch,
-        },
+        io::{datagram::ReceiveError, event::Dispatch},
         topology::lending,
     },
     dope_manifold::{
         app::creation,
         network::datagram::{
-            GSO_LIMITS, Prepared, RejectCause, packet,
+            Prepared, RejectCause, packet,
             plan::{Config, Plan},
             send::{self, Outcome, Payload},
             socket::{self, Step},
@@ -42,12 +39,9 @@ use {
     o3::{
         base::{cell::region, num::Epoch},
         buffer::{Residency as _, resident::Domain, storage::provided::account},
-        mem::{Rejected, slot},
+        mem::slot,
     },
-    std::{
-        cell::Cell, marker::PhantomData, mem, net::SocketAddr, num::NonZero, ops::ControlFlow,
-        pin::Pin,
-    },
+    std::{cell::Cell, marker::PhantomData, mem, net::SocketAddr, ops::ControlFlow, pin::Pin},
 };
 
 pub struct Busy {
@@ -67,7 +61,6 @@ pub enum State<'a, 'd, const ID: u8 = 0> {
     Busy(Busy),
     Capacity(Capacity),
     Retained(budget::Receive<'d, ID>),
-    Backlog(budget::Backlog<'a, 'd, ID>),
     Shutdown(shutdown::State),
     Failing(FailingSend<'d, ID>),
     Sequence(Sequence<'a, 'd, ID>),
@@ -252,7 +245,9 @@ unsafe impl<'d, const ID: u8> executor::raw::App<'d> for Handler<'_, 'd, ID> {
     {
         let mut this = owner.project();
         this.socket.as_mut().stop(&mut *driver);
-        this.state.stop();
+        if let State::Shutdown(state) = this.state {
+            state.audit.stop();
+        }
         let now = driver.driver_ref().clock().now();
         while let Some((owner, outcome, payload)) =
             this.socket.as_mut().sender_mut().retire(turn.maint())
@@ -356,25 +351,6 @@ impl<'d, const ID: u8> State<'_, 'd, ID> {
                 let retained = retainer.try_retain(&packet).map_err(Error::Retain)?;
                 this.retained = Some(retained);
                 this.done.hit();
-            }
-            Self::Backlog(this) => {
-                assert!(
-                    matches!(packet.as_ref(), [byte] if u32::from(*byte) == this.received.hits())
-                );
-                let pointer = packet.as_ref().as_ptr();
-                match this.packets.try_push(source, packet) {
-                    Ok(()) => assert_eq!(this.received.hits(), 0),
-                    Err(rejected) => {
-                        let (packet, cause) = rejected.into_parts();
-                        assert_eq!(cause.capacity(), 1);
-                        assert_eq!(packet.as_ref().as_ptr(), pointer);
-                        this.packets.clear();
-                        this.packets
-                            .try_push(source, packet)
-                            .map_err(|rejected| Error::Backlog(rejected.into_parts().1))?;
-                    }
-                }
-                this.received.hit();
             }
             Self::Shutdown(this) => {
                 drop(packet);
@@ -505,20 +481,9 @@ impl<'d, const ID: u8> State<'_, 'd, ID> {
                 let Some(payload) = this.pending.pop_front() else {
                     return Ok(());
                 };
-                let owner = if GSO_LIMITS.is_some() && this.prior.flight.is_some() {
-                    let payload =
-                        payload::Payload::try_gso(payload, NonZero::<u16>::MIN.saturating_add(999))
-                            .map_err(Rejected::discard)
-                            .map_err(Error::Gso)?;
-                    sender
-                        .payload(payload, this.addr)
-                        .map_err(|error| error.cause())
-                } else {
-                    sender
-                        .queue_to(payload, this.addr)
-                        .map_err(|error| error.cause())
-                }
-                .map_err(Error::Rejected)?;
+                let owner = sender
+                    .queue_to(payload, this.addr)
+                    .map_err(|error| Error::Rejected(error.cause()))?;
                 assert!(this.accepted.replace(now).is_none());
                 assert!(this.active.queued.replace(owner).is_none());
                 assert!(this.prior.queued.replace(owner) != Some(owner));
@@ -619,17 +584,6 @@ impl<'d, const ID: u8> State<'_, 'd, ID> {
                 this.flights.push(owner);
                 this.current.flight = Some(owner);
             }
-            _ => {}
-        }
-    }
-
-    fn stop(&mut self) {
-        match self {
-            Self::Backlog(this) if !this.packets.is_empty() => {
-                this.packets.clear();
-                this.cleared.hit();
-            }
-            Self::Shutdown(this) => this.audit.stop(),
             _ => {}
         }
     }

@@ -13,12 +13,7 @@ use crate::{
     reactor::{
         Held,
         buffers::{cleanup, probe::Canary},
-        ring::{
-            self, Session, Stage, Stored,
-            session::Direct,
-            teardown::Resources,
-            wait::{self, Owner as _, Waiting},
-        },
+        ring::{self, Session, Stage, Stored, session::Direct, teardown::Resources, wait},
     },
 };
 
@@ -123,29 +118,27 @@ impl<T: complete::Token, L: buffer::Canary, P: Copy> Recovery<T, L, P> {
         closed: impl FnOnce(Closed<Session<T, cleanup::Pending, F>>) -> Pending<T, L>,
         slot: slot::Vacant<'p, Resources<T, L, P>>,
     ) -> Stored<'p, T, L, P> {
-        let Stopped { state, cause } = stopped;
-        let waiting = match state {
-            State::Idle(state) => {
-                return Self::closed(state.try_close(), primary, closed, slot);
-            }
-            State::Active(state) => Waiting::resume(Stopped { state, cause }),
-        };
-        match waiting {
-            Ok(Waiting { state, probe }) => Self::pending(
-                state,
-                Stopped {
-                    state: State::Active(probe),
-                    cause: primary,
-                },
-                active,
-                closed,
-                slot,
-            ),
-            Err(failed) => {
-                let state = active(failed.active());
-                Err(slot.insert(Resources::from(Self { primary, state })))
-            }
+        let (mut state, phase) = stopped.state;
+        if let State::Active(probe) = phase
+            && let Some(observed) = stopped.cause.unread()
+            && let Err(cause) = wait::acknowledge(state.ring(), probe, observed)
+        {
+            let state = active(Stopped {
+                state: (state, phase),
+                cause,
+            });
+            return Err(slot.insert(Resources::from(Self { primary, state })));
         }
+        Self::pending(
+            state,
+            Stopped {
+                state: phase,
+                cause: primary,
+            },
+            active,
+            closed,
+            slot,
+        )
     }
 
     fn closed<'p, S>(
@@ -179,10 +172,10 @@ impl<T: complete::Token, L: buffer::Canary, P: Copy> Recovery<T, L, P> {
         if let State::Active(probe) = phase
             && let Err(failure) = wait::cancel_active(state.ring(), probe)
         {
-            let state = active(failure.map(|phase| match phase {
-                State::Idle(()) => State::Idle(state),
-                State::Active(probe) => State::Active(Waiting { state, probe }),
-            }));
+            let state = active(Stopped {
+                state: (state, failure.state),
+                cause: failure.cause,
+            });
             return Err(slot.insert(Resources::from(Self { primary, state })));
         }
         Self::closed(state.try_close(), primary, closed, slot)

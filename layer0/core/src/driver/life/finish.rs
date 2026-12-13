@@ -9,14 +9,7 @@ use o3::{base::cell::region, mem::Lease};
 
 use crate::{
     Reported,
-    driver::{
-        self,
-        life::{Failure, Lifecycle},
-        receive::credit,
-        retained::flight,
-        route,
-        schedule::clock,
-    },
+    driver::{self, life::Lifecycle, receive::credit, retained::flight, route, schedule::clock},
     io::transfer,
 };
 
@@ -32,19 +25,16 @@ pub struct Finish<'a, 'd, Report> {
 }
 
 impl<'a, 'd, Report: event::Report<Event = Reported>> Finish<'a, 'd, Report> {
-    pub(super) fn try_new(
-        life: &'a mut Lifecycle<'d, Report>,
-        forced: bool,
-    ) -> Result<Self, Failure> {
-        let proof = life.try_stop::<true>()?;
-        Ok(Self {
+    pub(super) fn new(life: &'a mut Lifecycle<'d, Report>, forced: bool) -> Self {
+        let proof = life.stop::<true>();
+        Self {
             driver: life.local.driver,
             region: &mut life.local.region,
             report: life.report,
             stopped: life.local.flights.stop(proof),
-            forced,
+            forced: forced || life.local.backend.retired.is_some(),
             disarm: None,
-        })
+        }
     }
 
     /// Returns whether cooperative draining ended before owner quiescence. The
@@ -98,10 +88,6 @@ impl<'a, 'd, Report: event::Report<Event = Reported>> Finish<'a, 'd, Report> {
         self.region
     }
 
-    pub fn state_token<'f>(&'f mut self) -> &'f mut region::Token<region::Identity<'d, 1>> {
-        &mut self.region.1
-    }
-
     pub fn split(
         &mut self,
     ) -> (
@@ -141,16 +127,8 @@ impl Ended {
         self,
         life: &mut Lifecycle<'d, Report>,
     ) -> Option<Errno> {
-        self.try_complete(life)
-            .unwrap_or_else(|cause| cause.terminate())
-    }
-
-    pub(crate) fn try_complete<'d, Report: event::Report<Event = Reported>>(
-        self,
-        life: &mut Lifecycle<'d, Report>,
-    ) -> Result<Option<Errno>, Failure> {
-        life.try_finish::<false, true>()?;
-        Ok(self.0)
+        life.finish::<false, true>();
+        self.0
     }
 }
 

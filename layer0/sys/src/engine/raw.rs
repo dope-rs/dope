@@ -78,7 +78,7 @@ pub trait Native: Prepare + route::Source {
     type Removed: Copy;
     type Kept<T: complete::Token, L: buffer::Canary>: memory::Cleanup<Self::Refuse<T, L>>;
     type Freed<T: complete::Token, L: buffer::Canary>: memory::Cleanup<(Self::Removed, Self::Slot)>;
-    type Stopped<T: complete::Token, L: buffer::Receive, S>: shutdown::Cleanup;
+    type Stopped<T: complete::Token, L: buffer::Receive>: shutdown::Cleanup;
 
     /// # Safety
     /// Retain the returned buffer context alongside the backend until native
@@ -91,21 +91,8 @@ pub trait Native: Prepare + route::Source {
         T: complete::Token,
         L: buffer::Canary;
 
-    fn try_stop<T: complete::Token, L: buffer::Receive, S>(
+    fn try_stop<T: complete::Token, L: buffer::Receive>(
         ring: Self::Ring<T, L>,
         context: Self::Pool<L>,
-        keep: Box<[S]>,
-    ) -> Result<(), Self::Stopped<T, L, S>>;
-
-    /// # Safety
-    /// The joined worker must be this slot's sole issuer. Keep its original ring,
-    /// context and tuning storage together until all user-address loans have ended.
-    unsafe fn try_end<T: complete::Token, L: buffer::Receive, S>(
-        ring: Self::Ring<T, L>,
-        context: Self::Pool<L>,
-        keep: Box<[S]>,
-        _: crate::thread::raw::Ended,
-    ) -> Result<(), Self::Stopped<T, L, S>> {
-        Self::try_stop(ring, context, keep)
-    }
+    ) -> Result<(), Self::Stopped<T, L>>;
 }

@@ -22,19 +22,8 @@ impl<'a, T> Queue<'a, T> {
         self.0.publish();
     }
 
-    /// Publishes consumed CQEs and then acquires completions produced since the
-    /// preceding acquisition.
-    pub fn refresh(&mut self) {
-        self.0.publish();
-        self.0.acquire();
-    }
-
-    pub fn len(&self) -> bounded::raw::U32<0, { u32::MAX }> {
+    pub(crate) fn len(&self) -> bounded::raw::U32<0, { u32::MAX }> {
         bounded::raw::U32::clamp(self.0.available as usize)
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
     }
 
     pub fn pop(&mut self) -> Option<cqe::Cqe<T>> {

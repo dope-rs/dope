@@ -15,15 +15,15 @@ use dope_manifold::{
         },
     },
 };
-use dope_test::harness::{observe::Trace, signals::Gate};
+use dope_test::harness::{observe::Trace, signals::LocalGateRef};
 use o3::buffer::{bytes::TryRetain, resident, storage, write::Sink as _, write::consume};
 
 use crate::common::manifold::listener::finish::close::wire::Wire;
 
 pub struct App<'a> {
-    pub(crate) payload: Option<Vec<u8>>,
-    pub(crate) close: Gate,
-    pub(crate) chunk: Option<Gate>,
+    pub(crate) payload: Option<&'a [u8]>,
+    pub(crate) close: LocalGateRef<'a>,
+    pub(crate) chunk: Option<LocalGateRef<'a>>,
     pub(crate) timeout: Option<deadline::Kind>,
     pub(crate) abandon: bool,
     pub(crate) faults: &'a Trace<Failure, 4>,
@@ -105,7 +105,7 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App<'_> {
                 self.faults.record(Failure::Work { before, after });
             }
         }
-        if let Some(gate) = self.chunk.as_ref() {
+        if let Some(gate) = self.chunk {
             gate.hit();
         } else {
             self.faults.record(Failure::Receipt);
@@ -136,10 +136,10 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App<'_> {
             self.faults.record(Failure::Empty);
             return Outcome::CloseAfter;
         }
-        if let Some(gate) = self.as_ref().get_ref().chunk.as_ref() {
+        if let Some(gate) = self.chunk {
             gate.hit();
         }
-        let Some(reply) = self.as_ref().get_ref().payload.as_ref() else {
+        let Some(reply) = self.payload else {
             return Outcome::Continue;
         };
         let mut backing = MaybeUninit::uninit();
@@ -182,7 +182,7 @@ impl<'w, 'd: 'w, ID: Identity> events::Closing<'w, 'd, ID, Self> for App<'_> {
                 if *state > 1 {
                     self.faults.record(Failure::Close(*state));
                 }
-                self.as_ref().get_ref().close.hit();
+                self.close.hit();
             }
             events::End::Retired(conn) => {
                 if let Some(expected) = self.timeout {

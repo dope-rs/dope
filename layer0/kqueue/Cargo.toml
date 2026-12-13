@@ -22,10 +22,7 @@ o3.workspace = true
 
 [dev-dependencies]
 dope-core = { path = "../core", version = "0.79.0" }
-
-[[test]]
-name = "commits_interrupted"
-harness = false
+dope-test.workspace = true
 
 [lints]
 workspace = true

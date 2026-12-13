@@ -6,7 +6,7 @@ use crate::reactor::sq;
 
 /// An SQE tied to every borrowed address encoded in it.
 #[repr(transparent)]
-pub struct Borrowed<'a>(pub(super) sq::Entry, marker::PhantomData<&'a mut ()>);
+pub(crate) struct Borrowed<'a>(sq::Entry, marker::PhantomData<&'a mut ()>);
 
 impl<'a> Borrowed<'a> {
     pub(crate) const fn new(entry: sq::Entry) -> Self {

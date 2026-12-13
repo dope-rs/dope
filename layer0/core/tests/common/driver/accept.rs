@@ -1,8 +1,5 @@
 use dope_core::dope_sys::io::{
-    reactor::{
-        complete::flags::Flow,
-        event::{Report, kind},
-    },
+    reactor::event::{Report, kind},
     socket::addr,
 };
 use dope_core::executor::root::Runner as _;
@@ -23,7 +20,6 @@ use std::{
 };
 
 use dope_core::{
-    dope_sys::engine::admit,
     driver::{
         self,
         life::finish,
@@ -40,11 +36,8 @@ use dope_core::{
         socket::{
             BindError, Listener,
             install::{self, Install},
-            peer::Query,
-            pending,
         },
     },
-    ring::{Engine, Spec},
 };
 
 type Route = route::KeyTag<0, kind::Accept>;
@@ -77,37 +70,6 @@ impl<'d, ID: route::App, B: Copy + 'd> executor::Observer<'d> for Capture<'_, 'd
     }
 }
 
-type Answer<'d> = Result<Query<'d>, pending::Rejection<'d>>;
-
-pub struct Ask<'a, 'd> {
-    pub flights: &'a flight::raw::Slots<'d, route::KeyTag<0>>,
-    pub target: route::Target<'d, route::KeyTag<0>>,
-    pub fd: Option<Descriptor<'d>>,
-    pub probe: Option<&'a mut Option<Descriptor<'d>>>,
-    pub abandon: bool,
-}
-
-impl<'d> root::Root<'d> for Ask<'_, 'd> {
-    type Output = (Option<Answer<'d>>, Option<Answer<'d>>);
-
-    fn poll(context: root::Context<'_, 'd, Self>) -> Poll<Self::Output> {
-        let (this, _, _, driver) = context.into_parts();
-        let this = this.get_mut();
-        let Some(fd) = this.fd.take() else {
-            return Poll::Ready((None, None));
-        };
-        let query = this.flights.peer(driver, this.target, fd);
-        if !matches!(query, Ok(Query::Pending(_))) {
-            return Poll::Ready((Some(query), None));
-        }
-        let probe = match this.probe.take().and_then(Option::take) {
-            Some(listener) => Some(this.flights.peer(driver, this.target, listener)),
-            None => None,
-        };
-        Poll::Ready(((!this.abandon).then_some(query), probe))
-    }
-}
-
 pub struct Next<'a, 'd>(pub &'a Cell<Option<Kind<'d>>>);
 
 impl<'d> root::Root<'d> for Next<'_, 'd> {
@@ -120,29 +82,6 @@ impl<'d> root::Root<'d> for Next<'_, 'd> {
             wake.wake();
             Poll::Pending
         }
-    }
-}
-
-pub struct Cancel<'a, 'd>(pub &'a flight::Flight<'d, kind::AcceptFd>);
-
-impl<'d> Cancel<'_, 'd> {
-    pub fn check(self, event: Kind<'d>) {
-        let Kind::AcceptFd(done) = event else {
-            unreachable!("cancel");
-        };
-        let (token, flow, result) = done.into_batch();
-        assert!(self.0.matches(token));
-        assert_eq!(flow, Flow::Last);
-        assert!(matches!(result, Err(dope_core::Errno::CANCELED)));
-    }
-}
-
-impl<'d> root::Root<'d> for Cancel<'_, 'd> {
-    type Output = Result<admit::Cancelled, admit::Error<<Engine as Spec>::Reject>>;
-
-    fn poll(context: root::Context<'_, 'd, Self>) -> Poll<Self::Output> {
-        let (this, _, _, driver) = context.into_parts();
-        Poll::Ready(this.0.try_cancel(driver))
     }
 }
 

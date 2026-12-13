@@ -12,7 +12,7 @@ use dope_sys::{
         fd::Fd as _,
         file::{File, Kind, Offset, metadata},
         pipe, request, socket,
-        socket::{Setup, accept, addr, gso, msg, option, option::fast, record, route},
+        socket::{Setup, accept, addr, gso, msg::source, option, option::fast, record, route},
     },
     kernel,
     ring::cqe::outcome::Returned,
@@ -24,7 +24,7 @@ use o3::{base::num::Step, depot};
 use crate::{
     file::Options,
     ring::{Slot, sealed::slots::Slots},
-    sockets::Handle,
+    sockets::{Handle, control::Control},
     store::permit::Queue,
     table::change,
 };
@@ -53,18 +53,7 @@ impl Metadata {
     pub const UNINIT: Self = Self(MaybeUninit::uninit());
 
     pub fn try_kind_len(issued: Issued<(), (), &Self>) -> Result<(Kind, Offset), metadata::Error> {
-        Self::kind_len(sealed::completed(issued))
-    }
-
-    pub fn try_result(
-        issued: Issued<(), (), &Self>,
-    ) -> Result<(Kind, Offset, Option<metadata::Identity>), metadata::Error> {
         let value = sealed::completed(issued);
-        let (kind, len) = Self::kind_len(value)?;
-        Ok((kind, len, Some(value.identity())))
-    }
-
-    fn kind_len(value: &metadata::Metadata) -> Result<(Kind, Offset), metadata::Error> {
         let size = value.size();
         let len = Offset::new(size as u64).ok_or(metadata::Error::Negative(size))?;
         Ok((value.kind(), len))
@@ -79,8 +68,9 @@ pub enum Listening {
 }
 
 impl Backend {
-    /// The slot table bounds ordinary descriptors before the process file limit applies.
-    pub const REGISTERED_FILE_LIMIT: usize = <Slots as change::Slots>::MAX;
+    pub fn file_limit(soft: usize) -> usize {
+        soft.min(<Slots as change::Slots>::MAX)
+    }
 
     pub fn try_crc32() -> Result<bool, Errno> {
         Self::crc32().map_or_else(sealed::crc32, Ok)
@@ -140,7 +130,6 @@ impl accept::Source for Backend {
 pub enum Unsupported {}
 
 impl accept::Batch for Backend {
-    type Request<'a> = Unsupported;
     type Select<Enabled, Disabled> = Disabled;
     type Permit = Unsupported;
 
@@ -153,22 +142,6 @@ impl accept::Batch for Backend {
         _: BorrowedFd<'_>,
         _: addr::Output<'_>,
     ) -> Result<OwnedFd, Errno> {
-        match permit {}
-    }
-
-    fn poll(permit: Unsupported, _: BorrowedFd<'_>) -> Unsupported {
-        match permit {}
-    }
-
-    fn recv(permit: Unsupported, _: BorrowedFd<'_>) -> Unsupported {
-        match permit {}
-    }
-
-    fn send_msg<'a>(permit: Unsupported, _: BorrowedFd<'a>, _: msg::Message<'a>) -> Unsupported {
-        match permit {}
-    }
-
-    fn shutdown(permit: Unsupported, _: BorrowedFd<'_>) -> Unsupported {
         match permit {}
     }
 }
@@ -196,6 +169,10 @@ impl gso::Source for Backend {
     type Mode = convert::Infallible;
 }
 
+impl source::Source for Backend {
+    type Control = Control;
+}
+
 impl kernel::Source for Backend {
     type Install<S: Copy + Eq> = Install<S>;
     type Returned = Returned;
@@ -205,13 +182,13 @@ impl kernel::Source for Backend {
 impl Thread for Backend {
     type Timer = convert::Infallible;
     type Receiver = sealed::Receiver;
-    type Cpus = iter::Empty<affinity::Cpu>;
+    type Cpus = iter::Empty<affinity::raw::Cpu>;
 
     fn current() -> Result<Self::Cpus, affinity::Error> {
         Err(affinity::Error::DiscoveryUnsupported)
     }
 
-    fn bind(cpu: affinity::Cpu) -> Result<(), affinity::Error> {
+    fn bind(cpu: affinity::raw::Cpu) -> Result<(), affinity::Error> {
         Err(affinity::Error::BindingUnsupported { cpu })
     }
 }

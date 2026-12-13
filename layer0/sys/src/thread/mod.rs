@@ -9,7 +9,6 @@ pub mod timer;
 pub use sealed::workers::{Builder, Entry, Error, Finished, Join, Slot, Workers};
 
 pub mod affinity;
-pub mod raw;
 
 cfg_select! {
     target_arch = "aarch64" => {
@@ -49,6 +48,6 @@ pub trait Thread: errno::Source {
     fn entropy<const N: usize>(
         bytes: &mut mem::MaybeUninit<[u8; N]>,
     ) -> Result<&mut [u8; N], Errno> {
-        raw::entropy::<Self, N>(bytes)
+        sealed::entropy::<Self, N>(bytes)
     }
 }

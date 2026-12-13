@@ -46,10 +46,6 @@ impl<'app, 'd, D, Q, Report: event::Report<Event = crate::Reported>> App<'app, '
 where
     D: executor::raw::Layout<'d>,
 {
-    pub fn state_token(&mut self) -> &mut region::Token<region::Identity<'d, 1>> {
-        &mut self.core.driver().regions_mut().1
-    }
-
     pub fn provide<'provider, P: client::Provider<'d>>(
         &self,
         provider: pin::Pin<&'provider P>,
@@ -129,14 +125,6 @@ where
                 progress,
             },
         })
-    }
-
-    pub fn complete(&mut self, source: clock::Bound<clock::Span>) -> Result<(), drive::Error> {
-        let observer = self.core.source;
-        match self.settle(self.admit(source)?, observer)? {
-            ControlFlow::Break(()) => Err(drive::Error::Shutdown),
-            ControlFlow::Continue(()) => Ok(()),
-        }
     }
 
     pub fn run<C: clock::Input<'d>>(
@@ -247,21 +235,6 @@ where
         self.poll_root(source, root, self.core.source)
     }
 
-    fn settle<C, O>(&mut self, source: C, observer: &O) -> Result<ControlFlow<()>, drive::Error>
-    where
-        C: clock::Time,
-        O: executor::Startup<Q>,
-    {
-        loop {
-            let (mut core, (events, status)) = self.dispatch(source.tick()?, observer)?;
-            match core.complete::<C>(events, status)? {
-                ControlFlow::Break(()) => return Ok(ControlFlow::Break(())),
-                ControlFlow::Continue(true) => return Ok(ControlFlow::Continue(())),
-                ControlFlow::Continue(false) => {}
-            }
-        }
-    }
-
     pub(crate) fn poll_root<R, C, O>(
         &mut self,
         source: C,
@@ -321,13 +294,12 @@ where
                 }
             }
         };
-        let state = core.complete::<C>(events, status)?;
+        let mut state = core.complete::<C>(events, status)?;
         drop(core);
-        let state = match state {
-            ControlFlow::Break(()) => ControlFlow::Break(()),
-            ControlFlow::Continue(true) => ControlFlow::Continue(()),
-            ControlFlow::Continue(false) => self.settle(source, observer)?,
-        };
+        while let ControlFlow::Continue(false) = state {
+            let (mut core, (events, status)) = self.dispatch(source.tick()?, observer)?;
+            state = core.complete::<C>(events, status)?;
+        }
         if state.is_break() {
             self.core.lifecycle.pending = Some(life::Shutdown::Observed);
         }

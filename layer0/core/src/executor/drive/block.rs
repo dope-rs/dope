@@ -6,7 +6,7 @@ use crate::driver::{self, result::poll, route::indices, schedule::ready};
 use drive::{clock, clock::Time as _, turn};
 use turn::{routes, scope};
 
-use crate::executor::{self, boot, drive};
+use crate::executor::{self, boot, drive, root};
 
 pub(crate) fn run_boot<'run, 'd, R, Q, Report: event::Report<Event = crate::Reported>>(
     state: Result<scope::Boot<'run, 'd, Report>, drive::Error>,
@@ -22,15 +22,14 @@ where
     let source = clock::wall();
     let wake = slot.target();
     let driver = state.driver_ref();
-    let mut cause = boot::Cause::Start;
+    let mut first = true;
     loop {
         let tick = source.start();
         let mut core = state.begin(tick);
         let (events, status) = core.dispatch::<Q, Q>((), observer)?;
         let observed = slot.take();
-        if matches!(cause, boot::Cause::Start) || matches!(observed, ready::Readiness::Ready) {
-            let context = boot::Context::new(wake, core.turn.turn().app(), cause);
-            match R::poll(root, context) {
+        if first || matches!(observed, ready::Readiness::Ready) {
+            match R::poll(root, root::Budget::new(wake, core.turn.turn().app())) {
                 boot::Poll::Pending(next) => root = next,
                 boot::Poll::Ready(output) => {
                     let mut events = events;
@@ -76,7 +75,7 @@ where
                 }
             }
         }
-        cause = boot::Cause::Wake;
+        first = false;
         let idle = match core.park(events, status) {
             Ok(ControlFlow::Continue(idle)) => idle,
             Ok(ControlFlow::Break(())) => {

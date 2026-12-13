@@ -1,7 +1,7 @@
 use std::{
     io,
     num::NonZeroUsize,
-    os::fd::{self, AsFd as _, AsRawFd as _},
+    os::fd::{self, AsFd as _},
     os::unix::net::UnixStream,
     time::Duration,
 };

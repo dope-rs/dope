@@ -5,10 +5,7 @@ use crate::network::{
     Setup,
     conn::{Cause, Stated, setup::Native},
 };
-use std::{
-    mem::{align_of, size_of},
-    task::Poll,
-};
+use std::mem::{align_of, size_of};
 
 use dope_core::{
     driver::{
@@ -180,10 +177,6 @@ impl<'a, 'w, 'd, ID: Identity, W: wire::Spec + 'w + 'd, N: Native<'d>> Ref<'a, '
         self.control.fields().terminal.is_done()
     }
 
-    pub fn protocol(self) -> Poll<Option<&'a [u8]>> {
-        self.control.fields().protocol()
-    }
-
     pub fn is_closing(&self) -> bool {
         self.control.fields().is_closing()
     }
@@ -209,7 +202,7 @@ pub struct Retired<'a, 'd, ID: Identity> {
     id: Id<'d, ID>,
     failure: Option<&'a Failure>,
     transmit: Option<Transmit>,
-    cause: Cause,
+    pub cause: Cause,
 }
 
 impl<'a, 'd, ID: Identity> Retired<'a, 'd, ID> {
@@ -225,10 +218,6 @@ impl<'a, 'd, ID: Identity> Retired<'a, 'd, ID> {
             transmit,
             cause,
         }
-    }
-
-    pub const fn cause(&self) -> Cause {
-        self.cause
     }
 
     pub fn id(&self) -> Id<'d, ID> {
@@ -322,10 +311,6 @@ impl<'a, 'w, 'd, X: Spec<'d>> Ctx<'a, 'w, 'd, X> {
         }
     }
 
-    pub fn failure(&self) -> Option<&Failure> {
-        self.egress.native.state.failure.as_ref()
-    }
-
     pub fn close_after(&mut self, cause: Stated) {
         let (_, (_, fields)) = &mut *self.egress.native.source;
         fields.close_after(cause.into());
@@ -401,14 +386,18 @@ impl<'a, 'w, 'd, X: Spec<'d>> Ctx<'a, 'w, 'd, X> {
         S: mem::raw::Convert<X::Body, BRANCH> + 'd,
     {
         let Some(work) = self.work.lease() else {
-            return Err(write::defer(value, self.control().wake_target()));
+            self.control().wake_target().wake();
+            return Err(Rejected::new(
+                value,
+                body::Error::Deferred(write::Deferred::Turn),
+            ));
         };
         let geometry = value.get().0.geometry();
         let writer = match write::Writer::reserve(self, driver, geometry) {
             Ok(writer) => writer,
             Err(cause) => return Err(Rejected::new(value, cause)),
         };
-        writer.commit::<S, BRANCH, false>(value, geometry, work)
+        Ok(writer.commit::<S, BRANCH>(value, geometry, work))
     }
 
     pub fn try_drain(self) -> Result<Drain<'a, 'w, 'd, X>, Self> {

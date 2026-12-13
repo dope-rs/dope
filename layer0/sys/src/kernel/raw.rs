@@ -1,13 +1,11 @@
-use std::num;
-
-use o3::base::num::bounded;
+use std::{
+    num,
+    os::fd::{FromRawFd, OwnedFd, RawFd},
+};
 
 use crate::{
-    Errno,
-    kernel::{
-        self,
-        errno::{self, Source},
-    },
+    Count, Errno,
+    kernel::errno::{self, Source},
 };
 
 /// A positive errno established by one native failure or completion field.
@@ -31,14 +29,6 @@ impl Code {
     /// `raw` is positive, as established by the unchanged native error field.
     pub const unsafe fn new(raw: i32) -> Self {
         Self(unsafe { num::NonZero::new_unchecked(raw) })
-    }
-
-    /// Retains the errno one native completion field reports, if any.
-    ///
-    /// # Safety
-    /// `raw` is that completion's exact field: zero or a positive c_int.
-    pub unsafe fn from_native(raw: libc::intptr_t) -> Option<Self> {
-        num::NonZero::new(raw as i32).map(Self)
     }
 }
 
@@ -71,8 +61,7 @@ impl Status<-1, 0> {
     /// # Safety
     /// On failure, `S` reads this call's positive, unchanged errno.
     pub unsafe fn try_zero<S: Source + ?Sized, E: From<Errno>>(self) -> Result<(), E> {
-        // SAFETY: -1..=0 is Exact<0>'s domain; S keeps the caller's errno contract.
-        unsafe { Exact::<0>(self.0).try_admit::<S, E>() }
+        unsafe { self.try_exact::<0, S, E>() }
     }
 }
 
@@ -93,16 +82,12 @@ impl Status<-1, { i32::MAX }> {
         Self(raw as libc::c_int)
     }
 
-    /// Converts the retained native scalar domain without checking its range again.
-    ///
     /// # Safety
-    /// On failure, `S` reads this call's positive, unchanged errno.
-    pub unsafe fn try_value<S: Source + ?Sized, E: From<Errno>>(self) -> Result<kernel::Value, E> {
-        if self.0 == -1 {
-            // SAFETY: the caller retains this failed call's positive, unchanged errno.
-            Err(E::from(unsafe { Code::last::<S>() }.into()))
-        } else {
-            Ok(kernel::Value(self.0))
+    /// `raw` transfers sole ownership of a new descriptor or is -1 with unchanged positive errno.
+    pub unsafe fn try_owned<S: Source + ?Sized, E: From<Errno>>(raw: RawFd) -> Result<OwnedFd, E> {
+        unsafe {
+            let fd = Self(raw).try_count::<S, E>()?;
+            Ok(OwnedFd::from_raw_fd(fd.get().cast_signed()))
         }
     }
 
@@ -111,32 +96,21 @@ impl Status<-1, { i32::MAX }> {
     /// # Safety
     /// On failure, `S` reads this call's positive, unchanged errno.
     pub unsafe fn try_count<S: Source + ?Sized, E: From<Errno>>(self) -> Result<Count, E> {
-        // SAFETY: the caller retains this failed call's positive, unchanged errno.
-        Ok(Count::new(unsafe { self.try_value::<S, E>() }?))
-    }
-
-    /// Tightens this scalar to one operation's exact `-1`-or-`VALUE` return.
-    ///
-    /// # Safety
-    /// That operation reports exactly `VALUE` or -1 for these arguments.
-    pub const unsafe fn admit_exact<const VALUE: libc::c_int>(self) -> Exact<VALUE> {
-        Exact(self.0)
+        match Count::new(self.0 as u32) {
+            Some(count) => Ok(count),
+            None => Err(E::from(unsafe { Code::last::<S>() }.into())),
+        }
     }
 }
 
-/// One native return whose producer reports exactly -1 or its one success value,
-/// so the ABI's exactness proof is discharged once at admission and the decoder
-/// below is total without a second range check.
-#[derive(Clone, Copy, Debug)]
-#[repr(transparent)]
-pub struct Exact<const VALUE: libc::c_int>(libc::c_int);
-
-impl<const VALUE: libc::c_int> Exact<VALUE> {
-    /// Decodes the admitted success value without re-deriving its domain.
-    ///
+impl<const MAX: libc::c_int> Status<-1, MAX> {
     /// # Safety
+    /// That operation reports exactly `VALUE` or -1 for these arguments.
     /// On failure, `S` reads this call's positive, unchanged errno.
-    pub unsafe fn try_admit<S: Source + ?Sized, E: From<Errno>>(self) -> Result<(), E> {
+    pub unsafe fn try_exact<const VALUE: libc::c_int, S: Source + ?Sized, E: From<Errno>>(
+        self,
+    ) -> Result<(), E> {
+        const { assert!(0 <= VALUE && VALUE <= MAX) };
         if self.0 == VALUE {
             Ok(())
         } else {
@@ -147,32 +121,11 @@ impl<const VALUE: libc::c_int> Exact<VALUE> {
 }
 
 impl Status<0, { i32::MAX }> {
-    /// Decodes the error code returned directly by a pthread operation.
-    pub fn try_pthread(self) -> Result<(), Errno> {
+    /// Decodes zero or a directly reported positive errno.
+    pub fn try_direct(self) -> Result<(), Errno> {
         match num::NonZero::new(self.0) {
             Some(code) => Err(Errno(code)),
             None => Ok(()),
         }
-    }
-}
-
-/// One completed native count retaining its admitted ABI bound.
-#[derive(Clone, Copy, Debug)]
-#[repr(transparent)]
-pub struct Count(bounded::raw::U32<0, { i32::MAX as u32 }>);
-
-impl Count {
-    /// Retains the count one count-returning operation completed within its operand.
-    const fn new(value: kernel::Value) -> Self {
-        // SAFETY: Value admits exactly 0..=i32::MAX, the bound retained here.
-        Self(unsafe { bounded::raw::U32::from_proven(value.get() as u32) })
-    }
-
-    pub const fn get(self) -> usize {
-        self.0.into_usize()
-    }
-
-    pub const fn bounded(self) -> bounded::raw::U32<0, { i32::MAX as u32 }> {
-        self.0
     }
 }

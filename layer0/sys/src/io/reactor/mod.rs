@@ -8,13 +8,6 @@ use crate::Errno;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Full;
 
-impl Full {
-    pub fn retry(self, retry: &mut bool) -> Self {
-        *retry = true;
-        self
-    }
-}
-
 /// Failure while creating a kernel event queue.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Create {

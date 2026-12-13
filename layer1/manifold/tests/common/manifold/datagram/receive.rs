@@ -4,7 +4,7 @@ use dope_core::{
         complete::flags::Flow,
         event::{Reclaimed, kind},
     },
-    driver::route::kind::{Any, Kind},
+    driver::route::kind::Any,
 };
 use dope_manifold::network::datagram::socket;
 use dope_test::reclaim::{Matches, Reports};
@@ -27,10 +27,7 @@ pub struct Receive<ID: Identity>(pub(crate) table::Parts<<ID as Materialize<kind
 impl<ID: Identity> Matches<crate::common::Reported> for Receive<ID> {
     fn matches(&self, event: &crate::common::Reported) -> bool {
         matches!(event, Reclaimed::RecvRoute { target, result, flow }
-            if target.route() == ID::ID.into()
-            && target.kind() == Ok(Kind::Recv)
-            && target.slot() == self.0.slot()
-            && target.epoch() == self.0.epoch()
+            if *target == route::Token::from_parts(self.0)
             && *result == Err(dope_core::Errno::CANCELED)
             && matches!(flow, Flow::Last))
     }

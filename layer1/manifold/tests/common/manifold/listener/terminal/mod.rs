@@ -8,7 +8,11 @@ pub mod wire;
 use std::{cell::Cell, convert, pin::Pin};
 
 use dope_core::{
-    driver::{self, result, route::Identity, settings},
+    driver::{
+        self, result,
+        route::{self, Identity, indices::SlotIndex},
+        settings,
+    },
     io::socket::install,
     ring::{Engine, Spec},
 };
@@ -25,7 +29,7 @@ use dope_manifold::{
 };
 use dope_test::harness::{
     observe::VecCellExt as _,
-    signals::{Gate, Progress as _},
+    signals::{LocalGateRef, Progress as _},
 };
 use o3::alloc;
 use o3::buffer::bytes::TryRetain;
@@ -36,22 +40,22 @@ use wire::{Event, Wire};
 
 pub struct Probe<'a, const GATED: bool = false> {
     pub(crate) wire: &'a wire::Probe,
-    pub(crate) ingress: Ingress,
+    pub(crate) ingress: Ingress<'a>,
 }
 
-pub enum Ingress {
+pub enum Ingress<'a> {
     Fail,
     AcceptFailure(receive::Failure),
-    Rejected(Gate),
+    Rejected(LocalGateRef<'a>),
     Close,
     Reply,
     Owned(Option<egress::NonEmpty<Shared>>),
-    Saturate(Option<egress::NonEmpty<Shared>>, Gate),
+    Saturate(Option<egress::NonEmpty<Shared>>, LocalGateRef<'a>),
     Armed,
     Hold,
     Held,
-    HalfClose(Gate),
-    Shutting(Gate),
+    HalfClose(LocalGateRef<'a>),
+    Shutting(LocalGateRef<'a>),
     Released,
 }
 
@@ -80,11 +84,12 @@ impl settings::Profile for Pressure {
 
 impl Pressure {
     const LIMIT: u32 = 8;
+    pub const SLOT: SlotIndex = SlotIndex::fixed::<{ route::SLOT_MASK as u32 }>();
 
-    fn fill<ID: Identity>(driver: &mut driver::Local<'_>) -> Result<(), FillError> {
+    pub(crate) fn fill<ID: Identity>(driver: &mut driver::Local<'_>) -> Result<(), FillError> {
         use dope_core::{
             dope_sys::engine::admit,
-            driver::{retained::flight, route::indices::SlotIndex},
+            driver::retained::flight,
             io::socket::{Config, install::Install},
         };
         use o3::base::num::Epoch;
@@ -103,12 +108,12 @@ impl Pressure {
         let target = driver
             .driver_ref()
             .targets::<ID>()
-            .bind(SlotIndex::MAX, Epoch::INITIAL);
+            .bind(Self::SLOT, Epoch::INITIAL);
         let recv = slots
             .recv(driver, &socket, target)
             .map_err(FillError::Receive)?;
         for _ in 0..Self::LIMIT {
-            match recv.try_cancel(driver) {
+            match recv.try_cancel(&mut *driver) {
                 Ok(admit::Cancelled::Submitted) => {}
                 Ok(admit::Cancelled::Completed) => return Err(FillError::Completed),
                 Err(admit::Error::Full(_)) => return Ok(()),
@@ -187,15 +192,14 @@ impl<'w, 'd: 'w, ID: Identity, const GATED: bool> Application<'w, 'd, ID> for Pr
         let this = self.get_mut();
         match &this.ingress {
             Ingress::HalfClose(peer) => {
-                let events = this.wire.events.take();
-                let sent = events.contains(&Event::ControlSent);
-                this.wire.events.set(events);
-                if sent {
-                    this.ingress = Ingress::Shutting(peer.clone());
-                    this.wire.observe(Event::ShutdownRequested);
+                let mut events = this.wire.events.take();
+                if matches!(events.last(), Some(Event::ControlSent)) {
+                    this.ingress = Ingress::Shutting(*peer);
+                    events.push(Event::ShutdownRequested);
                     conn.shutdown();
                     conn.control().wake_target().wake();
                 }
+                this.wire.events.set(events);
                 return handler::Timeout::Continue(handler::Deadline::Ensure(
                     driver.driver_ref().clock().now(),
                 ));
@@ -340,7 +344,7 @@ impl<'w, 'd: 'w, ID: Identity, const GATED: bool> events::Closing<'w, 'd, ID, Se
         if let events::End::Retired(conn) = &end {
             match &self.ingress {
                 Ingress::Rejected(_) => {
-                    assert!(conn.failure().map(conn::Failure::cause) == Some(conn.cause()));
+                    assert!(conn.failure().map(conn::Failure::cause) == Some(conn.cause));
                     assert!(matches!(
                         conn.failure(),
                         Some(conn::Failure::Write(egress::Failure::Capacity(

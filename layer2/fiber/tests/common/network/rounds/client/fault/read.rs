@@ -5,27 +5,26 @@ use dope::manifold::network::wire::receive::{eof, mode, publish};
 use dope::manifold::network::wire::terminal::Terminal;
 use dope::manifold::network::wire::{failure, open, receive, terminal};
 use dope_core::driver::{receive::Target, route::Identity};
+use dope_test::harness::signals::LocalGateRef;
 use o3::buffer::storage::provided;
 
-use crate::common::network::rounds::client::fault::{self, Error};
+use crate::common::network::rounds::client::fault::{Context, Error};
+
+pub const BUFFER_CAP: usize = 1 << 13;
+pub const TERMINAL_AFTER_BUFFER_CAP: usize = BUFFER_CAP + 1;
 
 pub struct Wire<S = bool>(marker::PhantomData<fn() -> S>);
 
-pub trait Observe {
-    type Binding;
+pub trait Observe: Default {
+    type Signal<'w>: Copy;
 
-    fn new(binding: &Self::Binding) -> Self;
-    fn observe(&mut self, bytes: usize) -> ControlFlow<()>;
+    fn observe(&mut self, bytes: usize, signal: Self::Signal<'_>) -> ControlFlow<()>;
 }
 
 impl Observe for bool {
-    type Binding = ();
+    type Signal<'w> = ();
 
-    fn new(_: &()) -> Self {
-        false
-    }
-
-    fn observe(&mut self, _: usize) -> ControlFlow<()> {
+    fn observe(&mut self, _: usize, (): ()) -> ControlFlow<()> {
         if *self {
             ControlFlow::Continue(())
         } else {
@@ -35,26 +34,30 @@ impl Observe for bool {
     }
 }
 
-pub struct Context<'d, S: Observe = bool> {
-    pub(crate) cause: &'d str,
-    pub(crate) binding: S::Binding,
-}
+#[derive(Default)]
+pub struct Buffered(usize);
 
-impl Default for Context<'_, bool> {
-    fn default() -> Self {
-        let fault::Context(cause) = Default::default();
-        Self { cause, binding: () }
+impl Observe for Buffered {
+    type Signal<'w> = LocalGateRef<'w>;
+
+    fn observe(&mut self, bytes: usize, seen: LocalGateRef<'_>) -> ControlFlow<()> {
+        self.0 = self.0.saturating_add(bytes);
+        if self.0 >= TERMINAL_AFTER_BUFFER_CAP {
+            seen.hit();
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
     }
 }
 
-pub struct Conn<'d, S> {
+pub struct Conn<'d, S: Observe> {
     state: S,
     cause: &'d str,
+    signal: S::Signal<'d>,
 }
 
-pub struct Recv;
-
-impl<S: Observe> receive::Policy<Wire<S>> for Recv {
+impl<S: Observe> receive::Policy<Wire<S>> for Wire<S> {
     type Batch<'a>
         = option::IntoIter<&'a [u8]>
     where
@@ -103,7 +106,7 @@ impl<S: Observe> receive::Policy<Wire<S>> for Recv {
     }
 }
 
-impl<S: Observe> eof::Eof<Wire<S>> for Recv {
+impl<S: Observe> eof::Eof<Wire<S>> for Wire<S> {
     fn eof<'w, 'd: 'w, ID: Identity + 'w>(
         wire: &mut Conn<'w, S>,
         end: terminal::Send<'_, 'd, terminal::Error<'w, Wire<S>>, impl Target<'d>>,
@@ -115,7 +118,7 @@ impl<S: Observe> eof::Eof<Wire<S>> for Recv {
     }
 }
 
-impl<S: Observe> failure::Errors<failure::Terminal> for Wire<S> {
+impl<S> failure::Errors<failure::Terminal> for Wire<S> {
     type Error<'d>
         = Error<'d>
     where
@@ -129,11 +132,11 @@ impl<S: Observe> wire::Spec for Wire<S> {
         Self: 'd;
     type Storage<ID: Identity> = ();
     type Binding<'d, ID: Identity + 'd>
-        = Context<'d, S>
+        = (Context<'d>, S::Signal<'d>)
     where
         Self: 'd;
     type Runtime<'w, 'd, ID: Identity + 'w>
-        = Context<'w, S>
+        = (Context<'w>, S::Signal<'w>)
     where
         Self: 'w,
         'd: 'w;
@@ -145,16 +148,18 @@ impl<S: Observe> wire::Spec for Wire<S> {
     type TerminalFailure = failure::Possible;
 
     type Bootstrap = Self;
-    type Receive = Recv;
+    type Receive = Self;
 }
 
 impl<'w, 'd: 'w, S: Observe + 'w, ID: Identity + 'w> open::Runtime<'w, 'd, Wire<S>, ID>
-    for Context<'w, S>
+    for (Context<'w>, S::Signal<'w>)
 {
     fn try_open(&mut self) -> Result<Option<(Conn<'w, S>, ())>, open::Error<'w, Wire<S>>> {
+        let (Context(cause), signal) = *self;
         let conn = Conn {
-            state: S::new(&self.binding),
-            cause: self.cause,
+            state: S::default(),
+            cause,
+            signal,
         };
         Ok(Some((conn, ())))
     }
@@ -167,7 +172,7 @@ impl<'w, S: Observe + 'w> Conn<'w, S> {
         output: T,
         end: terminal::Both<'_, 'd, terminal::Error<'w, Wire<S>>, impl Target<'d>>,
     ) -> T {
-        if self.state.observe(bytes).is_break() {
+        if self.state.observe(bytes, self.signal).is_break() {
             let cause = terminal::Error::from_cause(Error::Protocol(self.cause));
             end.terminal(Terminal::Failed(cause));
         }

@@ -62,7 +62,7 @@ pub fn probe(input: TokenStream) -> TokenStream {
 
         impl Probe for Harness {
             fn within<'d, F: Fiber<'d>>(&self, fiber: F) -> Within<'d, F> {
-                let timer = Delay { duration: self.guard(), timer: None };
+                let timer = Delay { duration: self.guard, timer: None };
                 Within(Task::new(Race::new(fiber, timer)))
             }
         }

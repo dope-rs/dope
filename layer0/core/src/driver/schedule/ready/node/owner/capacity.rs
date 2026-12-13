@@ -1,7 +1,5 @@
 use std::num;
 
-use o3::depot::capacity;
-
 use crate::driver::route::table::conn;
 
 /// Validated non-zero number of simultaneously resident node owners.
@@ -16,14 +14,6 @@ impl Capacity {
 
     pub const fn count(self) -> num::NonZero<u32> {
         self.0
-    }
-}
-
-impl TryFrom<num::NonZero<usize>> for Capacity {
-    type Error = super::Overflow;
-
-    fn try_from(owners: num::NonZero<usize>) -> Result<Self, Self::Error> {
-        Ok(Self(capacity::Count::try_nonzero(owners)?))
     }
 }
 

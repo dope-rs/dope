@@ -3,12 +3,13 @@ use dope_core::io::event::{Dispatch, Selected};
 use std::{cell::Cell, marker::PhantomData, ops::ControlFlow, pin::Pin};
 
 use dope_core::{
+    Errno,
     driver::{
         self,
         life::{self, finish::Finish},
         route::{
-            KeyTag,
-            indices::Edge,
+            self, KeyTag,
+            indices::{Edge, SlotIndex},
             table::{self, conn},
         },
         schedule::Turn,
@@ -19,26 +20,44 @@ use dope_core::{
 };
 use dope_manifold::network::conn::oneshot;
 use dope_net::Resource;
-use o3::buffer::storage::Shared;
+use o3::{
+    base::num::Epoch,
+    buffer::storage::Shared,
+    depot::{map, queue::indexed::lanes::entry},
+};
 
-use crate::common::Reported;
+use crate::common::{Reported, manifold::listener::terminal::Pressure};
 
 type Slots<'d, A> = oneshot::raw::Pool<'d, KeyTag<23>, A, socket::Inet, Shared>;
 
-pub struct Fixture<'d, A: 'd> {
-    pub pool: Slots<'d, A>,
+const MAX: u32 = route::SLOT_MASK as u32;
+
+pub struct Fixture<'d> {
+    requests: entry::raw::Registry<Shared, (), (), MAX>,
     pub held: Reserved<'d, KeyTag<23>>,
 }
 
-impl<'d, A: 'd> Fixture<'d, A> {
-    pub fn try_new<const COUNT: usize>(
+impl<'d> Fixture<'d> {
+    pub fn try_new<A: 'd, const COUNT: usize, const N: usize>(
         driver: &mut driver::Local<'d>,
         files: table::Capacity,
-    ) -> Result<Self, Resource> {
+    ) -> Result<(Self, Slots<'d, A>), Resource> {
         let held = Reserved::try_new(driver, files).map_err(Resource::Descriptor)?;
         let base = Edge::from(conn::Capacity::fixed::<1>());
         let pool = Slots::prepare(base, conn::Capacity::fixed::<COUNT>().into(), driver)?;
-        Ok(Self { pool, held })
+        let requests =
+            entry::raw::Registry::try_new(map::Plan::fixed::<N>()).map_err(Resource::Allocation)?;
+        Ok((Self { requests, held }, pool))
+    }
+
+    pub fn offer(
+        &self,
+        index: SlotIndex,
+        payload: Shared,
+    ) -> Option<entry::raw::Offer<'_, Shared, (), (), MAX>> {
+        let key = entry::raw::Stamp(index.index(), Epoch::INITIAL);
+        assert!(self.requests.enqueue(key, payload, ()).is_ok());
+        self.requests.offer()
     }
 }
 
@@ -62,6 +81,7 @@ impl<'d> executor::Observer<'d> for Owner<'_, 'd> {
 pub struct Failure<'a, 'd> {
     pub pool: &'a mut Slots<'d, ()>,
     pub observed: &'a Cell<Option<Result<(), oneshot::Error>>>,
+    pub full: bool,
 }
 
 impl<'d> executor::raw::Layout<'d> for Failure<'_, 'd> {
@@ -86,9 +106,19 @@ unsafe impl<'d> executor::raw::App<'d> for Failure<'_, 'd> {
         Self: 'i,
     {
         let this = this.get_mut();
+        let event = event.select();
+        if let Selected::RecvCancelled(done) = event {
+            let done = done.get();
+            driver.received(done.token(), done.flow(), Err(Errno::CANCELED));
+            return ControlFlow::Continue(());
+        }
+        if this.full && matches!(&event, Selected::Socket(_)) {
+            let filled = Pressure::fill::<KeyTag<23>>(driver.context());
+            assert!(filled.is_ok(), "{filled:?}");
+        }
         // SAFETY: this installed owner retains the original pool through finish.
         let mut io = unsafe { oneshot::raw::Io::new(this.pool, &mut *driver) };
-        let progress = match event.select() {
+        let progress = match event {
             Selected::Socket(done) => io.socket(done.into_slot()),
             Selected::Connect(done) => match io.connect(done) {
                 Ok(progress) => progress,
@@ -96,12 +126,17 @@ unsafe impl<'d> executor::raw::App<'d> for Failure<'_, 'd> {
             },
             other => return ControlFlow::Break(other.dispatch()),
         };
-        if let oneshot::Progress::Complete { result, .. } = progress {
-            assert!(
-                !this.pool.has_io(),
-                "terminal option rejection released its owner"
-            );
-            this.observed.set(Some(result));
+        let progress = if this.full {
+            assert!(matches!(progress, oneshot::Progress::Pending) && this.pool.has_retries());
+            this.pool.try_cancel(SlotIndex::ZERO, driver)
+        } else {
+            Ok(progress)
+        };
+        assert!(progress.is_ok(), "{:?}", progress.as_ref().err());
+        if let Ok(oneshot::Progress::Complete { result, .. }) = progress {
+            assert!(!this.pool.has_io() && !this.pool.has_retries());
+            assert!(this.pool.earliest().is_none());
+            assert!(this.observed.replace(Some(result)).is_none());
         }
         ControlFlow::Continue(())
     }

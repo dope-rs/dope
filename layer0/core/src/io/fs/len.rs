@@ -13,13 +13,6 @@ impl Len {
     pub const fn fixed<const BYTES: u64>() -> Self {
         Self(fs::Offset::fixed::<BYTES>().0)
     }
-
-    pub const fn try_new(value: u64) -> Result<Self, fs::Overflow> {
-        match fs::Offset::try_new(value) {
-            Ok(value) => Ok(Self(value.0)),
-            Err(error) => Err(error),
-        }
-    }
 }
 
 impl TryFrom<i64> for Len {

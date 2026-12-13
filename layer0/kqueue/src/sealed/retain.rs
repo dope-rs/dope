@@ -1,4 +1,4 @@
-use std::{convert::Infallible, os::fd::BorrowedFd};
+use std::os::fd::BorrowedFd;
 
 use dope_sys::{
     engine::admit::{self, Issued},
@@ -37,7 +37,7 @@ where
     }
 
     fn send_fd(issued: Issued<Self, T, (Unsupported, BorrowedFd<'_>, Input<'_>)>) {
-        match issued.into_parts().2.0 {}
+        match issued.as_ref().0 {}
     }
 
     fn send_msg(issued: Issued<Self, T, (Slot, msg::Message<'_>)>) {
@@ -58,8 +58,20 @@ where
             .accept_one(key.encode() as usize, listener, peer, vacancy.vacant);
     }
 
-    fn submit(issued: Issued<Self, T, Unsupported>) {
-        match issued.into_parts().2 {}
+    fn send_msg_fd(issued: Issued<Self, T, (Unsupported, BorrowedFd<'_>, msg::Message<'_>)>) {
+        match issued.as_ref().0 {}
+    }
+
+    fn poll_fd(issued: Issued<Self, T, (Unsupported, BorrowedFd<'_>)>) {
+        match issued.as_ref().0 {}
+    }
+
+    fn recv_fd(issued: Issued<Self, T, (Unsupported, BorrowedFd<'_>)>) {
+        match issued.as_ref().0 {}
+    }
+
+    fn shutdown_fd(issued: Issued<Self, T, (Unsupported, BorrowedFd<'_>)>) {
+        match issued.as_ref().0 {}
     }
 
     fn open(issued: Issued<Self, T, (BorrowedFd<'_>, &std::ffi::CStr, &Options)>) {
@@ -116,7 +128,7 @@ where
             .push(Event::sync(key, Backend::unlink_at(dir, name)));
     }
 
-    fn watch(issued: Issued<Self, T, (&Infallible, Output<'_>)>) {
-        match *issued.into_parts().2.0 {}
+    fn watch(issued: Issued<Self, T, (&Unsupported, Output<'_>)>) {
+        match *issued.as_ref().0 {}
     }
 }

@@ -140,13 +140,6 @@ impl<B, G: bound::Bound> NonEmpty<B, G> {
         NonEmpty::new(data::Frame::new(self.value, sink), self.geometry)
     }
 
-    pub fn convert<T>(self) -> NonEmpty<T, G>
-    where
-        B: mem::raw::Convert<T>,
-    {
-        NonEmpty::new(mem::raw::Convert::<T>::into(self.value), self.geometry)
-    }
-
     pub fn into_inner(self) -> B {
         self.value
     }

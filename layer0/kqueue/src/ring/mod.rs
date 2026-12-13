@@ -237,4 +237,11 @@ impl<T: complete::Token, L: buffer::Receive> Port<T> for Ring<T, L> {
     fn can_accept(&self) -> bool {
         self.state.files.can_accept()
     }
+
+    fn retire(&mut self) -> Option<dope_sys::Errno> {
+        self.state.poll.fail(Fault::Retired);
+        self.state.source = None;
+        self.state.stopping = true;
+        None
+    }
 }

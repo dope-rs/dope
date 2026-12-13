@@ -17,10 +17,6 @@ impl<D: Copy> Range<D> {
     pub const fn duration(self) -> D {
         self.duration
     }
-
-    pub const fn origin(self) -> time::Instant {
-        self.origin.0
-    }
 }
 
 const _: () = {

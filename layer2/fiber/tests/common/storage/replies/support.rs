@@ -27,6 +27,8 @@ use o3::{
 };
 
 type Gate<'d, const N: u8 = 0> = region::Token<region::Identity<'d, N>>;
+type Store<'d, 'a, D, const ONE: bool = false, P = ((), ())> =
+    Arena<'d, D, <D as usage::Footprint>::Amount, Counted<'a>, (), ONE, 1, P>;
 
 pub struct Setup<'d>(
     pub Gate<'d>,
@@ -50,6 +52,18 @@ type Paired<'d, K> = (
 );
 
 impl<'d> Setup<'d> {
+    pub fn blocked(resource: usage::Resource, required: usize) -> usage::Backpressure {
+        use o3::mem::credit::fair::{Axis, Cause};
+        let usage::Capacity::Unavailable(cause) = usage::Capacity::from(Cause::Exhausted {
+            axis: Axis::<3>::ALL[resource as usize],
+            required,
+            available: 0,
+        }) else {
+            unreachable!("credit")
+        };
+        cause
+    }
+
     pub fn new(seed: region::Seed<'d>) -> Self {
         let (root, seed) = seed.split();
         let (_, (token, issue)) = brand::Identity::claim(root);
@@ -71,7 +85,7 @@ impl<'d> Setup<'d> {
         seed: region::Seed<'d, ((), ())>,
         [lanes, entries]: [usize; 2],
         sizes: [[usize; 3]; 2],
-    ) -> Result<Arena<'d, D, D::Amount, Counted<'a>>, Build> {
+    ) -> Result<Store<'d, 'a, D>, Build> {
         let layout = layout(lanes, entries, sizes).map_err(Build::Layout)?;
         Arena::try_new(layout, issue, seed).map_err(Build::Storage)
     }
@@ -139,11 +153,11 @@ impl Drops {
 }
 
 impl<'a> Counted<'a> {
-    pub fn try_receiver<'s, 'd>(
-        lane: Lane<'s, 'd, Self, Usage>,
+    pub fn try_receiver<'s, 'd, D: usage::Footprint>(
+        lane: Lane<'s, 'd, D, D::Amount, Self>,
         token: &mut Gate<'d>,
         issue: &mut Gate<'d, 1>,
-    ) -> Result<Receiver<&'s Arena<'d, Self, Usage>>, attach::Error> {
+    ) -> Result<Receiver<&'s Store<'d, 'a, D>>, attach::Error> {
         lane.try_register(token, issue, [Accepted::Payload], ((), None))
     }
 
@@ -217,7 +231,7 @@ impl From<Counted<'_>> for Error {
 }
 
 pub struct Maintenance<'scope, 'region, 'a, D: usage::Footprint = Counted<'a>> {
-    arena: &'scope Arena<'region, D, D::Amount, Counted<'a>>,
+    arena: &'scope Store<'region, 'a, D>,
     released: Vec<links::raw::Key<'region, ((), ())>>,
 }
 
@@ -225,7 +239,7 @@ impl<'scope, 'region, 'a, D: usage::Footprint> Maintenance<'scope, 'region, 'a, 
     pub fn step<const ONE: bool, P>(
         control: &mut state::Core<'region>,
         token: &mut Gate<'region>,
-        arena: &Arena<'region, D, D::Amount, Counted<'a>, (), ONE, 1, P>,
+        arena: &Store<'region, 'a, D, ONE, P>,
     ) -> Option<usize> {
         let turn = control.begin();
         let work = turn.turn().app();
@@ -236,7 +250,7 @@ impl<'scope, 'region, 'a, D: usage::Footprint> Maintenance<'scope, 'region, 'a, 
     pub fn reclaim<const ONE: bool, P>(
         control: &mut state::Core<'region>,
         token: &mut Gate<'region>,
-        arena: &Arena<'region, D, D::Amount, Counted<'a>, (), ONE, 1, P>,
+        arena: &Store<'region, 'a, D, ONE, P>,
     ) {
         for _ in 0..3 {
             if arena.inflight().get() == 0 {
@@ -248,7 +262,7 @@ impl<'scope, 'region, 'a, D: usage::Footprint> Maintenance<'scope, 'region, 'a, 
         assert!(matches!(arena.work(), Work::Idle));
     }
 
-    pub const fn new(arena: &'scope Arena<'region, D, D::Amount, Counted<'a>>) -> Self {
+    pub const fn new(arena: &'scope Store<'region, 'a, D>) -> Self {
         Self {
             arena,
             released: Vec::new(),

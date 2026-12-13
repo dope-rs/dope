@@ -65,7 +65,7 @@ impl<'d> Fiber<'d> for ParkedChild<'_, 'd> {
 
         if !*this.follower {
             this.ready.set(true);
-            this.slot.wake();
+            assert!(this.slot.wake_one(context.work()) == wait::WakeStatus::Complete);
             return Poll::Ready(Ok(index));
         }
         if this.ready.get() {

@@ -1,4 +1,4 @@
-use std::time;
+use std::{env, io, io::Write, os::unix::process::ExitStatusExt, process, time};
 
 use dope_core::{Errno, dope_sys::thread};
 use dope_runtime::process::{
@@ -10,7 +10,84 @@ use crate::harness::sealed;
 
 pub mod deadline;
 mod state;
-pub mod watchdog;
+
+#[derive(Debug)]
+pub enum ChildError {
+    Process(io::Error),
+    Register(libc::c_int),
+    Selector,
+    Status(process::Output),
+}
+
+pub trait Entry {
+    extern "C" fn run();
+}
+
+pub enum Child {
+    Success,
+    Watchdog,
+}
+
+impl Child {
+    pub fn try_run(name: &str) -> Result<bool, ChildError> {
+        Self::Success.try_launch(name)
+    }
+
+    pub fn try_main<E: Entry>(name: &str) -> Result<(), ChildError> {
+        if Self::try_run(name)? {
+            sealed::on_exit::<E>().map_err(ChildError::Register)?;
+        }
+        Ok(())
+    }
+
+    pub fn try_watchdog(name: &str) -> Result<bool, ChildError> {
+        Self::Watchdog.try_launch(name)
+    }
+
+    fn try_launch(self, name: &str) -> Result<bool, ChildError> {
+        use std::thread;
+
+        const MARK: &str = "dope-test-child";
+        let worker = thread::current();
+        if worker.name() != Some(name) && worker.name() != Some("main") {
+            return Err(ChildError::Selector);
+        }
+        let cli = clap::Command::new("dope-test")
+            .arg(clap::arg!(--skip <MARK>))
+            .arg(clap::arg!(--exact))
+            .arg(clap::arg!(<filter>))
+            .arg(clap::arg!(-Z <MODE>).value_parser(["unstable-options"]))
+            .arg(clap::arg!(--"force-run-in-process"))
+            .disable_help_flag(true)
+            .try_get_matches();
+        if cli.is_ok_and(|m| {
+            m.get_flag("exact")
+                && m.get_one::<String>("skip").is_some_and(|arg| arg == MARK)
+                && m.get_one::<String>("filter").is_some_and(|arg| arg == name)
+        }) {
+            io::stderr()
+                .write_all(MARK.as_bytes())
+                .map_err(ChildError::Process)?;
+            return Ok(true);
+        }
+
+        let mut child = process::Command::new(env::current_exe().map_err(ChildError::Process)?);
+        child.args(["--skip", MARK, "--exact", name]);
+        if worker.name() == Some("main") {
+            child.args(["-Z", "unstable-options", "--force-run-in-process"]);
+        }
+        let output = child.output().map_err(ChildError::Process)?;
+        let passed = match self {
+            Self::Watchdog => output.status.signal() == Some(libc::SIGKILL),
+            Self::Success => output.status.success(),
+        };
+        if passed && output.stderr.starts_with(MARK.as_bytes()) {
+            Ok(false)
+        } else {
+            Err(ChildError::Status(output))
+        }
+    }
+}
 
 pub struct Deadline<'scope> {
     worker: Option<(Main, thread::Join<'scope, Outcome<(), WaitError>>)>,

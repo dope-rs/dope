@@ -24,14 +24,6 @@ pub mod pair;
 #[repr(transparent)]
 pub struct Offset(usize);
 
-/// Position relative to one payload span.
-pub enum Split {
-    /// The position lies within the span.
-    Before(Offset),
-    /// The position lies at or beyond the end of the span.
-    After(Offset),
-}
-
 impl Offset {
     pub const ZERO: Self = Self(0);
 
@@ -48,14 +40,6 @@ impl Offset {
         match prefix.get(self.0..) {
             Some(rest) => (rest, Self::ZERO),
             None => (&[], Self(self.0 - prefix.len())),
-        }
-    }
-
-    pub const fn split_at(self, at: usize) -> Split {
-        if self.0 < at {
-            Split::Before(self)
-        } else {
-            Split::After(Self(self.0 - at))
         }
     }
 }
@@ -77,10 +61,6 @@ impl<R: mem::Return> Frame<R> {
 
     pub fn item_mut(&mut self) -> &mut R::Item {
         self.0.item_mut()
-    }
-
-    pub fn sink(&self) -> &R {
-        self.0.sink()
     }
 }
 

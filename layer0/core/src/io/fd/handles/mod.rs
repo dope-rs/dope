@@ -135,12 +135,8 @@ impl<'d> Descriptor<'d> {
         }
     }
 
-    pub(crate) fn slot(&self) -> PhysicalSlot {
+    pub fn slot(&self) -> PhysicalSlot {
         self.lease.identity().slot()
-    }
-
-    pub fn index(&self) -> indices::SlotIndex {
-        self.lease.identity().index()
     }
 
     pub fn driver(&self) -> driver::Reference<'d> {

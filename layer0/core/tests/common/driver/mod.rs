@@ -18,7 +18,7 @@ use dope_core::{
         result::{SubmitCause, SubmitError, poll::Commit},
         retained::flight,
         route::{self, Identity, KeyTag, indices::SlotIndex},
-        schedule,
+        schedule, settings,
     },
     executor::{
         self, drive,
@@ -28,7 +28,7 @@ use dope_core::{
     io::{
         datagram,
         event::{Dispatch, net::socket},
-        fd::handles,
+        fd::{handles, outbound},
         socket::{
             install::{self, Install, slot::Error},
             pending,
@@ -48,6 +48,26 @@ use crate::common::{self, contract::submit, wake::Seen};
 pub mod accept;
 pub mod tuning;
 
+pub trait Quiesce {
+    fn quiesce(&mut self);
+}
+
+impl<Q: executor::Startup, R: event::Report<Event = common::Reported>> Quiesce
+    for life::Core<'_, '_, Q, R>
+{
+    fn quiesce(&mut self) {
+        let start = self.driver_ref().clock().now().into();
+        assert!(matches!(
+            PROPAGATE.run(self, (), (start, Duration::ZERO), |_| ()),
+            Err(session::Error::Quiesce {
+                drive: drive::Error::QuiescenceTimeout,
+                disarm: None,
+                ..
+            })
+        ));
+    }
+}
+
 pub const FIRST: Index = <Index as num::raw::Word>::ZERO;
 
 pub const SYNC_CLOSE: bool = {
@@ -57,6 +77,10 @@ pub const SYNC_CLOSE: bool = {
 
 /// Native fixture operations preserving the borrowed driver and turn.
 pub trait Native<'d> {
+    fn try_reserve<const ID: u8, const N: u32>(
+        &self,
+    ) -> Result<outbound::Reserved<'d, KeyTag<ID>>, outbound::Error>;
+
     fn try_slots<ID: route::Tag, const N: usize>(
         &mut self,
     ) -> Result<flight::raw::Slots<'d, ID>, alloc::Error>;
@@ -69,6 +93,12 @@ pub trait Native<'d> {
 }
 
 impl<'d> Native<'d> for driver::Local<'d> {
+    fn try_reserve<const ID: u8, const N: u32>(
+        &self,
+    ) -> Result<outbound::Reserved<'d, KeyTag<ID>>, outbound::Error> {
+        outbound::Reserved::try_new(self, settings::FileSlots::fixed::<0, N>().outbound())
+    }
+
     fn try_slots<ID: route::Tag, const N: usize>(
         &mut self,
     ) -> Result<flight::raw::Slots<'d, ID>, alloc::Error> {

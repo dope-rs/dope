@@ -51,12 +51,6 @@ pub trait Selection: kind::Sealed + Copy {
     fn into_route(self) -> Route;
 }
 
-/// Selects no completion or the exact route of the registered application owner.
-pub trait Scope<R: App>: Selection {}
-
-impl<R: App> Scope<R> for Infallible {}
-impl<R: App> Scope<R> for marker::PhantomData<R> {}
-
 impl kind::Sealed for Route {}
 
 impl Selection for Route {
@@ -345,28 +339,10 @@ impl<T: Tag, C: kind::Class> hash::Hash for Operation<'_, T, C> {
     }
 }
 
-/// A class-typed operation that belongs to another route.
-pub struct Mismatch<'d, T: Tag, C: kind::Class> {
-    target: Erased<'d, C>,
-    tag: marker::PhantomData<T>,
-}
-
-impl<'d, T: Tag, C: kind::Class> Mismatch<'d, T, C> {
-    pub fn into_target(self) -> Erased<'d, C> {
-        self.target
-    }
-}
-
 pub mod kind;
 
 pub const SHUTDOWN: Control = Control::new(<kind::Shutdown as kind::Class>::CODE, SlotIndex::ZERO);
 
-const _: () = {
-    assert!(
-        mem::size_of::<Mismatch<'static, KeyTag<1>, Send>>()
-            == mem::size_of::<Erased<'static, Send>>()
-    );
-};
 const _: () = assert!(mem::size_of::<Id>() == mem::size_of::<u8>());
 const _: () = assert!(mem::size_of::<Route>() == mem::size_of::<u8>());
 const _: () = {
@@ -391,15 +367,12 @@ impl<'d, Tag: route::Tag> Space<'d, Tag> {
     pub fn parse<C: kind::Class>(
         self,
         target: route::Erased<'d, C, impl Selection>,
-    ) -> Result<route::Operation<'d, Tag, C>, route::Mismatch<'d, Tag, C>>
+    ) -> Result<route::Operation<'d, Tag, C>, route::Erased<'d, C>>
     where
         Tag: route::Select<C>,
     {
         if target.route() != Tag::ROUTE {
-            return Err(Mismatch {
-                target: target.erase_route(),
-                tag: marker::PhantomData,
-            });
+            return Err(target.erase_route());
         }
         Ok(route::Operation::new(target.into_token(), self.driver))
     }

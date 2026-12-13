@@ -6,8 +6,9 @@ use crate::{
     driver::{
         route,
         schedule::ready::{
-            self, Access, DynamicIndex, Key, NodeParent, QueueIndex, Retained, Stale,
-            key::{self, Detached, DispatchKey, NodeKey},
+            self, Access, DispatchKey, DynamicIndex, Key, NodeKey, NodeParent, QueueIndex,
+            Retained, Stale,
+            key::{self, Detached},
             node,
             sealed::Set,
             state::State,

@@ -18,10 +18,6 @@ impl Control {
         let raw = token::metadata(Route::FRAMEWORK, kind, slot);
         Self(num::NonZero::<u64>::MIN.saturating_add(raw - 1))
     }
-
-    pub const fn slot(self) -> indices::SlotIndex {
-        indices::SlotIndex::from_field(self.0.get())
-    }
 }
 
 impl TryFrom<u64> for Control {

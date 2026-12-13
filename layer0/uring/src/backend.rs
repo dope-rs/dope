@@ -12,16 +12,19 @@ use dope_sys::{
 use o3::{base::num::Step, depot};
 
 use crate::{
-    Control, Errno, Fifo, Observe, Poll, accept, complete, error, fast, file, gso, kernel, num,
-    option, permit, pipe, record, socket, sq, submit, types,
+    Control, Errno, Fifo, Poll, accept, complete, error, fast, file, gso, kernel, num, option,
+    permit, pipe, record, socket, sq, submit, types,
 };
 
 #[derive(Clone, Copy, Debug)]
 pub struct Backend;
 
 impl Backend {
-    /// Linux io_uring's IORING_MAX_FIXED_FILES registration limit.
-    pub const REGISTERED_FILE_LIMIT: usize = 1 << 20;
+    pub(crate) const FIXED_FILES: u32 = 1 << 20;
+
+    pub fn file_limit(soft: usize) -> usize {
+        soft.min(Self::FIXED_FILES as usize).saturating_sub(1)
+    }
 
     pub fn try_crc32() -> Result<bool, Errno> {
         Ok(match Self::crc32() {
@@ -160,9 +163,6 @@ impl socket::Prepare for Backend {
     fn set_fast(file: BorrowedFd<'_>, fast: Self::Fast) -> Result<(), Errno> {
         Self::set_option(file, libc::IPPROTO_TCP, libc::TCP_FASTOPEN, &fast.get())
     }
-}
-impl<T: Copy + Eq, S: Copy + Eq, F: Copy + Eq> Observe<T, S, F> for Backend {
-    type Observation = crate::Observed<T>;
 }
 
 impl submit::Control for Backend {

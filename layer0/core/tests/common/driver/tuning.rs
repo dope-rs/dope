@@ -17,7 +17,7 @@ use std::{
     time::Duration,
 };
 
-use crate::common::{self, wake::Seen};
+use crate::common::{self, driver::Quiesce as _, wake::Seen};
 use dope_core::{
     Errno,
     driver::{
@@ -49,9 +49,9 @@ use o3::{
 
 type Results<'d, T, E, const N: usize> =
     region::Value<region::Identity<'d, 1>, Result<[Option<T>; N], E>>;
-type Completion<'d> = Entry<'d, kind::Tuning, Result<u32, Errno>>;
+type Completion<'d> = Entry<'d, kind::Tuning, Result<(), Errno>>;
 type SessionError = session::Error<Result<usize, drive::Error>>;
-type Unexpected = (route::Token, Result<u32, Errno>);
+type Unexpected = (route::Token, Result<(), Errno>);
 
 #[derive(Debug)]
 pub enum Mismatch {
@@ -104,7 +104,7 @@ impl<'d, ID: route::Identity, const N: usize> executor::Observer<'d> for Tuned<'
             {
                 slots[index] = Some(done);
             } else {
-                *result = Err((done.token().into(), done.outcome()));
+                *result = Err((done.token().into(), *done.outcome()));
             }
         }
         this.count.set(this.count.get() + 1);
@@ -141,7 +141,9 @@ pub(crate) fn try_complete<'d>(
     owner: pending::Owner<'d, kind::Tuning>,
     done: Option<Completion<'d>>,
 ) -> Result<(Descriptor<'d>, Result<(), Errno>), Mismatch> {
-    Tuning::complete(owner, &done.ok_or(Mismatch::Missing)?).map_err(|_| Mismatch::Authority)
+    owner
+        .complete(&done.ok_or(Mismatch::Missing)?)
+        .map_err(|_| Mismatch::Authority)
 }
 
 impl<'d, ID: route::Identity> Tuned<'_, 'd, ID, 1> {
@@ -230,14 +232,14 @@ impl<'d> Connected<'_, 'd> {
             .map_err(Failure::Drive)?;
         let [done] = done.into_inner().map_err(|event| {
             let token = event.token();
-            Failure::Duplicate(token.route(), token.slot(), token.epoch(), event.outcome())
+            Failure::Duplicate(token.route(), token.slot(), token.epoch(), *event.outcome())
         })?;
         Ok((owner, done.ok_or(Failure::Complete(Mismatch::Missing))?))
     }
 }
 
 pub struct Notified<'a> {
-    pub source: UnixStream,
+    pub source: &'a UnixStream,
     pub selected: Cell<bool>,
     pub observed: &'a Cell<usize>,
 }

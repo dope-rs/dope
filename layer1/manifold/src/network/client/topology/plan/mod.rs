@@ -145,6 +145,13 @@ pub struct Plan<ID: Identity, const MAX: usize, M = Standard, A = Local, B = Spe
 }
 
 impl<ID: Identity, const MAX: usize, M, A: Input> Plan<ID, MAX, M, A> {
+    pub fn new(count: usize, spec: Spec) -> Result<Self, errors::Claim>
+    where
+        M: Mode,
+    {
+        Ok(Layout::new(count)?.into_plan(spec))
+    }
+
     #[must_use]
     pub const fn with_ttl(mut self, ttl: Positive) -> Self {
         self.state = self.state.with_ttl(ttl);
@@ -183,12 +190,6 @@ impl<ID: Identity, const MAX: usize, M, P: staging::Policy> Plan<ID, MAX, M, Loc
     ) -> Bound<'d, ID, MAX, M, Local<P>, W> {
         let hash = random::HashState::new(driver, health::Domain::for_id(ID::ID.raw()));
         self.bind(wire, hash, grant, domains)
-    }
-}
-
-impl<ID: Identity, const MAX: usize, A: Input> Plan<ID, MAX, Standard, A> {
-    pub fn new(count: usize, spec: Spec) -> Result<Self, errors::Claim> {
-        Layout::<ID, MAX, Standard, A>::new(count).map(|layout| layout.into_plan(spec))
     }
 }
 
@@ -277,12 +278,6 @@ impl<'d, ID: Identity + 'd, const MAX: usize, A: Input, W> Bound<'d, ID, MAX, St
             side::Disabled,
             driver,
         )
-    }
-}
-
-impl<ID: Identity, const MAX: usize, A: Input> Plan<ID, MAX, Side, A> {
-    pub fn try_new(count: usize, spec: Spec) -> Result<Self, errors::Claim> {
-        Layout::<ID, MAX, Side, A>::new(count).map(|layout| layout.into_plan(spec))
     }
 }
 

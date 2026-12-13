@@ -6,7 +6,7 @@ use dope_kqueue::{
     table::{
         self, Files as _,
         change::{self, Interest as _},
-        registry::{self, Entry as _, Vacancy as _},
+        registry::{self, Entry as _, Query, Vacancy as _},
     },
 };
 use dope_sys::{
@@ -62,6 +62,11 @@ pub(crate) fn insert(
     Ok(reads.try_vacant(entry)?.insert())
 }
 
+pub(crate) fn received(reads: &Reads<Context>, key: NonZeroUsize) -> Option<Id> {
+    let slot = reads.get(Query::Echo(key))?;
+    (slot.family() == read::Family::Recv).then(|| slot.file())
+}
+
 impl Pending {
     pub fn try_new() -> Result<Self, Error> {
         use read::Entry as _;
@@ -91,9 +96,7 @@ impl Pending {
     }
 
     pub fn is_pending(&self) -> bool {
-        self.reads
-            .find(NonZeroUsize::MIN, read::Family::Recv)
-            .is_some()
+        received(&self.reads, NonZeroUsize::MIN).is_some()
             && self.files.borrow(Physical::at::<1>()).is_some()
             && self.queue.is_empty()
     }

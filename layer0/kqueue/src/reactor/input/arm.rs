@@ -8,25 +8,20 @@ use crate::{
     table::{
         Files as _,
         change::{self, Interest as _},
-        registry::{Entry as _, Occupied as _, Vacancy as _},
+        registry::{Entry as _, Vacancy as _},
     },
 };
 use dope_sys::{
     Errno,
-    engine::admit,
     io::{
-        reactor::{
-            Full,
-            complete::{self, Vacancy},
-            ready,
-        },
+        reactor::{complete::Vacancy, ready},
         socket::accept,
     },
 };
 
 use crate::{
     reactor::input::{
-        File, Key, Kind,
+        File, Key, Kind, Request,
         sealed::{Slot, registry::Reads},
     },
     ring::event::registration,
@@ -93,33 +88,6 @@ where
         self.start(slot, key, Kind::Message(datagram), vacant);
     }
 
-    pub fn try_cancel<F: From<P::Failure>>(
-        self,
-        key: C::Key,
-        family: Family,
-        queue: &mut impl complete::Queue<Event = E>,
-    ) -> Result<(), admit::Error<admit::Cause<F>>> {
-        self.poll
-            .check()
-            .map_err(|cause| admit::Error::Rejected(admit::Cause::Reactor(cause.into())))?;
-        let owner = self
-            .reads
-            .occupied(key, family)
-            .ok_or(admit::Error::Rejected(admit::Cause::Absent(admit::Absent)))?;
-        let interest = self
-            .files
-            .read(owner.get().file())
-            .map_err(P::Failure::from)
-            .map_err(|cause| admit::Error::Rejected(admit::Cause::Reactor(cause.into())))?;
-        let vacant = queue.vacant().ok_or(admit::Error::Full(Full))?;
-        if let Some(interest) = interest {
-            interest.delete();
-        }
-        let slot = owner.remove();
-        vacant.push(fail(slot.key, slot.family(), Errno::CANCELED));
-        Ok(())
-    }
-
     pub fn enable(&mut self, file: File<C>, key: C::Key) -> Enabled {
         match self.interest(file) {
             ControlFlow::Continue(Some(file)) => {
@@ -150,7 +118,7 @@ where
         &mut self,
         fixed: <C::Slots as change::Slots>::Physical,
         key: C::Key,
-        kind: Kind<(Option<C::Peer>, C::Flow), C::Datagram>,
+        kind: Request<C>,
         vacant: impl Vacancy<Event = E>,
     ) {
         let Some((_, file)) = acquire::<_, _, { libc::EVFILT_READ }>(

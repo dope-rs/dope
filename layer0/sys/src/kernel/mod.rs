@@ -1,4 +1,4 @@
-use std::{fmt, marker, mem, num, process};
+use std::{marker, mem, num, process};
 
 use crate::io::fd;
 
@@ -50,27 +50,14 @@ const _: () = {
     assert!(mem::size_of::<Result<(), Errno<()>>>() == mem::size_of::<i32>());
 };
 
-/// A nonnegative result admitted at the syscall boundary.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(transparent)]
-pub struct Value(libc::c_int);
-
-impl Value {
-    pub const fn get(self) -> libc::c_int {
-        self.0
-    }
-}
-
 /// Native failures that prevent releasing worker or driver storage, or an armed watchdog.
 #[derive(Debug)]
-pub enum Fatal<'a> {
+pub enum Fatal {
     Join(crate::Errno),
     TimerDelete(crate::Errno),
-    /// Native retirement failed while borrowed driver storage remains live.
-    Retirement(fmt::Arguments<'a>),
 }
 
-impl Fatal<'_> {
+impl Fatal {
     /// Stops before workers, kernel borrows, or live watchdogs can outlive their owners.
     #[cold]
     pub fn terminate(self) -> ! {

@@ -47,7 +47,6 @@ pub(crate) const FEATURE_CQE_SKIP: u32 = 1 << 11;
 
 pub(crate) const ENTER_GETEVENTS: u32 = 1 << 0;
 pub(crate) const ENTER_EXT_ARG: u32 = 1 << 3;
-pub(crate) const ENTER_REGISTERED: u32 = 1 << 4;
 
 pub(crate) const SQ_CQ_OVERFLOW: u32 = 1 << 1;
 pub(crate) const SQ_TASKRUN: u32 = 1 << 2;
@@ -56,40 +55,25 @@ pub(crate) const RESOURCE_REGISTER_SPARSE: u32 = 1 << 0;
 pub(crate) const RECEIVE_MULTISHOT: u16 = 1 << 1;
 pub(crate) const ACCEPT_MULTISHOT: u16 = 1 << 0;
 pub(crate) const FILE_INDEX_ALLOC: u32 = u32::MAX;
-pub(crate) const SOCKET_GETSOCKOPT: u32 = 2;
 pub(crate) const SOCKET_SETSOCKOPT: u32 = 3;
 
-pub(crate) const REGISTER_FILES_UPDATE: Register<FilesUpdate, Exact<1>, 1, 6> = Register::new();
-pub(crate) const REGISTER_PROBE: Register<Probe, Exact<0>, 256, 8> = Register::new();
-pub(crate) const REGISTER_FILES: Register<
-    Resources,
-    Exact<0>,
-    { mem::size_of::<Resources>() as u32 },
-    13,
-> = Register::new();
-pub(crate) const REGISTER: Register<Resource, Exact<1>, 1, 20> = Register::new();
-pub(crate) const UNREGISTER: Register<Resource, Exact<1>, 1, 21> = Register::new();
-pub(crate) const REGISTER_BUFFER: Register<Buffers, Exact<0>, 1, 22> = Register::new();
-pub(crate) const UNREGISTER_BUFFER: Register<Buffers, Exact<0>, 1, 23> = Register::new();
-pub(crate) const REGISTER_SYNC_CANCEL: Register<SyncCancel, Count, 1, 24> = Register::new();
-pub(crate) const REGISTER_FILE_RANGE: Register<FileRange, Exact<0>, 0, 25> = Register::new();
-
-pub(crate) enum Count {}
-
-pub(crate) enum Exact<const VALUE: libc::c_int> {}
+pub(crate) const REGISTER_FILES_UPDATE: Register<FilesUpdate, 1, 6> = Register::new();
+pub(crate) const REGISTER_PROBE: Register<Probe, 256, 8> = Register::new();
+pub(crate) const REGISTER_FILES: Register<Resources, { mem::size_of::<Resources>() as u32 }, 13> =
+    Register::new();
+pub(crate) const REGISTER: Register<Resource, 1, 20> = Register::new();
+pub(crate) const UNREGISTER: Register<Resource, 1, 21> = Register::new();
+pub(crate) const REGISTER_BUFFER: Register<Buffers, 1, 22> = Register::new();
+pub(crate) const UNREGISTER_BUFFER: Register<Buffers, 1, 23> = Register::new();
+pub(crate) const REGISTER_SYNC_CANCEL: Register<SyncCancel, 1, 24> = Register::new();
+pub(crate) const REGISTER_FILE_RANGE: Register<FileRange, 0, 25> = Register::new();
 
 #[repr(transparent)]
-pub(crate) struct Register<P, O, const COUNT: u32, const OPCODE: u32 = 0>(
-    marker::PhantomData<fn(&mut P) -> O>,
-);
+pub(crate) struct Register<P, const COUNT: u32, const OPCODE: u32>(marker::PhantomData<fn(&mut P)>);
 
-impl<P, O, const COUNT: u32, const OPCODE: u32> Register<P, O, COUNT, OPCODE> {
+impl<P, const COUNT: u32, const OPCODE: u32> Register<P, COUNT, OPCODE> {
     const fn new() -> Self {
         Self(marker::PhantomData)
-    }
-
-    pub(crate) const fn opcode(self) -> u32 {
-        OPCODE
     }
 }
 
@@ -194,7 +178,7 @@ pub(crate) struct FileRange {
 }
 
 const _: () = {
-    assert!(mem::size_of::<Register<(), Count, 0>>() == 0);
+    assert!(mem::size_of::<Register<SyncCancel, 1, 24>>() == 0);
 
     assert!(mem::size_of::<Timespec>() == 16);
     assert!(mem::align_of::<Timespec>() == 8);

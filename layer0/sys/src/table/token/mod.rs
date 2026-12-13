@@ -27,7 +27,6 @@ const SLOT: u64 = (1 << 24) - 1;
 const TUNING: u8 = 13;
 const PREP: u8 = 16;
 const OPEN: u64 = 245 << SHIFT;
-const OWNED_FD: u64 = 246 << SHIFT;
 const ACCEPT: u64 = 247 << SHIFT;
 const MIN: u8 = 251;
 const MAX: u8 = 254;
@@ -48,7 +47,6 @@ impl<C: host::Context> Encoded<C> {
     pub fn issued(key: C::Key, kind: Native) -> Self {
         let tag = match kind {
             Native::Open => OPEN,
-            Native::AcceptFd => OWNED_FD,
             Native::Accept => ACCEPT,
             _ => 0,
         };
@@ -58,7 +56,6 @@ impl<C: host::Context> Encoded<C> {
     pub fn producer(self) -> Option<Native> {
         match self.0 & !PAYLOAD {
             OPEN => Some(Native::Open),
-            OWNED_FD => Some(Native::AcceptFd),
             ACCEPT => Some(Native::Accept),
             _ => None,
         }

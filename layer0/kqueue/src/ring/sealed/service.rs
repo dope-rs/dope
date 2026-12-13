@@ -1,6 +1,4 @@
-use std::mem;
-
-use crate::{reactor::ready::Poll as _, table::Files as _};
+use crate::reactor::ready::Poll as _;
 use dope_sys::{
     Errno,
     engine::{admit, register},
@@ -14,7 +12,7 @@ use dope_sys::{
     memory::buffer,
 };
 
-use crate::ring::{Slot, event::Event, queue::Vacancy, sealed::Values};
+use crate::ring::{Slot, event::Event, queue::Vacancy};
 
 impl<T: complete::Token, L: buffer::Receive> admit::Service<T> for Vacancy<'_, T, L> {
     type Slot = Slot;
@@ -46,21 +44,5 @@ impl<T: complete::Token, L: buffer::Receive> admit::Service<T> for Vacancy<'_, T
             .state
             .write()
             .connect(token.encode() as usize, entry, vacancy.vacant);
-    }
-
-    fn peer<const N: usize>(issued: admit::Issued<Self, T, (Slot, &Values<N>)>) {
-        const { assert!(N >= 3) };
-        let (vacancy, token, (slot, output)) = issued.into_parts();
-        let result = vacancy
-            .state
-            .files
-            .borrow(slot)
-            .ok_or(Errno::BAD_DESCRIPTOR)
-            .and_then(crate::sealed::peer_uid)
-            .map(|uid| {
-                output[1].set(uid as libc::c_int);
-                mem::size_of::<[libc::c_int; 3]>() as i32
-            });
-        vacancy.vacant.push(Event::new(token, result));
     }
 }

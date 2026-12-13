@@ -178,17 +178,4 @@ impl<R: roles::Protocol, P: ReceivePool> wire::Spec for Tls<R, P> {
         let _ = send.free_empty();
         Poll::Ready(result.map_err(terminal::Error::from_cause))
     }
-
-    fn protocol<'a, 'w, ID: route::Identity + 'w>(
-        conn: &'a Self::Connection<'w, ID>,
-    ) -> Poll<Option<&'a [u8]>>
-    where
-        Self: 'w,
-    {
-        if !conn.native.is_handshaking() {
-            Poll::Ready(conn.native.alpn_protocol())
-        } else {
-            Poll::Pending
-        }
-    }
 }

@@ -51,8 +51,7 @@ impl<T: complete::Token> Listener<T> {
             .link
             .connect()
             .map_err(|error| probe::Syscall { probe, error })?;
-        let entry =
-            sockets::accept::<true, false>(self.range.fixed()).user_data(probe.token::<T>());
+        let entry = sockets::accept::<false>(self.range.fixed()).user_data(probe.token::<T>());
         let done = wait::run(&mut self.ring, &entry, probe)?;
         <Backend as Fd>::close::<Errno>(client).map_err(|error| probe::Syscall { probe, error })?;
         let result = done.success().map_err(ProbeFault::<T>::Check)?;

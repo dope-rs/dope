@@ -14,7 +14,13 @@ use crate::{
         fd::{access::Access, handles},
         transfer,
     },
-    ring::sealed::packet::connected,
+    ring::{
+        sealed::{
+            Loan,
+            packet::{Bound, actions::Selection},
+        },
+        tuning,
+    },
 };
 
 use dope_sys::io::reactor::{
@@ -30,7 +36,6 @@ use crate::io::event::net::{Owned, accept, socket};
 
 type Accepted<'d> = Entry<'d, kind::Accept, Item<Result<handles::Descriptor<'d>, accept::Failure>>>;
 type Created<'d> = Entry<'d, kind::Socket, Result<handles::CreatedSlot<'d>, socket::Failure>>;
-type AcceptedFd<'d> = Entry<'d, kind::AcceptFd, Item<Result<OwnedFd, Errno>>>;
 type Connected<'d> = Entry<'d, kind::Connect, Result<(), Connect>>;
 type Recv<'d, T> = Entry<'d, kind::Recv, Item<T>>;
 type Data<'d> = Recv<'d, Received<'d>>;
@@ -61,41 +66,45 @@ pub enum Selected<'event, 'd, S: route::Selection = route::Route> {
     Send(Member<'event, 'd, Outcome<'d, kind::Send, transfer::Len>, S>),
     SendOwned(Member<'event, 'd, Owned<'d>, S>),
     Socket(Member<'event, 'd, Created<'d>, S>),
-    Tuning(Member<'event, 'd, Outcome<'d, kind::Tuning, u32>, S>),
+    Tuning(Member<'event, 'd, Outcome<'d, kind::Tuning, ()>, S>),
     Connect(Member<'event, 'd, Connected<'d>, S>),
     Open(Member<'event, 'd, Outcome<'d, kind::Open, OwnedFd>, S>),
     Write(Member<'event, 'd, Outcome<'d, kind::Write, transfer::Len>, S>),
     Read(Member<'event, 'd, Outcome<'d, kind::Read, transfer::Len>, S>),
     Sync(Member<'event, 'd, Outcome<'d, kind::Sync, ()>, S>),
     Poll(Member<'event, 'd, Outcome<'d, kind::Poll, NonZero<u32>>, S>),
-    AcceptFd(Member<'event, 'd, AcceptedFd<'d>, S>),
 }
 
 impl<'event, 'd> Dispatch<'event, 'd> {
-    pub(crate) fn new(event: slot::Occupied<'event, Kind<'d>>, route: route::Route) -> Self {
-        Self { route, event }
+    pub(crate) fn resolve<R>(
+        bound: Bound<'_, 'd>,
+        selected: &mut Selection<'d>,
+        loan: &Loan<'_, 'd, R>,
+        output: slot::Vacant<'event, Kind<'d>>,
+    ) -> Result<Self, crate::Fault> {
+        let route = bound.route();
+        let event = bound.resolve(selected, &loan.fds, output)?;
+        Ok(Self { route, event })
     }
 
     pub(crate) fn tuned(
         flight: Complete<'d>,
-        state: crate::Occupied<'_>,
-        outcome: Result<u32, Errno>,
+        outcome: Result<(), Connect>,
         output: slot::Vacant<'event, Kind<'d>>,
     ) -> Result<Self, (flight::Echo, kind::Native)> {
         let (observed, route) = flight.routing();
         let event = match observed.into() {
             kind::Shape::Connect(proof) => {
-                let value = connected(state, outcome);
                 let entry = Entry::new(flight, proof, Flow::Last);
-                output.insert(Kind::Connect(entry.with_value(value)))
+                output.insert(Kind::Connect(entry.with_value(outcome)))
             }
             kind::Shape::Tuning(proof) => {
-                state.clear();
                 let entry = Entry::new(flight, proof, Flow::Last);
-                output.insert(Kind::Tuning(entry.with_value(outcome)))
+                output.insert(Kind::Tuning(
+                    entry.with_value(outcome.map_err(tuning::errno)),
+                ))
             }
             _ => {
-                state.clear();
                 return Err((flight.end(Flow::Last), observed));
             }
         };
@@ -131,7 +140,6 @@ impl<'event, 'd, S: route::Selection> Dispatch<'event, 'd, S> {
         let route = self.route;
         match event {
             Kind::Accept(v) => Selected::Accept(Member::new(v, slot, route)),
-            Kind::AcceptFd(v) => Selected::AcceptFd(Member::new(v, slot, route)),
             Kind::Poll(v) => Selected::Poll(Member::new(v, slot, route)),
             Kind::RecvData(v) => Selected::RecvData(Member::new(v, slot, route)),
             Kind::RecvEof(v) => Selected::RecvEof(Member::new(v, slot, route)),
@@ -188,14 +196,9 @@ impl<'d, S: route::Selection> ops::Deref for Dispatch<'_, 'd, S> {
 }
 
 impl<'event, 'd, S: route::Selection> Selected<'event, 'd, S> {
-    pub fn into_event(self) -> slot::Occupied<'event, Kind<'d>> {
-        self.dispatch().into_event()
-    }
-
     pub fn dispatch(self) -> Dispatch<'event, 'd, S> {
         match self {
             Self::Accept(member) => member.dispatch(),
-            Self::AcceptFd(member) => member.dispatch(),
             Self::Poll(member) => member.dispatch(),
             Self::RecvData(member) => member.dispatch(),
             Self::RecvEof(member) => member.dispatch(),
@@ -245,10 +248,6 @@ impl<V> Item<V> {
     pub const fn new(flow: Flow, value: V) -> Self {
         Self { flow, value }
     }
-
-    pub fn into_parts(self) -> (Flow, V) {
-        (self.flow, self.value)
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -273,14 +272,13 @@ pub enum Kind<'d> {
     Send(Outcome<'d, kind::Send, transfer::Len>),
     SendOwned(Owned<'d>),
     Socket(Created<'d>),
-    Tuning(Outcome<'d, kind::Tuning, u32>),
+    Tuning(Outcome<'d, kind::Tuning, ()>),
     Connect(Connected<'d>),
     Open(Outcome<'d, kind::Open, OwnedFd>),
     Write(Outcome<'d, kind::Write, transfer::Len>),
     Read(Outcome<'d, kind::Read, transfer::Len>),
     Sync(Outcome<'d, kind::Sync, ()>),
     Poll(Outcome<'d, kind::Poll, NonZero<u32>>),
-    AcceptFd(AcceptedFd<'d>),
 }
 
 impl<'d> Kind<'d> {
@@ -395,8 +393,8 @@ impl<'d> From<Created<'d>> for Kind<'d> {
     }
 }
 
-impl<'d> From<Outcome<'d, kind::Tuning, u32>> for Kind<'d> {
-    fn from(value: Outcome<'d, kind::Tuning, u32>) -> Self {
+impl<'d> From<Outcome<'d, kind::Tuning, ()>> for Kind<'d> {
+    fn from(value: Outcome<'d, kind::Tuning, ()>) -> Self {
         Self::Tuning(value)
     }
 }
@@ -434,11 +432,5 @@ impl<'d> From<Outcome<'d, kind::Sync, ()>> for Kind<'d> {
 impl<'d> From<Outcome<'d, kind::Poll, NonZero<u32>>> for Kind<'d> {
     fn from(value: Outcome<'d, kind::Poll, NonZero<u32>>) -> Self {
         Self::Poll(value)
-    }
-}
-
-impl<'d> From<AcceptedFd<'d>> for Kind<'d> {
-    fn from(value: AcceptedFd<'d>) -> Self {
-        Self::AcceptFd(value)
     }
 }

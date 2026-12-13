@@ -1,7 +1,7 @@
 use std::{mem, ptr};
 
 use dope_sys::io::{reactor::complete, socket};
-use o3::{base::marker::ThreadBound, buffer::bytes::bounded::Value};
+use o3::base::marker::ThreadBound;
 
 use crate::reactor::{
     op::{self, buffers, controls, messages, sockets},
@@ -47,7 +47,7 @@ impl Entry {
             Fields {
                 command: Command {
                     opcode: opcode.raw(),
-                    flags,
+                    flags: flags.raw(),
                     fd,
                     ..Command::default()
                 },
@@ -70,29 +70,6 @@ impl Entry {
         command.fd = fd;
         self.0 = Fields {
             command,
-            user_data: token.encode(),
-            ..Fields::default()
-        };
-    }
-
-    pub(super) fn send<T: complete::Token>(
-        &mut self,
-        fd: sq::Descriptor,
-        input: Value<&[u8]>,
-        token: T,
-    ) {
-        let bytes = input.as_slice();
-        let (fd, flags) = fd.encode();
-        self.0 = Fields {
-            command: Command {
-                address: bytes.as_ptr() as u64,
-                length: bytes.len() as u32,
-                options: libc::MSG_NOSIGNAL.unsigned_abs(),
-                opcode: buffers::SEND.raw(),
-                flags,
-                fd,
-                ..Command::default()
-            },
             user_data: token.encode(),
             ..Fields::default()
         };
@@ -146,11 +123,21 @@ impl Entry {
     pub(crate) fn recv<const GROUP: u16>(file: sq::Descriptor) -> Self {
         use crate::reactor::ring::ffi;
 
-        let mut entry = Self::new(buffers::RECEIVE, file).flags(sq::Flags::BUFFER_SELECT);
-        let fields = entry.fields();
-        fields.command.priority = ffi::RECEIVE_MULTISHOT;
-        fields.group = GROUP;
-        entry
+        let (fd, flags) = file.encode();
+        Self(
+            Fields {
+                command: Command {
+                    opcode: buffers::RECEIVE.raw(),
+                    flags: flags.raw() | Flags::BUFFER_SELECT.raw(),
+                    fd,
+                    priority: ffi::RECEIVE_MULTISHOT,
+                    ..Command::default()
+                },
+                group: GROUP,
+                ..Fields::default()
+            },
+            ThreadBound::NEW,
+        )
     }
 
     pub(crate) fn recv_msg<const GROUP: u16>(datagram: sq::Fixed) -> Self {

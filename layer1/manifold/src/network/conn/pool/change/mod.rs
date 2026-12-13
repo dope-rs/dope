@@ -138,8 +138,12 @@ impl<'d, ID: Identity, B, K: Copy, const IOV: usize, D: demand::Mode, O>
         let slab = table::Slab::try_new(capacity.into()).map_err(Resource::Allocation)?;
         let tail = pool::Tail::<'w, 'd, ID, W, M>::try_new(capacity)?;
         let receive = driver.receive();
-        let limits = domain::Limits::new(capacity, retain, bytes, receive.buffer_len());
-        let runtime = end.try_runtime(limits)?;
+        let runtime = end.try_runtime(domain::Limits {
+            connections: capacity,
+            retained: retain,
+            resident: bytes,
+            receive_len: receive.buffer_len(),
+        })?;
         let driver = driver.driver_ref();
         let retained = pool::Store::<W, M>::try_storage::<C>(capacity, receive.buffers(), driver)?;
         let rearm = pool::Rearms::try_count(capacity.bounded()).map_err(Resource::Allocation)?;

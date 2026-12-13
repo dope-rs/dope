@@ -131,12 +131,6 @@ impl<'d> Slot<'d> {
             .break_value()
             .unwrap_or(WakeStatus::Complete)
     }
-
-    pub fn wake(&self) {
-        if let Some(wake) = self.0.pop() {
-            wake.wake();
-        }
-    }
 }
 
 /// A caller-owned pinned registration; the invariant target borrow outlives unlinking.

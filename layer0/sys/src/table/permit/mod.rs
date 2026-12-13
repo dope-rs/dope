@@ -13,11 +13,6 @@ pub trait Create: Queue {
     fn try_new(capacity: usize) -> Result<Self, alloc::Error>;
 }
 
-/// Constructs an absent registration domain without allocation or failure.
-pub trait Empty: Queue {
-    fn new() -> Self;
-}
-
 /// The selected backend has no provided-buffer receive registration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Absent;

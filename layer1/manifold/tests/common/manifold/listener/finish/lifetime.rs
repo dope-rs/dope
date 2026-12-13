@@ -149,7 +149,7 @@ impl<'w, 'd: 'w, ID: route::Identity> handler::Application<'w, 'd, ID> for Lifet
             let now = conn.work().clock().now();
             let result = conn.try_ensure(now);
             assert_eq!(result, Err(Error::Disabled));
-            assert!(conn.failure().is_none());
+            assert!(!conn.control().is_closing());
             if let Err(cause) = result {
                 conn.reject(conn::Failure::Deadline(cause));
             }
@@ -243,8 +243,7 @@ impl<'w, 'd: 'w, ID: route::Identity> events::Closing<'w, 'd, ID, Self> for Life
                 Expiry::Overflow => {
                     assert!(
                         matches!(conn.failure(), Some(conn::Failure::Deadline(Error::Overflow(cause)))
-                        if Some(cause.origin()) == state.deadline.map(|at| at.into_raw())
-                            && cause.duration() == time::Duration::MAX)
+                        if Some(*cause) == state.deadline.and_then(|at| at.try_add(time::Duration::MAX).err()))
                     );
                 }
                 Expiry::Disabled | Expiry::Reject => {
@@ -424,7 +423,7 @@ impl<'w, 'd: 'w, ID: route::Identity> events::Closing<'w, 'd, ID, Self> for Rele
                 *state = true;
             }
             events::End::Retired(conn) => {
-                assert!(conn.failure().map(conn::Failure::cause) == Some(conn.cause()));
+                assert!(conn.failure().map(conn::Failure::cause) == Some(conn.cause));
                 assert!(matches!(
                     conn.failure(),
                     Some(conn::Failure::Application(receive::Failure::Contract))

@@ -42,10 +42,6 @@ impl Lane {
     pub const fn index(self) -> bounded::raw::U32<0, { u32::MAX - 1 }> {
         bounded::raw::U32::from_one(self.0)
     }
-
-    pub const fn position(self) -> NonZero<u32> {
-        self.0
-    }
 }
 
 impl Capacity {

@@ -47,9 +47,7 @@ impl<E> From<Infallible> for Failure<E> {
 
 /// Exact failure retained beside the native retirement that did not finish.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Cause<F, P> {
-    Completion(F),
-    Reactor { cause: P, completion: Option<F> },
+pub enum Cause<P> {
     File(P),
     Tuning,
 }

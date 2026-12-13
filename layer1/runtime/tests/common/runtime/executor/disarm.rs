@@ -1,31 +1,52 @@
 use dope_core::dope_sys::io::reactor::event::Report;
-use std::{cell::Cell, convert::Infallible, ops::ControlFlow, pin::Pin};
+use std::{cell::Cell, convert::Infallible, ops::ControlFlow, pin::Pin, ptr, time::Duration};
 
 use dope_core::{
     Errno,
     driver::{
         life::{self, finish},
+        route::KeyTag,
         schedule, settings,
     },
 };
 use dope_core::{
     client,
-    executor::{self, Phase},
+    executor::{
+        self, Phase, drive,
+        session::{Error, PROPAGATE},
+    },
     topology::lending,
 };
 use o3::alloc;
 
 /// Lifecycle digits: install 1, stop 2, finish 3, drop 4, client drop 5, park 6.
-pub struct Observer<'a, const COORDS: usize> {
-    pub events: &'a Cell<u64>,
-    pub stalled: bool,
-    pub cause: Errno,
+pub struct Observer<'a, const COORDS: usize, const PARK: bool = true> {
+    events: &'a Cell<u64>,
+    stalled: bool,
+    cause: Option<Errno>,
 }
 
-impl<'d, const COORDS: usize> executor::Observer<'d> for Observer<'_, COORDS> {
+impl<'a, const COORDS: usize> Observer<'a, COORDS> {
+    pub fn failing(events: &'a Cell<u64>, cause: Errno) -> Self {
+        Self {
+            events,
+            stalled: false,
+            cause: Some(cause),
+        }
+    }
+}
+
+impl<'d, const COORDS: usize, const PARK: bool> executor::Observer<'d>
+    for Observer<'_, COORDS, PARK>
+{
     type Scope = Infallible;
     const COORDS: usize = COORDS;
-    const PARK: bool = true;
+    const PARK: bool = PARK;
+    const CLAIM: settings::Routes = if PARK {
+        settings::Routes::EMPTY
+    } else {
+        settings::Routes::singleton::<KeyTag<0>>()
+    };
 
     fn monitor(app: Pin<&Self>) -> Option<&impl executor::Monitor> {
         Some(app.get_ref())
@@ -37,7 +58,7 @@ impl<'d, const COORDS: usize> executor::Observer<'d> for Observer<'_, COORDS> {
         waits: Option<&mut schedule::Waits<'d>>,
     ) -> ControlFlow<()> {
         if let Some(waits) = waits
-            && STOP
+            && (STOP || !PARK)
             && app.stalled
         {
             waits.event(view.regions().0.proof());
@@ -50,11 +71,13 @@ impl<'d, const COORDS: usize> executor::Observer<'d> for Observer<'_, COORDS> {
         finish: &mut finish::Finish<'_, 'd, impl Report<Event = crate::common::Reported>>,
     ) {
         record(app.events, 3);
-        finish.fail_disarm(app.cause);
+        if let Some(cause) = app.cause {
+            finish.fail_disarm(cause);
+        }
     }
 }
 
-impl<const COORDS: usize> executor::Monitor for Observer<'_, COORDS> {
+impl<const COORDS: usize, const PARK: bool> executor::Monitor for Observer<'_, COORDS, PARK> {
     fn record(&self, phase: Phase) {
         match phase {
             Phase::Installed => record(self.events, 1),
@@ -65,7 +88,7 @@ impl<const COORDS: usize> executor::Monitor for Observer<'_, COORDS> {
     }
 }
 
-impl<const COORDS: usize> Drop for Observer<'_, COORDS> {
+impl<const COORDS: usize, const PARK: bool> Drop for Observer<'_, COORDS, PARK> {
     fn drop(&mut self) {
         record(self.events, 4);
     }
@@ -167,11 +190,43 @@ unsafe impl<'d> executor::raw::App<'d> for Restore<'_> {
 
 impl<'d> lending::Resume<'d> for Restore<'_> {}
 
-pub struct Output<'a>(pub &'a Cell<bool>);
+#[derive(Debug)]
+struct Output<'a>(&'a Cell<u64>);
 
 impl Drop for Output<'_> {
     fn drop(&mut self) {
-        self.0.set(true);
+        record(self.0, 8);
+    }
+}
+
+impl<const PARK: bool> Observer<'_, 0, PARK> {
+    pub fn timeout(
+        session: &mut life::Core<'_, '_, (), impl Report<Event = crate::common::Reported>>,
+        cause: Option<Errno>,
+    ) {
+        let events = Cell::new(0);
+        let app = Observer::<0, PARK> {
+            events: &events,
+            stalled: true,
+            cause,
+        };
+        let clock = session.driver_ref().clock();
+        let start = clock.now();
+        let result = PROPAGATE.run(session, app, Duration::ZERO, |_| {
+            assert!(clock.now() >= start);
+            Err::<(), _>(Output(&events))
+        });
+        assert!(
+            matches!(&result, Err(Error::Quiesce {
+                output: Err(output),
+                drive: drive::Error::QuiescenceTimeout,
+                disarm,
+            }) if *disarm == cause && ptr::eq(output.0, &events)),
+            "{result:?}"
+        );
+        assert_eq!(events.get(), 0x1234);
+        drop(result);
+        assert_eq!(events.get(), 0x12348);
     }
 }
 

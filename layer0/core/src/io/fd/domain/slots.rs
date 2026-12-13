@@ -1,13 +1,10 @@
 use std::mem;
 
 use crate::{
-    driver::{
-        route,
-        route::{indices, indices::SlotIndex},
-    },
+    driver::route::{self, indices},
     io::fd::{
         domain::{
-            Domain, Outbound,
+            Domain,
             resident::{self, retire::Retirement},
         },
         handles, identity, states,
@@ -124,19 +121,6 @@ impl Closures<'_> {
             return Close::Settled;
         }
         Close::Released
-    }
-
-    pub(crate) fn complete(self, slot: handles::PhysicalSlot) {
-        let state = self.0.resident.lifecycle(slot);
-        let Some(owner) = state.get().owner() else {
-            return;
-        };
-        let outbound = handles::OutboundSlot::new(SlotIndex::from(slot), owner);
-        if state.get().phase() == states::Phase::CLOSING_ZERO {
-            Outbound::from(self.0).release_slot(outbound);
-        } else {
-            state.set(states::SlotState::route(states::Phase::CLOSED_ONE, owner));
-        }
     }
 }
 

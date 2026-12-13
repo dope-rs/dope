@@ -1,22 +1,54 @@
-use std::task::Poll;
+use std::{num::NonZero, task::Poll};
+
+use o3::{depot::array::Index, mem::Lease};
 
 use crate::{
-    driver::schedule::ready::node::{binding, pool, topology},
+    driver::schedule::ready::node::{self, binding, pool, topology},
     task::Fiber,
     task::batch,
     task::context::{PollCall, wake},
 };
 
 /// Reusable driver-scoped task credits and stable-ready storage.
-pub struct Pool<'d, const N: usize>(pub(super) binding::Bank<'d, N>);
+pub struct Pool<'d, const N: usize> {
+    pub(in crate::task) nodes: pool::Chain<'d>,
+    pub(in crate::task) ready: topology::Endpoint<'d, Index<N, NonZero<u16>>>,
+}
 
 impl<'d, const N: usize> Pool<'d, N> {
     /// Reserves a batch pool under an existing driver-owned root.
     pub fn try_new(parent: wake::RootWaker<'d>) -> Result<Self, batch::Error> {
         let parent: wake::Waker<'d> = parent.into();
         let ready = topology::Endpoint::try_new(parent.0).map_err(batch::Error::Task)?;
-        let tasks = pool::Pool::try_new(parent.0).map_err(batch::Error::Task)?;
-        Ok(Self(binding::Bank::new(tasks, ready)))
+        Self::reserve(parent.0, ready).map_err(batch::Error::Task)
+    }
+
+    pub(in crate::task) fn reserve(
+        parent: node::Parent<'d>,
+        ready: topology::Endpoint<'d, Index<N, NonZero<u16>>>,
+    ) -> Result<Self, node::Error> {
+        let count = NonZero::new(N).ok_or(node::Error::Capacity {
+            requested: NonZero::<usize>::MIN,
+            available: 0,
+        })?;
+        let nodes = pool::Chain::try_take(parent, count)?;
+        Ok(Self { nodes, ready })
+    }
+
+    pub(in crate::task) fn try_bind(
+        &self,
+        root: pool::Root<'d>,
+        index: Index<N, NonZero<u16>>,
+    ) -> Result<binding::Child<'d>, node::Error> {
+        Ok(self.nodes.try_admit(root)?.bind(&self.ready, index))
+    }
+
+    #[must_use = "hold the credit through completion or cancellation"]
+    pub(in crate::task) fn reclaim(
+        &self,
+        child: binding::Child<'d>,
+    ) -> Option<Lease<&pool::Chain<'d>>> {
+        Some(Lease::new(&self.nodes, self.ready.detach(child)?))
     }
 
     /// Reserves one reusable fixed-capacity batch pool in the current driver.

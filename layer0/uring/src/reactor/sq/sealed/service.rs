@@ -1,4 +1,4 @@
-use std::{array, convert::Infallible};
+use std::convert::Infallible;
 
 use dope_sys::{
     engine::{admit, register},
@@ -37,11 +37,5 @@ impl<T: complete::Token> admit::Service<T> for sq::Vacancy<'_, T> {
         fields.command.address = address as u64;
         fields.command.offset = (length.get() as u64).to_ne_bytes();
         vacancy.push(entry, token);
-    }
-
-    fn peer<const N: usize>(issued: admit::Issued<Self, T, (sq::Fixed, &sq::Values<N>)>) {
-        let (vacancy, token, (slot, output)) = issued.into_parts();
-        let request = sockets::peer_uid(slot, output).user_data(token);
-        vacancy.0.push(array::from_ref(&request));
     }
 }

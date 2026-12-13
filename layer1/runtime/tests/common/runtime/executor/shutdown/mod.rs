@@ -19,7 +19,6 @@ use o3::base::cell::region;
 
 pub mod budget;
 pub mod roots;
-pub mod timeouts;
 
 #[derive(Default)]
 pub struct Count<'a> {

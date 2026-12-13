@@ -10,7 +10,7 @@ use fd::AsFd as _;
 use crate::harness::{GUARD, peer, peer::scripts, sealed::request};
 
 /// A borrowing view of one scoped UDP peer.
-#[must_use = "call finish or stop to observe the script outcome"]
+#[must_use = "call finish to observe the script outcome"]
 pub struct Script<'scope, T> {
     inner: scripts::Script<'scope, T>,
 }
@@ -41,10 +41,6 @@ impl<T> Script<'_, T> {
 
     pub fn finish(self) -> Result<T, peer::Finish> {
         self.inner.finish()
-    }
-
-    pub fn stop(self) -> Result<T, peer::Finish> {
-        self.inner.stop()
     }
 }
 

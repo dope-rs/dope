@@ -1,3 +1,5 @@
+use dope_core::{Backend, dope_sys::io::fd::Fd as _};
+
 use crate::harness::scenario::process::Error;
 use crate::harness::sealed::native::{self, Handler};
 
@@ -10,7 +12,7 @@ pub(super) struct State {
 
 impl State {
     pub(super) fn try_zero() -> Result<Self, Error> {
-        let limit = native::try_get_size().map_err(Error::Limit)?;
+        let limit = Backend::try_limit::<SIZE>().map_err(Error::Limit)?;
         let handler = Handler::try_ignore().map_err(Error::Signal)?;
         let capped = libc::rlimit {
             rlim_cur: 0,

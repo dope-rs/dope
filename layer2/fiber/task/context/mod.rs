@@ -81,15 +81,15 @@ impl<'call, 'turn, 'd> Admission<'call, 'turn, 'd> {
         self,
         stream: pin::Pin<&mut task::Task<S>>,
     ) -> (Poll<Option<S::Item>>, &'call mut Context<'turn, 'd>) {
-        let result = task::Task::poll_stream(stream.project().state, &mut *self.context);
+        let mut state = stream.project().state;
+        let Some(fiber) = state.as_mut().as_pin_mut() else {
+            return (Poll::Ready(None), self.context);
+        };
+        let result = S::poll_next(PollCall::from_root(fiber, self.context));
+        if matches!(result, Poll::Ready(None)) {
+            state.set(None);
+        }
         (result, self.context)
-    }
-
-    pub fn poll_stream<S: task::Stream<'d>>(
-        self,
-        slot: pin::Pin<&mut Option<S>>,
-    ) -> Poll<Option<S::Item>> {
-        task::Task::poll_stream(slot, self.context)
     }
 
     pub fn invoke<F: task::Fiber<'d>, M: Copy, W: num::raw::Word>(
@@ -278,6 +278,12 @@ impl<'poll, 'd> Context<'poll, 'd> {
 
     pub fn into_requeue(self) -> Requeue {
         self.requeue.replace(Requeue::Idle)
+    }
+}
+
+impl<'d> AsRef<Address<'d>> for Context<'_, 'd> {
+    fn as_ref(&self) -> &Address<'d> {
+        self.wake.0.as_ref()
     }
 }
 

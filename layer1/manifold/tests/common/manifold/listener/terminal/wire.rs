@@ -104,8 +104,7 @@ impl Probe {
         })
     }
 
-    fn write(&self, store: &mut Buffer<64>, bytes: &[u8]) {
-        assert_eq!(store.bytes.write_slice(bytes), Ok(()));
+    fn written(&self) {
         self.writes.set(self.writes.get() + 1);
     }
 
@@ -162,7 +161,8 @@ impl Wire {
         }
         let control = self.probe.mode.control();
         if control != Control::Stall {
-            self.probe.write(store, b"!");
+            assert_eq!(store.bytes.write_slice(b"!"), Ok(()));
+            self.probe.written();
             self.terminal_control = false;
             self.terminal_inflight = true;
             self.probe.observe(Event::ControlPrepared);
@@ -304,9 +304,8 @@ impl wire::Spec for Wire {
     where
         Self: 'w,
     {
-        let limit = store.bytes.available();
-        for part in input.take(limit) {
-            wire.probe.write(store, part.bytes());
+        if store.prepare(input) != 0 {
+            wire.probe.written();
         }
         Poll::Ready(Ok(()))
     }

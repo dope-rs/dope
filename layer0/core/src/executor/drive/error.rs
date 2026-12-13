@@ -8,7 +8,7 @@ use crate::{
 
 use crate::executor::{
     self,
-    drive::{clock, regress::Regression},
+    drive::clock::{self, Regression},
 };
 
 /// Failure while driving one executor application.
@@ -18,7 +18,6 @@ pub enum Error {
     Boot(life::Busy),
     Capacity(ready::Capacity),
     Poll(poll::Error),
-    Completion(fault::Dispatch<crate::Fault>),
     Reactor(fault::Dispatch<crate::Reject>),
     Deadline(clock::Range),
     ClockMovedBackwards(Regression),
@@ -74,12 +73,6 @@ impl From<ready::Capacity> for Error {
 impl From<poll::Error> for Error {
     fn from(error: poll::Error) -> Self {
         Self::Poll(error)
-    }
-}
-
-impl From<fault::Dispatch<crate::Fault>> for Error {
-    fn from(failure: fault::Dispatch<crate::Fault>) -> Self {
-        Self::Completion(failure)
     }
 }
 

@@ -31,7 +31,7 @@ impl engine::raw::Native for Backend {
     type Removed = Infallible;
     type Kept<T: complete::Token, L: buffer::Canary> = Infallible;
     type Freed<T: complete::Token, L: buffer::Canary> = Infallible;
-    type Stopped<T: complete::Token, L: buffer::Receive, S> = Infallible;
+    type Stopped<T: complete::Token, L: buffer::Receive> = Infallible;
 
     unsafe fn try_new<'p, T, L, Q>(
         config: Build<L>,
@@ -45,10 +45,9 @@ impl engine::raw::Native for Backend {
         Ok((ring, pool, recovery.ready()))
     }
 
-    fn try_stop<T: complete::Token, L: buffer::Receive, S>(
+    fn try_stop<T: complete::Token, L: buffer::Receive>(
         ring: Ring<T, L>,
         _: (native::raw::Address, L),
-        _: Box<[S]>,
     ) -> Result<(), Infallible> {
         ring.try_close()
     }

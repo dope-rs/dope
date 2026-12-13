@@ -1,24 +1,19 @@
 use crate::{
-    Fault, Observed, Occupied, Token,
+    Fault, Observed, Token,
     driver::{
         Invariant,
         retained::flight::{self, Complete},
-        route::{Control, indices::SlotIndex},
+        route::{Control, Route, indices::SlotIndex},
     },
     io::{
         event::{
-            Dispatch, Entry, Item, Kind,
+            Dispatch, Entry, Kind,
             net::{accept, socket},
         },
         fd::{access::Access, domain::Creation, handles::Accepted},
         transfer::Len,
     },
-    ring::{
-        Decoded, Engine, Grant, Violation,
-        parts::Parts,
-        sealed::{Receipt, owned},
-        tuning,
-    },
+    ring::{Decoded, Engine, Grant, Terminal, Violation, parts::Parts, sealed::owned, tuning},
 };
 use dope_sys::{
     Errno,
@@ -39,7 +34,7 @@ use dope_sys::{
 use o3::{buffer::storage::provided, mem::slot};
 use std::os::fd::OwnedFd;
 
-pub(super) mod actions;
+pub(crate) mod actions;
 pub(super) mod reclaim;
 use actions::Selection;
 
@@ -89,18 +84,13 @@ impl<'d> Rejected<'_, 'd> {
     }
 }
 
-pub(super) struct Bound<'p, 'd, K = Native> {
+pub(crate) struct Bound<'p, 'd, K = (Native, Route)> {
     packet: slot::Occupied<'p, Packet>,
     flight: Complete<'d>,
-    kind: K,
+    target: K,
 }
 
-pub(super) trait FileKind: kind::Flight {}
-
-impl FileKind for kind::Open {}
-impl FileKind for kind::AcceptFd {}
-
-impl<'d, K: FileKind> Bound<'_, 'd, kind::Witness<K>> {
+impl<'d> Bound<'_, 'd, kind::Witness<kind::Open>> {
     fn opened(mut self) -> Result<(Complete<'d>, Flow, Result<OwnedFd, Errno>), Fault> {
         let file = match self.packet.get_mut().opened() {
             Ok(value) => value,
@@ -159,7 +149,11 @@ impl Packet {
 }
 
 impl<'d> Bound<'_, 'd> {
-    pub(super) fn resolve<'event>(
+    pub(crate) fn route(&self) -> Route {
+        self.target.1
+    }
+
+    pub(crate) fn resolve<'event>(
         self,
         selected: &mut Selection<'d>,
         fds: &Access<'d>,
@@ -168,7 +162,7 @@ impl<'d> Bound<'_, 'd> {
         let Self {
             mut packet,
             flight,
-            kind,
+            target: (kind, _),
         } = self;
         Ok(match kind.into() {
             kind::Shape::Socket(proof) => {
@@ -197,21 +191,11 @@ impl<'d> Bound<'_, 'd> {
                 let (flight, flow, value) = Bound {
                     packet,
                     flight,
-                    kind: proof,
+                    target: proof,
                 }
                 .opened()?;
                 let entry = Entry::new(flight, proof, flow);
                 output.insert(Kind::Open(entry.with_value(value)))
-            }
-            kind::Shape::AcceptFd(proof) => {
-                let (flight, flow, value) = Bound {
-                    packet,
-                    flight,
-                    kind: proof,
-                }
-                .opened()?;
-                let entry = Entry::new(flight, proof, flow);
-                output.insert(Kind::AcceptFd(entry.with_value(Item::new(flow, value))))
             }
             kind::Shape::Accept(proof) => {
                 let value = match packet.get_mut().accepting(fds) {
@@ -319,8 +303,7 @@ impl<'d> Bound<'_, 'd> {
             }
             kind::Shape::Tuning(proof) => {
                 let value = match packet.parts.unit() {
-                    Ok(Ok(())) => Ok(0),
-                    Ok(Err(error)) => Err(error),
+                    Ok(value) => value,
                     Err(cause) => return Err(packet.parts.reject_bound(flight, cause)),
                 };
                 let entry = Entry::new(flight, proof, Flow::Last);
@@ -406,28 +389,11 @@ impl Packet {
 
     pub(super) fn tuning<'event, 'd>(
         &self,
-        state: Occupied<'_>,
-        flights: &flight::Installed<'d>,
-        fds: &Access<'d>,
+        (flight, outcome): Terminal<Complete<'d>>,
         control: Control,
         output: slot::Vacant<'event, Kind<'d>>,
     ) -> Result<Dispatch<'event, 'd>, Fault> {
-        let outcome = self.parts.tuning_value(&state, control)?;
-        let target = state.target();
-        let driver = fds.as_ref();
-        let receipt = Receipt {
-            echo: target,
-            _driver: driver.brand,
-        };
-        let Some(flight) = Complete::bind(flights, receipt, driver) else {
-            state.clear();
-            let echo = fault::Echo::new(target);
-            return Err(self.parts.reject(
-                fault::Subject::Tuning { echo, control },
-                fault::Violation::Stale(echo),
-            ));
-        };
-        Dispatch::tuned(flight, state, outcome, output).map_err(|(target, observed)| {
+        Dispatch::tuned(flight, outcome, output).map_err(|(target, observed)| {
             let echo = fault::Echo::new(target);
             self.parts.reject(
                 fault::Subject::Tuning { echo, control },
@@ -445,15 +411,5 @@ impl Packet {
             Ok(value) => Ok((fault::Echo::new(flight.end(Flow::Last)), value)),
             Err(cause) => Err(self.parts.reject_bound(flight, cause)),
         }
-    }
-}
-
-pub(crate) fn connected(state: Occupied<'_>, outcome: Result<u32, Errno>) -> Result<(), Connect> {
-    let failed = state.is_failed();
-    state.clear();
-    match outcome {
-        Err(errno) if failed => Err(Connect::Option(errno)),
-        Err(errno) => Err(Connect::Connect(errno)),
-        Ok(_) => Ok(()),
     }
 }

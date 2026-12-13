@@ -77,16 +77,8 @@ impl<T, Tag: route::Tag, C> Slab<T, Tag, C> {
         self.inner.len() == capacity::Count::EMPTY
     }
 
-    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut T> {
-        self.inner.iter_mut()
-    }
-
     pub fn get(&self, parts: table::Parts<Tag>) -> Option<&T> {
         self.inner.get(parts.external())
-    }
-
-    pub fn contains(&self, parts: table::Parts<Tag>) -> bool {
-        self.get(parts).is_some()
     }
 
     pub fn access(&mut self) -> borrows::Access<'_, T, Tag, C> {

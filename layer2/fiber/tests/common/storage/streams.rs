@@ -1,10 +1,11 @@
-use std::{cell::Cell, ops::ControlFlow, pin::Pin, ptr::NonNull, task::Poll};
+use std::{cell::Cell, mem, ops::ControlFlow, pin::Pin, ptr::NonNull, task::Poll};
 
 use dope::core::driver;
 use dope_fiber::task::{
-    Ready, Stream, context, context::PollCall, context::wake::Waker,
+    Ready, Stream, context, context::Child, context::PollCall, context::wake::Waker,
     storage::fixed::schedule::entry,
 };
+use o3::mem::slot::{Leaf, Sum};
 
 use crate::common::storage::policies::owner::Tasks;
 
@@ -31,7 +32,7 @@ pub struct State<'d> {
 pub struct Producer<'a, 'd> {
     state: &'a State<'d>,
     pending: bool,
-    next: Option<Item>,
+    next: Cell<Option<Item>>,
 }
 
 impl<'a, 'd> Producer<'a, 'd> {
@@ -39,17 +40,17 @@ impl<'a, 'd> Producer<'a, 'd> {
         Self {
             state,
             pending,
-            next: Some(Ok(value)),
+            next: Cell::new(Some(Ok(value))),
         }
     }
 
-    pub fn update(self: Pin<&mut Self>, value: Item) {
-        self.as_ref().observe();
-        *self.project().next = Some(value);
+    pub fn update(&self, value: Item) {
+        self.observe();
+        self.next.set(Some(value));
     }
 
-    fn observe(self: Pin<&Self>) {
-        let address = NonNull::from(self.get_ref()).cast();
+    fn observe(&self) {
+        let address = NonNull::from(self).cast();
         if let Some(previous) = self.state.address.replace(Some(address)) {
             assert_eq!(
                 previous, address,
@@ -64,7 +65,7 @@ impl<'d> Stream<'d> for Producer<'_, 'd> {
 
     fn poll_next(call: PollCall<'_, '_, 'd, Self>) -> Poll<Option<Self::Item>> {
         let (stream, context) = call.into_parts();
-        stream.as_ref().observe();
+        stream.observe();
         let this = stream.project();
         this.state.polls.set(this.state.polls.get() + 1);
         let wake = context.waker();
@@ -87,7 +88,7 @@ impl<'d> Stream<'d> for Producer<'_, 'd> {
 #[pin_project::pinned_drop]
 impl PinnedDrop for Producer<'_, '_> {
     fn drop(self: Pin<&mut Self>) {
-        self.as_ref().observe();
+        self.observe();
         self.state.drops.set(self.state.drops.get() + 1);
     }
 }
@@ -95,19 +96,15 @@ impl PinnedDrop for Producer<'_, '_> {
 #[pin_project::pin_project(project = MixedProjection)]
 pub enum Mixed<'a, 'd> {
     Fixed(#[pin] Option<Ready<()>>),
-    Stream {
-        #[pin]
-        producer: Option<Producer<'a, 'd>>,
-        held: bool,
-    },
+    Stream(#[pin] Sum<Leaf<Child<Producer<'a, 'd>, bool>>>),
 }
 
 impl<'a, 'd> Mixed<'a, 'd> {
     pub fn stream(state: &'a State<'d>, pending: bool, value: u8) -> Self {
-        Self::Stream {
-            producer: Some(Producer::new(state, pending, value)),
-            held: false,
-        }
+        Self::Stream(Sum::new::<()>(Child {
+            child: Producer::new(state, pending, value),
+            metadata: false,
+        }))
     }
 
     pub fn step(
@@ -120,15 +117,22 @@ impl<'a, 'd> Mixed<'a, 'd> {
             MixedProjection::Fixed(fiber) => admit
                 .poll_slot(fiber)
                 .map(|()| ControlFlow::Break(Done::Fixed)),
-            MixedProjection::Stream { held, .. } if *held => Poll::Pending,
-            MixedProjection::Stream { producer, held } => match admit.poll_stream(producer) {
-                Poll::Pending => Poll::Pending,
-                Poll::Ready(Some(item)) => {
-                    *held = true;
-                    Poll::Ready(ControlFlow::Continue(item))
+            MixedProjection::Stream(stream) => {
+                let Some(mut selected) = stream.select() else {
+                    unreachable!("stream")
+                };
+                if selected.value().metadata {
+                    Poll::Pending
+                } else {
+                    admit.advance(selected).map(|step| match step {
+                        ControlFlow::Continue((item, mut selected)) => {
+                            *selected.value().metadata_mut() = true;
+                            ControlFlow::Continue(item)
+                        }
+                        ControlFlow::Break(_) => ControlFlow::Break(Done::Stream),
+                    })
                 }
-                Poll::Ready(None) => Poll::Ready(ControlFlow::Break(Done::Stream)),
-            },
+            }
         };
         let requeue = context.into_requeue();
         let state = state.into_parts().0;
@@ -144,13 +148,15 @@ impl<'a, 'd> Mixed<'a, 'd> {
         let Some(mut entry) = entry else {
             return ControlFlow::Break(());
         };
-        let MixedProjection::Stream { held, .. } = entry.value().project() else {
+        let MixedProjection::Stream(stream) = entry.value().project() else {
             return ControlFlow::Break(());
         };
-        if !*held {
+        let Some(mut selected) = stream.select() else {
+            unreachable!("stream")
+        };
+        if !mem::take(selected.value().metadata_mut()) {
             return ControlFlow::Break(());
         }
-        *held = false;
         entry.wake();
         ControlFlow::Continue(())
     }

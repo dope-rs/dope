@@ -23,13 +23,6 @@ pub use sealed::admit::Admit;
 
 type Marker<'d, D = ()> = marker::PhantomData<(Domain<'d, D>, ThreadBound)>;
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-#[repr(u8)]
-pub enum Capacity {
-    Available,
-    Full,
-}
-
 /// Pinned task values with exact fixed capacity.
 #[pin_project::pin_project(!Unpin)]
 pub struct Slab<'d, F, const N: usize, D, S: slab::Storage = slab::Inline<N>> {
@@ -59,10 +52,6 @@ where
     S::Plane<F, { u32::MAX }, entries::Exclusive>:
         slab::HeapPlane<F, { u32::MAX }, entries::Exclusive>,
 {
-    pub fn try_new() -> Result<Self, alloc::Error> {
-        Self::try_with(capacity::Count::MAX)
-    }
-
     pub fn try_with(physical: capacity::Count) -> Result<Self, alloc::Error> {
         let count = physical.min(capacity::Count::new(
             caps::Tasks::<N>::new().nonzero().get(),
@@ -71,16 +60,6 @@ where
             inner: slab::Pinned::try_new(count)?,
             driver: marker::PhantomData,
         })
-    }
-}
-
-impl<F, const N: usize, D, S: slab::Storage> Slab<'_, F, N, D, S> {
-    pub fn capacity(&self) -> Capacity {
-        if self.inner.is_full() {
-            Capacity::Full
-        } else {
-            Capacity::Available
-        }
     }
 }
 
@@ -104,7 +83,6 @@ impl<'s, 'd, F, const N: usize, D, S: slab::Storage>
 }
 
 const _: () = {
-    assert!(std::mem::size_of::<Capacity>() == std::mem::size_of::<u8>());
     assert!(
         std::mem::size_of::<Slab<'static, u8, 1, ()>>()
             == std::mem::size_of::<slab::Pinned<u8, (), { u32::MAX }, false, 1, slab::Inline<1>>>()

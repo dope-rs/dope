@@ -4,7 +4,7 @@ use dope_core::dope_sys::io::{
 };
 use dope_core::{
     driver::{
-        receive::{Exhausted, Stale, credit::error::Arm},
+        receive::{Exhausted, Stale, credit::Arm},
         result, route,
     },
     io::{event::Retryable, transfer},
@@ -176,14 +176,7 @@ pub(crate) enum SendOutcome<C> {
 }
 
 const _: () = {
-    assert!(
-        size_of::<ParkError>()
-            == if cfg!(target_os = "macos") {
-                32
-            } else {
-                3 * size_of::<usize>()
-            }
-    );
+    assert!(size_of::<ParkError>() == if cfg!(target_os = "macos") { 24 } else { 16 });
     assert!(
         std::mem::size_of::<Data<'static>>() == std::mem::size_of::<crate::Received<'static>>()
     );

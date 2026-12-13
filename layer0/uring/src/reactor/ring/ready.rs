@@ -6,7 +6,6 @@ use dope_sys::{
     io::{Close, reactor::complete},
     memory::buffer::{Receive, provided::Producer as _},
     ring::enter::{Poll, Progress},
-    thread,
 };
 use o3::base::num::bounded;
 
@@ -20,33 +19,21 @@ use buffers::GROUP;
 
 #[repr(transparent)]
 pub struct Ready<T, L: Receive> {
-    pub(crate) owner: owned::Buffered<buffers::Producer<L>, GROUP, owned::Registered<T>>,
+    pub(crate) owner:
+        owned::Buffered<buffers::Producer<L>, GROUP, owned::Registered<T, Option<fd::OwnedFd>>>,
 }
 
 impl<T: complete::Token, L: Receive> Ready<T, L> {
-    pub fn layout(&self) -> L {
-        self.owner.storage.layout()
-    }
-
     fn prepare(&mut self) -> (&mut sq::State, ring::ffi::Binding<'_>) {
         let owned::Buffered { owner, storage } = &mut self.owner;
         owner.publish();
         storage.flush();
-        (
-            &mut owner.ring.mapped.sq,
-            ring::ffi::Binding::registered(&owner.auth),
-        )
+        (&mut owner.ring.mapped.sq, owner.ring.fd.target())
     }
 
     pub fn enter(&mut self) -> Enter<'_, T> {
         let (queue, binding) = self.prepare();
         Enter::new(queue, binding)
-    }
-
-    pub(crate) fn try_end(self, _: thread::raw::Ended) -> Result<(), <Self as Close>::State> {
-        let owned::Buffered { owner, storage } = self.owner;
-        let closed = owner.ring.try_close().map_err(owned::Retained::mapping);
-        owned::Closing::close(closed, storage.into_region())
     }
 }
 
@@ -169,10 +156,16 @@ impl<T: complete::Token, L: Receive> Port<T> for Ready<T, L> {
             .cancel_all()
             .map_err(|error| (Poll::Cancel(error), []))
     }
+
+    fn retire(&mut self) -> Option<dope_sys::Errno> {
+        let failure = self.owner.retire();
+        self.owner.ring.mapped.sq.retire();
+        failure
+    }
 }
 
 impl<T, L: Receive> Close for Ready<T, L> {
-    type State = owned::Closing<mappings::Region, owned::Retained<T>>;
+    type State = owned::Closing<mappings::Region, ring::Closing<T>>;
 
     fn try_close(self) -> Result<(), Self::State> {
         let owned::Buffered { owner, storage } = self.owner;

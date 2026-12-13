@@ -6,9 +6,7 @@ use std::{mem, num::NonZero, time};
 use dope_sys::io::socket::option::{Kind, Value};
 
 use crate::{
-    Errno,
     driver::{self, retained::flight},
-    io::event::Entry,
     io::{fd::handles, socket::pending},
 };
 
@@ -278,16 +276,6 @@ const _: () = {
     assert!(mem::size_of::<Option<Retries>>() == mem::size_of::<Retries>());
     assert!(mem::size_of::<Set>() == 24);
 };
-
-impl<'d> Tuning<'d> {
-    pub fn complete(
-        owner: pending::Owner<'d, kind::Tuning>,
-        done: &Entry<'d, kind::Tuning, Result<u32, Errno>>,
-    ) -> super::Completion<'d, kind::Tuning, Result<(), Errno>> {
-        let (fd, result) = owner.complete(done)?;
-        Ok((fd, result.and(Ok(()))))
-    }
-}
 
 impl<'d> From<(handles::Descriptor<'d>, driver::Invariant<'d>)> for Tuning<'d> {
     fn from((fd, _): (handles::Descriptor<'d>, driver::Invariant<'d>)) -> Self {

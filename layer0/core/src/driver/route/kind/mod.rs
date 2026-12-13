@@ -1,9 +1,6 @@
 use core::mem;
 
-use dope_sys::io::reactor::event::kind::{
-    Accept, AcceptFd, Connect, Flight, Native, Open, Poll, Read, Recv, Send, SendOwned, Socket,
-    Sync, Tuning, Write,
-};
+use dope_sys::io::reactor::event::kind::{Flight, Native, SendOwned};
 
 mod sealed;
 pub(super) use sealed::Sealed;
@@ -19,7 +16,7 @@ pub trait Class: Sealed<Self> + Copy {
 
 impl<F: Flight> Class for F {
     const KIND: Kind = match F::FLIGHT {
-        Native::Accept | Native::AcceptFd => Kind::Accept,
+        Native::Accept => Kind::Accept,
         Native::Poll => Kind::Poll,
         Native::Recv => Kind::Recv,
         Native::Send | Native::SendOwned => Kind::Send,
@@ -50,29 +47,7 @@ impl Code {
     pub(crate) const fn native(kind: Native) -> Self {
         match kind {
             Native::SendOwned => SendOwned::CODE,
-            Native::AcceptFd => AcceptFd::CODE,
             kind => Self::new(kind as u8),
-        }
-    }
-
-    pub(super) const fn kind(self) -> Result<Kind, Unknown> {
-        match self {
-            Any::CODE => Ok(Kind::Unspecified),
-            Accept::CODE => Ok(Kind::Accept),
-            Recv::CODE => Ok(Kind::Recv),
-            Send::CODE => Ok(Kind::Send),
-            Poll::CODE => Ok(Kind::Poll),
-            Socket::CODE => Ok(Kind::Socket),
-            Connect::CODE => Ok(Kind::Connect),
-            Shutdown::CODE => Ok(Kind::Shutdown),
-            Open::CODE => Ok(Kind::Open),
-            OneShot::CODE => Ok(Kind::OneShot),
-            ReadyQueue::CODE => Ok(Kind::ReadyQueue),
-            Tuning::CODE => Ok(Kind::Tuning),
-            Write::CODE => Ok(Kind::Write),
-            Sync::CODE => Ok(Kind::Sync),
-            Read::CODE => Ok(Kind::Read),
-            Self(raw) => Err(Unknown(raw)),
         }
     }
 }
@@ -98,10 +73,6 @@ pub enum Kind {
     Sync = Native::Sync as u8,
     Read = Native::Read as u8,
 }
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(transparent)]
-pub struct Unknown(u8);
 
 #[derive(Clone, Copy, Debug)]
 pub enum Any {}

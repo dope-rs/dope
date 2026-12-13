@@ -10,8 +10,7 @@ use crate::network::{
     listener::{
         self,
         conn::{
-            Ctx, Sent, Spec, Tagged,
-            deadline::Kind,
+            Ctx, Spec, Tagged, Vacant,
             write::{self, Context, body},
         },
         writer::{flow, memory::DirectSlot, state},
@@ -21,14 +20,13 @@ use dope_core::{
     driver::{self, schedule::app},
     io::transfer,
 };
-use dope_net::link::egress::{Geometry, Resident};
+use dope_net::link::egress::Geometry;
 use o3::{
     base::{Either, cell::region, num::bounded},
-    buffer::resident::bound,
     depot::arena::linked::row,
-    mem::{self, Rejected},
+    mem,
 };
-use std::{mem::MaybeUninit, task};
+use std::task;
 
 mod place;
 pub(super) mod staged;
@@ -79,40 +77,11 @@ type Slot<'a, 'turn, 'd, X> =
     Either<Held<'a, 'd, X>, Taken<'turn, 'd, Payload<'d, X>, (), credit::Ready<'d>, Mode<'d, X>>>;
 
 pub(in crate::network::listener::conn) struct Writer<'a, 'turn, 'w, 'd: 'w, X: Spec<'d>> {
-    pub(super) context: Context<'turn, 'a, 'w, 'd, X>,
+    context: Context<'turn, 'a, 'w, 'd, X>,
     slot: Slot<'a, 'turn, 'd, X>,
 }
 
-impl<'turn, 'w, 'd, X: Spec<'d>> mem::Return for Writer<'_, 'turn, 'w, 'd, X> {
-    type Item = ();
-
-    fn return_item(self, (): ()) {
-        let mut context = self.context;
-        match self.slot {
-            Either::Right(taken) => {
-                taken.rollback(context.driver.region_token());
-                let pending = context.queue.pending();
-                cancel_idle(&mut context, pending);
-            }
-            Either::Left(held) => {
-                context
-                    .writes
-                    .unbind(held.home, context.driver.state_token());
-                context.schedule.cancel(context.source, Kind::Send);
-            }
-        }
-    }
-}
-
 impl<'a, 'turn, 'w, 'd, X: Spec<'d>> Writer<'a, 'turn, 'w, 'd, X> {
-    pub(super) const ROOM: Geometry = Geometry::new(
-        transfer::NonZero::fixed_size::<{ transfer::MAX_BYTES }>(),
-        Resident::new(match <Limit<'d, X> as bound::Bound>::LIMIT {
-            bound::Limit::AtMost(n, _) if n < u32::MAX as usize => n as u32,
-            _ => u32::MAX,
-        }),
-    );
-
     pub(in crate::network::listener::conn) fn reserve(
         ctx: &'a mut Ctx<'turn, 'w, 'd, X>,
         driver: &'a mut driver::Local<'d>,
@@ -182,51 +151,20 @@ impl<'a, 'turn, 'w, 'd, X: Spec<'d>> Writer<'a, 'turn, 'w, 'd, X> {
         Ok(Self { context, slot })
     }
 
-    pub(in crate::network::listener::conn) fn commit<
-        'body,
-        S,
-        const BRANCH: u8,
-        const GRANTED: bool,
-    >(
+    pub(in crate::network::listener::conn) fn commit<'body, S, const BRANCH: u8>(
         self,
         value: Tagged<'body, S, Limit<'d, X>, X::Tag>,
         geometry: Geometry,
         work: app::Lease<'turn, 'd>,
-    ) -> Sent<'body, S, Limit<'d, X>, X::Tag>
+    ) -> Vacant<'body, S, Limit<'d, X>, X::Tag>
     where
         X::Tag: 'd,
         S: mem::raw::Convert<X::Body, BRANCH> + 'd,
     {
-        let slot = match self.slot {
-            Either::Right(taken) if GRANTED => {
-                match taken.0.try_admit(geometry.resident().raw() as usize) {
-                    Ok(reduced) => Either::Right(Either::Right(reduced)),
-                    Err(one) => {
-                        let cause = exact::Failure::Lane {
-                            lane: self.context.queue.lane(),
-                            geometry,
-                        };
-                        mem::Return::return_item(
-                            Self {
-                                slot: Either::Right(Taken(one)),
-                                ..self
-                            },
-                            (),
-                        );
-                        return Err(Rejected::new(
-                            value,
-                            body::Error::Rejected(egress::Reject::Geometry(Full::Reserve(cause))),
-                        ));
-                    }
-                }
-            }
-            Either::Right(taken) => Either::Right(Either::Left(taken)),
-            Either::Left(slot) => Either::Left(slot),
-        };
         let ((value, tag), vacant) = value.take();
         let body = <S as mem::raw::Convert<X::Body, BRANCH>>::into(value.into_inner());
         let mut context = self.context;
-        match slot {
+        match self.slot {
             Either::Left(held) => {
                 let arena = &mut context.writes.direct;
                 let slot = match held.home.take().0 {
@@ -248,16 +186,11 @@ impl<'a, 'turn, 'w, 'd, X: Spec<'d>> Writer<'a, 'turn, 'w, 'd, X> {
             Either::Right(taken) => {
                 let token = context.driver.region_token();
                 let item = row::Item::new(body, tag);
-                match taken {
-                    Either::Left(taken) => taken.commit(token, item, (), geometry),
-                    Either::Right(reduced) => {
-                        reduced.commit(token, item, MaybeUninit::new(()), geometry.wire())
-                    }
-                }
+                taken.commit(token, item, (), geometry);
                 let _permit = work.commit();
                 context.pending.wake();
             }
         }
-        Ok(vacant)
+        vacant
     }
 }

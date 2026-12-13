@@ -25,13 +25,5 @@ dope-kqueue.workspace = true
 dope-test.workspace = true
 libc.workspace = true
 
-[[test]]
-name = "signal_scope"
-harness = false
-
-[[test]]
-name = "signal_interrupt"
-harness = false
-
 [lints]
 workspace = true

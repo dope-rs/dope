@@ -233,10 +233,6 @@ impl<'w, 'd, W: wire::Spec + 'w, A: provided::raw::Bill + 'w, C: mode::Credit>
     pub fn into_source(self) -> hold::raw::Guarded<Billed<'w, 'd, W, A>, C::Guard<'d>> {
         hold::raw::Guarded::new(self.inner.0, self.inner.1)
     }
-
-    pub fn view(&self) -> buffer::View<'_, Billed<'w, 'd, W, A>> {
-        buffer::View::new(&self.inner.0)
-    }
 }
 
 impl<'w, 'd, W: wire::Spec + 'w, A: provided::raw::Bill + 'w> Chunk<'w, 'd, W, A, mode::Disabled> {

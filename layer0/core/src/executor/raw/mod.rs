@@ -429,13 +429,6 @@ impl Count {
         }
     }
 
-    pub const fn get(self) -> usize {
-        match self {
-            Self::Bounded(value) => value.into_usize(),
-            Self::Excess(value) => value.get(),
-        }
-    }
-
     fn admit(self) -> Result<(), ParkError> {
         match self {
             Self::Bounded(_) => Ok(()),

@@ -70,7 +70,7 @@ where
     ) -> Result<Self, router::Error> {
         Ok(Self {
             timers: Timers {
-                heap: keyed::raw::Table::try_new(slots).map_err(router::Error::Deadlines)?,
+                heap: keyed::Table::try_new(slots).map_err(router::Error::Deadlines)?,
             },
             entries: fifo::Issued::try_grouped::<2, _>(slots).map_err(|cause| match cause {
                 fifo::GroupError::Rows(error) => router::Error::Entries {

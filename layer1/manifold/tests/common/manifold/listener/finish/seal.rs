@@ -2,9 +2,7 @@ use crate::common::manifold::listener::try_reply;
 use dope_core::dope_sys::io::reactor::event::Report;
 use dope_manifold::network::conn::egress::exec::Fallible;
 use o3::buffer::storage;
-use std::{
-    convert::Infallible, io, net::TcpStream, ops::ControlFlow, pin::Pin, task::Poll, time::Duration,
-};
+use std::{convert::Infallible, io, net, ops::ControlFlow, pin::Pin, task::Poll, time::Duration};
 
 use dope_core::executor::{drain, root};
 use dope_core::{
@@ -153,7 +151,9 @@ impl<'w, 'd: 'w> events::Activity<'w, 'd, KeyTag<0>, Self> for App<'_, 'd> {
 #[dispatcher(core = ::dope_core, driver = 'd)]
 pub struct Host<'watch, 'd: 'watch> {
     #[dispatcher(state)]
-    pub queued: &'watch mut Option<[io::Result<TcpStream>; 2]>,
+    pub addr: &'watch net::SocketAddr,
+    #[dispatcher(state)]
+    pub queued: &'watch mut Option<[io::Result<net::TcpStream>; 2]>,
     #[pin]
     #[app(control)]
     pub listener: listener::Listener<
@@ -172,10 +172,9 @@ impl<'d> drain::Drain<'d> for Host<'_, 'd> {
     ) {
         let mut host = this.view();
         let timeout = Duration::from_secs(2);
-        let addr = host.listener.local_addr();
-        let before = TcpStream::connect_timeout(&addr, timeout);
+        let before = net::TcpStream::connect_timeout(host.addr, timeout);
         host.listener.seal(driver);
-        **host.queued = Some([before, TcpStream::connect_timeout(&addr, timeout)]);
+        **host.queued = Some([before, net::TcpStream::connect_timeout(host.addr, timeout)]);
     }
 
     fn progress(

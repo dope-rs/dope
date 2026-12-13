@@ -21,16 +21,14 @@ use crate::{
     },
     table::{
         Files as _,
-        change::{self, Changes as _, Id as _, Interest as _, Write as _},
+        change::{self, Changes as _, Id as _, Interest as _},
     },
 };
 use dope_sys::{
     Errno,
-    engine::admit,
     io::{
         reactor::{
-            Full,
-            complete::{self, Vacancy},
+            complete::Vacancy,
             ready::{self, Failure as _},
         },
         socket::{self, Socket as _},
@@ -97,31 +95,6 @@ where
             poll,
             event: PhantomData,
         }
-    }
-
-    pub fn try_cancel<F: From<P::Failure>>(
-        self,
-        key: C::Key,
-        queue: &mut impl complete::Queue<Event = E>,
-    ) -> Result<(), admit::Error<admit::Cause<F>>> {
-        self.poll
-            .check()
-            .map_err(|cause| admit::Error::Rejected(admit::Cause::Reactor(cause.into())))?;
-        let owner = self
-            .state
-            .occupied(key)
-            .ok_or(admit::Error::Rejected(admit::Cause::Absent(admit::Absent)))?;
-        let interest = self
-            .files
-            .write(owner.record().file)
-            .map_err(P::Failure::from)
-            .map_err(|cause| admit::Error::Rejected(admit::Cause::Reactor(cause.into())))?;
-        let vacant = queue.vacant().ok_or(admit::Error::Full(Full))?;
-        if let Some(interest) = interest {
-            interest.cancel();
-        }
-        vacant.push(owner.remove().rejected(Errno::CANCELED));
-        Ok(())
     }
 
     pub(crate) fn take_fd(&mut self, fd: fd::RawFd) -> ControlFlow<(), Option<C::Key>> {

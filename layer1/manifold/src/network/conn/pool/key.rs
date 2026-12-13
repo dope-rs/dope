@@ -134,7 +134,7 @@ impl<'d, ID: Identity> Keyspace<'d, ID> {
     pub(crate) fn parse<C: Class>(
         self,
         target: route::Erased<'d, C, impl route::Selection>,
-    ) -> Result<Parsed<'d, ID, C>, route::Mismatch<'d, ID, C>> {
+    ) -> Result<Parsed<'d, ID, C>, route::Erased<'d, C>> {
         let op = self.0.parse(target)?;
         Ok(Parsed {
             target: route::Target::from(&op),

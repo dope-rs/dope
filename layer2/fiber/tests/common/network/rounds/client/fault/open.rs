@@ -15,17 +15,10 @@ use dope_fiber::net::{
 };
 use dope_fiber::task::{Fiber, Task, context};
 
+use crate::common::network::rounds::client::fault::Context;
+
 #[derive(Debug)]
 pub struct Error<'d>(pub &'d str);
-
-#[derive(Clone, Copy)]
-pub struct Binding<'d>(pub(crate) &'d str);
-
-impl Default for Binding<'_> {
-    fn default() -> Self {
-        Self("permanent fiber wire open failure")
-    }
-}
 
 pub struct Wire;
 
@@ -39,9 +32,9 @@ impl failure::Errors<failure::Open> for Wire {
 impl wire::Spec for Wire {
     type Connection<'d, ID: Identity + 'd> = ();
     type Storage<ID: Identity> = ();
-    type Binding<'d, ID: Identity + 'd> = Binding<'d>;
+    type Binding<'d, ID: Identity + 'd> = Context<'d>;
     type Runtime<'w, 'd, ID: Identity + 'w>
-        = Binding<'w>
+        = Context<'w>
     where
         Self: 'w,
         'd: 'w;
@@ -53,7 +46,7 @@ impl wire::Spec for Wire {
     type Receive = receive::Transparent<mode::Disabled>;
 }
 
-impl<'w, 'd: 'w, ID: Identity + 'w> open::Runtime<'w, 'd, Wire, ID> for Binding<'w> {
+impl<'w, 'd: 'w, ID: Identity + 'w> open::Runtime<'w, 'd, Wire, ID> for Context<'w> {
     fn try_open(&mut self) -> Result<Option<((), ())>, open::Error<'w, Wire>> {
         Err(open::Error::from_cause(Error(self.0)))
     }

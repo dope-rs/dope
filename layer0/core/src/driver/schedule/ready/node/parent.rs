@@ -85,9 +85,9 @@ impl<'d> From<ready::Target<'d>> for Parent<'d> {
     }
 }
 
-impl<'d> From<Parent<'d>> for ready::Address<'d> {
-    fn from(parent: Parent<'d>) -> Self {
-        parent.0
+impl<'d> AsRef<ready::Address<'d>> for Parent<'d> {
+    fn as_ref(&self) -> &ready::Address<'d> {
+        &self.0
     }
 }
 

@@ -36,7 +36,10 @@ impl native::Dir for Backend {
                 output.len(),
             );
             let count = kernel::raw::Status::from_count(raw).try_count::<Backend, Errno>()?;
-            Frames::new(slice::from_raw_parts(output.as_ptr().cast(), count.get()))
+            Frames::new(slice::from_raw_parts(
+                output.as_ptr().cast(),
+                count.into_usize(),
+            ))
         };
         Ok(iter::from_fn(move || {
             let (mask, name) = events.next()?;
@@ -81,7 +84,7 @@ impl native::Dir for Backend {
                     Err(Errno::NOT_FOUND) => return Ok(None),
                     Err(error) => return Err(error),
                 };
-                let Some(count) = NonZero::new(count.get()) else {
+                let Some(count) = NonZero::new(count.into_usize()) else {
                     return Ok(None);
                 };
                 refill.commit(count)

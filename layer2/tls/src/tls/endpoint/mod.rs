@@ -72,11 +72,6 @@ pub struct Sessions<
 }
 
 impl<R: roles::Protocol, ID: route::Identity, P> Sessions<R, ID, P> {
-    /// Records exact connection capacity; binding allocates transport storage.
-    pub fn try_new(cap: usize) -> Result<Self, capacity::Error> {
-        Ok(Self::from_count(capacity::Count::try_from(cap)?))
-    }
-
     pub(super) fn from_count(capacity: capacity::Count) -> Self {
         Self {
             capacity,
@@ -112,7 +107,8 @@ pub struct Bound<
 
 pub struct Config<R: roles::Protocol = rustls::ServerConnection, P: ReceivePool = pool::Pool> {
     pub(super) role: R::Config,
-    pub(super) plan: layout::Plan,
+    pub(super) staged: Option<layout::Staged>,
+    pub send: num::NonZero<usize>,
     pub(super) warm: P::Warm,
     _bound: ThreadBound,
 }
@@ -133,26 +129,27 @@ impl<R: roles::Protocol, P: ReceivePool> Config<R, P> {
     /// Receive waits while all slots are retained. By default all slots are
     /// allocated when the endpoint is bound.
     pub fn with_staged(mut self, max: layout::Staged) -> Self {
-        self.plan = self.plan.with_staged(max);
+        self.staged = Some(max);
         self
-    }
-
-    /// Bounds transport buffers that may concurrently retain outbound ciphertext.
-    pub fn with_send(mut self, max: num::NonZero<usize>) -> Self {
-        self.plan = self.plan.with_send(max);
-        self
-    }
-
-    pub const fn plan(&self) -> layout::Plan {
-        self.plan
     }
 }
 
 impl<R: roles::Protocol> Config<R> {
+    fn new(role: R::Config) -> Self {
+        Self {
+            role,
+            staged: None,
+            send: num::NonZero::<usize>::MIN.saturating_add(128 - 1),
+            warm: (),
+            _bound: ThreadBound::NEW,
+        }
+    }
+
     pub fn with_growth(self, warm: num::NonZero<u32>) -> Config<R, pool::Growing> {
         Config {
             role: self.role,
-            plan: self.plan,
+            staged: self.staged,
+            send: self.send,
             warm,
             _bound: self._bound,
         }
@@ -175,23 +172,13 @@ impl<R: roles::Protocol, ID: route::Identity, P: ReceivePool> domain::Plan<tls::
 
 impl<T: Into<client::Plan>> From<T> for Config<rustls::ClientConnection> {
     fn from(target: T) -> Self {
-        Self {
-            role: target.into(),
-            plan: layout::Plan::new(),
-            warm: (),
-            _bound: ThreadBound::NEW,
-        }
+        Self::new(target.into())
     }
 }
 
 impl From<Arc<rustls::ServerConfig>> for Config<rustls::ServerConnection> {
     fn from(role: Arc<rustls::ServerConfig>) -> Self {
-        Self {
-            role,
-            plan: layout::Plan::new(),
-            warm: (),
-            _bound: ThreadBound::NEW,
-        }
+        Self::new(role)
     }
 }
 

@@ -148,7 +148,6 @@ pub enum Failure {
     Marker,
     Quarantined,
     Closed,
-    Inactive,
     Withdrawal(u32),
     Epoch,
 }
@@ -241,9 +240,6 @@ impl<'d, R: sync::Policy> Admission<'d, R> {
             }
             if observed.closed.iter().any(|(id, _)| *id == held) {
                 return Err(Failure::Closed);
-            }
-            if !this.pool.is_active(held) {
-                return Err(Failure::Inactive);
             }
             this.checked.hit();
             return Ok(());

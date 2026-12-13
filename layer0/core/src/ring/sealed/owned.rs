@@ -37,7 +37,7 @@ pub(super) fn discard<'d>(
     let echo = fault::Echo::new(packet.key());
     let flow = packet.flow();
     let event = match packet.producer() {
-        Some(Native::Open | Native::AcceptFd) => {
+        Some(Native::Open) => {
             let Ok(Ok(file)) = packet.opened() else {
                 return;
             };

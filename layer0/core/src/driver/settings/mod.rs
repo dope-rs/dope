@@ -186,12 +186,9 @@ pub struct FileSlots {
 }
 
 impl FileSlots {
-    /// Largest per-worker descriptor table before applying the process file limit.
-    pub const MAX_PER_WORKER: usize = {
-        let native = crate::Backend::REGISTERED_FILE_LIMIT;
-        let slots = MAX_FILE_CAPACITY as usize;
-        if native < slots { native } else { slots }
-    };
+    pub fn per_worker(soft: usize) -> usize {
+        crate::Backend::file_limit(soft).min(MAX_FILE_CAPACITY as usize)
+    }
 
     /// Creates a descriptor-slot layout validated during compilation.
     ///

@@ -4,6 +4,7 @@ use std::{
     convert::Infallible,
     marker, mem, num, ops,
     os::fd::{self, AsRawFd, BorrowedFd},
+    ptr,
 };
 
 use dope_sys::{
@@ -17,7 +18,7 @@ use dope_sys::{
             submit::{Poll as _, Target},
         },
         request,
-        socket::{self, accept::Batch, option},
+        socket::{self, msg, option},
     },
     kernel,
 };
@@ -32,7 +33,7 @@ use crate::{
     driver::poll::Poll,
     error,
     reactor::{
-        op::{self, files, sockets},
+        op::{self, buffers, files, messages, sockets},
         ring,
         ring::enter,
     },
@@ -120,10 +121,10 @@ impl From<fd::BorrowedFd<'_>> for Descriptor {
 }
 
 impl Descriptor {
-    fn encode(self) -> (i32, u8) {
+    fn encode(self) -> (i32, Flags) {
         match self {
-            Self::File(raw) => (raw, 0),
-            Self::Fixed(slot) => (slot.index() as i32, Flags::FIXED_FILE.raw()),
+            Self::File(raw) => (raw, Flags::NONE),
+            Self::Fixed(slot) => (slot.index() as i32, Flags::FIXED_FILE),
         }
     }
 }
@@ -252,8 +253,44 @@ impl<'queue, T: complete::Token> Queue<'queue, T> {
 
 impl<'queue, T: complete::Token> Vacancy<'queue, T> {
     fn push_send(self, fd: Descriptor, input: Value<&[u8]>, token: T) {
-        self.0.entry().send(fd, input, token);
-        self.0.advance();
+        let bytes = input.as_slice();
+        self.output(
+            fd,
+            buffers::SEND,
+            bytes.as_ptr() as u64,
+            bytes.len() as u32,
+            token,
+        );
+    }
+
+    fn push_msg(self, fd: Descriptor, msg: msg::Message<'_>, token: T) {
+        self.output(
+            fd,
+            messages::SEND,
+            ptr::from_ref(msg.header()) as u64,
+            1,
+            token,
+        );
+    }
+
+    fn output(self, fd: Descriptor, code: op::Code, address: u64, length: u32, token: T) {
+        let (fd, flags) = fd.encode();
+        let command = Command {
+            address,
+            length,
+            options: libc::MSG_NOSIGNAL.unsigned_abs(),
+            ..Command::default()
+        };
+        self.push_file(code, fd, flags, token, command);
+    }
+
+    fn shut_write(self, fd: Descriptor, token: T) {
+        let (fd, flags) = fd.encode();
+        let command = Command {
+            length: socket::How::WRITE.raw() as u32,
+            ..Command::default()
+        };
+        self.push_file(sockets::SHUTDOWN, fd, flags, token, command);
     }
 
     fn push(self, entry: Entry, token: T) {
@@ -345,17 +382,7 @@ where
 
     fn accept_multi(self, listener: <C::Inputs as request::Context>::Target, key: C::Key) {
         let listener = <Backend as request::Source<C::Inputs>>::target(listener);
-        self.push(sockets::accept::<true, true>(listener), key);
-    }
-
-    fn accept_fd<const MULTI: bool>(
-        self,
-        _: <Backend as Batch>::Permit,
-        listener: Slot<C>,
-        key: C::Key,
-    ) {
-        let listener = <Backend as request::Source<C::Inputs>>::target(listener);
-        self.push(sockets::accept::<false, MULTI>(listener), key);
+        self.push(sockets::accept::<true>(listener), key);
     }
 
     fn recv(self, slot: Slot<C>, key: C::Key) {
@@ -371,10 +398,7 @@ where
 
     fn shutdown(self, slot: Slot<C>, key: C::Key) {
         let slot = <Backend as request::Source<C::Inputs>>::target(slot);
-        self.push(
-            sockets::shutdown(Descriptor::Fixed(slot), socket::How::WRITE),
-            key,
-        );
+        self.shut_write(Descriptor::Fixed(slot), key);
     }
 }
 

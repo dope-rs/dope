@@ -1,12 +1,4 @@
-use dope_sys::probe::accept;
-
 use crate::driver::route::{indices, table};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Outside {
-    actual: usize,
-    limit: usize,
-}
 
 /// An ABI-valid slot excluded by one concrete table capacity.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -14,12 +6,6 @@ pub struct Outside {
 pub struct Excluded {
     actual: indices::SlotIndex,
     capacity: table::Capacity,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Slot {
-    Abi(Outside),
-    Capacity(Outside),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -64,23 +50,6 @@ impl Index {
     }
 }
 
-impl Outside {
-    pub(super) const fn new(actual: usize, limit: usize) -> Self {
-        Self { actual, limit }
-    }
-}
-
-impl From<accept::Outside> for Slot {
-    fn from(error: accept::Outside) -> Self {
-        match error {
-            accept::Outside::Abi(actual) => Self::Abi(Outside::new(actual.get() as usize, 1 << 24)),
-            accept::Outside::Capacity { actual, limit } => {
-                Self::Capacity(Outside::new(actual.get() as usize, limit.get() as usize))
-            }
-        }
-    }
-}
-
 impl Excluded {
     pub(super) const fn new(actual: indices::SlotIndex, capacity: table::Capacity) -> Self {
         Self { actual, capacity }
@@ -97,10 +66,6 @@ impl Segment {
             return Err(SegmentError { base, capacity });
         }
         Ok(Self { base, capacity })
-    }
-
-    pub const fn capacity(self) -> table::Capacity {
-        self.capacity
     }
 
     pub fn try_index(self, local: indices::SlotIndex) -> Result<Index, Excluded> {

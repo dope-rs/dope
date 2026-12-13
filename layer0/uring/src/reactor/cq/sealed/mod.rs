@@ -40,10 +40,6 @@ impl State {
         self.available = self.observed();
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.available == 0
-    }
-
     pub(crate) fn observed(&self) -> u32 {
         // SAFETY: the ring mapping owns this live kernel publication atomic.
         let tail = unsafe { (*self.tail).load(atomic::Ordering::Acquire) };

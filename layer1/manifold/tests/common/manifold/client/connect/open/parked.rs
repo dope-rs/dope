@@ -121,7 +121,7 @@ impl<'d, ID: Identity> reserve::Resources<'d, ID> for &mut Runtime {
 
     fn cancel(self, target: credit::Id<'d, ID>) {
         let slot = target.slot().index().get();
-        let capacity = self.limits.connections().count().get();
+        let capacity = self.limits.connections.count().get();
         if slot >= capacity {
             self.audit
                 .faults

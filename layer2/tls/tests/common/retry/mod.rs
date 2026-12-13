@@ -11,7 +11,6 @@ use dope::core::{
         route::{self, KeyTag, indices::SlotIndex, kind::Class},
         schedule::ready,
         settings::{self, claim::Needs},
-        storage::Value,
     },
     executor::{self, Build as _, drive, session},
     io::{
@@ -44,6 +43,7 @@ use dope_test::{
         signals::{LocalGate, Progress},
     },
     reclaim::Reports,
+    setup::Value,
     turn::{
         self, TEST,
         replay::{Action, Observed, Phase, Probe},
@@ -706,10 +706,9 @@ impl Case {
     fn exercise(self) -> Result<(), Error> {
         let key = Identity::from_seed(&state::SEED).map_err(Error::Tls)?;
         let pubkey = key.public_key();
-        let wire = endpoint::Config::from(Arc::new(key.server().map_err(Error::Tls)?)).with_send(
-            NonZero::<usize>::MIN
-                .saturating_add(usize::from(matches!(self, Case::Updates | Case::Failed))),
-        );
+        let mut wire = endpoint::Config::from(Arc::new(key.server().map_err(Error::Tls)?));
+        wire.send = NonZero::<usize>::MIN
+            .saturating_add(usize::from(matches!(self, Case::Updates | Case::Failed)));
         if self == Case::Scoped {
             self.with_wire(
                 wire.with_staged(Staged::fixed::<0>())
@@ -767,7 +766,7 @@ impl Case {
                 Error::Startup(format!("{:?}", Cause::<Infallible>::Create(error.kind())))
             })?
             .run(
-                Value::new(owner),
+                Value(owner),
                 wire,
                 |wire,
                  storage,
@@ -812,11 +811,10 @@ impl Case {
                             ))
                             .map_err(Error::Allocation)?
                             .slots();
-                        let target = session
-                            .driver()
-                            .driver_ref()
-                            .targets::<Route>()
-                            .bind(SlotIndex::MAX, Epoch::INITIAL);
+                        let target = session.driver().driver_ref().targets::<Route>().bind(
+                            SlotIndex::fixed::<{ route::SLOT_MASK as u32 }>(),
+                            Epoch::INITIAL,
+                        );
                         seen.pressure.target.set(Some(target));
                         Some((Descriptor::from(socket), flights, target))
                     } else {

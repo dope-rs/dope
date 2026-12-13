@@ -1,10 +1,16 @@
 use std::{cell::Cell, mem, num, ops::ControlFlow, task::Poll};
 
-use crate::Backend;
+use crate::{
+    Backend, Errno,
+    ring::{Terminal, Violation},
+};
 use dope_sys::{
     engine::{self, Port, Queue, admit},
     io::{
-        reactor::submit::{Control, Target as _},
+        reactor::{
+            event::{Connect, fault},
+            submit::{Control, Target as _},
+        },
         socket,
     },
     memory::buffer,
@@ -16,10 +22,10 @@ use dope_sys::{
 };
 use o3::{alloc, base::num::bounded, depot::queue::indexed::fifo::forward};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(in crate::ring) enum Missing {
-    Slot,
-    Vacant,
+pub(crate) fn errno(error: Connect) -> Errno {
+    match error {
+        Connect::Option(errno) | Connect::Connect(errno) => errno,
+    }
 }
 
 type Slot = <Backend as engine::raw::Native>::Slot;
@@ -47,7 +53,7 @@ impl<const N: usize> Default for Values<N> {
 
 #[derive(Debug)]
 pub struct Record<E: Copy> {
-    target: Cell<Option<E>>,
+    target: Option<E>,
     status: Status,
     connect: Option<socket::Deferred<Slot>>,
 }
@@ -57,22 +63,19 @@ pub struct Record<E: Copy> {
 struct Status {
     retiring: Cell<bool>,
     stopped: Cell<bool>,
-    phase: Cell<Phase>,
-    /// Remaining scalar option completions, live while the option stage runs.
-    count: num::NonZero<u32>,
+    count: Option<num::NonZero<u32>>,
     /// Aggregated option-stage failure, if any.
-    error: Option<Outcome>,
+    error: Option<Errno>,
 }
 
 impl<E: Copy> Default for Record<E> {
     fn default() -> Self {
         Self {
-            target: Cell::new(None),
+            target: None,
             status: Status {
                 retiring: Cell::new(false),
                 stopped: Cell::new(false),
-                phase: Cell::new(Phase::Idle),
-                count: num::NonZero::<u32>::MIN,
+                count: None,
                 error: None,
             },
             connect: None,
@@ -83,20 +86,6 @@ impl<E: Copy> Default for Record<E> {
 #[derive(Debug)]
 pub struct Table<E: Copy, const N: usize> {
     states: forward::Store<Record<E>, Values<N>>,
-}
-
-#[derive(Clone, Copy, Debug)]
-enum Phase {
-    Idle,
-    Options,
-    Peer,
-}
-
-pub struct Idle<'a, E: Copy, const N: usize>(forward::Entry<'a, Record<E>, Values<N>>);
-
-pub struct Occupied<'a, E: Copy, const N: usize> {
-    state: &'a State<E, N>,
-    target: E,
 }
 
 pub(in crate::ring) enum Ready<V, T> {
@@ -122,7 +111,7 @@ impl<E: Copy, const N: usize> Table<E, N> {
         T::Context: host::Context<Key = E>,
     {
         if let Some(state) = self.states.get(slot.index())
-            && state.target.get().is_some()
+            && state.target.is_some()
         {
             if !state.status.retiring.get() {
                 let vacancy = match ring.submission().try_one() {
@@ -153,11 +142,22 @@ impl<E: Copy, const N: usize> Table<E, N> {
         }
     }
 
-    pub(in crate::ring) fn admitted(&mut self, slot: Slot) -> Idle<'_, E, N> {
-        let Some(entry) = self.states.entry(slot.index()) else {
+    pub(in crate::ring) fn begin(
+        &mut self,
+        slot: Slot,
+        target: E,
+        count: num::NonZero<u32>,
+        connect: Option<socket::Deferred<Slot>>,
+    ) -> &[Cell<std::ffi::c_int>; N] {
+        let Some(mut entry) = self.states.entry(slot.index()) else {
             unreachable!("slot");
         };
-        Idle(entry)
+        let state = entry.get_mut();
+        state.target = Some(target);
+        state.status.count = Some(count);
+        state.status.error = None;
+        state.connect = connect;
+        &entry.into_row().aux().0
     }
 
     pub fn try_new(capacity: num::NonZero<u32>) -> Result<Self, alloc::Error> {
@@ -169,15 +169,6 @@ impl<E: Copy, const N: usize> Table<E, N> {
         })
     }
 
-    pub fn vacant(&mut self, index: u32) -> Option<Idle<'_, E, N>> {
-        let entry = self.states.entry(index)?;
-        entry.get().target.get().is_none().then_some(Idle(entry))
-    }
-
-    pub fn bind(&mut self, index: u32) -> Option<Occupied<'_, E, N>> {
-        Occupied::bind(self.states.entry(index)?.into_row())
-    }
-
     pub fn retry_cancel(&mut self, index: u32) {
         if let Some(state) = self.states.get(index) {
             state.status.retiring.set(false);
@@ -185,124 +176,61 @@ impl<E: Copy, const N: usize> Table<E, N> {
     }
 
     pub fn is_quiescent(&self) -> bool {
-        self.states.iter().all(|state| state.target.get().is_none())
-    }
-
-    pub fn into_storage(self) -> Box<[State<E, N>]> {
-        self.states.into_storage()
-    }
-}
-
-impl<'a, E: Copy, const N: usize> Occupied<'a, E, N> {
-    fn bind(state: &'a State<E, N>) -> Option<Self> {
-        const {
-            assert!(mem::size_of::<Self>() == mem::size_of::<(&State<E, N>, E)>());
-            assert!(mem::align_of::<Self>() == mem::align_of::<(&State<E, N>, E)>());
-        };
-        Some(Self {
-            target: state.get().target.get()?,
-            state,
-        })
-    }
-
-    pub fn target(&self) -> E {
-        self.target
-    }
-
-    pub(in crate::ring) fn is_failed(&self) -> bool {
-        self.state.get().status.error.is_some()
-    }
-
-    pub(in crate::ring) fn output(&self) -> (usize, u32) {
-        match self.state.get().status.phase.get() {
-            Phase::Peer => (
-                mem::size_of::<[std::ffi::c_int; 3]>(),
-                self.state.aux().0[1].get() as u32,
-            ),
-            Phase::Idle | Phase::Options => (0, 0),
-        }
-    }
-
-    /// Only the aggregated option terminal or the later CONNECT terminal reaches
-    /// the host. Every option CQE is counted even when submission splits links.
-    pub fn clear(self) {
-        let state = self.state.get();
-        state.target.set(None);
-        state.status.retiring.set(false);
-        state.status.stopped.set(false);
-        state.status.phase.set(Phase::Idle);
+        self.states.iter().all(|state| state.target.is_none())
     }
 }
 
 const _: () = {
     assert!(std::mem::size_of::<Table<u64, 7>>() == 3 * std::mem::size_of::<usize>());
-    assert!(mem::size_of::<Status>() == 16);
+    assert!(mem::size_of::<Status>() == 12);
     assert!(mem::size_of::<State<num::NonZero<u64>, 7>>() == 72);
 };
-
-impl<'a, E: Copy, const N: usize> Idle<'a, E, N> {
-    fn start(
-        mut self,
-        target: E,
-        count: num::NonZero<u32>,
-        phase: Phase,
-        connect: Option<socket::Deferred<Slot>>,
-    ) -> &'a [Cell<std::ffi::c_int>; N] {
-        let state = self.0.get_mut();
-        state.target.set(Some(target));
-        state.status.count = count;
-        state.status.phase.set(phase);
-        state.status.error = None;
-        state.connect = connect;
-        &self.0.into_row().aux().0
-    }
-
-    pub fn begin(
-        self,
-        target: E,
-        count: num::NonZero<u32>,
-        terminal: Option<socket::Deferred<Slot>>,
-    ) -> &'a [Cell<std::ffi::c_int>; N] {
-        self.start(target, count, Phase::Options, terminal)
-    }
-
-    pub(in crate::ring) fn peer(self, target: E) -> &'a [Cell<std::ffi::c_int>; N] {
-        self.start(target, num::NonZero::<u32>::MIN, Phase::Peer, None)
-    }
-}
 
 impl<E: Copy, const N: usize> Table<E, N> {
     pub(in crate::ring) fn complete(
         &mut self,
         index: u32,
         outcome: &mut Outcome,
-    ) -> Result<Option<Occupied<'_, E, N>>, Missing> {
-        let mut entry = self.states.entry(index).ok_or(Missing::Slot)?;
+    ) -> Result<Option<Terminal<E>>, Violation> {
+        let mut entry = self.states.entry(index).ok_or(fault::Violation::Slot)?;
         let state = entry.get_mut();
-        if matches!(state.status.phase.get(), Phase::Options) && outcome.unit().is_ok() {
-            if !outcome.is_zero()
-                && (state.status.error.is_none()
-                    || state.status.error == Some(Outcome::from_error(dope_sys::Errno::CANCELED)))
-            {
-                state.status.error = Some(*outcome);
+        let result = outcome.unit().map_err(|cause| {
+            if state.target.is_some() {
+                fault::Violation::Outcome(cause)
+            } else {
+                fault::Violation::Control
             }
-            if let Some(count) = num::NonZero::new(state.status.count.get() - 1) {
-                state.status.count = count;
+        })?;
+        let status = &mut state.status;
+        let result = if let Some(count) = status.count {
+            if let Err(error) = result
+                && matches!(status.error, None | Some(Errno::CANCELED))
+            {
+                status.error = Some(error);
+            }
+            status.count = num::NonZero::new(count.get() - 1);
+            if status.count.is_some() {
                 return Ok(None);
             }
-            state.status.phase.set(Phase::Idle);
-            if let Some(failure) = state.status.error {
-                *outcome = failure;
-            } else if state.status.stopped.get() {
-                *outcome = Outcome::from_error(dope_sys::Errno::CANCELED);
+            if let Some(failure) = status.error {
+                *outcome = Outcome::from_error(failure);
+                Err(Connect::Option(failure))
+            } else if status.stopped.get() {
+                *outcome = Outcome::from_error(Errno::CANCELED);
+                Err(Connect::Connect(Errno::CANCELED))
             } else if state.connect.is_some() {
                 entry.mark();
                 return Ok(None);
+            } else {
+                Ok(())
             }
-        }
-        Occupied::bind(entry.into_row())
-            .map(Some)
-            .ok_or(Missing::Vacant)
+        } else {
+            result.map_err(Connect::Connect)
+        };
+        let target = state.target.take().ok_or(fault::Violation::Control)?;
+        status.retiring.set(false);
+        status.stopped.set(false);
+        Ok(Some((target, result)))
     }
 
     pub(in crate::ring) fn next<'q, T: Codec, Q: Queue<'q, T, Slot = Slot>>(
@@ -337,7 +265,7 @@ impl<E: Copy, const N: usize> Table<E, N> {
 
     pub(in crate::ring) fn cancel_all(&mut self) {
         for state in self.states.iter() {
-            if state.target.get().is_some() {
+            if state.target.is_some() {
                 state.status.stopped.set(true);
             }
         }
@@ -347,7 +275,7 @@ impl<E: Copy, const N: usize> Table<E, N> {
 impl<E: Copy + Eq, const N: usize> Table<E, N> {
     pub(in crate::ring) fn cancel_at(&mut self, slot: Slot, target: E) -> ControlFlow<()> {
         if let Some(state) = self.states.get(slot.index())
-            && state.target.get() == Some(target)
+            && state.target == Some(target)
         {
             state.status.stopped.set(true);
             ControlFlow::Break(())

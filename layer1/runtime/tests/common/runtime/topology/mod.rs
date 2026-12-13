@@ -1,7 +1,7 @@
 use std::{cell::Cell, convert::Infallible, mem::ManuallyDrop};
 
-use dope_core::driver::settings;
-use dope_core::executor::boot;
+use dope_core::driver::{schedule::clock::Clock, settings};
+use dope_core::executor::{boot, root};
 
 use crate::common::scenario::app::Empty;
 
@@ -18,7 +18,7 @@ impl settings::Profile for Profile {
 
 pub const PROFILE_CONFIG: settings::Config = settings::Config::for_profile::<Profile>();
 
-pub struct YieldOnce<'a>(pub &'a Cell<u8>);
+pub struct YieldOnce<'a, 'd>(pub &'a Cell<u8>, pub Clock<'d, 'd>);
 
 pub struct Admission<'a> {
     pub polls: &'a Cell<usize>,
@@ -28,7 +28,7 @@ pub struct Admission<'a> {
 impl<'d> boot::Root<'d> for Admission<'_> {
     type Output = Result<Empty, Infallible>;
 
-    fn poll(self, _: boot::Context<'_, 'd>) -> boot::Poll<Self, Self::Output> {
+    fn poll(self, _: root::Budget<'_, 'd>) -> boot::Poll<Self, Self::Output> {
         let root = ManuallyDrop::new(self);
         root.polls.set(root.polls.get() + 1);
         boot::Poll::Ready(Ok(Empty {}))
@@ -41,29 +41,29 @@ impl Drop for Admission<'_> {
     }
 }
 
-impl<'d> boot::Root<'d> for YieldOnce<'_> {
-    type Output = Result<(), (u8, bool)>;
+impl<'d> boot::Root<'d> for YieldOnce<'_, 'd> {
+    type Output = Result<(), u8>;
 
-    fn poll(self, context: boot::Context<'_, 'd>) -> boot::Poll<Self, Self::Output> {
-        let (wake, work, clock, cause) = context.into_parts();
-        assert!(work.remaining() > 0 && work.clock().now() == clock.now());
+    fn poll(self, budget: root::Budget<'_, 'd>) -> boot::Poll<Self, Self::Output> {
+        assert_eq!(budget.now(), self.1.now());
+        assert!(budget.try_continue().is_some());
         let root = ManuallyDrop::new(self);
-        match (root.0.get(), cause) {
-            (0, boot::Cause::Start) => {
+        match root.0.get() {
+            0 => {
                 root.0.set(1);
-                wake.wake();
+                budget.target().wake();
                 boot::Poll::Pending(ManuallyDrop::into_inner(root))
             }
-            (1, boot::Cause::Wake) => {
+            1 => {
                 root.0.set(2);
                 boot::Poll::Ready(Ok(()))
             }
-            (polls, cause) => boot::Poll::Ready(Err((polls, cause == boot::Cause::Wake))),
+            polls => boot::Poll::Ready(Err(polls)),
         }
     }
 }
 
-impl Drop for YieldOnce<'_> {
+impl Drop for YieldOnce<'_, '_> {
     fn drop(&mut self) {
         self.0.set(u8::MAX);
     }

@@ -7,7 +7,7 @@ use std::{
 use clap::{Command, arg, value_parser};
 use dope_core::{
     Backend, Errno,
-    dope_sys::io::file::{self, Dir, File as _, Mode, Open},
+    dope_sys::io::file::{self, File as _, Mode, Open, native::Dir as _},
     io::fs::path::{self, CStrExt as _},
 };
 use o3::{alloc, base::marker::ThreadBound};
@@ -140,9 +140,9 @@ fn remove(parent: Option<BorrowedFd<'_>>, name: &std::ffi::CStr) -> Result<(), E
             (result, _) => break result?,
         }
     };
-    let mut dir = Dir::<Backend>::from_fd::<Errno>(file)?;
-    let (fd, mut entries) = dir.entries();
-    while let Some(entry) = entries.try_next()? {
+    let mut dir = Backend::from_fd::<Errno>(file)?;
+    let (fd, mut entries) = Backend::entries(&mut dir);
+    while let Some(entry) = Backend::next(&mut entries)? {
         if entry.name == c"." || entry.name == c".." {
             continue;
         }

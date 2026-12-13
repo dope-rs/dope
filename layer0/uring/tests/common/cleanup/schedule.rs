@@ -81,36 +81,26 @@ impl Failure {
     pub fn retry<P: PartialEq, C: memory::Cleanup<P>>(
         state: Occupied<'_, C>,
         primary: P,
-    ) -> Result<[C::Error; 2], P>
-    where
-        C::Error: PartialEq,
-    {
-        fn attempt<'p, P: PartialEq, C: memory::Cleanup<P, Error: PartialEq>>(
-            state: Occupied<'p, C>,
-            primary: &P,
-        ) -> (Result<P, Occupied<'p, C>>, C::Error) {
-            assert!(state.primary() == *primary);
-            let failure = state.failure();
-            (C::try_close(state), failure)
-        }
-        let (next, first) = attempt(state, &primary);
-        let next = match next {
-            Err(state) => state,
+    ) -> Result<[C::Error; 2], P> {
+        assert!(state.primary() == primary);
+        let first = state.failure();
+        let retained = match C::try_close(state) {
             Ok(early) => return Err(early),
+            Err(retained) => retained,
         };
-        let (done, second) = attempt(next, &primary);
-        assert!(done.is_ok_and(|value| value == primary));
+        assert!(retained.primary() == primary);
+        let second = retained.failure();
+        assert!(C::try_close(retained).is_ok_and(|value| value == primary));
         Ok([first, second])
     }
 }
 
 impl<O> From<map::Failure<kernel::Errno<O>>> for Failure {
     fn from(failure: map::Failure<kernel::Errno<O>>) -> Self {
-        let (address, length, error) = failure.into_parts();
         Self {
-            address,
-            length: length.get(),
-            code: error.code(),
+            address: failure.address,
+            length: failure.len.get(),
+            code: failure.error.code(),
         }
     }
 }

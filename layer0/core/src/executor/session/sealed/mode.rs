@@ -132,10 +132,11 @@ where
         };
         let cleanup = ended.complete(&mut core.lifecycle);
         let result = match solve {
-            Solve::Ready { output, failure } => {
-                Self::closed(output, Shutdown::after(failure, disarm.or(cleanup)))
-                    .map_err(lending::Error::Run)
-            }
+            Solve::Ready { output, failure } => Self::closed(
+                output,
+                Shutdown::after(failure.or_else(|| core.active().err()), disarm.or(cleanup)),
+            )
+            .map_err(lending::Error::Run),
             Solve::Forced { output, cause } => {
                 Self::closed(output, Shutdown::after(Some(cause), disarm.or(cleanup)))
                     .map_err(lending::Error::Run)

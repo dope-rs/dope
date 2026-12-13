@@ -240,7 +240,7 @@ impl<'e, 'd, ID: Identity, C: Capture> Offer<'e, 'd, ID, C> for &'e mut C::Scrat
     where
         'd: 'p,
     {
-        setup::try_install(place, source, socket, target.dispatch()).map_err(|(cause, close)| {
+        setup::try_install(place, source, socket, target).map_err(|(cause, close)| {
             if let Some(error) = close {
                 driver.close_error(target, error);
             }

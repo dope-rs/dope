@@ -1,17 +1,22 @@
 use std::{
-    cell::Cell, convert::Infallible, marker::PhantomData, ops::ControlFlow, os::fd::OwnedFd,
-    path::Path, pin::Pin,
+    cell::Cell, convert::Infallible, ops::ControlFlow, path::Path, pin::Pin, time::Duration,
 };
 
 use dope_core::{
     Backend, Errno,
-    dope_sys::io::reactor::event::kind,
-    driver::route::{self, kind::Any},
-    executor,
+    driver::{
+        life,
+        retained::flight,
+        route::{self, indices::SlotIndex, kind::Any},
+        schedule,
+    },
+    executor::{
+        self, drive,
+        session::{self, PROPAGATE, Permit},
+    },
     io::{
-        event::{Dispatch, Selected},
         fd::handles::Descriptor,
-        fs::path,
+        fs::{self, path},
         socket::msg,
         transfer,
     },
@@ -19,32 +24,12 @@ use dope_core::{
 use dope_sys::io::{
     fd::Fd as _,
     file::{File as _, metadata},
+    reactor::event::Report,
 };
-use o3::{
-    buffer::{self, storage::inline::Bytes},
-    mem::{Lease, Rejected, Return, lease::Open},
-};
+use dope_test::setup::support::Targets as _;
+use o3::{alloc, mem::slot::Borrow};
 
-pub struct Buffer<const N: usize, const START: usize>;
-
-impl<const N: usize, const START: usize> Return for Buffer<N, START> {
-    type Item = Bytes<N>;
-
-    fn return_item(self, item: Self::Item) {
-        assert_eq!(item.len(), START);
-    }
-}
-
-type Destination<B> = buffer::raw::Output<(Lease<B, Open>, u32)>;
-
-impl<const N: usize, const START: usize> Buffer<N, START> {
-    pub fn try_output() -> Result<Destination<Self>, buffer::raw::SizeError> {
-        const { assert!(START < N) };
-        let mut bytes = Bytes::from([0xa5; N]);
-        bytes.truncate(START);
-        Destination::try_new(Lease::open(Self, bytes)).map_err(Rejected::discard)
-    }
-}
+use crate::common::driver::Native as _;
 
 #[derive(PartialEq, Eq)]
 pub struct Identity(metadata::Identity);
@@ -112,75 +97,72 @@ impl<'d> executor::Observer<'d> for Activated<'_, 'd> {
     }
 }
 
-pub struct Synced<'a, 'd> {
-    pub target: route::Operation<'d, route::KeyTag<7>, kind::Sync>,
-    pub result: &'a Cell<Option<Result<(), Errno>>>,
-    pub count: &'a Cell<usize>,
+pub struct Opens<'a, 'd> {
+    requests: Cell<Option<&'a mut [fs::OpenRequest]>>,
+    slots: flight::raw::Slots<'d, route::KeyTag<7>>,
 }
 
-impl<'d> executor::Observer<'d> for Synced<'_, 'd> {
-    type Scope = PhantomData<route::KeyTag<7>>;
-
-    fn receive<'event>(
-        this: Pin<&Self>,
-        event: Dispatch<'event, 'd, Self::Scope>,
-    ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
-        let member = match event.select() {
-            Selected::Sync(member) => member,
-            other => return ControlFlow::Break(other.dispatch()),
+impl Opens<'_, '_> {
+    pub fn try_drain<R: Report<Event = crate::common::Reported>, const N: usize>(
+        core: &mut life::Core<'_, '_, (), R>,
+        requests: &mut [fs::OpenRequest; N],
+        observe: Option<&Path>,
+    ) -> Result<(), alloc::Error> {
+        let start = core.driver_ref().clock().now().into();
+        let batch = Opens {
+            requests: Cell::new(Some(requests)),
+            slots: core.driver().try_slots::<route::KeyTag<7>, N>()?,
         };
-        assert!(this.target.matches(member.get().token()));
-        assert!(this.result.replace(Some(member.get().outcome())).is_none());
-        this.count.set(this.count.get() + 1);
-        ControlFlow::Continue(())
+        let result = PROPAGATE.run(core, batch, (start, Duration::ZERO), |app| {
+            app.turn(())?.wait((), Duration::from_secs(1))?;
+            if let Some(path) = observe {
+                assert!(Identity::try_new(path).is_ok_and(|file| file.has_fd()));
+            }
+            Ok::<_, drive::Error>(())
+        });
+        assert!(matches!(
+            result,
+            Err(session::Error::Quiesce {
+                drive: drive::Error::QuiescenceTimeout,
+                disarm: None,
+                output: Ok(())
+            })
+        ));
+        Ok(())
     }
 }
 
-pub struct Read<'a, 'd> {
-    pub target: route::Operation<'d, route::KeyTag<7>, kind::Read>,
-    pub result: &'a Cell<Option<Result<transfer::Len, Errno>>>,
-    pub count: &'a Cell<usize>,
-}
+impl<'d> executor::Observer<'d> for Opens<'_, 'd> {
+    type Scope = Infallible;
+    const PARK: bool = true;
 
-impl<'d> executor::Observer<'d> for Read<'_, 'd> {
-    type Scope = PhantomData<route::KeyTag<7>>;
-
-    fn receive<'event>(
+    fn parked<'i>(
         this: Pin<&Self>,
-        event: Dispatch<'event, 'd, Self::Scope>,
-    ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
-        let member = match event.select() {
-            Selected::Read(member) => member,
-            other => return ControlFlow::Break(other.dispatch()),
+        _: schedule::Turn<'_, 'd>,
+        life: &mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
+        permit: Permit<'i, 'd>,
+    ) where
+        Self: 'i,
+    {
+        let Some(requests) = this.requests.take() else {
+            return;
         };
-        assert!(this.target.matches(member.get().token()));
-        assert!(this.result.replace(Some(member.get().outcome())).is_none());
-        this.count.set(this.count.get() + 1);
-        ControlFlow::Continue(())
-    }
-}
-
-pub struct Opened<'a, 'd> {
-    pub target: route::Operation<'d, route::KeyTag<7>, kind::Open>,
-    pub result: &'a Cell<Option<Result<OwnedFd, Errno>>>,
-    pub count: &'a Cell<usize>,
-}
-
-impl<'d> executor::Observer<'d> for Opened<'_, 'd> {
-    type Scope = PhantomData<route::KeyTag<7>>;
-
-    fn receive<'event>(
-        this: Pin<&Self>,
-        event: Dispatch<'event, 'd, Self::Scope>,
-    ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
-        let member = match event.select() {
-            Selected::Open(member) => member,
-            other => return ControlFlow::Break(other.dispatch()),
-        };
-        assert!(this.target.matches(member.get().token()));
-        let (done, _) = member.take();
-        assert!(this.result.replace(Some(done.into_parts().1)).is_none());
-        this.count.set(this.count.get() + 1);
-        ControlFlow::Continue(())
+        let driver = life.context();
+        for (index, request) in requests.iter_mut().enumerate() {
+            let target = driver
+                .driver_ref()
+                .tuned_target::<route::KeyTag<7>>(SlotIndex::from(index as u16));
+            let route = (&this.slots, target);
+            let result = fs::Request::try_submit(
+                driver,
+                Borrow::new(request),
+                permit,
+                route,
+                route,
+                route,
+                |request| fs::Request::Open(request),
+            );
+            assert!(matches!(result, Ok(fs::Submitted::Open(_))));
+        }
     }
 }

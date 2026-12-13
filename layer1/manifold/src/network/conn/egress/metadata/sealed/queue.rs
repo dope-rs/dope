@@ -143,18 +143,6 @@ impl<'d, T, M: credit::Access<'d>, D: demand::Mode> Queue<'_, 'd, T, (), M, D> {
     }
 }
 
-impl<'q, 'd, T> Queue<'q, 'd, T, (), Local> {
-    pub fn take_front<'t>(
-        self,
-        token: &'t mut Token<'d>,
-    ) -> Option<row::Front<'q, 't, 'd, T, transfer::NonZero>>
-    where
-        'q: 't,
-    {
-        self.row.take_front(token)
-    }
-}
-
 type Book<'d> = <credit::Ready<'d> as credit::Access<'d>>::Book;
 
 pub(crate) struct Acks<'q, 't, 'd, T, K: Copy, D> {

@@ -1,11 +1,8 @@
 use dope_core::io::datagram;
 use dope_manifold::network::datagram::{RejectCause, packet};
-use o3::{
-    buffer::{
-        storage::provided::{self, Frozen},
-        write::consume,
-    },
-    depot::queue::ring,
+use o3::buffer::{
+    storage::provided::{self, Frozen},
+    write::consume,
 };
 
 use crate::common::{Path, Received, Shared};
@@ -35,8 +32,6 @@ pub enum Error {
     Write(consume::Error),
     Accepted,
     Retain(packet::Cause),
-    Backlog(ring::Full),
-    Gso(datagram::GsoError),
     Rejected(RejectCause),
     Length(usize),
     Index(usize),

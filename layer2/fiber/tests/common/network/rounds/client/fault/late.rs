@@ -1,11 +1,11 @@
-use std::{cell::Cell, option, rc::Rc, task::Poll};
+use std::{cell::Cell, option, task::Poll};
 
 use dope::manifold::network::wire;
 use dope::manifold::network::wire::receive::{eof, mode, publish};
 use dope::manifold::network::wire::terminal::Terminal;
 use dope::manifold::network::wire::{failure, open, receive, terminal};
 use dope_core::driver::{receive::Target, route::Identity};
-use dope_test::harness::signals::Gate;
+use dope_test::harness::signals::LocalGate;
 use o3::buffer::storage::provided;
 
 use crate::common::network::rounds::client::fault::Error;
@@ -13,24 +13,22 @@ use crate::common::network::rounds::client::fault::Error;
 #[derive(Default)]
 pub struct State {
     pub(crate) done: Cell<bool>,
-    pub(crate) retired: Gate,
+    pub(crate) retired: LocalGate,
 }
 
 pub struct Wire;
 
-pub struct Conn(pub(crate) Rc<State>);
+pub struct Conn<'w>(&'w State);
 
-impl Drop for Conn {
+impl Drop for Conn<'_> {
     fn drop(&mut self) {
         if self.0.done.get() {
-            self.0.retired.hit();
+            self.0.retired.handle().hit();
         }
     }
 }
 
-pub struct Recv;
-
-impl receive::Policy<Wire> for Recv {
+impl receive::Policy<Wire> for Wire {
     type Batch<'a> = option::IntoIter<&'a [u8]>;
     type Cursor<'w, 'd>
         = crate::common::Retained<'d>
@@ -47,7 +45,7 @@ impl receive::Policy<Wire> for Recv {
     type Publication = publish::Raw;
 
     fn process<'a, 'input, 'w, 'd, ID: Identity + 'w>(
-        _: &'a mut Conn,
+        _: &'a mut Conn<'w>,
         bytes: &'input mut [u8],
         end: terminal::Both<'_, 'd, terminal::Error<'w, Wire>, impl Target<'d>>,
     ) -> Self::Batch<'input>
@@ -64,7 +62,7 @@ impl receive::Policy<Wire> for Recv {
     }
 
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
-        _: &'a mut Conn,
+        _: &'a mut Conn<'w>,
         bytes: crate::common::Received<'d>,
         end: terminal::Both<'_, 'd, terminal::Error<'w, Wire>, impl Target<'d>>,
     ) -> Option<Self::Native<'w, 'd>>
@@ -81,9 +79,9 @@ impl receive::Policy<Wire> for Recv {
     }
 }
 
-impl eof::Eof<Wire> for Recv {
+impl eof::Eof<Wire> for Wire {
     fn eof<'w, 'd: 'w, ID: Identity + 'w>(
-        wire: &mut Conn,
+        wire: &mut Conn<'w>,
         end: terminal::Send<'_, 'd, terminal::Error<'w, Wire>, impl Target<'d>>,
     ) where
         Wire: 'w,
@@ -103,20 +101,19 @@ impl failure::Errors<failure::Terminal> for Wire {
 }
 
 impl wire::Spec for Wire {
-    type Connection<'d, ID: Identity + 'd> = Conn;
+    type Connection<'d, ID: Identity + 'd> = Conn<'d>;
     type Storage<ID: Identity> = ();
-    type Binding<'d, ID: Identity + 'd> = Rc<State>;
+    type Binding<'d, ID: Identity + 'd> = &'d State;
     type Runtime<'w, 'd, ID: Identity + 'w>
-        = Rc<State>
+        = &'w State
     where
-        Self: 'w,
         'd: 'w;
     type SendStorage<'d> = ();
     type OpenFailure = failure::Never;
     type TerminalFailure = failure::Possible;
 
     type Bootstrap = Self;
-    type Receive = Recv;
+    type Receive = Self;
 
     fn close_send<'w, ID: Identity + 'w>(
         wire: &mut Self::Connection<'w, ID>,
@@ -132,8 +129,8 @@ impl wire::Spec for Wire {
     }
 }
 
-impl<'w, 'd: 'w, ID: Identity + 'w> open::Runtime<'w, 'd, Wire, ID> for Rc<State> {
-    fn try_open(&mut self) -> Result<Option<(Conn, ())>, open::Error<'w, Wire>> {
-        Ok(Some((Conn(Rc::clone(self)), ())))
+impl<'w, 'd: 'w, ID: Identity + 'w> open::Runtime<'w, 'd, Wire, ID> for &'w State {
+    fn try_open(&mut self) -> Result<Option<(Conn<'w>, ())>, open::Error<'w, Wire>> {
+        Ok(Some((Conn(self), ())))
     }
 }

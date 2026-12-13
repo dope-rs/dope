@@ -1,5 +1,5 @@
 use dope_core::dope_sys::io::{reactor::event::kind::Send, socket::msg};
-use std::{borrow::Borrow, marker, mem, net};
+use std::{marker, mem, net};
 
 use dope_core::{
     Errno,
@@ -125,7 +125,7 @@ const _: () = {
 };
 
 pub struct Plain;
-pub struct Sourced<G = ()>(marker::PhantomData<fn() -> G>);
+pub struct Sourced;
 pub struct Routed<'d, ID: Identity>(marker::PhantomData<Key<'d, ID>>);
 
 pub trait Mode: Sealed {
@@ -139,12 +139,6 @@ pub trait Mode: Sealed {
     fn failed(_: Self::Flight, error: Errno) -> Outcome {
         Outcome::Failed(error)
     }
-}
-
-/// Destinations that preserve optional segmentation through queue admission.
-pub trait Segmented: Mode<Selector = ()> {
-    type Address: Borrow<net::SocketAddr>;
-    fn control(address: Self::Address, segment: Option<datagram::GsoSegment>) -> Self::Queued;
 }
 
 impl Mode for Plain {
@@ -206,55 +200,12 @@ impl Mode for Sourced {
     }
 }
 
-impl Mode for Sourced<source::Segmented> {
-    type Queued = (source::Control, Option<datagram::GsoSegment>);
-    type Selector = ();
-    type Flight = source::Segmented;
-
-    fn prepare((source, segment): Self::Queued) -> ((), Self::Flight) {
-        ((), source::Segmented::new(source, segment))
-    }
-
-    fn failed(control: Self::Flight, error: Errno) -> Outcome {
-        match control.into_parts().1 {
-            Some(_) => Outcome::GsoFailed(error),
-            None => Outcome::Failed(error),
-        }
-    }
-
-    fn attach<'a>(
-        control: &'a mut Self::Flight,
-        mut message: msg::Builder<'a>,
-    ) -> msg::Builder<'a> {
-        control.attach(&mut message);
-        message
-    }
-}
-
-impl Segmented for Plain {
-    type Address = net::SocketAddr;
-
-    fn control(_: Self::Address, segment: Option<datagram::GsoSegment>) -> Self::Queued {
-        segment
-    }
-}
-
-impl Segmented for Sourced<source::Segmented> {
-    type Address = source::Source;
-
-    fn control(address: Self::Address, segment: Option<datagram::GsoSegment>) -> Self::Queued {
-        (address.control(), segment)
-    }
-}
-
 impl Sealed for Plain {}
 impl<ID: Identity> Sealed for Routed<'_, ID> {}
 impl Sealed for Sourced {}
-impl Sealed for Sourced<source::Segmented> {}
 
 const _: () = {
     assert!(mem::size_of::<Sourced>() == 0);
-    assert!(mem::size_of::<Sourced<source::Segmented>>() == 0);
     assert!(
         mem::size_of::<<Plain as Mode>::Queued>() == mem::size_of::<Option<datagram::GsoSegment>>()
     );

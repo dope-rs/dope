@@ -1,6 +1,6 @@
 use std::{
     mem::MaybeUninit,
-    os::fd::{self, FromRawFd as _, IntoRawFd as _, OwnedFd},
+    os::fd::{self, IntoRawFd as _, OwnedFd},
 };
 
 use crate::{Errno, kernel};
@@ -20,16 +20,15 @@ where
     }
 }
 
-pub(super) fn try_limit<S: errno::Source + ?Sized>() -> Result<(libc::rlim_t, libc::rlim_t), Errno>
-{
+pub(super) fn try_limit<S: errno::Source + ?Sized, const RESOURCE: u8>()
+-> Result<libc::rlimit, Errno> {
     let mut limit = MaybeUninit::uninit();
     // SAFETY: getrlimit initializes both fields on success and leaves errno on failure.
-    let limit = unsafe {
-        let status = libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr());
+    unsafe {
+        let status = libc::getrlimit(RESOURCE.into(), limit.as_mut_ptr());
         kernel::raw::Status::new(status).try_zero::<S, Errno>()?;
-        limit.assume_init()
-    };
-    Ok((limit.rlim_cur, limit.rlim_max))
+        Ok(limit.assume_init())
+    }
 }
 
 pub(super) fn close<S: errno::Source + ?Sized, E: From<Errno>>(file: OwnedFd) -> Result<(), E> {
@@ -44,8 +43,7 @@ pub(super) fn duplicate<S: errno::Source + ?Sized, E: From<Errno>>(
     // SAFETY: this command returns a fresh descriptor or -1 with errno.
     unsafe {
         let result = libc::fcntl(file, libc::F_DUPFD_CLOEXEC, min);
-        let value = kernel::raw::Status::new(result).try_value::<S, E>()?;
-        Ok(OwnedFd::from_raw_fd(value.get()))
+        kernel::raw::Status::try_owned::<S, E>(result)
     }
 }
 
@@ -85,21 +83,17 @@ pub(super) fn flags<
     loop {
         // SAFETY: set returns zero, get returns a scalar; each failure leaves errno.
         let result = unsafe {
-            if SET {
-                let status = libc::fcntl(file, F::WRITE, flags);
-                kernel::raw::Status::new(status)
-                    .try_zero::<S, Errno>()
-                    .and(Ok(0))
+            let status = if SET {
+                libc::fcntl(file, F::WRITE, flags)
             } else {
-                let status = libc::fcntl(file, F::READ);
-                kernel::raw::Status::new(status)
-                    .try_value::<S, Errno>()
-                    .map(kernel::Value::get)
-            }
+                libc::fcntl(file, F::READ)
+            };
+            kernel::raw::Status::new(status).try_count::<S, Errno>()
         };
         match result {
+            Ok(value) => return Ok(value.get().cast_signed()),
             Err(error) if RETRY && error.is_intr() => continue,
-            result => return result,
+            Err(error) => return Err(error),
         }
     }
 }

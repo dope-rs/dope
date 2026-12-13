@@ -1,5 +1,4 @@
 use crate::io::transfer::{self, progress::Exceeded};
-use o3::buffer::{self, segments::scatter};
 use std::ops::ControlFlow;
 
 /// Monotonic committed prefix of one bounded transfer.
@@ -17,19 +16,6 @@ impl State {
         }
     }
 
-    /// Counts the nonempty prefix before `suffix` as consumed, when one exists.
-    #[must_use]
-    pub const fn from_tail(limit: transfer::Len, suffix: transfer::Len) -> Option<Self> {
-        if limit.is_greater(suffix) {
-            Some(Self {
-                limit,
-                remaining: suffix,
-            })
-        } else {
-            None
-        }
-    }
-
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.remaining.is_zero()
@@ -44,16 +30,6 @@ impl State {
     #[must_use]
     pub const fn len(&self) -> transfer::Len {
         self.limit.abs_diff(self.remaining)
-    }
-
-    pub fn scatter<'a>(
-        &mut self,
-        cursor: &mut impl buffer::raw::Scatter<'a>,
-    ) -> Option<buffer::raw::Chunk<'a, { transfer::MAX_BYTES }>> {
-        let chunk = scatter::Take::new(cursor, self.remaining.into_raw()).next()?;
-        let used = transfer::Len::from_count(chunk.len().into_count());
-        self.remaining = self.remaining.abs_diff(used);
-        Some(chunk)
     }
 
     /// A final completion retires the cursor without storing another suffix.

@@ -21,11 +21,14 @@ pub struct Owner<'d, K: kind::Flight> {
 }
 
 impl<'d, K: kind::Flight> Owner<'d, K> {
-    pub fn try_cancel(
+    pub fn try_cancel<'a>(
         &self,
-        driver: &mut driver::Local<'d>,
-    ) -> Result<(), admit::Error<crate::CancelRejection>> {
-        driver.cancel(&self.flight, Some(&self.fd))?;
+        driver: impl Into<driver::Sender<'a, 'd>>,
+    ) -> Result<(), admit::Error<crate::CancelRejection>>
+    where
+        'd: 'a,
+    {
+        driver.into().cancel(&self.flight, Some(&self.fd))?;
         Ok(())
     }
 
@@ -37,7 +40,7 @@ impl<'d, K: kind::Flight> Owner<'d, K> {
         if !self.flight.matches(done.token()) {
             return Err(self);
         }
-        Ok((self.fd, done.outcome()))
+        Ok((self.fd, *done.outcome()))
     }
 
     pub(crate) fn new(fd: Descriptor<'d>, flight: flight::Flight<'d, K>) -> Self {

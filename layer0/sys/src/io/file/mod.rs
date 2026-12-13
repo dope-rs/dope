@@ -2,14 +2,10 @@ use std::os::fd::{AsRawFd as _, BorrowedFd, OwnedFd};
 
 use o3::{
     alloc,
-    base::num::bounded::{self, U64},
-    buffer::{
-        bytes::bounded::{MAX, Value},
-        write,
-    },
+    buffer::{bytes::bounded::Value, write},
 };
 
-use crate::{Errno, io::fd::sealed::fstat, kernel::errno};
+use crate::{Count, Errno, io::fd::sealed::fstat};
 
 mod kind;
 pub mod metadata;
@@ -24,61 +20,12 @@ pub use kind::Kind;
 pub use mode::Mode;
 pub use open::Open;
 pub use sealed::complete::Complete;
+pub use sealed::offset::Offset;
 pub use sync::Sync;
 
 use metadata::Metadata;
 
 const _: () = assert!(libc::off_t::MAX as u64 == i64::MAX as u64);
-
-/// An absolute file position, excluding native current-position sentinels.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-#[repr(transparent)]
-pub struct Offset(U64<0, { i64::MAX as u64 }>);
-
-impl Offset {
-    pub const fn new(value: u64) -> Option<Self> {
-        match U64::new(value) {
-            Some(value) => Some(Self(value)),
-            None => None,
-        }
-    }
-
-    pub const fn clamp(value: u64) -> Self {
-        Self(U64::clamp(value))
-    }
-
-    pub const fn get(self) -> u64 {
-        self.0.get()
-    }
-
-    /// Subtracts a byte count while retaining the admitted absolute range.
-    pub const fn checked_sub(self, value: u64) -> Option<Self> {
-        match self.0.checked_sub(value) {
-            Some(value) => Some(Self(value)),
-            None => None,
-        }
-    }
-
-    pub fn read_spare<E: From<Errno>>(
-        self,
-        file: BorrowedFd<'_>,
-        output: &mut Vec<u8>,
-        limit: usize,
-    ) -> Result<usize, E> {
-        let mut stage = write::Reserved::from(output).into_staged();
-        let view = write::raw::Slice::from((&mut stage, limit));
-        sealed::read::<E>(file, view, self)?;
-        Ok(stage.commit().len())
-    }
-
-    pub fn read_count<S: errno::Source + ?Sized, E: From<Errno>>(
-        self,
-        file: BorrowedFd<'_>,
-        output: Value<&mut write::Output>,
-    ) -> Result<bounded::raw::U32<0, { MAX as u32 }>, E> {
-        Ok(sealed::read_count::<S, E>(file, output, self)?.bounded())
-    }
-}
 
 /// A native directory stream whose descriptor and buffered entries have one owner.
 #[repr(transparent)]
@@ -93,10 +40,6 @@ pub enum OpenError<E> {
 impl<S: File> Dir<S> {
     pub fn open<E: From<Errno>>(path: &std::ffi::CStr) -> Result<Self, OpenError<E>> {
         S::open_dir(path).map(Self)
-    }
-
-    pub fn from_fd<E: From<Errno>>(file: OwnedFd) -> Result<Self, OpenError<E>> {
-        S::from_fd(file).map(Self)
     }
 
     pub fn entries(&mut self) -> (BorrowedFd<'_>, Entries<'_, S>) {
@@ -212,7 +155,7 @@ pub trait File: native::Dir {
         file: BorrowedFd<'_>,
         input: Value<&[u8]>,
         offset: Offset,
-    ) -> Result<bounded::raw::U32<0, { MAX as u32 }>, E> {
-        Ok(sealed::write_at::<Self, E>(file, input, offset)?.bounded())
+    ) -> Result<Count, E> {
+        sealed::write_at::<Self, E>(file, input, offset)
     }
 }

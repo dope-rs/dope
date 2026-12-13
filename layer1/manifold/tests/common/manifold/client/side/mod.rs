@@ -235,13 +235,16 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, const EAGER: bool> app::Connected<'w, 'd, W
                 Err(rejected) => {
                     assert_eq!(attempt, 1, "initial reservation must succeed");
                     assert!(matches!(
-                        rejected.cause(),
+                        rejected.cause,
                         registry::Cause::Slot(exact::Refusal::Held { key, stored })
                             if key == stored && key.index() == target.index()
                     ));
-                    let (returned, payload, _) = rejected.into_parts();
-                    assert!(returned == target, "returned reservation target");
-                    assert_eq!(payload.as_ref().as_ptr(), address, "returned payload");
+                    assert!(rejected.target == target, "returned reservation target");
+                    assert_eq!(
+                        rejected.payload.as_ref().as_ptr(),
+                        address,
+                        "returned payload"
+                    );
                 }
             }
         }

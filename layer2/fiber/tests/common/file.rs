@@ -88,7 +88,7 @@ impl<'d> Direct<'d> for Probe<'_, '_, 'd> {
                 None
             }
             (Kind::Open(done), Completion::Open(ticket, stopped))
-                if let Ok(fd) = done.value()
+                if let Ok(fd) = done.outcome()
                     && let Some(slot) = ticket.take() =>
             {
                 drop(slot);

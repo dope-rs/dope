@@ -1,6 +1,5 @@
 //! Client wire-failure scenarios.
 
-pub mod capacity;
 pub mod late;
 pub mod open;
 pub mod park;
@@ -15,9 +14,3 @@ pub enum Error<'d> {
 
 #[derive(Clone, Copy)]
 pub struct Context<'d>(pub(crate) &'d str);
-
-impl Default for Context<'_> {
-    fn default() -> Self {
-        Self("domain-borrowed terminal failure")
-    }
-}

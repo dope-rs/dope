@@ -40,7 +40,7 @@ impl<'d> Waker<'d> {
 
     /// Returns the scheduler wake capability carried by this fiber wake.
     pub fn completion(self) -> wake::Address<'d> {
-        self.0.into()
+        *self.0.as_ref()
     }
 
     pub fn wake(self) {

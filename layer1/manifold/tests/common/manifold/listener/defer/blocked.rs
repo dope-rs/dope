@@ -281,7 +281,7 @@ impl<'w, 'd: 'w, ID: Identity> events::Closing<'w, 'd, ID, Self> for App {
         match end {
             events::End::Closing { cause, .. } => this.causes.push(cause),
             events::End::Retired(conn) => {
-                this.causes.push(conn.cause());
+                this.causes.push(conn.cause);
                 this.retired.hit();
             }
         }

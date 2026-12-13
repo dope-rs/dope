@@ -1,10 +1,5 @@
-use dope_sys::{engine::register, io::reactor::event, memory::Context as _, thread};
-use o3::{
-    base::{Either, cell::region},
-    buffer::storage::provided,
-    depot::heap::leased,
-    mem::slot,
-};
+use dope_sys::{engine::register, io::reactor::event, memory::Context as _};
+use o3::{base::cell::region, buffer::storage::provided, depot::heap::leased, mem::slot};
 
 use crate::{
     Engine, Permits, Pool,
@@ -93,7 +88,7 @@ fn build<'p, Q>(
     Ok(Generation(ready))
 }
 
-pub(super) fn activate<Q>(parts: &mut Parts<Q>) -> life::Root<'_, Q> {
+fn activate<Q>(parts: &mut Parts<Q>) -> life::Root<'_, Q> {
     let (backend, (flights, (shared, source))) = parts;
     let accounts = shared.context().state().0.layout().accounts();
     // SAFETY: this generation exclusively owns the inactive mapping and backend.
@@ -106,9 +101,9 @@ pub(super) fn activate<Q>(parts: &mut Parts<Q>) -> life::Root<'_, Q> {
     }
 }
 
-pub(super) fn run<'env, Q, A, F, R, E, Report, D>(
+pub(super) fn run<'env, Q, A, F, R, Report, D, E>(
     mut domain: Generation<'_, Q>,
-    external: &mut A,
+    arenas: &mut A,
     report: &mut Report,
     body: F,
 ) -> Outcome<R, E, Q>
@@ -126,39 +121,18 @@ where
 {
     let mut domains = D::default();
     let mut state = (domain.0.get_mut(), report, &mut domains);
-    let (result, ended) = external.scope(&mut state, |seed, roots, fields| {
+    let (result, Closed { .. }) = arenas.scope(&mut state, |seed, roots, fields| {
         let (parts, report, domains) = fields;
         let (core, leaf) = activate(parts).enter(&mut **report, seed);
         body(roots, core, domains, leaf)
     });
-    let (backend, flights, shared, source) = Retired::split(domain.0, Either::Left(ended));
-    let buffer = shared.into_pool();
-    let closed = Engine::try_stop(backend, buffer);
+    let (backend, rest) = domain.0.split();
+    let (flights, rest) = rest.split();
+    let (mut shared, source) = rest.split();
+    unsafe { shared.get_mut().refund_ended() };
+    let retired = backend.retired;
+    let closed = Engine::try_stop(backend, shared.into_inner().into_pool());
     drop(flights);
     drop(domains);
-    Closing::finish(result, source.into_inner().into_inner(), closed)
-}
-
-pub(crate) struct Retired<'p>(slot::Occupied<'p, driver::ReceiveArena>);
-
-impl<'p> Retired<'p> {
-    pub(super) fn split<Q>(
-        parts: slot::Occupied<'p, Parts<Q>>,
-        _: Either<Closed, &thread::raw::Ended>,
-    ) -> (
-        slot::Occupied<'p, Engine>,
-        slot::Occupied<'p, flight::Arena>,
-        Self,
-        slot::Occupied<'p, register::Owner<Q>>,
-    ) {
-        let (backend, rest) = parts.split();
-        let (flights, rest) = rest.split();
-        let (shared, source) = rest.split();
-        (backend, flights, Self(shared), source)
-    }
-
-    pub(crate) fn into_pool(mut self) -> crate::Pool {
-        unsafe { self.0.get_mut().refund_ended() };
-        self.0.into_inner().into_pool()
-    }
+    Closing::finish(result, source.into_inner().into_inner(), closed, retired)
 }

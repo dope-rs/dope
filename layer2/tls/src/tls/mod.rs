@@ -1,17 +1,16 @@
-use crate::tls::endpoint::{Bound, Pools, ReceivePool, Runtime, Sessions};
+use crate::tls::endpoint::{Bound, Pools, ReceivePool, Runtime, Sessions, layout};
 use crate::tls::output::sealed::{Storage, Vacant};
-use crate::tls::receive::{Transaction, release, waiters};
+use crate::tls::receive::{Transaction, waiters};
 use crate::{
     Pooled, error,
     state::{buffers::Reserve, sealed},
 };
-use dope::core::driver::receive::Target;
-use dope::core::driver::{route, route::table::conn::Capacity};
+use dope::core::driver::{receive::Target, route, route::table::conn::Capacity};
 use dope::manifold::network::conn::pool::recv::storage;
 use dope::manifold::network::wire::{
     domain, failure,
     receive::{Chunk, Pair, Policy, eof, mode, publish, reserve},
-    terminal,
+    send, terminal,
 };
 use dope::net;
 use o3::{
@@ -71,17 +70,16 @@ impl<R: roles::Protocol, P: ReceivePool> domain::Bootstrap<Tls<R, P>> for Tls<R,
         'd: 'w,
     {
         let Bound { config, storage } = bound;
-        let layout = config.plan.layout(limits)?;
+        let (recv, send) = layout::pools(config.staged, config.send, limits)?;
         if storage.buffers.get().is_some() {
             return Err(net::Resource::Binding(net::BindingError::AlreadyBound));
         }
         let init = Pools {
-            recv: P::try_new(layout.recv, config.warm)?,
+            recv: P::try_new(recv, config.warm)?,
             sessions: quota::Ledger::new(storage.capacity.get()),
-            send: pool::Pool::try_from(layout.send).map_err(net::Resource::Exhausted)?,
+            send: pool::Pool::try_from(send).map_err(net::Resource::Exhausted)?,
         };
-        let waiters =
-            waiters::Queue::try_new(limits.connections()).map_err(net::Resource::Queue)?;
+        let waiters = waiters::Queue::try_new(limits.connections).map_err(net::Resource::Queue)?;
         Ok(Runtime {
             pending: None,
             buffers: storage.publish(init).map_err(net::Resource::Binding)?,
@@ -294,15 +292,22 @@ fn finish<'a, 'w, 'd: 'w, R: roles::Protocol + 'w, ID: route::Identity + 'w, P: 
         }
         None => Ok(()),
     };
-    let closed = wire.peer_closed;
-    release(send, run, released);
+    if released {
+        run.waiters.wake(Resource::Recv);
+    }
+    if let Some(send) = send {
+        let (owner, cursor) = send.into_parts();
+        if owner.restore(cursor) == send::Availability::Released {
+            run.waiters.wake(Resource::Send);
+        }
+    }
     let cause = if let Some(cause) = error {
         drop(flushed);
         cause.into_inner()
     } else if let Err(cause) = flushed {
         cause
     } else {
-        if closed {
+        if wire.peer_closed {
             end.eof();
         }
         return;

@@ -28,10 +28,6 @@ impl Returned {
         Self(Outcome(value.get() as i32))
     }
 
-    pub fn error(code: Errno) -> Self {
-        Self(Outcome::from_error(code))
-    }
-
     pub fn invalid(invalid: Invalid) -> Self {
         Self(Outcome(invalid.0))
     }

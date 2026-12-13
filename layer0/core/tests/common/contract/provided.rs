@@ -1,7 +1,6 @@
 use crate::common::{Reported, Shared};
 use dope_core::dope_sys::io::reactor::event::Report;
 use dope_core::{
-    BranchError,
     driver::route::KeyTag,
     executor,
     io::{
@@ -12,7 +11,7 @@ use dope_core::{
 use dope_test::harness::observe::Trace;
 use o3::buffer::{
     resident::Budget,
-    storage::provided::{self, account, view},
+    storage::provided::{self, account},
 };
 use std::{cell, marker::PhantomData, mem, ops::ControlFlow, pin::Pin};
 
@@ -26,22 +25,6 @@ pub enum Event {
 pub struct Payload<'a> {
     pub bytes: Vec<u8>,
     pub order: &'a Trace<Event, 3>,
-}
-
-impl Payload<'_> {
-    pub fn try_charge<'d>(
-        self,
-        slot: provided::raw::Vacant<'d, Self>,
-        resident: u32,
-        budget: Budget<'d, ((), ())>,
-    ) -> Result<impl AsRef<[u8]>, BranchError<view::LengthError, account::Cause>> {
-        slot.try_insert(self, resident)
-            .map_err(|error| BranchError::First(error.discard()))?
-            .bill::<provided::raw::Paid<_>>()
-            .into_shared()
-            .try_account(budget)
-            .map_err(BranchError::Second)
-    }
 }
 
 impl AsMut<[u8]> for Payload<'_> {

@@ -2,17 +2,21 @@ use o3::base::cell::region;
 use o3::depot::heap::keyed;
 
 use crate::service::{
-    discover,
-    health::{Failures, Generation, Next},
+    Exhausted, Revision, discover,
+    health::Failures,
     pool::{
         MemberKey, Target,
         members::{Occupied, Queue, Unlinked, Update},
     },
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(transparent)]
+pub(in crate::service::pool) struct Generation(Revision);
+
 /// Native schedule membership selects the live view of this canonical health value.
 pub(super) struct Health {
-    pub(super) generation: Generation,
+    generation: Generation,
     pub(super) failures: Failures,
     pub(super) phase: Phase,
     /// Desired members retain scheduling hints; retired members have no demand.
@@ -21,13 +25,10 @@ pub(super) struct Health {
     pub(super) owners: u32,
 }
 
-#[derive(Debug)]
-pub(in crate::service::pool) struct Exhausted;
-
 impl Health {
     const fn new() -> Self {
         Self {
-            generation: Generation::INITIAL,
+            generation: Generation(Revision::INITIAL),
             failures: Failures::ZERO,
             phase: Phase::Dial(Ready::Healthy),
             demand: Some(Demand::Both),
@@ -46,18 +47,18 @@ impl Health {
     }
 
     pub(super) const fn try_ready(&mut self, ready: Ready) -> Result<(), Exhausted> {
-        match self.generation.next() {
-            Next::Advanced(epoch) => {
-                self.generation = epoch;
+        match self.generation.0.try_next() {
+            Ok(epoch) => {
+                self.generation = Generation(epoch);
                 if let Ready::Healthy = ready {
                     self.failures = Failures::ZERO;
                 }
                 self.phase = Phase::Dial(ready);
                 Ok(())
             }
-            Next::Exhausted => {
+            Err(cause) => {
                 self.phase = Phase::Exhausted;
-                Err(Exhausted)
+                Err(cause)
             }
         }
     }

@@ -4,7 +4,12 @@ use o3::{depot::queue::links, mem::Lease};
 
 use crate::driver::schedule::{
     app, ready,
-    ready::{Resident, Slots, Staged, node, state, state::State},
+    ready::{
+        Resident, Slots, Staged,
+        node::{self, binding, pool},
+        state,
+        state::State,
+    },
 };
 
 pub mod local;
@@ -58,6 +63,14 @@ impl<'d, I: local::Index> Endpoint<'d, I> {
         })
     }
 
+    pub fn detach(&self, child: binding::Child<'d>) -> Option<pool::Credit<'d>> {
+        let arena = self.owner.item().ready().arena();
+        match arena.reclaim_node(child.0) {
+            ready::Renewal::Reusable(key) => Some(pool::Credit(key)),
+            ready::Renewal::Retired => None,
+        }
+    }
+
     pub fn peek(&self) -> Option<I> {
         Some(local::restore(self, self.topology().peek()?))
     }
@@ -109,10 +122,6 @@ impl<'d, I: local::Index> Slot<'d, I> {
                 Ok(self.endpoint.get_or_init(|| endpoint))
             }
         }
-    }
-
-    pub fn drain(&self) -> Option<Drain<'_, 'd, I>> {
-        self.endpoint.get()?.drain()
     }
 
     pub fn peek(&self) -> Option<I> {
@@ -261,13 +270,7 @@ impl<'a> Root<'a> {
     }
 
     pub(in crate::driver::schedule::ready) fn peek(self) -> Option<links::Index> {
-        self.peek_side(Lanes::front(self.lanes.0.flags()))
-    }
-
-    pub(in crate::driver::schedule::ready) fn peek_side(
-        self,
-        side: state::Lane,
-    ) -> Option<links::Index> {
+        let side = Lanes::front(self.lanes.0.flags());
         Some(State::load(self.head(side)?.node).record().local())
     }
 
@@ -358,13 +361,6 @@ pub struct Drain<'queue, 'd, I: local::Index> {
 }
 
 impl<'d, I: local::Index> Drain<'_, 'd, I> {
-    pub fn peek(&self) -> Option<I> {
-        Some(local::restore(
-            self.endpoint,
-            self.endpoint.topology().peek_side(self.side)?,
-        ))
-    }
-
     pub fn pop(&mut self) -> Option<Wake<'d, I>> {
         let root = self.endpoint.topology();
         Some(self.take(root, root.head(self.side)?))

@@ -1,10 +1,7 @@
 use std::marker::PhantomData;
 use std::{convert, pin::Pin, rc::Rc};
 
-use dope_core::{
-    driver::{self, Seed, route},
-    io::transfer,
-};
+use dope_core::driver::{self, Seed, route};
 use dope_manifold::{
     app::receive::{self, Failure, Outcome},
     network::{
@@ -13,10 +10,7 @@ use dope_manifold::{
             egress::{self, exec},
         },
         listener::{
-            conn::{
-                self,
-                write::{body::Grant, error},
-            },
+            conn::{self, write::error},
             handler::{self, events, failures},
             native,
         },
@@ -33,7 +27,7 @@ use dope_test::{
 };
 use o3::{
     buffer::{bytes::TryRetain, storage},
-    mem::{self, Rejected, slot},
+    mem::{self, slot},
 };
 
 use crate::common::manifold::listener::pipeline::prefix::Admission;
@@ -50,7 +44,7 @@ impl Drop for Release {
     }
 }
 
-pub struct App<'body, N, const COUPLED: bool = false, M = exec::Fallible> {
+pub struct App<'body, N, const COUPLED: bool = false> {
     pub(crate) response: &'body [u8],
     pub(crate) admitted: Gate,
     pub(crate) closed: Gate,
@@ -59,7 +53,7 @@ pub struct App<'body, N, const COUPLED: bool = false, M = exec::Fallible> {
     pub(crate) retired: Gate,
     pub(crate) abort: bool,
     pub(crate) events: Rc<Trace<Event, 16>>,
-    pub(crate) _native: PhantomData<fn() -> (N, M)>,
+    pub(crate) _native: PhantomData<fn() -> N>,
 }
 
 pub enum Event {
@@ -76,8 +70,8 @@ pub enum Event {
     Stored(usize, u32, egress::Pending),
 }
 
-impl<'body: 'd, 'w, 'd: 'w, ID: route::Identity, N: native::Policy, const C: bool, M: exec::Mode>
-    handler::Application<'w, 'd, ID> for App<'body, N, C, M>
+impl<'body: 'd, 'w, 'd: 'w, ID: route::Identity, N: native::Policy, const C: bool>
+    handler::Application<'w, 'd, ID> for App<'body, N, C>
 where
     receive::Delivery<receive::Borrowed, false, C>: receive::Resources,
 {
@@ -90,7 +84,7 @@ where
     type Closing = events::Enabled;
     type Egress = storage::Tagged<&'body [u8], Release>;
     type EgressTag = ();
-    type EgressMode = M;
+    type EgressMode = exec::Fallible;
     type Input = receive::Delivery<receive::Borrowed, false, C>;
     type Peer = ();
 
@@ -141,7 +135,7 @@ where
         }
         let payload = storage::Tagged::new(self.response, Release(self.released.clone()));
         let before = conn.work().remaining();
-        let payload = match egress::NonEmpty::<_, M::Bound>::try_bound(payload) {
+        let payload = match egress::NonEmpty::try_bound(payload) {
             Ok(payload) => payload,
             Err(error) => {
                 self.events.record(Event::Invalid(error.into_parts().1));
@@ -150,29 +144,7 @@ where
         };
         let mut place = mem::raw::Storage::new(());
         let payload = place.insert((payload, ()));
-        let (admitted, alloc) = Tracker::usage(|| {
-            let exec::Execution::Bounded(maximum) = M::EXECUTION else {
-                return conn.try_send(payload, driver);
-            };
-            for _ in 0..2 {
-                let grant = match Grant::try_new(&mut conn, driver) {
-                    Ok(grant) => grant,
-                    Err(error) => return Err(Rejected::new(payload, error)),
-                };
-                let room = grant.room();
-                assert_eq!(room.wire().widen().get(), transfer::MAX_BYTES);
-                assert_eq!(room.resident().into_raw(), maximum.get());
-                let work = grant.work();
-                assert_eq!(work.remaining(), before);
-                drop(grant);
-                assert_eq!(work.remaining(), before);
-                assert!(matches!(conn.pending(), egress::Pending::Absent));
-            }
-            match Grant::try_new(&mut conn, driver) {
-                Ok(grant) => grant.try_send(payload),
-                Err(error) => Err(Rejected::new(payload, error)),
-            }
-        });
+        let (admitted, alloc) = Tracker::usage(|| conn.try_send(payload, driver));
         self.events.record(Event::Admitted(
             admitted.into(),
             alloc,
@@ -188,8 +160,8 @@ where
     }
 }
 
-impl<'body: 'd, 'w, 'd: 'w, ID: route::Identity, N: native::Policy, const C: bool, M: exec::Mode>
-    events::Closing<'w, 'd, ID, Self> for App<'body, N, C, M>
+impl<'body: 'd, 'w, 'd: 'w, ID: route::Identity, N: native::Policy, const C: bool>
+    events::Closing<'w, 'd, ID, Self> for App<'body, N, C>
 where
     receive::Delivery<receive::Borrowed, false, C>: receive::Resources,
 {
@@ -201,7 +173,7 @@ where
             events::End::Retired(conn) => {
                 let this = self.get_mut();
                 if let Some(conn::Failure::Receive(cause)) = conn.failure() {
-                    this.events.record(Event::Receive(*cause, conn.cause()));
+                    this.events.record(Event::Receive(*cause, conn.cause));
                 }
                 this.events.record(Event::Retired(
                     conn.id().index().into_usize(),

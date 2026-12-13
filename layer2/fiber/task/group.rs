@@ -10,23 +10,18 @@ use crate::{
         app,
         ready::node::{self, binding, pool, topology},
     },
-    task::Fiber,
     task::context,
     task::context::wake,
     task::storage::slots,
+    task::{Fiber, batch},
 };
 
 type Index<const N: usize> = array::Index<N, NonZero<u16>>;
 
-/// Failure to reserve the exact driver task domain for a group.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(transparent)]
-pub struct Error(node::Error);
-
 #[must_use = "a group drive failure must be handled"]
 pub struct Drive<const N: usize> {
     completed: bits::Set<Index<N>, N>,
-    pub error: Option<Error>,
+    pub error: Option<node::Error>,
 }
 
 impl<const N: usize> Drive<N> {
@@ -38,18 +33,12 @@ impl<const N: usize> Drive<N> {
 /// Inline streaming group for 1 through 16 homogeneous fibers.
 /// Slots, bindings, readiness, and membership stay resident; wakes produced
 /// while polling enter the next stable batch.
-#[pin_project::pin_project]
+#[pin_project::pin_project(PinnedDrop)]
 pub struct Group<'d, F, const N: usize> {
+    bank: batch::Pool<'d, N>,
     #[pin]
-    bindings: binding::Bindings<'d, F, N>,
+    rows: bits::Slots<F, binding::Child<'d>, N>,
     root: pool::Root<'d>,
-}
-
-impl Error {
-    /// Returns the exact driver-domain failure without conversion or erasure.
-    pub const fn domain(&self) -> &node::Error {
-        &self.0
-    }
 }
 
 impl<'d, F, const N: usize> Group<'d, F, N> {
@@ -57,10 +46,11 @@ impl<'d, F, const N: usize> Group<'d, F, N> {
     pub fn try_new<'a, B>(
         target: slot::Vacant<'a, Self, B>,
         parent: wake::RootWaker<'d>,
-    ) -> Result<slot::Occupied<'a, Self, B>, Error> {
+    ) -> Result<slot::Occupied<'a, Self, B>, node::Error> {
         let (bank, root) = Self::admit(parent)?;
         Ok(target.insert(Self {
-            bindings: bank.into_slots(),
+            bank,
+            rows: bits::Slots::default(),
             root,
         }))
     }
@@ -70,35 +60,65 @@ impl<'d, F, const N: usize> Group<'d, F, N> {
         target: slot::Vacant<'a, Self, B>,
         parent: wake::RootWaker<'d>,
         fibers: [F; N],
-    ) -> Result<slot::Occupied<'a, Self, B>, Error> {
+    ) -> Result<slot::Occupied<'a, Self, B>, node::Error> {
         let (bank, root) = Self::admit(parent)?;
-        bank.wake(root);
+        bank.nodes.parent(root).wake();
         Ok(target.insert(Self {
-            bindings: bank.with_slots(fibers),
+            bank,
+            rows: bits::Slots::from(fibers),
             root,
         }))
     }
 
-    fn admit(parent: wake::RootWaker<'d>) -> Result<(binding::Bank<'d, N>, pool::Root<'d>), Error> {
+    fn admit(
+        parent: wake::RootWaker<'d>,
+    ) -> Result<(batch::Pool<'d, N>, pool::Root<'d>), node::Error> {
         let parent: wake::Waker<'d> = parent.into();
-        let ready = topology::Endpoint::try_new(parent.0).map_err(Error)?;
-        let (pool, root) = pool::Pool::try_rooted(parent.0).map_err(Error)?;
-        Ok((binding::Bank::new(pool, ready), root))
+        let ready = topology::Endpoint::try_new(parent.0)?;
+        let root = pool::Root::try_new(parent.0)?;
+        Ok((batch::Pool::reserve(parent.0, ready)?, root))
     }
 
     pub fn len(&self) -> array::Len<N> {
-        self.bindings.len()
+        self.rows.len()
     }
 
     /// Whether an inserted or woken member is ready for a stable batch.
     pub fn is_ready(&self) -> bool {
-        self.bindings.is_ready()
+        self.rows.is_ready() || !self.bank.ready.is_empty()
     }
 
     /// Borrows the group exclusively only when one inline slot is available.
-    pub fn vacant(self: pin::Pin<&mut Self>) -> Option<binding::Vacant<'_, 'd, F, N>> {
+    pub fn vacant(self: pin::Pin<&mut Self>) -> Option<Vacant<'_, 'd, F, N>> {
         let this = self.project();
-        this.bindings.vacant(*this.root)
+        Some(Vacant {
+            row: this.rows.vacant()?,
+            parent: this.bank.nodes.parent(*this.root),
+        })
+    }
+}
+
+#[must_use = "a vacancy must be filled before the fiber can run"]
+pub struct Vacant<'a, 'd, F, const N: usize> {
+    row: bits::Vacant<'a, F, binding::Child<'d>, N>,
+    parent: node::Parent<'d>,
+}
+
+impl<F, const N: usize> Vacant<'_, '_, F, N> {
+    pub fn insert(self, value: F) {
+        self.row.insert(value);
+        self.parent.wake();
+    }
+}
+
+#[pin_project::pinned_drop]
+impl<F, const N: usize> PinnedDrop for Group<'_, F, N> {
+    fn drop(self: pin::Pin<&mut Self>) {
+        let mut this = self.project();
+        while let Some((key, row)) = this.rows.as_mut().cancel() {
+            let claim = key.map(|child| this.bank.reclaim(child));
+            row.complete(matches!(claim, Some(None)));
+        }
     }
 }
 
@@ -132,7 +152,8 @@ where
 const _: () = assert!(mem::size_of::<Drive<16>>() == 4 * mem::size_of::<usize>());
 
 pub struct Drain<'group, 'out, 'call, 'turn, 'd: 'turn, F, const N: usize> {
-    bindings: binding::Slots<'group, 'd, F, N>,
+    bank: &'group batch::Pool<'d, N>,
+    rows: pin::Pin<&'group mut bits::Slots<F, binding::Child<'d>, N>>,
     root: pool::Root<'d>,
     endpoint: Option<topology::Drain<'group, 'd, Index<N>>>,
     context: &'call mut context::Context<'turn, 'd>,
@@ -149,12 +170,13 @@ impl<'group, 'out, 'call, 'turn, 'd, F, const N: usize>
         output: slot::Vacant<'out, Drive<N>>,
         initial: bool,
     ) -> Self {
-        let this = group.project();
-        let (bank, bindings) = this.bindings.split();
+        let mut this = group.project();
+        this.rows.as_mut().advance();
         Self {
-            bindings,
+            rows: this.rows,
             root: *this.root,
-            endpoint: bank.parts().1.drain(),
+            endpoint: this.bank.ready.drain(),
+            bank: this.bank,
             context,
             output: output.insert(Drive {
                 completed: bits::Set::EMPTY,
@@ -186,20 +208,28 @@ impl<'d, F: Fiber<'d>, const N: usize> Iterator for Drain<'_, '_, '_, '_, 'd, F,
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
-            let done = if let Some(start) = self.bindings.fresh() {
+            let nodes = &self.bank.nodes;
+            let (index, output) = if let Some(mut row) = self.rows.as_mut().fresh() {
                 if !self.initial && self.context.work().permit().is_none() {
                     self.context.requeue();
                     return None;
                 }
                 self.initial = false;
-                let binding = match start.try_bind(self.root) {
-                    Ok(binding) => binding,
+                let child = match self.bank.try_bind(self.root, row.position()) {
+                    Ok(child) => child,
                     Err(error) => {
-                        self.output.get_mut().error.get_or_insert(Error(error));
+                        row.defer();
+                        self.output.get_mut().error.get_or_insert(error);
                         return None;
                     }
                 };
-                poll_member(binding, self.context)
+                let Poll::Ready(value) = slots::poll(row.pin(), self.context, nodes.target(&child))
+                else {
+                    row.pending(child);
+                    continue;
+                };
+                let claim = self.bank.reclaim(child);
+                (row.complete(claim.is_none()), value)
             } else {
                 let Some(endpoint) = self.endpoint.as_mut() else {
                     break;
@@ -220,30 +250,25 @@ impl<'d, F: Fiber<'d>, const N: usize> Iterator for Drain<'_, '_, '_, '_, 'd, F,
                         }
                     }
                 };
-                let Some(binding) = self.bindings.resume(wake) else {
+                let Some(mut row) = self.rows.as_mut().registered(wake.local()) else {
                     continue;
                 };
-                poll_member(binding, self.context)
+                let Some(parent) = nodes.resume(wake, row.key()) else {
+                    continue;
+                };
+                let Poll::Ready(value) = slots::poll(row.pin(), self.context, parent) else {
+                    continue;
+                };
+                let (child, row) = row.detach();
+                let claim = self.bank.reclaim(child);
+                (row.complete(claim.is_none()), value)
             };
-            if let Some((index, output)) = done {
-                self.output.get_mut().completed.insert(index);
-                return Some(output);
-            }
+            self.output.get_mut().completed.insert(index);
+            return Some(output);
         }
-        if self.bindings.is_ready() {
+        if self.rows.is_ready() || !self.bank.ready.is_empty() {
             self.context.requeue();
         }
         None
     }
-}
-
-fn poll_member<'d, F: Fiber<'d>, const N: usize>(
-    mut binding: impl binding::Binding<'d, F, N>,
-    context: &mut context::Context<'_, 'd>,
-) -> Option<(Index<N>, F::Output)> {
-    let (fiber, parent) = binding.parts();
-    let Poll::Ready(output) = slots::poll(fiber, context, parent) else {
-        return None;
-    };
-    Some((binding.complete(), output))
 }
