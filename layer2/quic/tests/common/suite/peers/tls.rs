@@ -1,3 +1,4 @@
+use crate::common::suite;
 use dope::core::driver::schedule::clock;
 use dope_quic::runtime::mux::handler::Delivery;
 use dope_quic::runtime::mux::{Disposition, handler::Change};
@@ -8,7 +9,7 @@ use dope_quic::{
         scope::Access,
         wire::{self, ingress::events},
     },
-    errors,
+    errors::{self, detail::Diagnostic},
     runtime::mux::handler::{self, writable},
     stream::{self, release},
 };
@@ -20,7 +21,7 @@ use rustls::sign::{CertifiedKey, Signer, SigningKey};
 use rustls::{ServerConfig, SignatureAlgorithm, SignatureScheme};
 use std::net::Ipv4Addr;
 use std::sync::Arc;
-use std::{net::SocketAddr, pin::Pin};
+use std::{net::SocketAddr, num::NonZero, pin::Pin};
 
 pub(crate) fn client(pin: [u8; 32]) -> Result<clients::Authority, dope_tls::Error> {
     let config = keys::Identity::client(pin)?;
@@ -111,6 +112,7 @@ pub struct Auth<'d, const ID: u8> {
     pub ready: Option<id::Handle<id::Driver<'d>, ID>>,
     pub errors: Vec<errors::Receive>,
     pub certificates: Vec<rustls::Error>,
+    pub token_failed: Option<NonZero<usize>>,
 }
 
 impl<'d, const ID: u8, B: stream::Recv> handler::Handler<'d, ID, B, id::Driver<'d>>
@@ -139,10 +141,7 @@ impl<'d, const ID: u8, B: stream::Recv> handler::Handler<'d, ID, B, id::Driver<'
         handle: id::Handle<id::Driver<'d>, ID>,
         change: Change<clock::Moment<'d>>,
     ) -> Disposition {
-        match change {
-            Change::Established(_) => {
-                self.get_mut().ready = Some(handle);
-            }
+        match &change {
             Change::Closing
                 if self.errors.iter().any(|error| {
                     matches!(
@@ -163,7 +162,7 @@ impl<'d, const ID: u8, B: stream::Recv> handler::Handler<'d, ID, B, id::Driver<'
             }
             _ => {}
         }
-        Disposition::Accept
+        suite::ready(&mut self.get_mut().ready, handle, change)
     }
 
     fn packet_error(self: Pin<&mut Self>, _: SocketAddr, error: errors::Receive, _: usize) {
@@ -178,5 +177,17 @@ impl<'d, const ID: u8> release::Sink<id::Handle<id::Driver<'d>, ID>> for Pin<&mu
 impl<I, P, const ID: u8> events::Certificate<I, P> for Pin<&mut Auth<'_, ID>> {
     fn certificate(&mut self, _: I, _: P, error: &rustls::Error) {
         self.as_mut().get_mut().certificates.push(error.clone());
+    }
+
+    fn packets(&mut self) -> Option<&mut (impl events::Packet<P> + '_)> {
+        Some(self)
+    }
+}
+
+impl<P, const ID: u8> events::Packet<P> for Pin<&mut Auth<'_, ID>> {
+    fn packet(&mut self, _: P, _: usize, detail: &Diagnostic) {
+        if let Diagnostic::AddressToken { length, .. } = detail {
+            self.as_mut().get_mut().token_failed = Some(*length);
+        }
     }
 }

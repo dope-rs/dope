@@ -4,19 +4,16 @@ use crate::common::{
     peer,
     receive::client::{DatagramApp, Pull, Server},
     recovery,
-    retry::{BIND, ENDPOINT, Events, traces::Immediate},
+    retry::{BIND, ENDPOINT, Events, budget, traces::Immediate},
     suite::peers::tls,
 };
 use dope::core::executor::Build as _;
 use dope::{
-    core::{
-        driver::{route::Id, storage},
-        executor::session,
-    },
+    core::{driver::route::Id, executor::session},
     runtime::shutdown,
 };
 use dope_quic::{
-    client::{self, EndpointSpec, SlotId, build},
+    client::{EndpointSpec, SlotId, build},
     conn::life::options::Options,
     errors::SendFailure,
     proto::{datagram::Arena, param},
@@ -55,11 +52,10 @@ fn retains_stage_receipt() {
         .map_err(|e| format!("{:?}", e.kind()))
         .expect("native driver creation")
         .run(
-            storage::Value::new(arena),
             (),
-            |(), loan, core, [d0, d1]: &mut [_; 2], seed| {
+            &arena,
+            |arena, _, core, [d0, d1]: &mut [_; 2], seed| {
                 let seeds = routes(seed);
-                let arena = loan.pinned().get_ref();
                 let mut observed = Server::default();
                 let mut protocol = Pull::<PhantomData<receive::Adaptive>, writable::On>::default();
                 let (server, client, timeout) = {
@@ -81,10 +77,7 @@ fn retains_stage_receipt() {
                         Options::try_from(params).expect("client options"),
                         &mut protocol,
                         retry.clone(),
-                        client::Config {
-                            event_budget: 1,
-                            retry_budget: 1,
-                        },
+                        budget(1),
                     )
                     .bind(dial, driver, seeds.1, d1)
                     .expect("client endpoint");

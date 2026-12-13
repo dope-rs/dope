@@ -1,13 +1,11 @@
-use crate::conn::life::options;
+use crate::conn::life::{options, tls::clients};
 use crate::runtime::routing;
 use crate::security::secrets;
 use crate::wire::packet::cid;
-use crate::wire::stream::Initiator;
 
 pub(in crate::conn) struct Setup<'a> {
     pub identities: Identities,
     pub tokens: Tokens,
-    pub peer_shard: Option<routing::Shard>,
     pub stateless_reset_secret: Option<secrets::Reset>,
     pub options: options::Identity<'a>,
 }
@@ -20,15 +18,15 @@ pub(in crate::conn) struct Identities {
 }
 
 pub(in crate::conn) enum Tokens {
-    Client(Vec<u8>),
-    Server(Option<[u8; secrets::Address::WIRE_LEN]>),
+    Client {
+        initial: Vec<u8>,
+        shard: Option<routing::Shard>,
+        auth: Option<clients::Authority>,
+    },
+    Server(Option<NewToken>),
 }
 
-impl Tokens {
-    pub(in crate::conn) const fn initiator(&self) -> Initiator {
-        match self {
-            Self::Client(_) => Initiator::Client,
-            Self::Server(_) => Initiator::Server,
-        }
-    }
+pub(in crate::conn) enum NewToken {
+    Queued,
+    Issued([u8; secrets::Address::WIRE_LEN]),
 }

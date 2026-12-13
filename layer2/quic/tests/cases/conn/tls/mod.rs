@@ -26,7 +26,7 @@ use dope_quic::{
         receive,
     },
     wire::{
-        packet::{cid, long::raw},
+        packet::{cid, long},
         varint::VarInt,
     },
 };
@@ -171,7 +171,7 @@ fn recycles_client_leases() {
                                 assert_eq!(from, remote);
                                 if buffer[..len].first().is_some_and(|byte| byte & 0x80 != 0) {
                                     let mut wire = &mut buffer[..len];
-                                    let source = raw::Sequence::first(&mut wire)
+                                    let source = long::Sequence::first(&mut wire)
                                         .expect("client Long header")
                                         .scid();
                                     assert_eq!(
@@ -282,7 +282,7 @@ fn recycles_client_leases() {
                                 assert_eq!(from, remote);
                                 if buffer[..len].first().is_some_and(|byte| byte & 0x80 != 0) {
                                     let mut wire = &mut buffer[..len];
-                                    let source = raw::Sequence::first(&mut wire)
+                                    let source = long::Sequence::first(&mut wire)
                                         .expect("client Long header")
                                         .scid();
                                     if source == firstcid {

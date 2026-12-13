@@ -1,9 +1,8 @@
 use crate::conn::{
-    output::{self, journals::table},
+    output::{self, cc, journals::table},
     wire::path,
 };
 use crate::wire::packet::header::Payload;
-use o3::buffer;
 use std::{num::NonZero, time};
 
 use crate::{
@@ -96,23 +95,25 @@ pub(super) fn can_pool<const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
 }
 
 pub(super) fn pooled<'a>(
-    egress: &'a mut output::Egress,
+    table: &'a mut table::Table,
+    spaces: &[numbers::PnSpace; 3],
+    cc: &cc::State,
+    activity: &output::Activity,
     path: &path::State,
     now: time::Instant,
     max: NonZero<usize>,
 ) -> Option<Pooled<'a>> {
-    let space = conn::Epoch::Application.bind(&egress.recovery.spaces);
-    let table = &mut egress.recovery.packet_journals;
+    let space = conn::Epoch::Application.bind(spaces);
     let flight = table.flight();
     let (number, entry) = table.datagram(space)?;
     let normal = max
         .get()
-        .min(egress.cc.metrics().current_mtu() as usize)
+        .min(cc.metrics().current_mtu() as usize)
         .min(usize::from(path.address.max_payload().get()));
-    let limit = NonZero::new(egress.activity.limit(&path.address, normal)?)?;
-    if !egress.cc.allows_send(now, flight) {
-        if egress.cc.has_window(flight) {
-            return egress.cc.release().map(Pooled::Paced);
+    let limit = NonZero::new(activity.limit(&path.address, normal)?)?;
+    if !cc.allows_send(now, flight) {
+        if cc.has_window(flight) {
+            return cc.release().map(Pooled::Paced);
         }
         return None;
     }
@@ -313,15 +314,13 @@ pub(crate) fn deadline<const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
         let (epoch, limit) = if let Some(write) = keys.write() {
             let epoch = conn::Epoch::Application;
             let number = epoch.bind(&egress.recovery.spaces).next()?;
-            let header = short::Ref::new(
+            let header = short::Unsealed::new(
                 [],
                 path.peer.id().as_ref_id(),
                 number.encoding(),
                 write.is_key_phase(),
             );
-            let limit = NonZero::new(
-                max.checked_sub(buffer::raw::Initializer::len(&header) + conn::TAG_LEN)?,
-            )?;
+            let limit = NonZero::new(max.checked_sub(header.len() + conn::TAG_LEN)?)?;
             (epoch, limit)
         } else if keys.long.handshake().is_some() {
             let (_, limit, _) =
@@ -370,16 +369,7 @@ pub(crate) fn deadline<const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
         conn,
         now,
         CryptoIntent::CongestionControlledPacket,
-    ) || (keys.long.early().is_some()
-        && !keys.has_write()
-        && conn
-            .streams
-            .state
-            .transmit
-            .has_work(&conn.protocol.control, can_control(conn))
-        && conn.streams.state.transmit.deliveries.has_room(1)
-        && egress.recovery.packet_journals.pools.budget().streams.get() != 0
-        && can_track(egress))
+    ) || (keys.long.early().is_some() && !keys.has_write() && fit::can_early(conn))
         || fit::can_flush::<kind::Handshake, DOMAIN, B, TRACKED>(
             conn,
             now,
@@ -429,8 +419,12 @@ pub(in crate::conn) fn reconcile<const DOMAIN: u8, B: stream::Recv, const TRACKE
     if !conn.protocol.handshake.keys.has_write() || !can_pool(conn) {
         return None;
     }
+    let egress = &mut conn.protocol.egress;
     match pooled(
-        &mut conn.protocol.egress,
+        &mut egress.recovery.packet_journals,
+        &egress.recovery.spaces,
+        &egress.cc,
+        &egress.activity,
         &conn.protocol.path,
         now,
         NonZero::<usize>::MAX,

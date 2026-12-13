@@ -5,23 +5,23 @@ use o3::base::cell::region::Identity;
 use crate::conn::stream::{Event, id};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Item<'conn> {
+pub enum Item<'conn, Z = ()> {
     Writable,
     Readable {
-        id: id::Identity<'conn, 1>,
+        id: id::Identity<'conn, 1, Z>,
     },
     Reset {
-        id: id::Identity<'conn, 1>,
+        id: id::Identity<'conn, 1, Z>,
         error_code: crate::errors::Code,
     },
     Stopped {
-        id: id::Identity<'conn, 0>,
+        id: id::Identity<'conn, 0, Z>,
         error_code: crate::errors::Code,
     },
 }
 
-impl<'conn> Item<'conn> {
-    pub(in crate::conn) fn bind(brand: Identity<'conn>, event: Event) -> Self {
+impl<'conn, Z> Item<'conn, Z> {
+    pub(in crate::conn) fn bind(brand: Identity<'conn, 0, Z>, event: Event) -> Self {
         match event {
             Event::Writable => Self::Writable,
             Event::Readable { id } => Self::Readable {

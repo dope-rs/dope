@@ -2,12 +2,9 @@ use dope::manifold::network::datagram::packet;
 use o3::{
     alloc,
     base::num::bounded,
-    buffer::{
-        storage,
-        write::{consume, spans},
-    },
+    buffer::{storage, write::consume},
     depot::capacity,
-    mem::rc,
+    mem::{credit, rc},
 };
 use std::collections::TryReserveError;
 use std::num::NonZero;
@@ -60,6 +57,7 @@ pub enum Final {
 
 #[derive(Clone, Copy, Debug)]
 pub enum Slot {
+    Frame,
     Receive,
     Send,
     Resident,
@@ -224,7 +222,7 @@ pub enum Preparation {
     Retention(packet::Cause),
     Storage(storage::AllocError),
     Copy(Copying),
-    Incomplete(spans::Gap),
+    Incomplete(consume::Error<u32>),
 }
 
 #[derive(Clone, Debug)]
@@ -286,7 +284,7 @@ pub enum Scope {
 #[derive(Clone, Debug)]
 pub enum Streams {
     Receiver(Scope),
-    Slots(capacity::Shortage),
+    Slots(credit::Error),
 }
 
 #[derive(Clone, Debug)]

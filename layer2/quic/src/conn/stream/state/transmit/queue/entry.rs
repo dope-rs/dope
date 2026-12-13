@@ -1,5 +1,6 @@
 use crate::stream::send::{self, admit};
 use o3::depot::arena::slab::key;
+use o3::depot::queue::indexed::keyed;
 
 use crate::conn::output::control::{self, kind};
 use crate::conn::stream::resident::slot;
@@ -20,7 +21,6 @@ pub(in crate::conn) struct Entry {
     pub(in crate::conn::stream) pending: varint::Span,
     pub(in crate::conn::stream) phase: Phase,
     pub(in crate::conn::stream) stop_error: Option<varint::Stored>,
-    pub(in crate::conn::stream) cursor: queue::Cursor,
     pub(super) credit: queue::Credit<kind::StreamBlock>,
     pub(in crate::conn::stream) delivery_group: Option<key::Handle<log::GroupTag>>,
 }
@@ -155,6 +155,7 @@ impl Entry {
 }
 
 impl slot::Reusable for Entry {
+    type Layout = keyed::Scan;
     type Init = varint::VarInt;
 
     fn new(init: Self::Init) -> Self {
@@ -164,7 +165,6 @@ impl slot::Reusable for Entry {
             pending: varint::Span::ZERO,
             phase: Phase::Open,
             stop_error: None,
-            cursor: queue::Cursor::default(),
             credit: queue::Credit::new(init),
             delivery_group: None,
         }
@@ -175,4 +175,4 @@ impl slot::Reusable for Entry {
     }
 }
 
-const _: () = assert!(std::mem::size_of::<Entry>() == 15 * std::mem::size_of::<u64>());
+const _: () = assert!(std::mem::size_of::<Entry>() == 11 * std::mem::size_of::<u64>());

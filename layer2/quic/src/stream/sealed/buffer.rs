@@ -1,10 +1,12 @@
-use crate::conn::stream::resident::slot::store::recv::map;
+use crate::errors::detail;
 use crate::stream::{Capacity, Extent, Layout, Projection, Recv, Retain};
-use dope::net::link::egress::data;
 use o3::{
     alloc,
-    buffer::{self, resident, storage, write::consume::Consume as _},
-    depot::arena::linked::fifo,
+    base::cell::region,
+    buffer::{
+        self, bytes::scope, resident, segments::scatter::Backing, storage,
+        write::consume::Consume as _,
+    },
 };
 use std::{mem, ops};
 
@@ -12,26 +14,43 @@ use std::{mem, ops};
 ///
 /// A scoped selection cannot be applied through a different receive borrow.
 pub struct RecvBuffer<'d, const ADAPTIVE: bool = true> {
-    storage: RecvStorage<'d>,
+    storage: Backing<'d>,
 }
 
-enum RecvStorage<'d> {
-    Owned(Vec<u8>),
-    Compact(storage::Shared),
-    Retained(storage::Shared<resident::State<'d>>),
+impl<const ADAPTIVE: bool> Projection<RecvBuffer<'_, ADAPTIVE>> {
+    pub(crate) fn try_compact(
+        bytes: &storage::Shared,
+        range: ops::Range<usize>,
+    ) -> Result<Self, detail::Projection> {
+        let view = buffer::View::new(bytes)
+            .try_get(range)
+            .map_err(detail::Projection::Compact)?;
+        let compact = view
+            .try_retain()
+            .map_err(detail::Projection::CompactRetain)?;
+        Ok(Self(RecvBuffer::compact(compact)))
+    }
 }
 
 impl<'d, const ADAPTIVE: bool> RecvBuffer<'d, ADAPTIVE> {
-    pub(crate) fn compact(bytes: storage::Shared) -> Self {
+    fn compact(bytes: storage::Shared) -> Self {
         Self {
-            storage: RecvStorage::Compact(bytes),
+            storage: Backing::Compact(bytes),
         }
     }
 
     pub(crate) fn retained(bytes: storage::Shared<resident::State<'d>>) -> Self {
         Self {
-            storage: RecvStorage::Retained(bytes),
+            storage: Backing::Retained(bytes),
         }
+    }
+
+    pub fn scope<'id>(&mut self, seed: region::Seed<'id>) -> scope::Owner<'id, &mut Backing<'d>> {
+        scope::Owner::new(&mut self.storage, seed)
+    }
+
+    pub fn into_backing(self) -> Backing<'d> {
+        self.storage
     }
 
     pub fn len(&self) -> usize {
@@ -53,20 +72,16 @@ impl<'d, const ADAPTIVE: bool> RecvBuffer<'d, ADAPTIVE> {
             return 0;
         }
         match &mut self.storage {
-            RecvStorage::Owned(bytes) => bytes.consume_max(max),
-            RecvStorage::Compact(bytes) => bytes.consume_max(max),
-            RecvStorage::Retained(bytes) => bytes.consume_max(max),
+            Backing::Owned(bytes) => bytes.consume_max(max),
+            Backing::Compact(bytes) => bytes.consume_max(max),
+            Backing::Retained(bytes) => bytes.consume_max(max),
         }
     }
 }
 
 impl<const ADAPTIVE: bool> AsRef<[u8]> for RecvBuffer<'_, ADAPTIVE> {
     fn as_ref(&self) -> &[u8] {
-        match &self.storage {
-            RecvStorage::Owned(bytes) => bytes,
-            RecvStorage::Compact(bytes) => bytes.as_ref(),
-            RecvStorage::Retained(bytes) => bytes.as_ref(),
-        }
+        self.storage.as_ref()
     }
 }
 
@@ -75,44 +90,40 @@ impl<const ADAPTIVE: bool> buffer::Residency for RecvBuffer<'_, ADAPTIVE> {
     /// report their exact packet-level accepted-byte capacity; driver owners
     /// report the receive-slot capacity they retain.
     fn resident(&self) -> usize {
-        match &self.storage {
-            RecvStorage::Owned(bytes) => bytes.capacity(),
-            RecvStorage::Compact(bytes) => bytes.resident(),
-            RecvStorage::Retained(bytes) => bytes.resident(),
-        }
+        self.storage.resident()
     }
 }
 
 impl<const ADAPTIVE: bool> Recv for RecvBuffer<'_, ADAPTIVE> {
-    type Ready = fifo::Fifo<map::Tag>;
+    type Ready = ();
 
     fn layout(&self) -> Layout {
         match self.storage {
-            RecvStorage::Compact(_) => Layout::Compact,
-            RecvStorage::Owned(_) | RecvStorage::Retained(_) => Layout::Full,
+            Backing::Compact(_) => Layout::Compact,
+            Backing::Owned(_) | Backing::Retained(_) => Layout::Full,
         }
     }
 
     fn try_copy(bytes: &[u8]) -> Result<Self, Capacity> {
         Ok(Self {
-            storage: RecvStorage::Owned(Vec::<u8>::try_copy(bytes)?),
+            storage: Backing::Owned(Vec::<u8>::try_copy(bytes)?),
         })
     }
 
     fn from_vec(bytes: Vec<u8>) -> Self {
         Self {
-            storage: RecvStorage::Owned(bytes),
+            storage: Backing::Owned(bytes),
         }
     }
 
     fn try_slice(&self, extent: Extent) -> Result<Projection<Self>, Capacity> {
         Ok(Projection(match &self.storage {
-            RecvStorage::Owned(bytes) => Self::from_vec(Vec::try_copy(extent.try_bytes(bytes)?)?),
-            RecvStorage::Compact(bytes) => {
+            Backing::Owned(bytes) => Self::from_vec(Vec::try_copy(extent.try_bytes(bytes)?)?),
+            Backing::Compact(bytes) => {
                 let bytes = bytes.try_clone().map_err(Capacity::Retain)?;
                 Self::compact(extent.try_restrict(bytes)?)
             }
-            RecvStorage::Retained(bytes) => {
+            Backing::Retained(bytes) => {
                 let bytes = bytes.try_clone().map_err(Capacity::Retain)?;
                 Self::retained(extent.try_restrict(bytes)?)
             }
@@ -121,9 +132,9 @@ impl<const ADAPTIVE: bool> Recv for RecvBuffer<'_, ADAPTIVE> {
 
     fn try_project(self, extent: Extent) -> Result<Projection<Self>, Capacity> {
         Ok(Projection(match self.storage {
-            RecvStorage::Owned(bytes) => Self::from_vec(extent.try_restrict(bytes)?),
-            RecvStorage::Compact(bytes) => Self::compact(extent.try_restrict(bytes)?),
-            RecvStorage::Retained(bytes) => Self::retained(extent.try_restrict(bytes)?),
+            Backing::Owned(bytes) => Self::from_vec(extent.try_restrict(bytes)?),
+            Backing::Compact(bytes) => Self::compact(extent.try_restrict(bytes)?),
+            Backing::Retained(bytes) => Self::retained(extent.try_restrict(bytes)?),
         }))
     }
 
@@ -133,37 +144,14 @@ impl<const ADAPTIVE: bool> Recv for RecvBuffer<'_, ADAPTIVE> {
     }
 }
 
-// SAFETY: only exclusive access can change the visible range or its contents.
-unsafe impl<const ADAPTIVE: bool> buffer::raw::Source for &mut RecvBuffer<'_, ADAPTIVE> {}
-
-// SAFETY: the active variant owns the exact range exposed by RecvBuffer::as_ref.
-unsafe impl<const ADAPTIVE: bool> buffer::raw::Store for &mut RecvBuffer<'_, ADAPTIVE> {
-    fn restrict(slice: buffer::raw::Input<&mut Self, ops::Range<usize>>) {
-        use buffer::raw::{Input, Store};
-
-        let (buffer, range) = slice.into_parts();
-        // SAFETY: the exclusive selection still names that variant's unchanged backing.
-        unsafe {
-            match &mut buffer.storage {
-                RecvStorage::Owned(bytes) => Store::project(Input::from_parts(bytes, range)),
-                RecvStorage::Compact(bytes) => Store::project(Input::from_parts(bytes, range)),
-                RecvStorage::Retained(bytes) => Store::project(Input::from_parts(bytes, range)),
-            }
-        }
-    }
-}
-
-// SAFETY: moving the owner preserves its backing and retained packets keep the driver borrow.
-unsafe impl<'d, const ADAPTIVE: bool> data::raw::StableOwner<'d> for RecvBuffer<'d, ADAPTIVE> {}
-
 impl<'d, const ADAPTIVE: bool> Retain<'d> for RecvBuffer<'d, ADAPTIVE> {
     fn try_retain(&mut self) -> Result<storage::Shared<resident::State<'d>>, alloc::Exhausted> {
         match &mut self.storage {
-            RecvStorage::Owned(bytes) => bytes.try_retain(),
-            RecvStorage::Compact(bytes) => Ok(storage::Shared::<resident::State<'_>>::from(
-                mem::take(bytes),
-            )),
-            RecvStorage::Retained(bytes) => Ok(mem::take(bytes)),
+            Backing::Owned(bytes) => bytes.try_retain(),
+            Backing::Compact(bytes) => Ok(storage::Shared::<resident::State<'_>>::from(mem::take(
+                bytes,
+            ))),
+            Backing::Retained(bytes) => Ok(mem::take(bytes)),
         }
     }
 }

@@ -1,16 +1,18 @@
 use std::{marker::PhantomData, net, pin, time};
 
 use dope::core::{
+    control,
     driver::{route, schedule::clock},
     executor,
 };
 use o3::base::cell::region;
 
-use crate::client::{self, Endpoint, auth::Auth, build, life::topology, protocol};
+use crate::client::{self, Endpoint, auth::Auth, build, life::topology, protocol, sealed};
 use crate::conn::{
     life::{options, tls::clients},
     wire::path::local::routes::Admission,
 };
+use crate::errors;
 use crate::runtime::{endpoint::owner, mux::router, routing};
 
 /// Pinned client retaining its packet pool, driver, and TLS owners.
@@ -30,6 +32,32 @@ pub struct Dialer<
     pub(in crate::client) topology: topology::Topology<A, R>,
     pub(in crate::client) config: C,
     pub(in crate::client) limits: build::WorkLimits,
+}
+
+impl<'pool, 'd, const ID: u8, P, B, A, C, R> control::Project<'d>
+    for Dialer<'pool, 'd, ID, P, B, A, C, R>
+where
+    P: protocol::Protocol<'d>,
+    B: client::Backoff,
+    A: owner::Binding<'d, ID>,
+    C: client::ConfigSource,
+    R: routing::PeerRoute,
+    Self: executor::raw::App<'d, Access = Self>,
+{
+    type View<'step>
+        = client::Control<'step, 'pool, 'd, ID, P, B, A, C, R>
+    where
+        Self: 'step,
+        'd: 'step;
+
+    fn project<'step>(owner: control::Loan<'step, 'd, Self>) -> Self::View<'step>
+    where
+        'd: 'step,
+    {
+        client::Control {
+            inner: owner.exclusive(),
+        }
+    }
 }
 
 impl<'d, const ID: u8, P, B, A, C, R> Dialer<'_, 'd, ID, P, B, A, C, R>
@@ -103,8 +131,18 @@ where
         let now = now.into_raw();
         let mux = self.as_mut().project().endpoint.project().mux.project();
         let mut peers = router::Set::new(mux.state, now);
-        for handle in mux.handler.as_ref().get_ref().table.handles() {
-            let _ = peers.try_close(handle);
+        let table = mux.handler.table_mut();
+        let mut failure = None;
+        for handle in table.handles() {
+            match peers.try_close(handle) {
+                Ok(()) | Err(errors::Access::Closed) => {}
+                Err(cause @ errors::Access::InvalidHandle) => {
+                    failure = Some(protocol::Failure::Access(cause));
+                }
+            }
+        }
+        if let Some(failure) = failure {
+            table.fail(failure);
         }
         self.as_mut().drain_ready(now, usize::MAX);
     }
@@ -196,7 +234,7 @@ where
 
     pub(super) fn drain_ready(self: pin::Pin<&mut Self>, now: time::Instant, budget: usize) {
         let mux = self.project().endpoint.project().mux.project();
-        client::raw::drain(mux.handler, mux.state, now, budget);
+        sealed::drain(mux.handler, mux.state, now, budget);
     }
 }
 

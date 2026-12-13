@@ -1,6 +1,5 @@
 use crate::wire::varint;
 pub(in crate::conn::wire) mod bytes;
-mod commit;
 mod sealed;
 pub(in crate::conn) mod stores;
 pub(in crate::conn) use crate::conn::wire::crypto::tx::sealed::tx::Tx;

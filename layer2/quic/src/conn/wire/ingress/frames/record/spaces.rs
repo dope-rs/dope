@@ -3,9 +3,9 @@ use std::{
     mem::{self, MaybeUninit},
 };
 
-use o3::alloc::{self, BoxArrayExt as _};
+use o3::{alloc, buffer::storage::range::sparse};
 
-use crate::conn::wire::{crypto::fragment, tls};
+use crate::conn::wire::tls::{self, MAX_CRYPTO_BYTES};
 use crate::conn::{
     stream::state,
     wire::ingress::{events, frames},
@@ -21,10 +21,7 @@ enum Kind {
     Ignore,
     Direct,
     Reset,
-    Buffered {
-        insert: fragment::Insert,
-        read: bool,
-    },
+    Buffered { insert: Insert, read: bool },
 }
 
 pub(super) struct CryptoRecord<'wire> {
@@ -33,8 +30,14 @@ pub(super) struct CryptoRecord<'wire> {
     step: Kind,
 }
 
-type Slots = [MaybeUninit<fragment::Span>; ranges::MAX];
-type Shadow<'a> = fragment::Index<&'a mut Slots>;
+type Slots = [MaybeUninit<sparse::Span>; ranges::MAX];
+type Shadow<'a> = sparse::Shadow<'a, MAX_CRYPTO_BYTES, { ranges::MAX }>;
+type Fragment = sparse::Store<MAX_CRYPTO_BYTES, { ranges::MAX }>;
+type Insert = sparse::Insert<MAX_CRYPTO_BYTES, { ranges::MAX }>;
+
+fn exceeded(_: sparse::Error) -> conn::Error {
+    conn::Error::CryptoBufferExceeded
+}
 
 pub(in crate::conn) struct Scratch {
     slots: Box<Slots>,
@@ -43,7 +46,7 @@ pub(in crate::conn) struct Scratch {
 impl Scratch {
     pub(in crate::conn) fn try_new() -> Result<Self, alloc::Error> {
         Ok(Self {
-            slots: Box::<[fragment::Span; ranges::MAX]>::try_uninit()?,
+            slots: alloc::Global.try_fixed()?,
         })
     }
 }
@@ -51,14 +54,14 @@ impl Scratch {
 struct State {
     /// Native TLS owns message fragments; this cursor only orders CRYPTO bytes.
     next: u64,
-    parts: Option<fragment::Fragment>,
+    parts: Option<Fragment>,
 }
 
 pub(in crate::conn) struct Spaces([State; 3]);
 
 pub(super) struct Cursor<'a> {
     next: &'a mut u64,
-    parts: Option<&'a mut fragment::Fragment>,
+    parts: Option<&'a mut Fragment>,
 }
 
 impl Cursor<'_> {
@@ -86,11 +89,11 @@ impl Cursor<'_> {
                     .parts
                     .as_deref_mut()
                     .ok_or(conn::Error::CryptoBufferExceeded)?;
-                parts.apply(insert, record.data)?;
+                parts.apply(insert, record.data).map_err(exceeded)?;
                 if !read {
                     return Ok(());
                 }
-                parts.front()?
+                parts.front().ok_or(conn::Error::CryptoBufferExceeded)?
             }
         };
         tls::read(protocol, meta, msg, streams, peer, observer)?;
@@ -102,7 +105,7 @@ impl Cursor<'_> {
             self.parts
                 .as_deref_mut()
                 .ok_or(conn::Error::CryptoBufferExceeded)?
-                .consume(*self.next)?;
+                .consume(*self.next);
         }
         Ok(())
     }
@@ -148,13 +151,13 @@ impl<'wire> CryptoRecord<'wire> {
             self.step = Kind::Reset;
             return Ok(());
         }
-        let insert = shadow.stage(offset, self.data.len())?;
-        let front = shadow.front_len(*next)?;
+        let insert = shadow.stage(offset, self.data.len()).map_err(exceeded)?;
+        let front = shadow.front_len(*next).map_err(exceeded)?;
         if let Some(len) = front {
             *next = next
                 .checked_add(len)
                 .ok_or(conn::Error::CryptoBufferExceeded)?;
-            shadow.consume(*next)?;
+            shadow.consume(*next);
         }
         self.step = Kind::Buffered {
             insert,
@@ -208,13 +211,12 @@ impl State {
                     next = Self::end(next, record.data.len()).map_err(Failure::Connection)?;
                     continue;
                 }
-                let mut shadow = fragment::Index::new(self.next, &mut *scratch.slots);
+                let mut shadow = Shadow::new(self.next, &mut scratch.slots);
                 record
                     .stage(offset, &mut next, &mut shadow)
                     .map_err(Failure::Connection)?;
                 stage_rest(&mut next, &mut shadow, frames).map_err(Failure::Connection)?;
-                self.parts =
-                    Some(fragment::Fragment::try_new(self.next).map_err(Failure::Allocation)?);
+                self.parts = Some(Fragment::try_new(self.next).map_err(Failure::Allocation)?);
                 break;
             }
         }
@@ -230,7 +232,7 @@ impl State {
     }
 
     fn end(offset: u64, len: usize) -> Result<u64, conn::Error> {
-        if len > fragment::MAX {
+        if len > MAX_CRYPTO_BYTES {
             return Err(conn::Error::CryptoBufferExceeded);
         }
         offset
@@ -261,3 +263,14 @@ impl Spaces {
 const _: () = assert!(mem::size_of::<State>() == 2 * mem::size_of::<usize>());
 const _: () = assert!(mem::size_of::<Spaces>() == 3 * mem::size_of::<State>());
 const _: () = assert!(mem::size_of::<Scratch>() == mem::size_of::<usize>());
+
+const _: () = {
+    assert!(mem::size_of::<Insert>() == 3 * mem::size_of::<u64>());
+    assert!(
+        Fragment::SIZE
+            == 2 * mem::size_of::<u64>()
+                + mem::size_of::<Slots>()
+                + mem::size_of::<usize>()
+                + MAX_CRYPTO_BYTES
+    );
+};

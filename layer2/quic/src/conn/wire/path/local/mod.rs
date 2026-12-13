@@ -1,6 +1,3 @@
-use o3::depot::array;
-mod ordinal;
-pub(in crate::conn) mod raw;
 pub(crate) mod routes;
 
 use std::{
@@ -9,7 +6,7 @@ use std::{
     num,
 };
 
-use o3::depot::queue::{links, tagged};
+use o3::depot::array::{Index, bits};
 use o3::mem;
 
 use crate::conn::output::control::journal::storage::changes;
@@ -20,23 +17,25 @@ use control::kind;
 use control::owner;
 use packet::cid;
 
+type Ordinal = Index<{ conn::MAX_ACTIVE_CONNECTION_IDS }>;
+type Mask = bits::Set<Ordinal, { conn::MAX_ACTIVE_CONNECTION_IDS }>;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(transparent)]
-pub(crate) struct Key(num::NonZero<u64>);
+pub(crate) struct Key {
+    slot: Ordinal,
+    generation: u32,
+}
 
 impl Key {
-    pub(crate) const INITIAL: Self = Self(num::NonZero::<u64>::MIN);
-
-    pub(crate) const fn slot(self) -> usize {
-        ((self.0.get() as u32) - 1) as usize
+    const fn new(slot: Ordinal, epoch: u32) -> Self {
+        Self {
+            slot,
+            generation: epoch,
+        }
     }
 
-    pub(crate) fn slot_index(self) -> array::Index<{ conn::MAX_ACTIVE_CONNECTION_IDS }> {
-        array::Index::from_bit(ordinal::Ordinal::from_key(self))
-    }
-
-    pub(in crate::conn) const fn generation(self) -> u32 {
-        (self.0.get() >> 32) as u32
+    pub(in crate::conn) const fn slot_index(self) -> Ordinal {
+        self.slot
     }
 }
 
@@ -63,39 +62,15 @@ impl Announcement {
 }
 
 /// The one CID value retained through detached, linked, and retiring phases.
-pub(crate) struct Assigned {
+struct Assigned {
     value: cid::Id,
-    local: Option<Key>,
-    hook: tagged::raw::Hook,
-}
-
-impl Assigned {
-    pub(crate) fn new(value: cid::Id, local: Option<Key>, index: links::Index) -> Self {
-        Self {
-            value,
-            local,
-            hook: tagged::raw::Hook::new(index),
-        }
-    }
-
-    pub(crate) const fn value(&self) -> cid::Id {
-        self.value
-    }
-
-    pub(crate) const fn local(&self) -> Option<Key> {
-        self.local
-    }
-
-    pub(crate) const fn hook(&self) -> &tagged::raw::Hook {
-        &self.hook
-    }
+    reset_token: [u8; 16],
 }
 
 type ControlKey = Option<owner::Key<kind::NewCid>>;
 
 struct Cid {
     sequence: varint::VarInt,
-    reset_token: [u8; 16],
     control: ControlKey,
     phase: Phase,
 }
@@ -146,7 +121,7 @@ impl Cid {
 struct Slot {
     generation: u32,
     cid: mem::raw::Storage<Cid>,
-    node: mem::raw::Storage<Assigned>,
+    assigned: Option<Assigned>,
 }
 
 struct Set {
@@ -154,54 +129,53 @@ struct Set {
     next_sequence: num::NonZero<u64>,
     largest_sent: varint::VarInt,
     target: u8,
-    burned: u8,
+    burned: Mask,
+    issues: Mask,
 }
 
 impl Set {
     fn new(initial: cid::Id) -> Self {
-        let slots = from_fn(|index| Slot {
-            generation: 0,
-            cid: if index == 0 {
-                mem::raw::Storage::filled(
-                    Cid {
-                        sequence: varint::VarInt::ZERO,
-                        reset_token: [0; 16],
-                        control: None,
-                        phase: Phase::Available,
-                    },
-                    (),
-                )
-            } else {
-                mem::raw::Storage::new(())
-            },
-            node: if index == 0 {
-                mem::raw::Storage::filled(
-                    Assigned::new(
-                        initial,
-                        Some(Key::INITIAL),
-                        links::Index::from(num::NonZero::<u32>::MIN),
+        let slots = from_fn(|index| {
+            if index == 0 {
+                Slot {
+                    generation: 0,
+                    cid: mem::raw::Storage::filled(
+                        Cid {
+                            sequence: varint::VarInt::ZERO,
+                            control: None,
+                            phase: Phase::Available,
+                        },
+                        (),
                     ),
-                    (),
-                )
+                    assigned: Some(Assigned {
+                        value: initial,
+                        reset_token: [0; 16],
+                    }),
+                }
             } else {
-                mem::raw::Storage::new(())
-            },
+                Slot {
+                    generation: 0,
+                    cid: mem::raw::Storage::new(()),
+                    assigned: None,
+                }
+            }
         });
         Self {
             slots,
             next_sequence: num::NonZero::<u64>::MIN,
             largest_sent: varint::VarInt::ZERO,
             target: 1,
-            burned: 0,
+            burned: Mask::EMPTY,
+            issues: Mask::EMPTY,
         }
     }
 
     fn resolve(&self, key: Key) -> Option<(&Cid, &Assigned)> {
-        let slot = self.slots.get(key.slot())?;
-        if slot.generation != key.generation() {
+        let slot = key.slot.get(&self.slots);
+        if slot.generation != key.generation {
             return None;
         }
-        Some((slot.cid.get()?, slot.node.get()?))
+        Some((slot.cid.get()?, slot.assigned.as_ref()?))
     }
 
     fn iter(&self) -> impl Iterator<Item = &Cid> {
@@ -224,42 +198,29 @@ impl Set {
             .unwrap_or(varint::VarInt::ZERO)
     }
 
-    fn fill(&mut self, issuance: &mut Issuance, removals: u8) {
-        for _ in 0..self.missing() {
+    fn fill(&mut self, removals: Mask) {
+        let missing = self.missing();
+        let blocked = removals.union(self.burned);
+        let mut slots = Ordinal::iter().zip(&mut self.slots);
+        for _ in 0..missing {
             let Some(sequence) = varint::VarInt::new(self.next_sequence.get()) else {
                 break;
             };
-            let next = num::NonZero::<u64>::MIN.saturating_add(sequence.get());
-            let Some((index, vacant)) =
-                ordinal::Ordinal::iter()
-                    .zip(&mut self.slots)
-                    .find_map(|(index, slot)| {
-                        let vacant = slot.cid.vacant()?;
-                        if (removals | self.burned) & index.bit() != 0
-                            || (index.get() == 0 && slot.generation == 0)
-                        {
-                            return None;
-                        }
-                        Some((index, vacant))
-                    })
-            else {
+            let Some((index, vacant)) = slots.find_map(|(index, slot)| {
+                let vacant = slot.cid.vacant()?;
+                (!blocked.contains(index)).then_some((index, vacant))
+            }) else {
                 break;
             };
             vacant.insert(Cid {
                 sequence,
-                reset_token: [0; 16],
                 control: None,
                 phase: Phase::Awaiting,
             });
-            issuance.issues |= index.bit();
-            self.next_sequence = next;
+            self.issues.insert(index);
+            self.next_sequence = num::NonZero::<u64>::MIN.saturating_add(sequence.get());
         }
     }
-}
-
-struct Issuance {
-    secret: secrets::Reset,
-    issues: u8,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -271,25 +232,18 @@ pub(crate) enum Rotation {
 pub struct State {
     initial: cid::Id,
     cids: Set,
-    removals: u8,
-    issuance: mem::raw::Storage<Issuance>,
+    removals: Mask,
+    secret: Option<secrets::Reset>,
     pub(super) active_connection_id_limit: u64,
 }
 
 impl State {
     pub(super) fn new(initial: cid::Id, secret: Option<secrets::Reset>, limit: u64) -> Self {
-        let issuance = match secret {
-            Some(secret) => (!initial.is_empty()).then_some(Issuance { secret, issues: 0 }),
-            None => None,
-        };
         Self {
             initial,
             cids: Set::new(initial),
-            removals: 0,
-            issuance: match issuance {
-                Some(value) => mem::raw::Storage::filled(value, ()),
-                None => mem::raw::Storage::new(()),
-            },
+            removals: Mask::EMPTY,
+            secret: if initial.is_empty() { None } else { secret },
             active_connection_id_limit: limit,
         }
     }
@@ -302,32 +256,47 @@ impl State {
         self.initial
     }
 
+    pub(in crate::conn) fn publish(&mut self, index: Ordinal) {
+        if let Some(cid) = index.get_mut(&mut self.cids.slots).cid.get_mut()
+            && cid.phase == Phase::Awaiting
+        {
+            cid.phase = Phase::Available;
+            self.cids.largest_sent = self.cids.largest_sent.max(cid.sequence);
+        }
+    }
+
     pub(in crate::conn) fn is_dirty(&self) -> bool {
-        self.removals != 0 || self.issuance.get().is_some_and(|issue| issue.issues != 0)
+        !self.removals.union(self.cids.issues).is_empty()
     }
 
     pub(in crate::conn) fn identity(
         &self,
         key: Key,
     ) -> Option<(varint::VarInt, cid::Ref<'_>, [u8; 16])> {
-        let (cid, node) = self.cids.resolve(key)?;
-        Some((cid.sequence, node.value.as_ref_id(), cid.reset_token))
+        let (cid, assigned) = self.cids.resolve(key)?;
+        Some((
+            cid.sequence,
+            assigned.value.as_ref_id(),
+            assigned.reset_token,
+        ))
     }
 
     pub fn cids(&self) -> impl Iterator<Item = (varint::VarInt, &[u8])> {
-        self.cids
-            .slots
-            .iter()
-            .filter_map(|slot| Some((slot.cid.get()?.sequence, slot.node.get()?.value.as_slice())))
+        self.cids.slots.iter().filter_map(|slot| {
+            Some((
+                slot.cid.get()?.sequence,
+                slot.assigned.as_ref()?.value.as_slice(),
+            ))
+        })
     }
 
     pub(in crate::conn) fn issue(&mut self, limit: u64, derived: &mut Derived) {
-        let Some(issuance) = self.issuance.get_mut() else {
+        if self.secret.is_none() {
             return;
-        };
+        }
         self.cids.target = limit.min(conn::MAX_ACTIVE_CONNECTION_IDS as u64) as u8;
-        self.cids.fill(issuance, self.removals);
-        if issuance.issues != 0 {
+        self.cids.fill(self.removals);
+        if !self.cids.issues.is_empty() {
             derived.advertise();
         }
     }
@@ -336,12 +305,15 @@ impl State {
         &self,
     ) -> impl Iterator<Item = (Announcement, Publication, ControlKey)> {
         let prior = self.cids.watermark();
-        ordinal::Ordinal::iter()
+        Ordinal::iter()
             .zip(&self.cids.slots)
             .filter_map(move |(index, slot)| {
                 let cid = slot.cid.get()?;
-                let (record, phase) =
-                    cid.announce(prior, index.key(slot.generation), slot.node.get())?;
+                let (record, phase) = cid.announce(
+                    prior,
+                    Key::new(index, slot.generation),
+                    slot.assigned.as_ref(),
+                )?;
                 Some((record, phase, cid.control))
             })
     }
@@ -350,12 +322,15 @@ impl State {
         &mut self,
     ) -> impl Iterator<Item = (Announcement, Publication, &mut ControlKey)> {
         let prior = self.cids.watermark();
-        ordinal::Ordinal::iter()
+        Ordinal::iter()
             .zip(&mut self.cids.slots)
             .filter_map(move |(index, slot)| {
                 let cid = slot.cid.get_mut()?;
-                let (record, phase) =
-                    cid.announce(prior, index.key(slot.generation), slot.node.get())?;
+                let (record, phase) = cid.announce(
+                    prior,
+                    Key::new(index, slot.generation),
+                    slot.assigned.as_ref(),
+                )?;
                 Some((record, phase, &mut cid.control))
             })
     }
@@ -393,8 +368,8 @@ impl State {
             return Rotation::Unavailable;
         };
         cid.phase = Phase::Retiring;
-        if let Some(issuance) = self.issuance.get_mut() {
-            self.cids.fill(issuance, self.removals);
+        if self.secret.is_some() {
+            self.cids.fill(self.removals);
         }
         if changes::admission(control, self).is_some() {
             derived.advertise();
@@ -413,24 +388,25 @@ impl State {
         if self.initial.as_slice().is_empty() || sequence > self.cids.largest_sent {
             return Err(conn::Error::ProtocolViolation);
         }
-        for (index, slot) in ordinal::Ordinal::iter().zip(&mut self.cids.slots) {
+        for (index, slot) in Ordinal::iter().zip(&mut self.cids.slots) {
             let Some(retired) = slot.cid.occupied() else {
                 continue;
             };
             if retired.get().sequence != sequence {
                 continue;
             }
-            let key = index.key(slot.generation);
+            let key = Key::new(index, slot.generation);
             if routed == Some(key)
                 || slot
-                    .node
-                    .get()
-                    .is_some_and(|node| node.value.as_slice() == dcid)
+                    .assigned
+                    .as_ref()
+                    .is_some_and(|assigned| assigned.value.as_slice() == dcid)
             {
                 return Err(conn::Error::ProtocolViolation);
             }
             let (mut retired, _) = retired.take();
-            self.removals |= index.bit();
+            self.removals.insert(index);
+            self.cids.issues.remove(index);
             control.storage.remove(&mut retired.control);
             if self.cids.missing() != 0 {
                 derived.advertise();

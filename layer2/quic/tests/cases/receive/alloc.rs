@@ -1,20 +1,13 @@
 use crate::assert_live;
 use crate::common::suite::drive::{Step, WAIT, once, until, wait_for};
-use crate::common::suite::peers::packet::recv_open;
-use crate::common::{
-    peer::Connections,
-    runtime::relay,
-    suite::peers::packet::{
-        self,
-        frames::{Frames, Item},
-    },
-};
+use crate::common::{peer::Connections, runtime::relay, suite::peers::packet};
 use dope_quic::conn::Packets;
 use dope_quic::{
     conn::life::options::{self, Options},
     errors::detail::{Diagnostic, Unavailable},
     proto::param,
     runtime::receive,
+    stream::Capacity,
     wire::{frame, packet::cid, stream::Id},
 };
 use dope_test::alloc::Tracker;
@@ -97,35 +90,8 @@ fn queue_alloc_retry() {
                         .expect("existing datagram packet");
                     relay::send(socket, remote, None, &packet).expect("existing datagram send");
                 }
-                let last = peer.numbers[2] - 1;
-                let mut warmed = false;
-                loop {
-                    if let Some(packet) =
-                        recv_open(peer, socket, remote, buffer).expect("ACK protection")
-                    {
-                        for frame in Frames::new(packet.body()) {
-                            if let Item::Ack {
-                                largest,
-                                first: count,
-                                ..
-                            } = frame.expect("native ACK frame")
-                            {
-                                warmed |= largest == last && count >= last - first;
-                            }
-                        }
-                    }
-                    let mut turn = app.turn(bound).expect("existing datagram turn");
-                    if let Some((endpoint, _)) = turn.step() {
-                        assert!(endpoint.handler().received.is_empty());
-                        assert!(endpoint.handler().diagnostics.is_none());
-                        if warmed {
-                            let _ = turn.finish().expect("finish existing datagrams");
-                            break;
-                        }
-                    }
-                    turn.wait(bound, Duration::from_millis(10))
-                        .expect("existing datagram wait");
-                }
+                relay::try_ack(app, peer, socket, remote, buffer, bound, first)
+                    .expect("existing datagrams");
                 let mut frames = Vec::from(&[0x0b, 2, 6][..]);
                 frames.extend_from_slice(b"stream");
                 for byte in 0..32 {
@@ -185,6 +151,16 @@ fn queue_alloc_retry() {
                             .registry()
                             .resolve_recv(id)
                             .expect("retried peer stream");
+                        let mut dst = old.to_vec();
+                        assert_eq!(
+                            Tracker::fail_after(0, || conn.receiver().recv(stream, &mut dst)),
+                            Err(Capacity::Allocation {
+                                error: o3::alloc::Error::Exhausted,
+                                requested: 6,
+                            })
+                        );
+                        assert_eq!(dst, old);
+                        assert!(!conn.registry().is_recv_eof(stream));
                         assert_eq!(
                             conn.receiver().recv(stream, ()).as_deref(),
                             Some(b"stream".as_slice())
@@ -204,4 +180,89 @@ fn queue_alloc_retry() {
         }
     }
     assert!(found);
+}
+
+#[test]
+fn late_gap_retry() {
+    use dope_quic::{
+        errors::detail::{Scope, Stream, Streams},
+        wire::ranges,
+    };
+    use o3::alloc;
+
+    let mut draft: options::Config = Default::default();
+    draft.path.params = param::Set::builder()
+        .initial_data(8)
+        .stream_uni(8)
+        .uni_count(1)
+        .try_build()
+        .expect("one stream");
+    draft.streams.receive_segments = 3;
+    relay::Events::try_run::<receive::Copied>(
+        Options::try_from(draft).expect("three gaps"),
+        Duration::from_secs(5),
+        |app, peer, socket, remote, handle, _, bound| {
+            let id = Id::new(2).expect("peer stream");
+            let wire = peer
+                .packet(b"\x0e\x02\x03\x01d\x0f\x02\x02\x06cXefgh")
+                .expect("overlapping gaps");
+            let refused = (0..4).any(|_| {
+                relay::send(socket, remote, None, &wire).expect("gap send");
+                let result = Tracker::fail_after(3, || {
+                    until(app, bound, WAIT, |Step(mut endpoint, step)| {
+                        let applied = endpoint.connections(step.now()).run(handle, |selected| {
+                            selected.map(|(_, conn)| conn.registry().handle(id).is_some())
+                        });
+                        let failure = endpoint.view().get_mut().diagnostics.take();
+                        (failure.is_some() || !matches!(applied, Ok(false)))
+                            .then_some((applied, failure))
+                    })
+                });
+                app.inspect().handler().assert_io();
+                let (applied, failure) = result.expect("gap receive");
+                assert!(!applied.expect("live QUIC connection"));
+                let failure = failure.expect("gap refusal");
+                let Diagnostic::Streams(Streams::Receiver(Scope::Prepare {
+                    id: got,
+                    error:
+                        Stream::Range(ranges::Error::Capacity(Capacity::Allocation {
+                            error: alloc::Error::Exhausted,
+                            requested: size,
+                        })),
+                })) = failure
+                else {
+                    panic!("unexpected gap refusal {failure:?}");
+                };
+                assert_eq!(got, id);
+                assert!(matches!(size, 1 | 3 | 4), "{size}");
+                size == 4
+            });
+            assert!(refused, "last gap must refuse four bytes");
+            let prefix = peer.packet(b"\x0a\x02\x02ab").expect("prefix");
+            for (packet, done) in [(&wire, false), (&prefix, true)] {
+                relay::send(socket, remote, None, packet).expect("retry then prefix");
+                wait_for(app, bound, WAIT, |Step(mut endpoint, step)| {
+                    endpoint.handler().assert_io();
+                    assert!(endpoint.handler().diagnostics.is_none());
+                    assert_live(endpoint.connections(step.now()), handle, |mut conn| {
+                        if conn.registry().handle(id).is_none() {
+                            return false;
+                        }
+                        let stream = conn.registry().resolve_recv(id).expect("receiver");
+                        if done {
+                            let Some(bytes) = conn.receiver().recv(stream, ()) else {
+                                return false;
+                            };
+                            assert_eq!(bytes, b"abcdefgh");
+                        }
+                        assert_eq!(conn.registry().is_recv_eof(stream), done);
+                        assert!(conn.receiver().recv(stream, ()).is_none());
+                        true
+                    })
+                })
+                .expect("gap replay");
+            }
+        },
+    )
+    .expect("copied gaps");
 }

@@ -21,7 +21,7 @@ use dope_quic::{
         life::options::{self, Options},
     },
     proto::param,
-    runtime::{endpoint::Endpoint, mux::handler::Handler},
+    runtime::mux::handler::Handler,
 };
 use dope_test::harness::peer::udp::Socket;
 use dope_tls::config::keys::Identity;
@@ -131,7 +131,7 @@ pub(crate) fn handshake<'d, D: control::raw::Project<'d>>(
 }
 
 pub(crate) fn establish<'d>(
-    app: &mut App<'_, '_, 'd, Endpoint<'d, 0, ReplyEvents<'d>>, Teardown<1>, shutdown::Source>,
+    app: &mut App<'_, '_, 'd, crate::Host<'d, 0, ReplyEvents<'d>>, Teardown<1>, shutdown::Source>,
     peer: &mut Session,
     socket: &Socket<'_>,
     remote: SocketAddr,
@@ -166,7 +166,7 @@ pub(crate) fn establish<'d>(
 }
 
 pub(crate) fn settle<'d, H>(
-    app: &mut App<'_, '_, 'd, Endpoint<'d, 0, H>, Teardown<1>, shutdown::Source>,
+    app: &mut App<'_, '_, 'd, crate::Host<'d, 0, H>, Teardown<1>, shutdown::Source>,
     peer: &mut Session,
     socket: &Socket<'_>,
     remote: SocketAddr,
@@ -176,7 +176,7 @@ pub(crate) fn settle<'d, H>(
 ) -> Result<Option<u64>, Error>
 where
     H: Handler<'d, 0, Vec<u8>, id::Driver<'d>>,
-    Endpoint<'d, 0, H>: control::raw::Project<'d>,
+    crate::Host<'d, 0, H>: control::raw::Project<'d>,
 {
     let mut frames = Vec::new();
     let mut latest = None;

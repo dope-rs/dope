@@ -2,7 +2,6 @@ use crate::conn;
 use crate::conn::life::options::{Field, Invalid};
 use crate::proto::{datagram, param, recovery::pmtud};
 use crate::wire::varint;
-use conn::stream;
 
 type Maximum = datagram::Size<{ pmtud::MAX_PMTU }>;
 
@@ -24,12 +23,14 @@ pub(in crate::conn) struct Flow<'a>(&'a Transport);
 pub(in crate::conn) struct Identity<'a>(&'a Transport);
 
 impl Path {
+    pub const CID_LIMIT: u64 = conn::MAX_ACTIVE_CONNECTION_IDS as u64;
+
     pub(super) const DEFAULT: Self = Self {
         params: param::Set::DEFAULT,
         max_pmtu: pmtud::DEFAULT_MAX_PMTU,
     };
 
-    pub(super) const fn try_prove(self) -> Result<(Transport, [stream::Count; 2]), Invalid> {
+    pub(super) const fn try_prove(self) -> Result<(Transport, [conn::StreamCount; 2]), Invalid> {
         let Some(max_pmtu) = Maximum::new(self.max_pmtu) else {
             return Err(Invalid::new(
                 Field::Pmtu,
@@ -43,12 +44,12 @@ impl Path {
             Err(error) => return Err(error),
         };
         let actual = self.params.identity().cid_limit();
-        if actual > conn::MAX_ACTIVE_CONNECTION_IDS as u64 {
+        if actual > Self::CID_LIMIT {
             return Err(Invalid::new(
                 Field::ConnectionIds,
                 actual,
                 2,
-                conn::MAX_ACTIVE_CONNECTION_IDS as u64,
+                Self::CID_LIMIT,
             ));
         }
         Ok((
@@ -60,7 +61,7 @@ impl Path {
         ))
     }
 
-    const fn try_flow(&self) -> Result<[stream::Count; 2], Invalid> {
+    const fn try_flow(&self) -> Result<[conn::StreamCount; 2], Invalid> {
         let flow = self.params.flow();
         let credit = conn::MAX_FLOW_CONTROL_CREDIT;
         let actual = flow.initial_data().get();
@@ -80,11 +81,11 @@ impl Path {
             return Err(Invalid::new(Field::StreamUniData, actual, 0, credit));
         }
         let actual = flow.bidi_count();
-        let Some(bidi) = stream::Count::from_u64(actual) else {
+        let Some(bidi) = conn::StreamCount::from_usize(actual as usize) else {
             return Err(Invalid::new(Field::PeerBidi, actual, 0, conn::MAX_STREAMS));
         };
         let actual = flow.uni_count();
-        let Some(uni) = stream::Count::from_u64(actual) else {
+        let Some(uni) = conn::StreamCount::from_usize(actual as usize) else {
             return Err(Invalid::new(Field::PeerUni, actual, 0, conn::MAX_STREAMS));
         };
         Ok([bidi, uni])

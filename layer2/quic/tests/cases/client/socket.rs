@@ -3,7 +3,7 @@ use std::{net, time::Duration};
 
 use crate::common::{
     peer, recovery,
-    retry::{BIND, ENDPOINT, Events, failure, traces::Immediate},
+    retry::{BIND, ENDPOINT, Events, budget, failure, traces::Immediate},
     suite::peers::tls,
 };
 use dope::core::{
@@ -55,10 +55,7 @@ fn reports_send_failure() -> Result<(), &'static str> {
                     Options::default(),
                     &mut events,
                     Immediate::default(),
-                    client::Config {
-                        event_budget: 1,
-                        retry_budget: 1,
-                    },
+                    budget(1),
                 )
                 .bind(plan, driver, seeds.1, d1)
                 .expect("bound client");

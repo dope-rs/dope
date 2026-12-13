@@ -17,6 +17,7 @@ use crate::{
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::conn) enum Control {
     HandshakeDone,
+    NewToken,
     NewConnectionId(local::Announcement),
     RetireConnectionId(varint::VarInt),
     StopSending(stream::Id, errors::Code),

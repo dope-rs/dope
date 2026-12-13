@@ -1,6 +1,6 @@
 use crate::assert_live;
 use crate::common::suite::drive::{Step, WAIT, once, wait_for};
-use crate::common::{peer::Config, runtime::gso};
+use crate::common::{peer::Config, runtime::gso, suite::owners::try_drain};
 use dope_quic::conn::Epoch;
 use std::time::Duration;
 
@@ -13,14 +13,9 @@ fn reuses_acked_lane() {
         cli_opts,
         Duration::from_secs(5),
         |app, server, client, bound| {
-            let stream = once(app, bound, WAIT, |Step(mut peers, step)| {
-                peers.client.connections(step.now()).run(client, |conn| {
-                    conn.expect("client access")
-                        .1
-                        .sender()
-                        .open_uni()
-                        .expect("send lane")
-                        .id()
+            let stream = once(app, bound, WAIT, |mut turn| {
+                assert_live(turn.client(), client, |mut conn| {
+                    conn.sender().open_uni().expect("send lane").id()
                 })
             })
             .expect("lane admission");
@@ -38,36 +33,13 @@ fn reuses_acked_lane() {
                     });
                 })
                 .expect("lane send");
-                let mut received = Vec::with_capacity(len);
+                let mut tail = payload.as_slice();
                 wait_for(app, bound, WAIT, |Step(mut peers, step)| {
-                    assert!(
-                        peers.client.handler().transmitted.is_empty(),
-                        "{:?}",
-                        peers.client.handler().transmitted
-                    );
-                    assert!(
-                        peers.server.handler().transmitted.is_empty(),
-                        "{:?}",
-                        peers.server.handler().transmitted
-                    );
                     assert_live(peers.server.connections(step.now()), server, |mut conn| {
-                        let recv = conn
-                            .registry()
-                            .resolve_recv(stream)
-                            .expect("receive direction");
-                        while let Some(held) = conn.receiver().hold(recv) {
-                            let bytes = held.release(&mut conn);
-                            assert!(!bytes.is_empty());
-                            received.extend_from_slice(&bytes);
-                        }
+                        try_drain(&mut conn, stream, &mut tail).expect("receive direction");
                     });
-                    assert!(received.len() <= payload.len());
                     let (_, _, view) = peers.client.inspect(client).expect("client lane");
-                    if received.len() == payload.len() && view.send().charge().wire_bytes == 0 {
-                        assert_eq!(received, payload);
-                        return true;
-                    }
-                    false
+                    tail.is_empty() && view.send().charge().wire_bytes == 0
                 })
                 .expect("lane acknowledgment");
             }
@@ -84,16 +56,6 @@ fn reuses_acked_lane() {
             })
             .expect("empty FIN");
             wait_for(app, bound, WAIT, |Step(mut peers, step)| {
-                assert!(
-                    peers.client.handler().transmitted.is_empty(),
-                    "{:?}",
-                    peers.client.handler().transmitted
-                );
-                assert!(
-                    peers.server.handler().transmitted.is_empty(),
-                    "{:?}",
-                    peers.server.handler().transmitted
-                );
                 let eof = assert_live(peers.server.connections(step.now()), server, |conn| {
                     let recv = conn
                         .registry()

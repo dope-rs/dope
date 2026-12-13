@@ -1,96 +1,81 @@
-use crate::{
-    conn::stream::{
-        resident::{self, MAX_GENERATION, slot},
-        state,
-    },
-    wire::stream,
+use crate::conn::stream::{
+    resident::{self, slot},
+    state,
 };
-use o3::{
-    base::num::bounded,
-    depot::{map, map::resident::scoped},
-};
+use o3::depot::capacity::Full;
+use o3::depot::map::{self, keyed::spool::scope};
+use slot::store::recv::map::{Side, views};
 use state::resident::{
-    events,
-    hash::Hash,
+    Store, events,
     node::{self, Node},
     table,
 };
-use std::mem;
 
 pub(in crate::conn) struct Scope<'a, 'id> {
-    core: scoped::Scope<'a, 'id, Node, Hash, MAX_GENERATION>,
+    core: scope::Scope<'a, 'id, Store>,
 }
 
 pub(in crate::conn) struct Committed<'a, 'id>(Scope<'a, 'id>);
 
-pub(in crate::conn) struct Lease<'id> {
-    lease: scoped::Lease<'id, MAX_GENERATION>,
-    id: stream::Id,
-}
-
-pub(in crate::conn) struct Vacant<'a, 'id> {
-    entry: scoped::Occupied<'a, 'id, Node, Hash, MAX_GENERATION>,
-}
+pub(in crate::conn) struct Lease<'id>(scope::Lease<'id, Store>);
 
 pub(in crate::conn) struct Fresh<'id> {
     lease: Lease<'id>,
-    fresh: Option<scoped::Fresh<'id, MAX_GENERATION>>,
+    fresh: Option<scope::Fresh<'id, Store>>,
 }
 
 pub(in crate::conn) struct Canceled<'a, 'id> {
-    core: scoped::Retirement<'a, 'id, Node, Hash, MAX_GENERATION>,
+    core: scope::Retire<'a, 'id, Store>,
 }
 
-pub(in crate::conn) enum Entry<'a, 'id> {
+pub(in crate::conn) enum Entry<'id> {
     Occupied { lease: Lease<'id>, slot: u32 },
-    Vacant(Vacant<'a, 'id>),
+    Vacant(Fresh<'id>),
     Unavailable,
 }
 
 impl<'a, 'id> Scope<'a, 'id> {
-    pub(super) fn new(core: scoped::Scope<'a, 'id, Node, Hash, MAX_GENERATION>) -> Self {
+    pub(super) fn new(core: scope::Scope<'a, 'id, Store>) -> Self {
         Self { core }
     }
 
     pub(in crate::conn) fn claim(
         &mut self,
-        key: Option<resident::Key>,
-        id: stream::Id,
-    ) -> Result<Entry<'_, 'id>, resident::Stale> {
-        let wire = bounded::U64::mask(id.get());
-        let mut entry = match key {
-            Some(key) => self.core.exact(key.0, wire).map_err(|owner| {
-                resident::Stale::new(
-                    resident::Local::new(id, key),
-                    owner.key(wire).map(resident::Key),
-                )
-            })?,
-            None => match self.core.entry(wire) {
-                map::Entry::Occupied(entry) => entry,
-                map::Entry::Vacant(Some(entry)) => entry.insert(Node::new()),
-                map::Entry::Vacant(None) => return Ok(Entry::Unavailable),
+        claim: views::Claim,
+    ) -> Result<Entry<'id>, resident::Stale> {
+        let (key, id) = claim.into_parts();
+        let name = id.bounded();
+        let lease = match key {
+            Some(key) => match self.core.exact(key.0, name) {
+                Some(lease) => lease,
+                None => {
+                    let actual = self.core.find(name).map(resident::Key);
+                    return Err(resident::Stale::new(resident::Local::new(id, key), actual));
+                }
+            },
+            None => match self.core.entry(name) {
+                Ok(map::Entry::Occupied(lease)) => lease,
+                Ok(map::Entry::Vacant(free)) => {
+                    let (lease, fresh) = free.insert(Node::new()).publish();
+                    return Ok(Entry::Vacant(Fresh {
+                        lease: Lease(lease),
+                        fresh: Some(fresh),
+                    }));
+                }
+                Err(Full) => return Ok(Entry::Unavailable),
             },
         };
-        let word = &mut entry.get_mut().receive;
-        Ok(match *word & node::SLOT_MASK {
-            node::SLOT_NONE => {
-                *word = *word & node::EVENT | node::SLOT_CLAIMED;
-                Entry::Vacant(Vacant { entry })
-            }
+        Ok(match self.core.get_mut(&lease).receive & node::SLOT_MASK {
+            node::SLOT_NONE => Entry::Vacant(Fresh {
+                lease: Lease(lease),
+                fresh: None,
+            }),
             node::SLOT_CLAIMED => Entry::Unavailable,
-            slot => {
-                let (lease, _) = entry.publish();
-                Entry::Occupied {
-                    lease: Lease { lease, id },
-                    slot,
-                }
-            }
+            slot => Entry::Occupied {
+                lease: Lease(lease),
+                slot,
+            },
         })
-    }
-
-    pub(in crate::conn) fn clear(&mut self, fresh: &Fresh<'id>) {
-        let word = &mut self.core.get_mut(&fresh.lease.lease).receive;
-        *word = *word & node::EVENT | node::SLOT_NONE;
     }
 
     pub(in crate::conn) fn cancel(self) -> Canceled<'a, 'id> {
@@ -105,49 +90,30 @@ impl<'a, 'id> Scope<'a, 'id> {
 }
 
 impl<'id> Committed<'_, 'id> {
-    pub(in crate::conn) fn hold(&mut self, lease: &Lease<'id>) -> events::Hold {
-        let word = &mut self.0.core.get_mut(&lease.lease).receive;
-        if *word & node::EVENT != 0 {
+    pub(in crate::conn) fn bind(
+        &mut self,
+        vacant: Fresh<'id>,
+        handle: slot::Handle<Side>,
+    ) -> Lease<'id> {
+        let word = &mut self.0.core.get_mut(&vacant.lease.0).receive;
+        *word = *word & node::EVENT | handle.index();
+        vacant.lease
+    }
+
+    pub(in crate::conn) fn hold(&mut self, lease: &Lease<'id>) -> (events::Hold, resident::Key) {
+        let key = resident::Key(self.0.core.key(&lease.0));
+        let word = &mut self.0.core.get_mut(&lease.0).receive;
+        let hold = if *word & node::EVENT != 0 {
             events::Hold::Pending
         } else {
             *word |= node::EVENT;
             events::Hold::Added
-        }
+        };
+        (hold, key)
     }
 
     pub(in crate::conn) fn refund(&mut self, lease: &Lease<'id>) {
-        self.0.core.get_mut(&lease.lease).receive &= !node::EVENT;
-    }
-}
-
-impl<'id> Vacant<'_, 'id> {
-    pub(in crate::conn) fn bind<S>(mut self, handle: slot::Handle<S>) -> Fresh<'id> {
-        let word = &mut self.entry.get_mut().receive;
-        *word = *word & node::EVENT | handle.index();
-        let id = stream::Id::from_bounded(self.entry.id());
-        let (lease, fresh) = self.entry.publish();
-        Fresh {
-            lease: Lease { lease, id },
-            fresh,
-        }
-    }
-
-    pub(in crate::conn) fn release(mut self) {
-        let word = &mut self.entry.get_mut().receive;
-        *word = *word & node::EVENT | node::SLOT_NONE;
-        self.entry.release();
-    }
-}
-
-impl Lease<'_> {
-    pub(in crate::conn) fn local(&self) -> resident::Local {
-        resident::Local::new(self.id, resident::Key(self.lease.key()))
-    }
-}
-
-impl<'id> Fresh<'id> {
-    pub(in crate::conn) fn commit(self) -> Lease<'id> {
-        self.lease
+        self.0.core.get_mut(&lease.0).receive &= !node::EVENT;
     }
 }
 
@@ -160,7 +126,7 @@ impl<'id> Canceled<'_, 'id> {
 }
 
 const _: () = {
-    assert!(mem::size_of::<Scope<'static, 'static>>() == mem::size_of::<usize>());
-    assert!(mem::size_of::<Lease<'static>>() <= 3 * mem::size_of::<usize>());
-    assert!(mem::size_of::<Fresh<'static>>() <= 3 * mem::size_of::<usize>());
+    assert!(size_of::<Scope<'static, 'static>>() == size_of::<usize>());
+    assert!(size_of::<Lease<'static>>() == size_of::<u32>());
+    assert!(size_of::<Fresh<'static>>() == size_of::<u64>());
 };

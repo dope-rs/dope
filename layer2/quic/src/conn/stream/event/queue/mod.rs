@@ -1,18 +1,22 @@
 //! Bounded stream event admission and delivery.
-use o3::{alloc, base::num::bounded, depot::capacity::Shortage};
+use o3::{alloc, base::num::bounded, mem::credit};
 
-use o3::depot::queue::{indexed::slab, links};
+use o3::depot::{
+    capacity,
+    queue::{indexed::slab, links},
+};
 use std::{mem, num::NonZero};
 
+use crate::conn;
 use crate::conn::stream::state::resident::events;
 use crate::conn::stream::{Event, resident};
 use crate::wire::stream::Id;
 
 pub(in crate::conn) enum Domain {}
 
-mod plan;
 pub(in crate::conn) mod readable;
-pub(in crate::conn) use plan::Plan;
+
+type Plan = capacity::Limit<{ conn::MAX_QUEUE_CAPACITY }>;
 
 /// Bounded FIFO whose stream owner retains typed pending state.
 /// Delivery validates generation, owner, and physical queue position.
@@ -45,7 +49,7 @@ impl Permit<'_> {
 
     fn take(
         &mut self,
-    ) -> Option<slab::raw::Vacant<'_, Popped, Domain, { u32::MAX }, links::Hook, 0, Plan>> {
+    ) -> Option<slab::Vacant<'_, Popped, Domain, { u32::MAX }, links::Hook, 0, Plan>> {
         let left = self.remaining.checked_sub(1)?;
         let slot = self.events.pending.vacant()?;
         self.remaining = left;
@@ -243,12 +247,15 @@ impl Pending {
         self.pending.available()
     }
 
-    pub(in crate::conn) fn try_reserve(&mut self, count: usize) -> Result<Permit<'_>, Shortage> {
+    pub(in crate::conn) fn try_reserve(
+        &mut self,
+        count: usize,
+    ) -> Result<Permit<'_>, credit::Error> {
         let free = self.available();
         if let Some(needed) = NonZero::new(count)
             && needed.get() > free
         {
-            return Err(Shortage {
+            return Err(credit::Error {
                 requested: needed,
                 available: free,
             });
@@ -337,6 +344,7 @@ impl Pending {
 }
 
 const _: () = {
+    assert!(conn::MAX_QUEUE_CAPACITY <= u32::MAX as usize);
     assert!(
         mem::size_of::<Option<resident::Key>>() == mem::size_of::<u64>()
             && mem::size_of::<Plan>() == mem::size_of::<u32>()

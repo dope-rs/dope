@@ -58,4 +58,5 @@ const _: () = assert!(std::mem::align_of::<Boundary>() == std::mem::align_of::<b
 const _: () = assert!(std::mem::size_of::<Length>() == std::mem::size_of::<bool>());
 const _: () = assert!(std::mem::align_of::<Length>() == std::mem::align_of::<bool>());
 
-pub(crate) mod raw;
+mod writer;
+pub(crate) use writer::Writer;

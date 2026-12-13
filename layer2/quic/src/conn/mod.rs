@@ -1,10 +1,7 @@
+use o3::alloc;
 use o3::base::num::bounded;
-use o3::{
-    alloc,
-    depot::{self, index::Initialized},
-};
 use rustls::quic::Space;
-use std::{collections, mem, time};
+use std::{collections, mem, num::NonZero, time};
 
 use crate::proto::recovery::pmtud;
 use crate::proto::{param, recovery::numbers};
@@ -27,9 +24,6 @@ pub(in crate::conn) use machine::Protocol;
 pub(crate) use machine::Reset;
 pub use machine::{Machine, packets::Packets};
 use wire::{ingress::frames::record, scratch};
-
-/// The retained owner and exact key prove initialization in one operation plane.
-type Selected<O, K, P> = depot::raw::Proof<(O, K), Initialized<P>>;
 
 pub(in crate::conn) struct ReceiveState<B: Recv> {
     pub(in crate::conn) packet_numbers: numbers::Spaces,
@@ -217,8 +211,11 @@ const STREAM_SCHEDULE_WORK_LIMIT: usize = 256;
 const MAX_PATH_TOKENS: usize = 64;
 pub(crate) const MAX_FRAMES_PER_PACKET: usize = 256;
 pub(crate) const MAX_BATCH_PACKETS: usize = 64;
+const BATCH_FLOOR: NonZero<u32> = NonZero::<u32>::MIN.saturating_add(MAX_BATCH_PACKETS as u32 - 1);
 const MAX_QUEUE_CAPACITY: usize = 65_536;
 const MAX_STREAMS: u64 = 65_536;
+const _: () = assert!(MAX_STREAMS <= u32::MAX as u64);
+type StreamCount = bounded::raw::U32<0, { MAX_STREAMS as u32 }>;
 
 pub(crate) const MAX_STREAM_COUNT: u64 = 1 << 60;
 const MAX_FLOW_CONTROL_CREDIT: u64 = 1 << 30;

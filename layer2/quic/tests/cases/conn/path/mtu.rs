@@ -1,5 +1,5 @@
 use crate::assert_live;
-use crate::common::suite::drive::{Step, WAIT, once};
+use crate::common::suite::drive::{Step, WAIT, once, try_deadline, wait_for};
 use crate::common::{
     peer::udp,
     protocol,
@@ -7,7 +7,10 @@ use crate::common::{
     retry::{BIND, ENDPOINT, Events},
     suite::peers::{
         cid,
-        packet::{self, Session, bytes},
+        packet::{
+            self, Session, bytes,
+            frames::{Frames, Item},
+        },
         path,
         tls::Auth,
     },
@@ -26,11 +29,11 @@ use dope_quic::{
     },
     errors,
     proto::{datagram, param, path::Peer},
-    runtime::endpoint::{Endpoint, client, config::Config, owner},
+    runtime::endpoint::{client, config::Config, owner},
     wire::{frame, packet::cid::Id, varint::VarInt},
 };
 use dope_test::harness::{peer::udp::Socket, scenario::TIMEOUT};
-use std::{net::Ipv4Addr, sync::Arc, time::Duration};
+use std::{env::consts, net::Ipv4Addr, sync::Arc};
 
 #[derive(Clone, Copy)]
 enum Case {
@@ -41,23 +44,17 @@ enum Case {
 }
 
 #[test]
-fn preferred_server_id() {
-    for empty in [false, true] {
-        connect(Case::Preferred { empty });
-    }
-}
-
-#[test]
-fn peer_datagram_limits() {
-    for case in [Case::Datagram(0), Case::Datagram(100), Case::MinimumUdp] {
+fn negotiated_path() {
+    for case in [
+        Case::Preferred { empty: false },
+        Case::Preferred { empty: true },
+        Case::Datagram(0),
+        Case::Datagram(100),
+        Case::MinimumUdp,
+        Case::Discovery(1_500),
+        Case::Discovery(65_527),
+    ] {
         connect(case);
-    }
-}
-
-#[test]
-fn pmtu_loss_and_ceiling() {
-    for ceiling in [1_500, 65_527] {
-        connect(Case::Discovery(ceiling));
     }
 }
 
@@ -132,12 +129,7 @@ fn connect(case: Case) {
     let address = socket.local_addr().expect("server address");
     Teardown::new([route::Id::fixed::<0>()])
         .try_drive(settings, |core, stop, [d0], seeds| {
-            let deadline = core
-                .driver_ref()
-                .clock()
-                .now()
-                .try_add(TIMEOUT)
-                .expect("connection deadline");
+            let deadline = try_deadline(core.driver_ref(), TIMEOUT).expect("connection deadline");
             let endpoint = plan
                 .bind::<_, owner::Owned>(Auth::default(), core.driver(), seeds.0, d0)
                 .expect("client endpoint");
@@ -271,59 +263,67 @@ fn connect(case: Case) {
 }
 
 fn limits<'d>(
-    app: &mut session::App<'_, '_, 'd, Endpoint<'d, 0, Auth<'d, 0>>, Teardown<1>, shutdown::Source>,
+    app: &mut session::App<
+        '_,
+        '_,
+        'd,
+        crate::Host<'d, 0, Auth<'d, 0>>,
+        Teardown<1>,
+        shutdown::Source,
+    >,
     peer: &path::Link<'d>,
     cid_len: usize,
     case: Case,
 ) {
-    loop {
-        let mut turn = app.turn(()).expect("negotiated limits");
-        if let Some((mut endpoint, step)) = turn.step() {
-            assert!(!peer.deadline.is_due(step.now()));
-            assert!(endpoint.handler().errors.is_empty());
-            assert_live(endpoint.connections(step.now()), peer.handle, |mut conn| {
-                let view = conn.view();
-                let out = view.output();
-                assert_eq!(out.recovery.packet_journals.count(Epoch::Initial), 0);
-                assert!(out.recovery.packet_journals.flight() <= out.cc.metrics().window());
-                match case {
-                    Case::Datagram(0) => assert_eq!(
-                        conn.packets().try_datagram(vec![0; 10]),
-                        Err(errors::SendFailure::Unsupported(vec![0; 10]))
-                    ),
-                    Case::Datagram(limit) => {
-                        assert_eq!(limit, 100);
-                        assert_eq!(view.payload_max(), Some(99));
-                        conn.packets()
-                            .try_datagram(vec![0; 99])
-                            .expect("99-byte peer limit");
-                        assert_eq!(
-                            conn.packets().try_datagram(vec![0; 100]),
-                            Err(errors::SendFailure::TooLarge(vec![0; 100]))
-                        );
-                    }
-                    _ => {
-                        let mtu = out.cc.metrics().current_mtu();
-                        assert_eq!(
-                            view.payload_max(),
-                            datagram::Arena::payload_max(mtu as usize, cid_len)
-                        );
-                        if matches!(case, Case::MinimumUdp) {
-                            assert_eq!(mtu, 1_200);
-                        }
+    once(app, (), WAIT, |Step(mut endpoint, step)| {
+        assert!(!peer.deadline.is_due(step.now()));
+        assert!(endpoint.handler().errors.is_empty());
+        assert_live(endpoint.connections(step.now()), peer.handle, |mut conn| {
+            let view = conn.view();
+            let out = view.output();
+            assert_eq!(out.recovery.packet_journals.count(Epoch::Initial), 0);
+            assert!(out.recovery.packet_journals.flight() <= out.cc.metrics().window());
+            match case {
+                Case::Datagram(0) => assert_eq!(
+                    conn.packets().try_datagram(vec![0; 10]),
+                    Err(errors::SendFailure::Unsupported(vec![0; 10]))
+                ),
+                Case::Datagram(limit) => {
+                    assert_eq!(limit, 100);
+                    assert_eq!(view.payload_max(), Some(99));
+                    conn.packets()
+                        .try_datagram(vec![0; 99])
+                        .expect("99-byte peer limit");
+                    assert_eq!(
+                        conn.packets().try_datagram(vec![0; 100]),
+                        Err(errors::SendFailure::TooLarge(vec![0; 100]))
+                    );
+                }
+                _ => {
+                    let mtu = out.cc.metrics().current_mtu();
+                    assert_eq!(
+                        view.payload_max(),
+                        datagram::Arena::payload_max(mtu as usize, cid_len)
+                    );
+                    if matches!(case, Case::MinimumUdp) {
+                        assert_eq!(mtu, 1_200);
                     }
                 }
-            });
-            let _ = turn.finish().expect("finish limits");
-            return;
-        }
-        turn.wait((), Duration::from_millis(10))
-            .expect("limits wait");
-    }
+            }
+        });
+    })
+    .expect("negotiated limits");
 }
 
 fn foreign_path<'d>(
-    app: &mut session::App<'_, '_, 'd, Endpoint<'d, 0, Auth<'d, 0>>, Teardown<1>, shutdown::Source>,
+    app: &mut session::App<
+        '_,
+        '_,
+        'd,
+        crate::Host<'d, 0, Auth<'d, 0>>,
+        Teardown<1>,
+        shutdown::Source,
+    >,
     peer: &mut path::Link<'d>,
     active: &Socket<'_>,
 ) {
@@ -333,35 +333,38 @@ fn foreign_path<'d>(
     let mut frames = vec![frame::TYPE_DATAGRAM];
     frames.extend_from_slice(b"wrong-server-path");
     peer.send(&unknown, &frames).expect("path send");
-    loop {
-        let mut turn = app.turn(()).expect("unknown source");
-        if let Some((mut endpoint, step)) = turn.step() {
-            assert!(!peer.deadline.is_due(step.now()));
-            if let Some(error) = endpoint.handler().errors.first() {
-                assert!(
-                    matches!(error, errors::Receive::Migration {active: past, source: received}
-                    if past.addr() == active && received.addr() == source)
-                );
-                assert_live(endpoint.connections(step.now()), peer.handle, |mut conn| {
-                    assert_eq!(
-                        conn.view().path().ingress().peer().map(Peer::addr),
-                        Some(active)
-                    );
-                    assert!(conn.packets().pop_datagram().is_none());
-                    assert_eq!(conn.view().path().local.cids().count(), 1);
-                    assert!(conn.view().output().lifecycle.state.is_ready());
-                });
-                let _ = turn.finish().expect("finish unknown source");
-                return;
-            }
-        }
-        turn.wait((), Duration::from_millis(10))
-            .expect("unknown source wait");
-    }
+    wait_for(app, (), WAIT, |Step(mut endpoint, step)| {
+        assert!(!peer.deadline.is_due(step.now()));
+        let Some(error) = endpoint.handler().errors.first() else {
+            return false;
+        };
+        assert!(
+            matches!(error, errors::Receive::Migration {active: past, source: received}
+            if past.addr() == active && received.addr() == source)
+        );
+        assert_live(endpoint.connections(step.now()), peer.handle, |mut conn| {
+            assert_eq!(
+                conn.view().path().ingress().peer().map(Peer::addr),
+                Some(active)
+            );
+            assert!(conn.packets().pop_datagram().is_none());
+            assert_eq!(conn.view().path().local.cids().count(), 1);
+            assert!(conn.view().output().lifecycle.state.is_ready());
+        });
+        true
+    })
+    .expect("unknown source");
 }
 
 fn discover<'d>(
-    app: &mut session::App<'_, '_, 'd, Endpoint<'d, 0, Auth<'d, 0>>, Teardown<1>, shutdown::Source>,
+    app: &mut session::App<
+        '_,
+        '_,
+        'd,
+        crate::Host<'d, 0, Auth<'d, 0>>,
+        Teardown<1>,
+        shutdown::Source,
+    >,
     peer: &mut path::Link<'d>,
     socket: &Socket<'_>,
     buffer: &mut [u8],
@@ -375,7 +378,13 @@ fn discover<'d>(
             probe = loss(app, peer, socket, buffer, probe.1, attempt == 3);
         }
     }
-    let minimum = if ceiling == 65_527 { 65_503 } else { 1_201 };
+    let max = if consts::OS == "macos" && ceiling == 65_527 {
+        let mtu = socket.loop_mtu().expect("Darwin lo0 route MTU");
+        (u64::from(mtu.get()) - 20 - 8).min(65_507)
+    } else {
+        ceiling.min(65_507)
+    };
+    let minimum = if ceiling == 65_527 { max - 4 } else { 1_201 };
     loop {
         peer.send(socket, &bytes::ack(probe.0).expect("ACK number"))
             .expect("path send");
@@ -385,12 +394,20 @@ fn discover<'d>(
                 let Some(packet) = peer.receive(socket, buffer).expect("path receive") else {
                     break;
                 };
-                assert!(packet.len <= 65_507);
+                assert!(packet.len as u64 <= max);
                 if packet.len > probe.1 {
                     assert!(
                         next.replace((packet.number, packet.len)).is_none(),
                         "one outstanding probe"
                     );
+                } else if Frames::new(packet.body)
+                    .any(|frame| matches!(frame.expect("authenticated recovery frame"), Item::Ping))
+                {
+                    peer.send(
+                        socket,
+                        &bytes::ack(packet.number).expect("recovery ACK number"),
+                    )
+                    .expect("ACK recovery PING");
                 }
             }
             let endpoint = app.inspect();
@@ -405,7 +422,8 @@ fn discover<'d>(
             );
             if mtu >= probe.1 as u64 {
                 if mtu >= minimum {
-                    assert!(mtu <= ceiling.min(65_507));
+                    assert_eq!(mtu, probe.1 as u64);
+                    assert!((minimum..=max).contains(&mtu));
                     return;
                 }
                 if let Some(next) = next {
@@ -419,7 +437,14 @@ fn discover<'d>(
 }
 
 fn loss<'d>(
-    app: &mut session::App<'_, '_, 'd, Endpoint<'d, 0, Auth<'d, 0>>, Teardown<1>, shutdown::Source>,
+    app: &mut session::App<
+        '_,
+        '_,
+        'd,
+        crate::Host<'d, 0, Auth<'d, 0>>,
+        Teardown<1>,
+        shutdown::Source,
+    >,
     peer: &mut path::Link<'d>,
     socket: &Socket<'_>,
     buffer: &mut [u8],

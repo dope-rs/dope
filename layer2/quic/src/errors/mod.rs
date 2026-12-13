@@ -116,7 +116,7 @@ pub enum Receive {
         requested: usize,
     },
     Civil(civil::Error),
-    Expiry(time::Add),
+    Expiry(time::Shift),
     Framing(selector::PrefixError),
     Migration {
         active: ReportedPeer,
@@ -124,6 +124,7 @@ pub enum Receive {
     },
     Packet(conn::Error),
     Relay(relay::Reject),
+    Reply(consume::Error),
     Retry(retry::Crypto),
 }
 

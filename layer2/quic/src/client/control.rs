@@ -1,6 +1,7 @@
-use core::driver;
-use dope::core;
-use driver::schedule::clock;
+use dope::core::{
+    driver::schedule::{self, clock},
+    executor,
+};
 use o3::mem::Rejected;
 use std::{ops, pin};
 
@@ -103,24 +104,10 @@ where
         let Some(handle) = self.0.handler().table.handle(slot) else {
             return Err(Rejected::new(self, errors::SendFailure::Closed(packet)));
         };
-        self.send(handle, packet)
-    }
-
-    fn send(
-        self,
-        handle: id::Handle<id::Driver<'d>, ID>,
-        packet: datagram::Packet<'pool>,
-    ) -> Result<(), Rejected<Self, errors::SendFailure<datagram::Packet<'pool>>>> {
-        match self.0.try_send(handle, packet) {
-            Ok(()) => Ok(()),
-            Err(rejected) => {
-                let (mut sender, cause) = rejected.into_parts();
-                if matches!(cause, errors::SendFailure::Closed(_)) {
-                    sender.close(handle);
-                }
-                Err(Rejected::new(Self(sender), cause))
-            }
-        }
+        self.0.try_send(handle, packet).map_err(|rejected| {
+            let (sender, cause) = rejected.into_parts();
+            Rejected::new(Self(sender), cause)
+        })
     }
 }
 
@@ -132,7 +119,7 @@ where
     C: client::ConfigSource,
     R: routing::PeerRoute,
 {
-    pub(super) fn parts(&mut self) -> Parts<'_, 'd, ID, P, B, A::Mode> {
+    fn parts(&mut self) -> Parts<'_, 'd, ID, P, B, A::Mode> {
         let mux = self
             .inner
             .as_mut()
@@ -158,6 +145,17 @@ where
     pub fn take(&mut self) -> writable::Receipt {
         let mux = self.inner.as_mut().project().endpoint.project().mux;
         mux.handler_mut().take()
+    }
+
+    pub fn progress<const STOP: bool>(
+        &self,
+        view: executor::raw::Progress<'_, '_, 'd>,
+        state: Option<&mut schedule::Waits<'d>>,
+    ) -> ops::ControlFlow<()>
+    where
+        client::Dialer<'pool, 'd, ID, P, B, A, C, R>: executor::raw::App<'d>,
+    {
+        executor::raw::App::progress::<STOP>(self.inner.as_ref(), view, state)
     }
 
     /// Prevents every future connection attempt while retaining live
@@ -248,37 +246,33 @@ where
         packet: datagram::Packet<'pool>,
     ) -> Result<(), errors::SendFailure<datagram::Packet<'pool>>> {
         let now = now.into_raw();
-        let mut endpoint = self.inner.as_mut().project().endpoint;
+        let endpoint = self.inner.as_mut().project().endpoint;
         let Some(handle) = endpoint.as_ref().get_ref().handler().table.handle(slot) else {
             return Err(errors::SendFailure::Closed(packet));
         };
-        match endpoint::Sender::try_new(endpoint.as_mut(), now) {
-            Ok(sender) => Sender(sender)
-                .send(handle, packet)
-                .map_err(Rejected::discard),
+        match endpoint::Sender::try_new(endpoint, now) {
+            Ok(sender) => sender.try_send(handle, packet).map_err(Rejected::discard),
             Err(SendError::Full) => Err(errors::SendFailure::Full(packet)),
-            Err(SendError::Closed) => {
-                let state = endpoint.project().mux.project().state;
-                let _ = router::Set::new(state, now).try_close(handle);
-                Err(errors::SendFailure::Closed(packet))
-            }
+            Err(SendError::Closed) => Err(errors::SendFailure::Closed(packet)),
         }
     }
 }
 
 impl<'d, const ID: u8, P, B, A, C, R> Control<'_, '_, 'd, ID, P, B, A, C, R>
 where
-    P: client::raw::Control<'d>,
+    P: protocol::Protocol<'d> + crate::runtime::Control<'d>,
     B: client::Backoff,
     A: owner::Binding<'d, ID>,
     C: client::ConfigSource,
     R: routing::PeerRoute,
 {
     pub fn split(&mut self) -> client::Split<'_, 'd, ID, P, A::Mode> {
-        client::raw::split(self)
+        let (bridge, state) = self.parts();
+        let (protocol, life) = bridge.split();
+        (P::root(protocol), life, state)
     }
 
-    pub fn protocol_mut(&mut self) -> <P as client::raw::Control<'d>>::View<'_> {
+    pub fn protocol_mut(&mut self) -> P::View<'_> {
         self.split().0
     }
 }

@@ -9,25 +9,67 @@ use o3::{
 
 use crate::{
     conn::{
-        self,
+        self, id,
         life::{initial::Client, options::Options},
     },
     errors,
-    runtime::routing::Plain,
+    runtime::{
+        mux::auth::{Boundary, Owned},
+        routing::{Plain, Shard, lb},
+    },
     stream,
     wire::packet::cid,
 };
 
 /// One worker's native authentication policy and session cache.
 pub struct Authority {
-    policy: Boxed<client::Plan, usize>,
+    policy: Boxed<Policy, usize>,
+}
+
+struct Policy {
+    target: client::Plan,
+    cipher: Option<lb::Cipher>,
 }
 
 impl Authority {
     pub fn try_new(target: impl Into<client::Plan>) -> Result<Self, alloc::Exhausted> {
+        Self::try_policy(target.into(), None)
+    }
+
+    pub fn try_routed(target: impl Into<client::Plan>, key: &lb::Key) -> Result<Self, lb::Error> {
+        Ok(Self::try_policy(
+            target.into(),
+            Some(lb::Cipher::try_new(key)?),
+        )?)
+    }
+
+    fn try_policy(
+        target: client::Plan,
+        cipher: Option<lb::Cipher>,
+    ) -> Result<Self, alloc::Exhausted> {
         Ok(Self {
-            policy: Boxed::try_new(target.into())?,
+            policy: Boxed::try_new(Policy { target, cipher })?,
         })
+    }
+
+    pub(crate) fn cipher(&self) -> Option<&lb::Cipher> {
+        self.policy.cipher.as_ref()
+    }
+
+    pub(in crate::conn) fn matches_peer<A: Boundary, const RETRY: bool>(
+        &self,
+        shard: Option<Shard>,
+        id: &cid::Id,
+    ) -> bool {
+        let Some(shard) = shard else {
+            return true;
+        };
+        let actual = match self.cipher() {
+            Some(cipher) if A::PEER_LB => cipher.shard(id.as_slice()),
+            Some(_) => None,
+            None => Shard::from_bytes::<RETRY>(id.as_slice()),
+        };
+        actual == Some(shard)
     }
 
     pub fn try_clone(&self) -> Result<Self, rc::Error> {
@@ -41,7 +83,7 @@ impl Authority {
     }
 
     pub(in crate::conn) fn target(&self) -> &client::Plan {
-        &self.policy
+        &self.policy.target
     }
 }
 
@@ -77,6 +119,7 @@ impl Authority {
         local: cid::Id,
         mut options: Options,
     ) -> Result<conn::Machine<'d, DOMAIN, B, 0>, errors::Connect> {
-        Client::new(dcid, local, &mut options).try_direct::<DOMAIN, B, 0>(self, Plain, None)
+        Client::new(dcid, local, &mut options)
+            .try_direct::<Owned<Plain, id::Static>, DOMAIN, B, 0>(self, Plain, None)
     }
 }

@@ -1,10 +1,8 @@
 use o3::base::num::bounded;
 
-use crate::stream::outbound;
-
 use crate::conn::stream::event::queue;
 use crate::conn::{self, life::options};
-use crate::stream::{self, send::Limit};
+use crate::stream::{self, cache::BufferCache, send::Limit};
 use std::{mem, num};
 
 pub(in crate::conn::stream) enum Denied {
@@ -80,7 +78,7 @@ impl Budget {
     pub(in crate::conn::stream) fn commit(
         &mut self,
         charge: stream::Charge,
-        buffers: &mut outbound::BufferCache,
+        buffers: &mut BufferCache,
     ) {
         self.used.wire_bytes += charge.wire_bytes;
         self.used.resident_bytes += charge.resident_bytes;
@@ -106,7 +104,7 @@ impl Budget {
     }
 
     /// Every balance is admitted below this limit; release only decreases it.
-    fn trim(&mut self, buffers: &mut outbound::BufferCache) {
+    fn trim(&mut self, buffers: &mut BufferCache) {
         buffers.trim_to(self.limit.resident.get() - self.used.resident_bytes);
     }
 }

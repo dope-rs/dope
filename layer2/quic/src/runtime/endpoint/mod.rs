@@ -1,4 +1,5 @@
 use dope::core::{
+    control::{Loan, Project},
     driver::{
         self,
         route::{self, Selection},
@@ -13,7 +14,11 @@ use dope::manifold::{
     network::datagram::{Source, plan, socket},
 };
 use dope_sys::io::socket::route::selector::PrefixPlan;
-use o3::{base::num::Epoch, buffer, mem::quota};
+use o3::{
+    base::{Either, marker::ThreadBound, num::Epoch},
+    buffer::{self, pool::borrowed::Frozen, storage::Tagged},
+    mem::quota,
+};
 use std::{
     convert, marker,
     mem::{align_of, size_of},
@@ -26,20 +31,20 @@ use crate::{
         life::{accept, status, tls::servers},
     },
     errors,
-    proto::{
-        cid::Rotation,
-        datagram::{Sealed, Size},
-    },
+    proto::{cid::Rotation, datagram::Size},
     runtime::{
+        Output,
         mux::{
             auth, builder, handler, manage,
-            output::quantum::{Quantum, Reservation},
+            output::{
+                Opening,
+                quantum::{Quantum, Reservation},
+            },
             router,
         },
         receive, routing,
     },
     stream::{self, release},
-    wire::packet::long::retry,
 };
 use router::routing::issuer;
 
@@ -48,66 +53,38 @@ pub mod config;
 mod control;
 mod native;
 pub mod owner;
-pub mod raw;
+pub(in crate::runtime) mod sealed;
 pub mod server;
 pub mod udp;
 pub use control::{Control, sender::Sender};
-pub use native::{Native, idle::Idle, run::Run};
+pub use native::{Native, idle::Idle, run::Run, spec::Spec};
 
-use crate::{Domains, Seed};
+use crate::{Domains, Host, Seed};
+
+type Family<T> = marker::PhantomData<fn() -> T>;
 
 type Interest<'d, H, const ID: u8, B> =
     <H as handler::Handler<'d, ID, B, id::Driver<'d>>>::Writable;
 
 type Split<'view, 'd, const ID: u8, H, B, M> = (
-    <H as raw::Control<'d, ID, B>>::View<'view>,
+    <H as crate::runtime::Control<'d>>::View<'view>,
     &'view mut router::State<'d, M, <H as handler::Handler<'d, ID, B>>::Connection, ID, B>,
 );
 
-type Wire<Q, U> = Payload<Q, <U as udp::Protocol>::Buffer, <U as udp::Protocol>::Receipt>;
+type Packet<U> = Tagged<<U as udp::Protocol>::Buffer, <U as udp::Protocol>::Receipt>;
+type Wire<Q, U> = Either<Output, Either<Q, Packet<U>>>;
+type SocketState<'d, const ID: u8, Q, U> = socket::State<'d, route::KeyTag<ID>, Wire<Q, U>>;
 
-type SocketState<'d, const ID: u8, Q, U> = socket::raw::State<'d, route::KeyTag<ID>, Wire<Q, U>>;
-
-type Host<'d, const ID: u8, H, B, A, M, Q, U> =
-    Endpoint<'d, ID, H, B, A, M, Native<'d, ID, H, B, Q, U>>;
-
-/// QUIC send storage carried through the driver's generic datagram owner.
-#[derive(Debug)]
-pub enum Payload<Q, B = udp::NoBuffer, R = convert::Infallible> {
-    Owned(Vec<u8>),
-    Pooled(Q),
-    Retry(retry::Suffix),
-    Udp(udp::Packet<B, R>),
+pub(in crate::runtime) struct Destination {
+    pub(in crate::runtime) addr: net::SocketAddr,
+    pub(in crate::runtime) opening: Option<Opening>,
+    pub(in crate::runtime) _bound: ThreadBound,
 }
 
-impl<Q: AsRef<[u8]>, B: AsRef<[u8]>, R> AsRef<[u8]> for Payload<Q, B, R> {
-    fn as_ref(&self) -> &[u8] {
-        match self {
-            Self::Owned(packet) => packet.as_ref(),
-            Self::Pooled(packet) => packet.as_ref(),
-            Self::Retry(packet) => packet.as_ref(),
-            Self::Udp(packet) => packet.as_ref(),
-        }
-    }
-}
-
-impl<Q: buffer::Residency, B: buffer::Residency, R> buffer::Residency for Payload<Q, B, R> {
-    fn resident(&self) -> usize {
-        match self {
-            Self::Owned(packet) => packet.resident(),
-            Self::Pooled(packet) => packet.resident(),
-            Self::Retry(packet) => packet.resident(),
-            Self::Udp(packet) => packet.resident(),
-        }
-    }
-}
-
-const _: () = {
-    assert!(size_of::<Payload<Sealed<'static>>>() == 4 * size_of::<usize>());
-};
+const _: () = assert!(size_of::<Wire<Frozen<'static>, udp::Off>>() == 4 * size_of::<usize>());
 
 /// Binding retains the selected receive storage, packet residency, and exact failure.
-type Bound<'d, const ID: u8, H, R, A = Idle, M = owner::Owned, Q = Sealed<'d>, U = udp::Off> =
+type Bound<'d, const ID: u8, H, R, A = Idle, M = owner::Owned, Q = Frozen<'d>, U = udp::Off> =
     Result<Host<'d, ID, H, <R as receive::Policy>::Buffer<'d>, A, M, Q, U>, BindError>;
 
 type Prepared<'d, const ID: u8, H, R, M, Q, U> =
@@ -132,10 +109,10 @@ pub enum BindError {
     },
 }
 
-pub(in crate::runtime) trait Schedule<'d> {
+pub(in crate::runtime) trait Schedule<'d, const ID: u8> {
     type Cycle: Cycle;
     type Context;
-    const ROUTES: settings::Routes;
+    const ROUTES: settings::Routes = settings::Routes::singleton::<route::KeyTag<ID>>();
 
     fn cursor(self: pin::Pin<&mut Self>) -> &mut Self::Cycle;
     fn step(
@@ -161,8 +138,8 @@ pub(in crate::runtime) trait Schedule<'d> {
         driver: &mut driver::Local<'d>,
         context: &mut Self::Context,
     ) {
+        let mut scan = *self.as_mut().cursor();
         'drive: loop {
-            let mut scan = *self.as_mut().cursor();
             for _ in 0..Self::Cycle::SLOTS {
                 let source = scan;
                 scan = scan.next();
@@ -192,7 +169,7 @@ pub struct Plan<const ID: u8, R: receive::Policy> {
     framing: Option<(PrefixPlan, num::NonZero<u16>)>,
     cid_rotation: Rotation,
     datagram: plan::Plan<route::KeyTag<ID>>,
-    receive: marker::PhantomData<fn() -> R>,
+    receive: Family<R>,
 }
 
 impl<const ID: u8, R: receive::Policy> Plan<ID, R> {
@@ -269,7 +246,7 @@ impl<const ID: u8, R: receive::Policy> Plan<ID, R> {
         })
     }
 
-    pub fn bind<'tls, 'pool, 'd, S, H>(
+    pub fn bind<'tls, 'pool: 'd, 'd, S, H>(
         self,
         socket: S,
         pool: &'tls servers::Pool<ID>,
@@ -277,7 +254,7 @@ impl<const ID: u8, R: receive::Policy> Plan<ID, R> {
         driver: &mut driver::Local<'d>,
         seed: Seed<'d, ID>,
         domains: &'d mut Domains,
-    ) -> Bound<'d, ID, H, R, Idle, owner::Pooled<'tls, S::Route>, Sealed<'pool>>
+    ) -> Bound<'d, ID, H, R, Idle, owner::Pooled<'tls, S::Route>, Frozen<'pool>>
     where
         S: routing::Socket + 'd,
         H: handler::Handler<'d, ID, R::Buffer<'d>, id::Driver<'d>>,
@@ -319,13 +296,14 @@ impl<const ID: u8, R: receive::Policy> Plan<ID, R> {
         M: owner::Binding<'d, ID>,
         M::Mode: auth::Mode<'d, ID, Random = <id::Driver<'d> as issuer::Binding>::Authority>,
         Q: buffer::Residency + buffer::raw::Source,
+        Wire<Q, U>: 'd,
     {
-        let (state, retry) =
+        let (state, server) =
             router::State::<'d, M::Mode, H::Connection, ID, R::Buffer<'d>>::try_new(
                 self.capacity,
                 driver,
                 route,
-                server.as_ref(),
+                server,
             )
             .map_err(BindError::Mux)?;
         let rotation;
@@ -333,7 +311,6 @@ impl<const ID: u8, R: receive::Policy> Plan<ID, R> {
             udp,
             state,
             server,
-            retry,
             datagram: {
                 let datagram = self
                     .datagram
@@ -371,43 +348,41 @@ pub trait Transport<'d, const ID: u8> {
     type Scope: Selection;
 }
 
+pub struct Bundle<H, A, M, T>(Family<(H, A, M, T)>);
+
 #[pin_project::pin_project(!Unpin)]
-pub struct Endpoint<
-    'd,
-    const ID: u8,
-    H,
-    B = Vec<u8>,
-    A = Idle,
-    M = owner::Owned,
-    T = Native<'d, ID, H, B>,
-> where
-    B: stream::Recv,
-    T: Transport<'d, ID, Buffer = B>,
-    H: handler::Handler<'d, ID, B, id::Driver<'d>>,
-    M: owner::Binding<'d, ID>,
+pub struct Endpoint<'d, const ID: u8, S>
+where
+    S: Spec<'d, ID>,
 {
     #[pin]
-    pub(in crate::runtime) input: T::Input,
+    pub(in crate::runtime) input: <S::Link as Transport<'d, ID>>::Input,
     #[pin]
-    pub(crate) mux: router::Router<'d, H, ID, B, M::Mode>,
-    pub(in crate::runtime) app: A,
-    pub(crate) transport: T,
+    pub(crate) mux:
+        router::Router<'d, S::Handler, ID, S::Buffer, <S::Binding as owner::Binding<'d, ID>>::Mode>,
+    pub(in crate::runtime) app: S::App,
+    pub(crate) transport: S::Link,
 }
 
-impl<'d, const ID: u8, H, B, T, A, M> Endpoint<'d, ID, H, B, A, M, T>
+impl<'d, const ID: u8, H, B, T, A, M> Endpoint<'d, ID, Bundle<H, A, M, T>>
 where
     B: stream::Recv,
     T: Transport<'d, ID, Buffer = B>,
     H: handler::Handler<'d, ID, B, id::Driver<'d>>,
     M: owner::Binding<'d, ID>,
 {
-    pub fn handler(&self) -> &H {
+    pub fn handler<'v>(&'v self) -> &'v H
+    where
+        B: 'v,
+    {
         self.mux.handler()
     }
 
     pub fn authority(&self) -> Result<&accept::Authority<ID>, manage::NoServer> {
         let server = self.mux.server.as_ref().ok_or(manage::NoServer)?;
-        Ok(<M::Mode as auth::Mode<'d, ID>>::authority(server))
+        Ok(<M::Mode as auth::Mode<'d, ID>>::authority(
+            &server.authority,
+        ))
     }
 
     pub fn len(&self) -> usize {
@@ -465,7 +440,32 @@ const _: () = {
     assert!(size_of::<Plan<0, receive::Copied>>() == size_of::<Plan<0, receive::Retained>>());
 };
 
-impl<'d, const ID: u8, H, B, T, A, M> executor::raw::Layout<'d> for Endpoint<'d, ID, H, B, A, M, T>
+impl<'d, const ID: u8, H, B, T, A, M> Project<'d> for Endpoint<'d, ID, Bundle<H, A, M, T>>
+where
+    T: Transport<'d, ID, Buffer = B>,
+    H: handler::Handler<'d, ID, B, id::Driver<'d>>,
+    B: receive::Storage<'d>,
+    M: owner::Binding<'d, ID>,
+    Self: executor::raw::App<'d, Access = Self>,
+{
+    type View<'step>
+        = Control<'step, 'd, ID, Bundle<H, A, M, T>>
+    where
+        Self: 'step,
+        'd: 'step;
+
+    fn project<'step>(owner: Loan<'step, 'd, Self>) -> Self::View<'step>
+    where
+        'd: 'step,
+    {
+        Control {
+            endpoint: owner.exclusive(),
+        }
+    }
+}
+
+impl<'d, const ID: u8, H, B, T, A, M> executor::raw::Layout<'d>
+    for Endpoint<'d, ID, Bundle<H, A, M, T>>
 where
     B: stream::Recv,
     T: Transport<'d, ID, Buffer = B>,

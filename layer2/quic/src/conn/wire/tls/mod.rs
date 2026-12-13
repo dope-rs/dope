@@ -4,7 +4,6 @@ use o3::alloc;
 use rustls::{Error, HandshakeKind, pki_types::CertificateDer, quic};
 
 use crate::conn::life::options::capacity;
-use crate::conn::life::tls::clients;
 use crate::conn::wire::crypto::tx;
 use crate::conn::wire::ingress::{events, frames};
 use crate::conn::{self, stream::state, wire};
@@ -26,12 +25,12 @@ use progress::{Early, Progress, State};
 /// Maximum retained CRYPTO output in one packet-number space.
 pub(in crate::conn) const MAX_CRYPTO_BYTES: usize = 64 * 1024;
 
-pub struct Handshake<const DOMAIN: u8, A = Option<clients::Authority>> {
+pub struct Handshake<const DOMAIN: u8> {
     tls: quic::Connection,
     progress: Progress,
     pub(in crate::conn) keys: ciphers::State,
     pub(in crate::conn) crypto: tx::Tx,
-    pub peer: peers::State<A>,
+    pub peer: peers::State,
 }
 
 #[derive(Default)]
@@ -41,19 +40,7 @@ struct Change {
     keys_changed: bool,
 }
 
-impl<const DOMAIN: u8> Handshake<DOMAIN, ()> {
-    pub(in crate::conn) fn bind_auth(self, auth: clients::Authority) -> Handshake<DOMAIN> {
-        Handshake {
-            tls: self.tls,
-            progress: self.progress,
-            keys: self.keys,
-            crypto: self.crypto,
-            peer: self.peer.bind_auth(auth),
-        }
-    }
-}
-
-impl<const DOMAIN: u8, A> Handshake<DOMAIN, A> {
+impl<const DOMAIN: u8> Handshake<DOMAIN> {
     pub fn certs(&self) -> Option<&[CertificateDer<'_>]> {
         if self.tls.is_handshaking() {
             None
@@ -67,14 +54,13 @@ impl<const DOMAIN: u8, A> Handshake<DOMAIN, A> {
         rx: crypto::Key<kind::Initial, origin::Peer, op::Open>,
         tx: crypto::Key<kind::Initial, origin::Local, op::Seal>,
         cap: capacity::Capacity<capacity::Crypto>,
-        auth: A,
     ) -> Result<Self, alloc::Error> {
         Ok(Self {
             tls,
             progress: Progress::new(),
             keys: ciphers::State::new(rx, tx),
             crypto: tx::Tx::try_new(cap)?,
-            peer: peers::State::new(auth),
+            peer: peers::State::new(),
         })
     }
 

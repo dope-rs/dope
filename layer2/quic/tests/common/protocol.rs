@@ -4,7 +4,7 @@ use crate::common::{
 };
 use dope_quic::{
     proto::cid::Rotation,
-    runtime::endpoint::{self, config::Config},
+    runtime::endpoint::config::Config,
     wire::{frame, packet::cid, varint::VarInt},
 };
 use dope_tls::config::keys;
@@ -44,10 +44,10 @@ pub const INSTALL: Config = Config {
 pub struct Dispatch<'d> {
     #[pin]
     #[app(control)]
-    pub(crate) server: endpoint::Endpoint<'d, 0, Capture<'d, 0>>,
+    pub(crate) server: crate::Host<'d, 0, Capture<'d, 0>>,
     #[pin]
     #[app(control)]
-    pub(crate) client: endpoint::Endpoint<'d, 1, Capture<'d, 1>>,
+    pub(crate) client: crate::Host<'d, 1, Capture<'d, 1>>,
 }
 
 pub(crate) fn push(out: &mut Vec<u8>, id: VarInt, value: &[u8]) -> Result<(), Error> {

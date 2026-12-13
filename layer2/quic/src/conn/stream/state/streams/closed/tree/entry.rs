@@ -69,9 +69,9 @@ impl<'owner, L> Entry<'owner, L> {
             && let Some(root) = edit.storage.get_mut(*edit.root)
             && root.is_leaf()
             && root.len() != 0
-            && root.keys[0].start == next
+            && root.0.data.keys[0].start == next
         {
-            root.keys[0].start = value;
+            root.0.data.keys[0].start = value;
             return closed::Insertion::Inserted;
         }
         let Ok(mut entry) = Self::find(edit, value) else {

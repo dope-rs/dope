@@ -1,7 +1,6 @@
 use aws_lc_rs::constant_time;
-use o3::{alloc, base::time::Positive, buffer::write};
+use o3::{base::time::Positive, buffer::write::Sink};
 use std::net;
-use write::Sink as _;
 
 use subtle::ConstantTimeEq as _;
 use zeroize::Zeroize as _;
@@ -88,21 +87,23 @@ impl Drop for Retry {
 
 impl Retry {
     const FIXED_LEN: usize = 8 + 1 + TOKEN_TAG_LEN;
+    pub(crate) const MIN_ODCID: usize = 8;
+    pub(crate) const MAX_LEN: usize = Self::FIXED_LEN + cid::Id::MAX_LEN;
 
     pub(crate) const fn encoded_len(odcid: cid::Ref<'_>) -> usize {
         Self::FIXED_LEN + odcid.len()
     }
 
-    pub(crate) fn issue_into(
+    pub(crate) fn issue_into<S: Sink>(
         &self,
-        out: &mut write::Append<'_>,
+        out: &mut S,
         peer: &path::Peer,
         odcid: cid::Ref<'_>,
-        scid: cid::Ref<'_>,
+        route: (cid::Ref<'_>, Option<u8>),
         expiry: epoch::TokenExpiry<'_>,
-    ) -> Result<(), alloc::Error> {
+    ) -> Result<(), S::Error> {
         let expiry = expiry.unix_seconds();
-        let tag = self.tag(peer, odcid, scid, expiry);
+        let tag = self.tag(peer, odcid, route, expiry);
         out.write_slices([
             &expiry.to_be_bytes(),
             &[odcid.length().get()],
@@ -116,43 +117,31 @@ impl Retry {
         address: Option<&Self>,
         peer: &path::Peer,
         token: &[u8],
-        dcid: cid::Ref<'_>,
+        route: (cid::Ref<'_>, Option<u8>),
         now: &epoch::Observed<'_>,
     ) -> Result<Option<Proof>, Foreign> {
-        if let Some(odcid) = self.validate(peer, token, dcid, now) {
-            return Ok(Some(Proof::Retry(Returned(odcid))));
+        if token.is_empty() {
+            return Ok(None);
         }
-        if let Some(proof) =
-            address.and_then(|secret| Address(&secret.0).validate(peer, token, now))
-        {
-            return Ok(Some(Proof::Address(proof)));
+        let (expiry, rest) = token.split_first_chunk::<8>().ok_or(Foreign)?;
+        let (body, tag) = rest.split_last_chunk::<TOKEN_TAG_LEN>().ok_or(Foreign)?;
+        let expiry = u64::from_be_bytes(*expiry);
+        let live = now.unix_seconds() < expiry;
+        if Address::admit(token).is_ok() {
+            let (Some(secret), true) = (address, live) else {
+                return Ok(None);
+            };
+            let expected = Address(&secret.0).tag(peer, expiry, body);
+            return Ok(bool::from(tag.ct_eq(&expected)).then_some(Proof::Address(Validated(()))));
         }
-        Address::admit(token).map(|()| None)
-    }
-
-    fn validate(
-        &self,
-        peer: &path::Peer,
-        token: &[u8],
-        dcid: cid::Ref<'_>,
-        now: &epoch::Observed<'_>,
-    ) -> Option<cid::Id> {
-        if token.len() < Self::FIXED_LEN {
-            return None;
+        let (&len, bytes) = body.split_first().ok_or(Foreign)?;
+        if !live || bytes.len() < Self::MIN_ODCID || bytes.len() != usize::from(len) {
+            return Err(Foreign);
         }
-        let expiry = u64::from_be_bytes(token[..8].try_into().ok()?);
-        if now.unix_seconds() >= expiry {
-            return None;
-        }
-        let len = usize::from(token[8]);
-        if token.len() != Self::FIXED_LEN + len {
-            return None;
-        }
-        let odcid = cid::Ref::new(&token[9..9 + len]).ok()?;
-        let tag = &token[9 + len..];
-        let expected = self.tag(peer, odcid, dcid, expiry);
-        constant_time::verify_slices_are_equal(tag, &expected).ok()?;
-        Some(odcid.into_owned())
+        let odcid = cid::Ref::new(bytes).or(Err(Foreign))?;
+        let expected = self.tag(peer, odcid, route, expiry);
+        constant_time::verify_slices_are_equal(tag, &expected).or(Err(Foreign))?;
+        Ok(Some(Proof::Retry(Returned(odcid.into_owned()))))
     }
 
     pub(crate) fn attempt(&self, peer: &path::Peer, odcid: cid::Ref<'_>) -> u64 {
@@ -165,7 +154,7 @@ impl Retry {
         &self,
         peer: &path::Peer,
         odcid: cid::Ref<'_>,
-        cid: cid::Ref<'_>,
+        (cid, scope): (cid::Ref<'_>, Option<u8>),
         expiry: u64,
     ) -> [u8; TOKEN_TAG_LEN] {
         let mut ctx = address(&self.0, b"qretrytok", b"qretrytok-relay", peer, expiry);
@@ -173,6 +162,9 @@ impl Retry {
         ctx.update(odcid.into_slice());
         ctx.update(&[cid.length().get()]);
         ctx.update(cid.into_slice());
+        if let Some(home) = scope {
+            ctx.update(&[home]);
+        }
         ctx.finish()
     }
 }
@@ -230,25 +222,11 @@ impl Address<'_> {
         wire
     }
 
-    fn validate(
-        &self,
-        peer: &path::Peer,
-        wire: &[u8],
-        now: &epoch::Observed<'_>,
-    ) -> Option<Validated> {
-        let (expiry, rest) = wire.split_first_chunk::<8>()?;
-        let (nonce, tag) = rest.split_last_chunk::<TOKEN_TAG_LEN>()?;
-        let expiry = u64::from_be_bytes(*expiry);
-        if !matches!(nonce.len(), 0 | TOKEN_NONCE_LEN) || now.unix_seconds() >= expiry {
-            return None;
-        }
-        let expected = self.tag(peer, expiry, nonce);
-        bool::from(tag.ct_eq(&expected)).then_some(Validated(()))
-    }
-
     fn tag(&self, peer: &path::Peer, expiry: u64, nonce: &[u8]) -> [u8; TOKEN_TAG_LEN] {
         let mut ctx = address(self.0, b"qnewtoken", b"qnewtoken-relay", peer, expiry);
         ctx.update(nonce);
         ctx.finish()
     }
 }
+
+const _: () = assert!(Address::WIRE_LEN < Retry::FIXED_LEN + Retry::MIN_ODCID);

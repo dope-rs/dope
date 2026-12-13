@@ -4,7 +4,7 @@ use crate::common::{
     receive::client::Pull,
     recovery,
     retry::{
-        BIND, ENDPOINT, Events,
+        BIND, ENDPOINT, Events, budget,
         sender::{App, PAYLOAD},
         traces::Immediate,
     },
@@ -13,7 +13,7 @@ use crate::common::{
 use dope::core::executor::Build as _;
 use dope::{
     core::{
-        driver::{route::Id, storage},
+        driver::route::Id,
         executor::{
             drive::clock::{Bound, Span},
             session,
@@ -22,7 +22,7 @@ use dope::{
     runtime::shutdown,
 };
 use dope_quic::{
-    client::{self, EndpointSpec, SlotId, build},
+    client::{EndpointSpec, SlotId, build},
     conn::life::options::Options,
     errors::SendFailure,
     proto::{datagram::Arena, param},
@@ -78,11 +78,10 @@ fn reuses_sender_vacancy() {
         .map_err(|e| format!("{:?}", e.kind()))
         .expect("native driver creation")
         .run(
-            storage::Value::new(arena),
             (),
-            |(), loan, core, [d0, d1]: &mut [_; 2], seed| {
+            &arena,
+            |arena, _, core, [d0, d1]: &mut [_; 2], seed| {
                 let seeds = routes(seed);
-                let arena = loan.pinned().get_ref();
                 let capture = Capture::default();
                 let observed = Rc::clone(&capture.events);
                 let mut events = Pull::default();
@@ -107,10 +106,7 @@ fn reuses_sender_vacancy() {
                         options,
                         &mut events,
                         retry.clone(),
-                        client::Config {
-                            event_budget: 1,
-                            retry_budget: 1,
-                        },
+                        budget(1),
                     )
                     .bind(dial, driver, seeds.1, d1)
                     .expect("client endpoint");

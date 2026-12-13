@@ -47,16 +47,9 @@ impl<'scope> Observed<'scope> {
     pub(crate) fn expire(
         &self,
         lifetime: time::Positive,
-    ) -> Result<TokenExpiry<'scope>, time::Add> {
-        let value = self.value.try_add(lifetime.get())?;
+    ) -> Result<TokenExpiry<'scope>, time::Shift> {
+        let value = self.value.try_add(lifetime.get())?.floor_secs();
         Ok(TokenExpiry {
-            value,
-            _brand: self.brand,
-        })
-    }
-
-    pub(crate) fn renew(&self, value: time::Unix<time::Nanos>) -> Option<TokenExpiry<'scope>> {
-        (self.unix_seconds() < value.floor_secs().ticks()).then_some(TokenExpiry {
             value,
             _brand: self.brand,
         })
@@ -67,17 +60,13 @@ impl<'scope> Observed<'scope> {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct TokenExpiry<'scope> {
-    value: time::Unix<time::Nanos>,
+    value: time::Unix<time::Seconds>,
     _brand: Identity<'scope>,
 }
 
 impl TokenExpiry<'_> {
     pub(crate) const fn unix_seconds(&self) -> u64 {
-        self.value.floor_secs().ticks()
-    }
-
-    pub(crate) const fn instant(&self) -> time::Unix<time::Nanos> {
-        self.value
+        self.value.ticks()
     }
 }
 

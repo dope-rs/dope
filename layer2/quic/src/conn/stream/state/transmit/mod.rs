@@ -4,7 +4,7 @@ pub(in crate::conn) mod queue;
 mod state;
 
 pub(in crate::conn) use state::State;
-pub(in crate::conn) mod raw;
+pub(in crate::conn) mod emit;
 
 const FRAME_HEADER: u8 = 0x3f;
 const FRAME_WHOLE: u8 = 0x40;

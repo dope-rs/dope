@@ -35,7 +35,6 @@ use dope_tls::config::Ext as _;
 use rustls::{ServerConfig, pki_types::PrivatePkcs8KeyDer};
 
 #[test]
-#[ignore = "external: requires OpenSSL with QUIC support"]
 fn verified_handshake() {
     let mut args = clap::Command::new("quic-interop")
         .arg(
@@ -51,12 +50,8 @@ fn verified_handshake() {
         .expect("OpenSSL program");
     let program = path::absolute(program).expect("OpenSSL executable path");
     let cleanup = Cell::new(None);
-    let root = file::Directory::try_with(
-        path::Path::new(env!("CARGO_TARGET_TMPDIR")),
-        "quic-openssl",
-        |result| cleanup.set(Some(result)),
-    )
-    .expect("temporary path");
+    let root = file::Directory::try_new("quic-openssl", |result| cleanup.set(Some(result)))
+        .expect("temporary path");
     fs::write(root.path().join("cert.der"), CERT.as_ref()).expect("peer trust anchor");
     let mut tls = ServerConfig::try_tls13()
         .expect("TLS13 server builder")

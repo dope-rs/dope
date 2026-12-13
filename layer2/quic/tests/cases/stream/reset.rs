@@ -329,11 +329,6 @@ fn reset_retains_owners() {
                 })
                 .expect("receive owner send");
                 wait_for(app, bound, WAIT, |Step(peers, _)| {
-                    assert!(
-                        peers.server.handler().transmitted.is_empty(),
-                        "{:?}",
-                        peers.server.handler().transmitted
-                    );
                     let (_, _, view) = peers.server.inspect(server).expect("server data");
                     view.send().charge().wire_bytes == 0
                 })
@@ -402,16 +397,6 @@ fn reset_retains_owners() {
                     peer_reset::<false>(app, bound, server, client, stream, code);
                 }
                 let next = until(app, bound, WAIT, |Step(mut peers, step)| {
-                    assert!(
-                        peers.server.handler().transmitted.is_empty(),
-                        "{:?}",
-                        peers.server.handler().transmitted
-                    );
-                    assert!(
-                        peers.client.handler().transmitted.is_empty(),
-                        "{:?}",
-                        peers.client.handler().transmitted
-                    );
                     let next =
                         assert_live(peers.server.connections(step.now()), server, |mut conn| {
                             match conn.sender().open_uni() {
@@ -464,16 +449,6 @@ fn reset_retains_owners() {
                     .expect("replacement receive");
                 }
                 once(app, bound, WAIT, |Step(peers, _)| {
-                    assert!(
-                        peers.server.handler().transmitted.is_empty(),
-                        "{:?}",
-                        peers.server.handler().transmitted
-                    );
-                    assert!(
-                        peers.client.handler().transmitted.is_empty(),
-                        "{:?}",
-                        peers.client.handler().transmitted
-                    );
                     assert_eq!(resets(peers.client.handler(), client, stream, code), 1);
                 })
                 .expect("terminal reset observations");

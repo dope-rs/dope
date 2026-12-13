@@ -171,18 +171,10 @@ fn authenticate(kind: Kind, corrupt: bool) {
 }
 
 #[test]
-fn raw_certificate_rejected() {
-    authenticate(Kind::Raw, true);
-}
-
-#[test]
-fn rejects_x509_certificate() {
-    authenticate(Kind::X509, true);
-}
-
-#[test]
-fn x509_client_accepted() {
-    authenticate(Kind::X509, false);
+fn certificates() {
+    for (kind, corrupt) in [(Kind::Raw, true), (Kind::X509, true), (Kind::X509, false)] {
+        authenticate(kind, corrupt);
+    }
 }
 
 #[test]

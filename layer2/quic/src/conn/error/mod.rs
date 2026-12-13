@@ -30,7 +30,6 @@ pub enum Error {
     HeaderDecode,
     Frame(Fault),
     FrameBody(frame::Projection),
-    FrameLimit { actual: usize, maximum: usize },
     Handshake(wire::Handshake),
     Tls(wire::Tls),
     UnexpectedEpoch,
@@ -64,7 +63,7 @@ impl Error {
             Self::StreamLimit => Some(STREAM_LIMIT_ERROR),
             Self::StreamState => Some(STREAM_STATE_ERROR),
             Self::FinalSize => Some(FINAL_SIZE_ERROR),
-            Self::Frame(_) | Self::FrameLimit { .. } => Some(FRAME_ENCODING_ERROR),
+            Self::Frame(_) => Some(FRAME_ENCODING_ERROR),
             Self::TransportParameterMismatch | Self::Parameter(_) => {
                 Some(TRANSPORT_PARAMETER_ERROR)
             }

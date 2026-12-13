@@ -28,7 +28,7 @@ impl<'edit, 'owner, L> Remove<'edit, 'owner, L> {
 
     pub(super) fn commit(mut self) -> Option<Removed> {
         let (leaf, key) = self.leaf()?;
-        let node = self.edit.node_mut(leaf)?;
+        let mut node = self.edit.node_mut(leaf)?;
         if !node.is_leaf() {
             return None;
         }
@@ -62,9 +62,9 @@ impl<'edit, 'owner, L> Remove<'edit, 'owner, L> {
         self.path.trim(depth, key.widen());
         for _ in 0..closed::MAX_LEVELS {
             let node = self.edit.node(index)?;
-            let prior = node.last()?;
-            let interval = node.key(prior);
             let gap = node.end();
+            let prior = gap.previous()?;
+            let interval = node.key(prior);
             let leaf = node.is_leaf();
             let child = (!leaf).then(|| node.child(gap));
             let vacant = self.path.vacant()?;
@@ -97,24 +97,24 @@ impl<'edit, 'owner, L> Remove<'edit, 'owner, L> {
             if let Some((left, key_at)) = left {
                 let left = left.brand();
                 let peer = self.edit.node(left)?;
-                let peer_len = peer.len();
-                if peer_len > closed::MIN_KEYS {
+                let end = peer.end();
+                if end.index() > closed::MIN_KEYS {
                     let pivot = node.key(key_at);
                     if leaf != peer.is_leaf() {
                         return None;
                     }
-                    let last = peer.last()?;
+                    let last = end.previous()?;
                     let key = peer.key(last);
-                    let branch = peer.child(peer.end());
+                    let branch = peer.child(end);
 
-                    let node = self.edit.node_mut(index)?;
+                    let mut node = self.edit.node_mut(index)?;
                     node.insert::<false>(
                         array::Index::<{ closed::MAX_CHILDREN }>::at::<0>(),
                         pivot,
                         (!leaf).then_some(branch),
                     )?;
                     *self.edit.node_mut(owner)?.key_mut(key_at)? = key;
-                    self.edit.node_mut(left)?.set_len(peer_len - 1)?;
+                    self.edit.node_mut(left)?.set_len(last.widen());
                     return Some(Removed);
                 }
             }
@@ -130,10 +130,10 @@ impl<'edit, 'owner, L> Remove<'edit, 'owner, L> {
                     let key = peer.key(first);
                     let branch = peer.child(array::Index::<{ closed::MAX_CHILDREN }>::at::<0>());
 
-                    let node = self.edit.node_mut(index)?;
+                    let mut node = self.edit.node_mut(index)?;
                     node.insert::<true>(node.end(), pivot, (!leaf).then_some(branch))?;
                     *self.edit.node_mut(owner)?.key_mut(key_at)? = key;
-                    let node = self.edit.node_mut(right)?;
+                    let mut node = self.edit.node_mut(right)?;
                     node.remove::<false>(first)?;
                     return Some(Removed);
                 }

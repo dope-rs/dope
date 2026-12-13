@@ -2,9 +2,7 @@ use crate::conn::{
     self,
     life::options::capacity,
     wire::crypto::tx::{
-        bytes,
-        commit::{self, Commit},
-        limit,
+        bytes, limit,
         stores::{
             self,
             table::{self, prepared::Selection},
@@ -22,31 +20,24 @@ pub(in crate::conn) struct Tx {
 }
 
 impl Tx {
-    pub(in crate::conn) unsafe fn write<const PROBE: bool, W: frame::raw::Writer<true>>(
+    pub(in crate::conn) fn write<const PROBE: bool, W: frame::Writer>(
         &mut self,
         epoch: conn::Epoch,
         room: usize,
         out: &mut W,
-    ) -> Result<Option<Selection<'_>>, W::ExactError> {
-        let Some(commit) = self.select::<PROBE>(epoch, room) else {
-            return Ok(None);
-        };
-        let record = commit.record();
-        let Some(data) = self.bytes.slice(epoch, record) else {
-            return Ok(None);
-        };
+    ) -> Option<Selection<'_>> {
+        let chosen = Selection::select::<PROBE>(self, epoch, room)?;
+        let record = chosen.record;
+        let data = chosen.bytes.slice(epoch, record)?;
         let offset = varint::VarInt::from_bounded(bounded::U64::mask(record.offset()));
         let len = varint::VarInt::from_bounded(bounded::U64::mask(record.len() as u64));
-        // SAFETY: the selection admitted header plus this unchanged original Tx slice.
-        unsafe {
-            out.write([
-                &[frame::TYPE_CRYPTO],
-                offset.pack().as_ref(),
-                len.pack().as_ref(),
-                data,
-            ])
-        }?;
-        Ok(Some(Selection { tx: self, commit }))
+        out.write([
+            &[frame::TYPE_CRYPTO],
+            offset.pack().as_ref(),
+            len.pack().as_ref(),
+            data,
+        ]);
+        Some(chosen)
     }
 
     pub(in crate::conn) fn try_new(
@@ -59,32 +50,20 @@ impl Tx {
     }
 
     pub(in crate::conn) fn has_sendable(&self, epoch: conn::Epoch) -> bool {
-        self.deliveries.has_ready(epoch) || self.bytes.has_unsent(epoch)
-    }
-
-    fn select<const PROBE: bool>(&self, epoch: conn::Epoch, room: usize) -> Option<Commit> {
-        if PROBE {
-            let commit = self.deliveries.probe(epoch)?;
-            let record = commit.record();
-            if record.len() > limit(room, record.offset()) {
-                return None;
-            }
-            return Some(commit);
-        }
-        let ready = self.deliveries.ready(epoch);
-        let range = match ready {
-            Some((_, range)) => Some(range),
-            None => self.bytes.peek_unsent(epoch),
-        }?;
-        let (record, rest) = range.split(limit(room, range.offset()))?;
-        Some(Commit(match ready {
-            Some((key, _)) => commit::State::Ready { key, record, rest },
-            None => commit::State::Fresh { epoch, record },
-        }))
+        self.deliveries.ready(epoch).is_some() || self.bytes.has_unsent(epoch)
     }
 
     pub(in crate::conn) fn can_write(&self, epoch: conn::Epoch, room: usize) -> bool {
-        self.select::<false>(epoch, room).is_some()
+        let range = match self.deliveries.ready(epoch) {
+            Some(range) => *range,
+            None => {
+                let Some(range) = self.bytes.peek_unsent(epoch) else {
+                    return false;
+                };
+                range
+            }
+        };
+        limit(room, range.offset()) != 0
     }
 
     pub(in crate::conn) fn acknowledge(&mut self, handle: stores::Key) {
@@ -98,10 +77,6 @@ impl Tx {
         }
     }
 
-    pub(in crate::conn) fn arm_probes(&mut self, epoch: conn::Epoch) {
-        self.deliveries.arm_probes(epoch)
-    }
-
     pub(in crate::conn) fn discard(&mut self, epoch: conn::Epoch) {
         self.deliveries.clear(epoch);
         self.bytes.discard(epoch);
@@ -110,10 +85,6 @@ impl Tx {
     pub(in crate::conn) fn retry(&mut self) {
         self.deliveries.clear(conn::Epoch::Initial);
         self.bytes.retry(conn::Epoch::Initial);
-    }
-
-    pub(in crate::conn) fn bytes(&self, epoch: conn::Epoch) -> &[u8] {
-        self.bytes.bytes(epoch)
     }
 }
 

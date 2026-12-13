@@ -1,6 +1,7 @@
 use crate::conn::stream::resident::slot::store::recv::map;
 use crate::errors::detail;
 pub use extent::Extent;
+use o3::buffer::write::consume::Consume as _;
 use o3::{
     alloc,
     buffer::{
@@ -11,7 +12,6 @@ use o3::{
     depot::capacity,
     mem::rc,
 };
-use o3::{alloc::BoxSliceExt as _, buffer::write::consume::Consume as _};
 pub(crate) use sealed::batch::Batch;
 pub use sealed::buffer::RecvBuffer;
 use std::mem;
@@ -20,7 +20,7 @@ use storage::range;
 mod extent;
 mod sealed;
 
-pub(crate) mod outbound;
+pub(crate) mod cache;
 pub mod release;
 pub(crate) mod retain;
 pub mod send;
@@ -132,7 +132,7 @@ pub enum Layout {
 /// Its `AsRef<[u8]>` length remains stable while the value is owned.
 pub trait Recv: AsRef<[u8]> + Sized {
     #[doc(hidden)]
-    type Ready: map::raw::Queue<Self>;
+    type Ready: map::Queue<Self>;
     #[doc(hidden)]
     fn layout(&self) -> Layout;
     fn try_copy(bytes: &[u8]) -> Result<Self, Capacity>;
@@ -156,10 +156,12 @@ impl Recv for Vec<u8> {
     }
 
     fn try_copy(bytes: &[u8]) -> Result<Self, Capacity> {
-        let owned = Box::<[u8]>::try_copy(bytes).map_err(|error| Capacity::Allocation {
-            error: error.into(),
-            requested: bytes.len(),
-        })?;
+        let owned = alloc::Global
+            .try_copy(bytes)
+            .map_err(|error| Capacity::Allocation {
+                error: error.into(),
+                requested: bytes.len(),
+            })?;
         Ok(owned.into_vec())
     }
 
@@ -203,5 +205,3 @@ const _: () = {
 const _: () = {
     assert!(mem::align_of::<send::Buffer<'static>>() == mem::align_of::<Vec<u8>>());
 };
-
-const _: () = assert!(mem::size_of::<send::Copied>() == mem::size_of::<Vec<u8>>());

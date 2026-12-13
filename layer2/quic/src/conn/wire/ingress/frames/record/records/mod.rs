@@ -8,11 +8,13 @@ use crate::wire::{
     stream::{Direction, Id, Initiator},
     varint,
 };
-use frame::{body, close, decode, decode::error::Fault};
+use frame::{close, decode, decode::error::Fault};
 use o3::base::Either;
 use o3::buffer::storage::NonEmpty;
-use o3::depot::{array::init, capacity};
-use o3::mem::slice::Ext as _;
+use o3::depot::{
+    array::{Radix, init},
+    capacity,
+};
 use record::{FrameRecord, Kind, Spaces, Status, spaces};
 use std::{collections::VecDeque, ops::Range, vec::IntoIter};
 
@@ -90,8 +92,8 @@ impl Payloads {
 
 impl<'slots, 'wire, 'r, 'recv> Records<'_, '_, 'slots, 'wire, 'r, 'recv, '_, '_> {
     pub(in crate::conn::wire::ingress::frames) fn sort(&mut self) {
-        sealed::sort(self.receives, self.frames);
-        sealed::sort(self.sends, self.frames);
+        Radix::sort(self.receives, self.frames, |row| row.id.get());
+        Radix::sort(self.sends, self.frames, |row| row.id.get());
     }
 
     pub(super) fn as_slice(&self) -> &[FrameRecord<'wire>] {
@@ -100,11 +102,20 @@ impl<'slots, 'wire, 'r, 'recv> Records<'_, '_, 'slots, 'wire, 'r, 'recv, '_, '_>
     pub(in crate::conn) fn get(&self, index: capacity::Key<'slots, u8>) -> &FrameRecord<'wire> {
         self.frames.get(index)
     }
-    pub(in crate::conn) fn order(&self) -> &[capacity::Key<'slots, u8>] {
-        self.receives.as_slice()
-    }
-    pub(in crate::conn) fn receive_id(&self, index: capacity::Key<'slots, u8>) -> Id {
-        self.frames.get(index).id
+    pub(in crate::conn) fn group(
+        &self,
+        index: capacity::Key<'slots, u8>,
+    ) -> Option<(Id, &[capacity::Key<'slots, u8>], record::Reserve)> {
+        let frame = self.frames.get(index);
+        let Kind::Stream(record::StreamRecord {
+            admission: Status::Stream(Some(reserve)),
+            ..
+        }) = &frame.kind
+        else {
+            return None;
+        };
+        let span = usize::from(reserve.first)..=usize::from(reserve.last);
+        Some((frame.id, self.receives.as_slice().get(span)?, *reserve))
     }
     pub(in crate::conn) fn source(
         &self,
@@ -151,15 +162,12 @@ impl<'slots, 'wire, 'r, 'recv> Records<'_, '_, 'slots, 'wire, 'r, 'recv, '_, '_>
         let mut count = 0;
         while let Some((&kind, tail)) = rest.split_first() {
             if kind == frame::TYPE_PADDING {
-                rest = rest.split_while(|&byte| byte == frame::TYPE_PADDING).1;
+                rest = tail;
                 continue;
             }
             let slot = if issue.is_none() {
                 let Some(slot) = self.frames.vacancy() else {
-                    return Err(conn::Error::FrameLimit {
-                        actual: count + 1,
-                        maximum: conn::MAX_FRAMES_PER_PACKET,
-                    });
+                    return Ok(Some(full(detail::Slot::Frame)));
                 };
                 if packet.allows(kind, local) {
                     Some(slot)
@@ -169,10 +177,7 @@ impl<'slots, 'wire, 'r, 'recv> Records<'_, '_, 'slots, 'wire, 'r, 'recv, '_, '_>
                 }
             } else {
                 if count == conn::MAX_FRAMES_PER_PACKET {
-                    return Err(conn::Error::FrameLimit {
-                        actual: count + 1,
-                        maximum: conn::MAX_FRAMES_PER_PACKET,
-                    });
+                    return Ok(Some(full(detail::Slot::Frame)));
                 }
                 None
             };
@@ -254,13 +259,10 @@ impl<'slots, 'wire, 'r, 'recv> Records<'_, '_, 'slots, 'wire, 'r, 'recv, '_, '_>
                             (bytes, len)
                         };
                         Fault::check_span(offset, len)?;
+                        let end = body.len() - cursor.rest().len();
                         Kind::Stream(record::StreamRecord {
                             offset,
-                            wire: {
-                                let extent = body::locate(body, bytes);
-                                extent.start as u16..extent.end as u16
-                            },
-                            reserve: record::Reserve::default(),
+                            wire: (end - bytes.len()) as u16..end as u16,
                             boundary: if t & frame::STREAM_FLAG_FIN != 0 {
                                 frame::Boundary::End
                             } else {
@@ -312,7 +314,8 @@ impl<'slots, 'wire, 'r, 'recv> Records<'_, '_, 'slots, 'wire, 'r, 'recv, '_, '_>
                         if slot.is_none() {
                             break 'row None;
                         }
-                        let data = body::locate(body, bytes);
+                        let end = body.len() - cursor.rest().len();
+                        let data = end - bytes.len()..end;
                         let payload = match self.payloads.datagram(
                             data.len(),
                             cursor.used().get(),
@@ -359,9 +362,10 @@ impl<'slots, 'wire, 'r, 'recv> Records<'_, '_, 'slots, 'wire, 'r, 'recv, '_, '_>
                         };
                         let len = cursor.varint()?;
                         let reason = cursor.data(len)?;
+                        let end = body.len() - cursor.rest().len();
                         Kind::ConnectionClose {
                             code,
-                            reason: body::locate(body, reason),
+                            reason: end - reason.len()..end,
                         }
                     }
                     _ => {
@@ -414,10 +418,14 @@ fn push_index<'slots>(
         vacancy.insert(index);
         None
     } else {
-        Some(detail::Plan::Capacity(detail::Capacity {
-            slot,
-            needed: conn::MAX_FRAMES_PER_PACKET + 1,
-            available: conn::MAX_FRAMES_PER_PACKET,
-        }))
+        Some(full(slot))
     }
+}
+
+fn full(slot: detail::Slot) -> detail::Plan {
+    detail::Plan::Capacity(detail::Capacity {
+        slot,
+        needed: conn::MAX_FRAMES_PER_PACKET + 1,
+        available: conn::MAX_FRAMES_PER_PACKET,
+    })
 }

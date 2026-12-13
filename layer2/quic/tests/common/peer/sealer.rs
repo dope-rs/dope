@@ -1,3 +1,4 @@
+use crate::common::suite;
 use dope::core::io::datagram::ReceiveError;
 use dope::manifold::network::datagram::RejectCause;
 use dope_quic::runtime::mux::handler::{Observe, SocketEvent};
@@ -5,10 +6,11 @@ use dope_quic::{conn::wire::ingress::events, runtime::mux::handler::writable};
 use dope_quic::{
     conn::{id, scope::Access},
     errors,
-    runtime::{endpoint, mux::handler},
+    runtime::mux::handler,
     stream::release,
 };
-use o3::alloc::{self, VecExt};
+use o3::alloc;
+use o3::base::cell::region;
 use o3::base::marker::ThreadBound;
 use o3::buffer::hold::evidence;
 use rustls::crypto::cipher::{AeadKey, Iv};
@@ -167,7 +169,9 @@ impl Raw {
             });
         }
 
-        let mut out = Vec::try_new(total).map_err(SealError::Allocation)?;
+        let mut out = alloc::Global
+            .try_vec(total)
+            .map_err(SealError::Allocation)?;
         out.extend_from_slice(header);
         out.extend_from_slice(data);
         out.resize(body, 0);
@@ -351,13 +355,15 @@ impl<const N: usize, const ENCRYPT: bool, const DECRYPT: bool> quic::HeaderProte
     }
 }
 
-#[derive(Default)]
+type Reports<'d> = (
+    Option<errors::Receive>,
+    Option<errors::Transmit<id::Driver<'d>, 0>>,
+);
+
 pub struct Faults<'d> {
     pub receive_error: Option<ReceiveError>,
     pub rejected: Option<RejectCause>,
-
-    pub receive: Option<errors::Receive>,
-    pub transmit: Option<errors::Transmit<id::Driver<'d>, 0>>,
+    pub reports: region::Value<region::Identity<'d>, Reports<'d>>,
 }
 
 impl<'d> handler::Handler<'d, 0, Vec<u8>> for &mut Faults<'d> {
@@ -373,18 +379,14 @@ impl<'d> handler::Handler<'d, 0, Vec<u8>> for &mut Faults<'d> {
     }
 
     fn packet_error(self: Pin<&mut Self>, _: SocketAddr, error: errors::Receive, _: usize) {
-        assert!(self.get_mut().receive.replace(error).is_none());
+        assert!(self.get_mut().reports.get_mut().0.replace(error).is_none());
     }
 
     fn observer(
         self: Pin<&mut Self>,
         interest: handler::Interest,
     ) -> Option<impl for<'event> Observe<SocketEvent<'event, id::Driver<'d>, 0>>> {
-        matches!(
-            interest,
-            handler::Interest::Transmit | handler::Interest::Socket
-        )
-        .then_some(self)
+        suite::is_observed::<false>(interest).then_some(self)
     }
 }
 
@@ -392,7 +394,7 @@ impl<'event, 'd> Observe<SocketEvent<'event, id::Driver<'d>, 0>> for Pin<&mut &m
     fn observe(self, event: SocketEvent<'event, id::Driver<'d>, 0>) {
         match event {
             SocketEvent::Transmit(error) => {
-                assert!(self.get_mut().transmit.replace(error).is_none());
+                assert!(self.get_mut().reports.get_mut().1.replace(error).is_none());
             }
             SocketEvent::Receive(_, error) => {
                 self.get_mut().receive_error.get_or_insert(error);
@@ -410,23 +412,3 @@ impl<'d> release::Sink<id::Handle<id::Driver<'d>, 0>> for Pin<&mut &mut Faults<'
 }
 
 impl<'d> events::Sink<id::Handle<id::Driver<'d>, 0>, &SocketAddr> for Pin<&mut &mut Faults<'d>> {}
-
-// SAFETY: only the original error fields are borrowed; the installed handler stays in place.
-unsafe impl<'d> endpoint::raw::Control<'d, 0> for &mut Faults<'d> {
-    type View<'scope>
-        = (
-        &'scope mut Option<errors::Receive>,
-        &'scope mut Option<errors::Transmit<id::Driver<'d>, 0>>,
-    )
-    where
-        Self: 'scope,
-        'd: 'scope;
-
-    unsafe fn root<'scope>(handler: Pin<&'scope mut Self>) -> Self::View<'scope>
-    where
-        'd: 'scope,
-    {
-        let handler = &mut **handler.get_mut();
-        (&mut handler.receive, &mut handler.transmit)
-    }
-}

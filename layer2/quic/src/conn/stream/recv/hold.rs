@@ -14,13 +14,13 @@ use recv::map;
 ///
 /// A retained driver owner keeps its independent storage lifetime too:
 #[must_use = "receive credit remains held until this value is released"]
-pub struct Held<'conn, B: stream::Recv> {
+pub struct Held<'conn, B: stream::Recv, Z = ()> {
     held: map::Held<B>,
-    brand: Identity<'conn>,
+    brand: Identity<'conn, 0, Z>,
 }
 
-impl<'conn, B: stream::Recv> Held<'conn, B> {
-    pub(in crate::conn) fn new(held: map::Held<B>, brand: Identity<'conn>) -> Self {
+impl<'conn, B: stream::Recv, Z> Held<'conn, B, Z> {
+    pub(in crate::conn) fn new(held: map::Held<B>, brand: Identity<'conn, 0, Z>) -> Self {
         Self { held, brand }
     }
 
@@ -32,7 +32,7 @@ impl<'conn, B: stream::Recv> Held<'conn, B> {
         self.len() == 0
     }
 
-    pub fn into_parts(self) -> (B, credit::Credit<'conn>) {
+    pub fn into_parts(self) -> (B, credit::Credit<'conn, true, Z>) {
         let (buffer, credit) = self.held.into_parts();
         (buffer, credit::Credit::new(self.brand, credit))
     }
@@ -41,7 +41,7 @@ impl<'conn, B: stream::Recv> Held<'conn, B> {
     /// required for storage beyond this connection scope.
     pub fn detach<'d, const DOMAIN: u8, const TRACKED: usize>(
         self,
-        streams: &mut Access<'conn, 'd, DOMAIN, B, TRACKED>,
+        streams: &mut Access<'conn, 'd, DOMAIN, B, TRACKED, Z>,
     ) -> Detached<B> {
         Detached {
             receipt: credits::Receipt::new(streams.registry().origin(), self.held),
@@ -50,7 +50,7 @@ impl<'conn, B: stream::Recv> Held<'conn, B> {
 
     pub fn release<'d, const DOMAIN: u8, const TRACKED: usize>(
         self,
-        streams: &mut Access<'conn, 'd, DOMAIN, B, TRACKED>,
+        streams: &mut Access<'conn, 'd, DOMAIN, B, TRACKED, Z>,
     ) -> B {
         let (buffer, credit) = self.into_parts();
         credit.release(streams);
@@ -58,7 +58,7 @@ impl<'conn, B: stream::Recv> Held<'conn, B> {
     }
 }
 
-impl<B: stream::Recv> AsRef<[u8]> for Held<'_, B> {
+impl<B: stream::Recv, Z> AsRef<[u8]> for Held<'_, B, Z> {
     fn as_ref(&self) -> &[u8] {
         self.held.as_ref()
     }
@@ -91,19 +91,19 @@ impl<B: stream::Recv> Detached<B> {
 
     /// Re-establishes compile-time connection auth after one dynamic
     /// owner check.
-    pub fn rebind<'conn, 'd, const DOMAIN: u8, const TRACKED: usize>(
+    pub fn rebind<'conn, 'd, const DOMAIN: u8, const TRACKED: usize, Z>(
         self,
-        streams: &mut Access<'conn, 'd, DOMAIN, B, TRACKED>,
-    ) -> Result<Held<'conn, B>, ReleaseError<Self>> {
+        streams: &mut Access<'conn, 'd, DOMAIN, B, TRACKED, Z>,
+    ) -> Result<Held<'conn, B, Z>, ReleaseError<Self>> {
         if !streams.registry().is_origin(&self.receipt) {
             return Err(ReleaseError::new(ErrorKind::ForeignConnection, self));
         }
         Ok(Held::new(self.receipt.into_parts().1, streams.brand()))
     }
 
-    pub fn release<'d, const DOMAIN: u8, const TRACKED: usize>(
+    pub fn release<'d, const DOMAIN: u8, const TRACKED: usize, Z>(
         self,
-        streams: &mut Access<'_, 'd, DOMAIN, B, TRACKED>,
+        streams: &mut Access<'_, 'd, DOMAIN, B, TRACKED, Z>,
     ) -> Result<B, ReleaseError<Self>> {
         self.rebind(streams).map(|held| held.release(streams))
     }

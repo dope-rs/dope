@@ -11,26 +11,6 @@ pub(in crate::conn) struct Node {
     pub(in crate::conn::stream) binding: u32,
 }
 
-#[derive(Clone, Copy)]
-pub(in crate::conn::stream) struct Slot<const SEND: bool>(u32);
-
-impl<const SEND: bool> From<&Node> for Slot<SEND> {
-    fn from(node: &Node) -> Self {
-        Self(node.word::<SEND>())
-    }
-}
-
-impl<const SEND: bool> Slot<SEND> {
-    pub(in crate::conn::stream) const fn index(self) -> Option<u32> {
-        let slot = self.0 & SLOT_MASK;
-        if slot < SLOT_CLAIMED {
-            Some(slot)
-        } else {
-            None
-        }
-    }
-}
-
 impl Node {
     pub(super) const fn new() -> Self {
         Self {
@@ -45,7 +25,12 @@ impl Node {
     }
 
     pub(in crate::conn) const fn slot<const SEND: bool>(&self) -> Option<u32> {
-        Slot::<SEND>(self.word::<SEND>()).index()
+        let slot = self.word::<SEND>() & SLOT_MASK;
+        if slot < SLOT_CLAIMED {
+            Some(slot)
+        } else {
+            None
+        }
     }
 
     pub(in crate::conn) const fn has_event<const SEND: bool>(&self) -> bool {
@@ -65,4 +50,4 @@ impl Node {
     }
 }
 
-const _: () = assert!(std::mem::size_of::<Node>() == 3 * std::mem::size_of::<u32>());
+const _: () = assert!(size_of::<Node>() == 3 * size_of::<u32>());

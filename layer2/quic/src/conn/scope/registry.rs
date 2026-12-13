@@ -8,30 +8,33 @@ use crate::{
 };
 use o3::base::cell::region::Identity;
 
-pub struct Registry<'a, 'conn, 'd, B: Recv> {
+pub struct Registry<'a, 'conn, 'd, B: Recv, Z = ()> {
     pub(super) streams: &'a Streams<'d, B>,
-    pub(super) brand: Identity<'conn>,
+    pub(super) brand: Identity<'conn, 0, Z>,
 }
 
-impl<'conn, B: Recv> Registry<'_, 'conn, '_, B> {
-    pub fn resolve_send(&self, id: Id) -> Result<id::Identity<'conn, 0>, Error> {
+impl<'conn, B: Recv, Z> Registry<'_, 'conn, '_, B, Z> {
+    pub fn resolve_send(&self, id: Id) -> Result<id::Identity<'conn, 0, Z>, Error> {
         state::Access::Send.check(id, self.streams.local())?;
         Ok(id::Identity::new(self.brand, id))
     }
 
-    pub fn resolve_recv(&self, id: Id) -> Result<id::Identity<'conn, 1>, Error> {
+    pub fn resolve_recv(&self, id: Id) -> Result<id::Identity<'conn, 1, Z>, Error> {
         state::Access::Receive.check(id, self.streams.local())?;
         Ok(id::Identity::new(self.brand, id))
     }
 
-    pub fn resolve_bidi(&self, id: Id) -> Result<id::Identity<'conn, 2>, Error> {
+    pub fn resolve_bidi(&self, id: Id) -> Result<id::Identity<'conn, 2, Z>, Error> {
         if matches!(id.direction(), Direction::Uni) {
             return Err(Error::InvalidDirection);
         }
         Ok(id::Identity::new(self.brand, id))
     }
 
-    pub fn try_recv_eof(&self, handle: resident::Handle<'conn>) -> Result<bool, resident::Stale> {
+    pub fn try_recv_eof(
+        &self,
+        handle: resident::Handle<'conn, Z>,
+    ) -> Result<bool, resident::Stale> {
         let local = handle.local();
         let streams = self.streams;
         Ok(streams
@@ -50,17 +53,23 @@ impl<'conn, B: Recv> Registry<'_, 'conn, '_, B> {
         self.streams.state.resident.key(id)
     }
 
-    pub fn handle(&self, id: Id) -> Option<resident::Handle<'conn>> {
+    pub fn handle(&self, id: Id) -> Option<resident::Handle<'conn, Z>> {
         let key = self.resident_key(id)?;
-        Some(resident::Handle::new(resident::Local::new(id, key)))
+        Some(resident::Handle::new(
+            resident::Local::new(id, key),
+            self.brand,
+        ))
     }
 
-    pub fn handle_key(&self, key: resident::Key) -> Option<resident::Handle<'conn>> {
+    pub fn handle_key(&self, key: resident::Key) -> Option<resident::Handle<'conn, Z>> {
         let id = self.streams.state.resident.id(key)?;
-        Some(resident::Handle::new(resident::Local::new(id, key)))
+        Some(resident::Handle::new(
+            resident::Local::new(id, key),
+            self.brand,
+        ))
     }
 
-    pub fn is_recv_eof(&self, stream: id::Identity<'conn, 1>) -> bool {
+    pub fn is_recv_eof(&self, stream: id::Identity<'conn, 1, Z>) -> bool {
         self.streams.has_recv_fin::<true>(stream.id())
     }
 

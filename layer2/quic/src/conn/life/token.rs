@@ -1,7 +1,4 @@
-use o3::{
-    alloc::{self, BoxSliceExt as _},
-    buffer::storage::NonEmpty,
-};
+use o3::{alloc, buffer::storage::NonEmpty};
 use std::net::SocketAddr;
 
 pub(crate) struct Token(Vec<u8>);
@@ -20,7 +17,7 @@ impl Token {
             *peer = address;
             return Ok(());
         }
-        let wire = Box::<[u8]>::try_copy(value.as_ref())?.into_vec();
+        let wire = alloc::Global.try_copy(value.as_ref())?.into_vec();
         *slot = Some((Self(wire), address));
         Ok(())
     }

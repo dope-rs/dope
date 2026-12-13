@@ -1,4 +1,6 @@
-use crate::conn::stream::state::transmit::queue::{CONTROL, Core, Handle, Phase, Slot, Work, mask};
+use crate::conn::stream::state::transmit::queue::{
+    CONTROL, Core, Handle, Map, Phase, Slot, Work, mask,
+};
 use crate::conn::{
     self,
     output::{control, delivery},
@@ -59,122 +61,125 @@ impl Schedule {
                         && permit
                         && control.storage.available().raw() != 0)))
     }
+}
 
-    pub(in crate::conn::stream::state::transmit) fn snapshot(
-        &mut self,
-        core: &mut Core,
-        window: &mut Vec<Handle>,
-        peer: &peer::Peer,
-        control: &mut control::State,
-        (work, permit): (usize, bool),
-        admit: &Local,
-    ) -> Result<(), control::Admission> {
-        const {
-            assert!(conn::STREAM_SCHEDULE_WORK_LIMIT <= u8::MAX as usize + 1);
-        }
-        if !self.consumed && !window.is_empty() {
-            return Ok(());
-        }
-        for handle in &*window {
-            let Some(mut entry) = core.occupied(handle.0) else {
-                continue;
-            };
-            self.reconcile(entry.get().work(peer, control, permit), &mut entry);
-        }
-        self.consumed = false;
-        window.clear();
-        let local = admit.next[0].initiator();
-        let allowed = admit.all_allowed();
-        let room = control.storage.available().get();
-        if self.waiting & CONTROL != 0 && permit && room != 0 {
-            self.dirty = true;
-            self.waiting &= !CONTROL;
-        }
-        if self.readmit == 0 && mem::take(&mut self.recheck) {
-            self.readmit = core.slot_count();
-            self.waiting = 0;
-        }
-        let recheck = self.readmit.min(conn::STREAM_SCHEDULE_WORK_LIMIT as u32);
-        for _ in 0..recheck {
-            self.readmit -= 1;
-            let Some(mut entry) = core.bind_at(self.readmit) else {
-                continue;
-            };
-            if allowed || admit.allows(streams::Relative::new(entry.id(), local)) {
-                self.reconcile(entry.get().work(peer, control, permit), &mut entry);
-            } else {
-                self.waiting |= mask(entry.id().direction());
-                entry.set_active(false);
-            }
-        }
-        if self.remaining == 0 && mem::take(&mut self.dirty) {
-            self.remaining = core.restart();
-        }
-        let mut quota = work.min(room);
-        let mut result = Ok(());
-        for _ in 0..(self.remaining as usize).min(conn::STREAM_SCHEDULE_WORK_LIMIT) {
-            let Some(mut active) = core.active() else {
-                self.remaining = 0;
-                break;
-            };
-            let id = active.id();
-            let remove = if allowed || admit.allows(streams::Relative::new(id, local)) {
-                match active.get_mut().deferred() {
-                    Some((phase, code, size)) if quota != 0 => {
-                        let owner = match control
-                            .storage
-                            .try_insert(delivery::Control::ResetStream(id, code, size))
-                        {
-                            Ok(owner) => owner,
-                            Err(error) => {
-                                result = Err(error);
-                                break;
-                            }
-                        };
-                        *phase = Phase::Reset { code, owner };
-                        quota -= 1;
-                        true
-                    }
-                    Some(_) => {
-                        if permit {
-                            if room <= work {
-                                self.waiting |= CONTROL;
-                            } else {
-                                self.dirty = true;
-                            }
-                        }
-                        false
-                    }
-                    None => {
-                        window.push(Handle::from_storage(active.handle()));
-                        false
-                    }
-                }
-            } else {
-                self.waiting |= mask(id.direction());
-                true
-            };
-            let wrapped = active.advance();
-            if remove {
-                active.deactivate();
-            }
-            self.remaining -= 1;
-            if wrapped.is_break() {
-                self.remaining = 0;
-                break;
-            }
-        }
-        self.start = match NonZero::new(window.len()) {
-            Some(len) => (usize::from(self.phase) % len) as u8,
-            None => 0,
-        };
-        if self.remaining == 0 {
-            self.phase = if core.length() == 0 {
-                0
-            } else {
-                self.phase.wrapping_add(1)
-            };
-        }
-        result
+pub(in crate::conn::stream::state::transmit) fn snapshot(
+    map: &mut Map<'_>,
+    window: &mut Vec<Handle>,
+    peer: &peer::Peer,
+    control: &mut control::State,
+    (work, permit): (usize, bool),
+    admit: &Local,
+) -> Result<(), control::Admission> {
+    const {
+        assert!(conn::STREAM_SCHEDULE_WORK_LIMIT <= u8::MAX as usize + 1);
     }
+    let core = &mut map.core;
+    let schedule = &mut map.storage.data.schedule;
+    if !schedule.consumed && !window.is_empty() {
+        return Ok(());
+    }
+    for handle in &*window {
+        let Some(mut entry) = core.occupied(handle.0) else {
+            continue;
+        };
+        schedule.reconcile(entry.get().work(peer, control, permit), &mut entry);
+    }
+    schedule.consumed = false;
+    window.clear();
+    let local = admit.next[0].initiator();
+    let allowed = admit.all_allowed();
+    let room = control.storage.available().get();
+    if schedule.waiting & CONTROL != 0 && permit && room != 0 {
+        schedule.dirty = true;
+        schedule.waiting &= !CONTROL;
+    }
+    if schedule.readmit == 0 && mem::take(&mut schedule.recheck) {
+        schedule.readmit = core.slot_count();
+        schedule.waiting = 0;
+    }
+    let recheck = schedule
+        .readmit
+        .min(conn::STREAM_SCHEDULE_WORK_LIMIT as u32);
+    for _ in 0..recheck {
+        schedule.readmit -= 1;
+        let Some(mut entry) = core.bind_at(schedule.readmit) else {
+            continue;
+        };
+        if allowed || admit.allows(streams::Relative::new(entry.id(), local)) {
+            schedule.reconcile(entry.get().work(peer, control, permit), &mut entry);
+        } else {
+            schedule.waiting |= mask(entry.id().direction());
+            entry.set_active(false);
+        }
+    }
+    if schedule.remaining == 0 && mem::take(&mut schedule.dirty) {
+        schedule.remaining = core.restart();
+    }
+    let mut quota = work.min(room);
+    let mut result = Ok(());
+    for _ in 0..(schedule.remaining as usize).min(conn::STREAM_SCHEDULE_WORK_LIMIT) {
+        let Some(mut active) = core.active() else {
+            schedule.remaining = 0;
+            break;
+        };
+        let id = active.id();
+        let remove = if allowed || admit.allows(streams::Relative::new(id, local)) {
+            match active.get_mut().deferred() {
+                Some((phase, code, size)) if quota != 0 => {
+                    let owner = match control
+                        .storage
+                        .try_insert(delivery::Control::ResetStream(id, code, size))
+                    {
+                        Ok(owner) => owner,
+                        Err(error) => {
+                            result = Err(error);
+                            break;
+                        }
+                    };
+                    *phase = Phase::Reset { code, owner };
+                    quota -= 1;
+                    true
+                }
+                Some(_) => {
+                    if permit {
+                        if room <= work {
+                            schedule.waiting |= CONTROL;
+                        } else {
+                            schedule.dirty = true;
+                        }
+                    }
+                    false
+                }
+                None => {
+                    window.push(Handle::from_storage(active.handle()));
+                    false
+                }
+            }
+        } else {
+            schedule.waiting |= mask(id.direction());
+            true
+        };
+        let wrapped = active.advance();
+        if remove {
+            active.deactivate();
+        }
+        schedule.remaining -= 1;
+        if wrapped.is_break() {
+            schedule.remaining = 0;
+            break;
+        }
+    }
+    schedule.start = match NonZero::new(window.len()) {
+        Some(len) => (usize::from(schedule.phase) % len) as u8,
+        None => 0,
+    };
+    if schedule.remaining == 0 {
+        schedule.phase = if core.length() == 0 {
+            0
+        } else {
+            schedule.phase.wrapping_add(1)
+        };
+    }
+    result
 }

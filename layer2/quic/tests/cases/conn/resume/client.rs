@@ -1,5 +1,6 @@
 use crate::assert_live;
 use crate::common::suite::drive::{Step, WAIT, once};
+use crate::common::suite::mux::version::try_wire;
 use crate::common::{
     peer::{self, udp},
     protocol, recovery,
@@ -37,7 +38,7 @@ use dope_quic::{
     stream::send,
     wire::{
         frame,
-        packet::{cid, kind},
+        packet::{cid, kind, long},
     },
 };
 use dope_test::harness::{peer::udp::Socket, scenario::TIMEOUT};
@@ -62,6 +63,7 @@ enum Policy {
 enum Input {
     Parameters(u64, Option<u64>, u64, bool, Option<bool>),
     Flight(u64, usize, Option<(u64, bool)>),
+    Retry,
     Select(Policy),
 }
 
@@ -129,7 +131,7 @@ fn replay_credit(
 
 #[test]
 fn early_credit_and_output() {
-    use Input::{Flight, Parameters, Select};
+    use Input::{Flight, Parameters, Retry, Select};
     use Policy::{Alpn, Identity, Name, Same, Verifier};
     let wire = [
         Parameters(64, Some(63), 1024, false, Some(false)),
@@ -138,6 +140,7 @@ fn early_credit_and_output() {
         Parameters(64, Some(63), 1024, true, Some(true)),
         Parameters(0, None, 1024, false, None),
         Flight(4, 10, None),
+        Retry,
         Flight(1 << 20, 64 * 1024, None),
         Flight(4, 10, Some((1000, false))),
         Flight(1000, 10, Some((4, false))),
@@ -198,6 +201,7 @@ fn early_credit_and_output() {
                 Parameters(saved, dg, data, wrong_id, mismatch) => {
                     (saved, dg, data, wrong_id, mismatch, 0, None, None)
                 }
+                Retry => (65_535, Some(65_535), 4, false, None, 10, None, None),
                 Flight(data, queued, reject) => (
                     65_535,
                     Some(65_535),
@@ -310,6 +314,7 @@ fn early_credit_and_output() {
             };
             let mut certs: Option<Vec<CertificateDer<'_>>> = None;
             for (resumed, config) in [false, true].into_iter().zip(configs) {
+                let retry = resumed && matches!(input, Retry);
                 let options = if policy.is_some() {
                     peer::Config::default()
                         .try_build()
@@ -377,7 +382,7 @@ fn early_credit_and_output() {
                     };
                     let mut encoded = Vec::new();
                     params
-                        .bind_server(&initial, &original, None, None)
+                        .bind_server(&initial, &original, retry.then_some(&id), None)
                         .encode(&mut encoded)
                         .expect("server parameters");
                     let config = if resumed && reject.is_some() {
@@ -387,7 +392,8 @@ fn early_credit_and_output() {
                     } else {
                         config
                     };
-                    Some(Session::try_server(config, id, original, encoded).expect("TLS server"))
+                    let dcid = if retry { id } else { original };
+                    Some(Session::try_server(config, id, dcid, encoded).expect("TLS server"))
                 } else {
                     None
                 };
@@ -514,7 +520,24 @@ fn early_credit_and_output() {
                                     if resumed && queued != 0 && reject.is_none() && policy.is_none() {
                                         assert!(wire.len() <= 1200, "native packet ceiling");
                                     }
+                                    if retry && wire[0] & 0xf0 == 0xc0 {
+                                        let packet = long::Admission::try_new(&mut *wire).expect("client Initial");
+                                        if packet.token().is_empty() {
+                                            continue;
+                                        }
+                                        assert_eq!(packet.token(), b"retry");
+                                    }
                                     if resumed && queued != 0 && wire[0] & 0xf0 == 0xd0 {
+                                        if retry {
+                                            let packet = long::Plain::<true>::decode(wire).expect("early header");
+                                            if packet.dcid == original.as_ref_id() {
+                                                let reply = try_wire(&original, packet.scid.into_slice(), &id, b"retry")
+                                                    .expect("Retry after early output");
+                                                udp::send(&socket, remote, &reply).expect("Retry");
+                                                continue;
+                                            }
+                                            assert!(packet.dcid == id.as_ref_id());
+                                        }
                                         earlypkt += 1;
                                         if reject.is_none() && (queued == 10 || policy == Some(Same)) {
                                             let expected = if policy == Some(Same) {
@@ -522,7 +545,7 @@ fn early_credit_and_output() {
                                             } else {
                                                 b"abcd".as_slice()
                                             };
-                                            server
+                                            let number = server
                                                 .as_mut()
                                                 .expect("same issuing TLS server")
                                                 .read_early(
@@ -532,6 +555,9 @@ fn early_credit_and_output() {
                                                     &mut arrived,
                                                 )
                                                 .expect("native early stream");
+                                            if retry {
+                                                assert_eq!(number, 1);
+                                            }
                                             if policy == Some(Same) && arrived == 6 {
                                                 let server = server.as_mut().expect("original mutual server");
                                                 assert!(server.tls.is_handshaking());

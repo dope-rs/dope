@@ -3,10 +3,12 @@ use dope::core::control;
 use dope::core::driver::schedule::{self, clock};
 use dope_quic::runtime::endpoint::config::Config;
 use dope_quic::{
+    conn::life::tls::clients::Authority,
     errors,
-    proto::cid,
-    runtime::endpoint::{self, Endpoint},
+    proto::{cid, param},
+    runtime::endpoint,
 };
+
 pub mod capture;
 pub mod load;
 pub const CID: [u8; 8] = [0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42];
@@ -32,29 +34,43 @@ pub const ENDPOINT: Config = Config {
 pub struct App<'d> {
     #[pin]
     #[app(control)]
-    pub server: Endpoint<'d, SERVER_ROUTE, Capture<'d, SERVER_ROUTE>, Vec<u8>, endpoint::Run<Load>>,
+    pub server:
+        crate::Host<'d, SERVER_ROUTE, Capture<'d, SERVER_ROUTE>, Vec<u8>, endpoint::Run<Load>>,
     #[pin]
     #[app(control)]
-    pub client: Endpoint<'d, CLIENT_ROUTE, Capture<'d, CLIENT_ROUTE>>,
+    pub client: crate::Host<'d, CLIENT_ROUTE, Capture<'d, CLIENT_ROUTE>>,
+    #[dispatcher(state)]
+    pub connect: Option<(Authority, param::Set)>,
+    #[dispatcher(state)]
+    pub gso_active: Option<bool>,
     #[dispatcher(schedule)]
     pub timeout: clock::Deadline<'d>,
 }
 
 impl<'d> App<'d> {
+    pub fn close_at(&self, now: clock::Moment<'d>) -> Option<clock::Deadline<'d>> {
+        self.server
+            .deadline(now)
+            .into_iter()
+            .chain(self.client.deadline(now))
+            .min()
+            .map(|at| now.deadline_at(at))
+    }
+
     fn coordinate(mut this: app_coord::Fields<'_, 'd>) -> control::Flow {
-        if this.client.view().is_failed() {
+        if this.client.handler().is_failed() {
             return control::Flow::Idle;
         }
-        if this.client.view().gso_active().is_none() {
+        if this.gso_active.is_none() {
             let active = this.client.enable_gso().is_ok();
             if !active {
                 this.server.disable_gso();
                 this.client.disable_gso();
             }
-            this.client.view().set_gso(active);
+            *this.gso_active = Some(active);
         }
         if this.timeout.is_due(this.step.now()) {
-            this.client.view().timeout();
+            this.client.handler().timeout();
             return control::Flow::Idle;
         }
         let fair = &this.client.handler().fairness;
@@ -65,14 +81,14 @@ impl<'d> App<'d> {
                 && let Err(error) = this.server.connections(this.step.now()).try_close(handle)
                 && error != errors::Access::Closed
             {
-                this.client.view().fail(load::Failure::Selection(error));
+                this.client.handler().fail(load::Failure::Selection(error));
                 return control::Flow::Idle;
             }
             if let Some(handle) = this.client.sole()
                 && let Err(error) = this.client.connections(this.step.now()).try_close(handle)
                 && error != errors::Access::Closed
             {
-                this.client.view().fail(load::Failure::Selection(error));
+                this.client.handler().fail(load::Failure::Selection(error));
                 return control::Flow::Idle;
             }
             if !this.server.is_empty() || !this.client.is_empty() {
@@ -88,16 +104,16 @@ impl<'d> App<'d> {
             }
             return control::Flow::Idle;
         }
-        if let Some(connect) = this.client.view().take_connect()
+        if let Some((auth, params)) = this.connect.take()
             && let Err(error) = this.client.connect(
                 this.step.now(),
-                connect.peer,
-                &connect.authority,
-                connect.params,
+                this.server.local_addr(),
+                &auth,
+                params,
                 CID.to_vec(),
             )
         {
-            this.client.view().fail(load::Failure::Connect(error));
+            this.client.handler().fail(load::Failure::Connect(error));
         }
         control::Flow::Idle
     }

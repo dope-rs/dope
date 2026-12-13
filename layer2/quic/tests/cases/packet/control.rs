@@ -11,10 +11,7 @@ use dope_quic::{
         scope::Access,
         wire::ingress::events,
     },
-    runtime::{
-        endpoint::Endpoint,
-        mux::handler::{self, writable},
-    },
+    runtime::mux::handler::{self, writable},
     stream::release,
     wire::stream,
 };
@@ -63,10 +60,10 @@ enum RetryProgress {
 struct ControlRetry<'d> {
     #[pin]
     #[app(control)]
-    server: Endpoint<'d, 0, Events<'d, 0>>,
+    server: crate::Host<'d, 0, Events<'d, 0>>,
     #[pin]
     #[app(control)]
-    client: Endpoint<'d, 1, Events<'d, 1>>,
+    client: crate::Host<'d, 1, Events<'d, 1>>,
     #[dispatcher(state)]
     connect: Option<(SocketAddr, clients::Authority, Options)>,
     #[dispatcher(state)]

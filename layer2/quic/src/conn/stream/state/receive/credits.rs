@@ -96,7 +96,11 @@ impl Flow {
         self.published = limit;
     }
 
-    pub(in crate::conn) fn try_record(&self, count: u64) -> Result<Recorded, detail::Flow> {
+    pub(in crate::conn) fn try_record(
+        &self,
+        count: u64,
+        deferred: u64,
+    ) -> Result<Recorded, detail::Flow> {
         let error = || detail::Flow {
             current: self.total,
             count,
@@ -106,11 +110,15 @@ impl Flow {
         if total > self.published.get() {
             return Err(error());
         }
-        Ok(Recorded(total))
+        Ok(Recorded(total - deferred))
     }
 
     pub(in crate::conn) fn record(&mut self, recorded: Recorded) {
         self.total = recorded.0;
+    }
+
+    pub(in crate::conn) fn advance(&mut self, growth: u64) {
+        self.total += growth;
     }
 
     pub(in crate::conn) fn release(&mut self, count: u64) {

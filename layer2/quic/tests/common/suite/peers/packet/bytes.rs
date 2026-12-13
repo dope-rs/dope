@@ -128,6 +128,12 @@ pub const STREAM_PROTOCOL_ERRORS: &[(&str, &[u8], u64)] = &[
         0x05,
     ),
     ("unopened stop", &[frame::TYPE_STOP_SENDING, 1, 7], 0x05),
+    ("reset below FIN", b"\x0b\x02\x01r\x04\x02\x07\x00", 0x06),
+    (
+        "reset exceeds credit after FIN",
+        b"\x0b\x02\x01r\x04\x02\x07\x48\x01",
+        0x03,
+    ),
 ];
 pub const STREAM_AT_LIMIT: &[u8] = &[frame::TYPE_STREAM_BASE | 2, 10, 1, b'r'];
 

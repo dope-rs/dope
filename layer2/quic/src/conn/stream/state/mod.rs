@@ -1,5 +1,5 @@
 use crate::conn::stream::{
-    Count, Error,
+    Error,
     event::queue::{Pending, Permit, Push},
     resident::Key,
     state::{
@@ -101,13 +101,13 @@ impl Access {
             || matches!(self, Self::Send) == stream.is_local()
     }
 
-    fn is_open<const CHECK_DIRECTION: bool>(
+    fn is_open<const CHECK_DIR: bool>(
         self,
         stream: streams::Relative,
         local: &Local,
         peer: &Peer,
     ) -> bool {
-        (!CHECK_DIRECTION || self.allows(stream))
+        (!CHECK_DIR || self.allows(stream))
             && if stream.is_local() {
                 stream.number() < *stream.direction().bind(&local.opened)
             } else {
@@ -115,7 +115,7 @@ impl Access {
             }
     }
 
-    pub(in crate::conn) fn validate<const CHECK_DIRECTION: bool>(
+    pub(in crate::conn) fn validate<const CHECK_DIR: bool>(
         self,
         stream: streams::Relative,
         local: &Local,
@@ -125,7 +125,7 @@ impl Access {
         if !ready {
             return Err(Error::NotEstablished);
         }
-        if !self.is_open::<CHECK_DIRECTION>(stream, local, peer) {
+        if !self.is_open::<CHECK_DIR>(stream, local, peer) {
             return Err(Error::InvalidStream);
         }
         Ok(())
@@ -153,13 +153,13 @@ pub(in crate::conn) struct Peer {
     opened_count: [u64; 2],
     pub(in crate::conn) max: [bounded::U64<0, { conn::MAX_STREAM_COUNT }>; 2],
     pub(in crate::conn) published: [bounded::U64<0, { conn::MAX_STREAM_COUNT }>; 2],
-    pub(in crate::conn) initial_max: [Count; 2],
+    pub(in crate::conn) initial_max: [conn::StreamCount; 2],
     pub(in crate::conn) closed: [u32; 2],
     pub(in crate::conn) max_streams: [Option<owner::Key<kind::MaxStreams>>; 2],
 }
 
 impl Peer {
-    pub(super) fn new(initial: [Count; 2]) -> Self {
+    pub(super) fn new(initial: [conn::StreamCount; 2]) -> Self {
         let max = initial.map(|value| bounded::U64::clamp(value.get() as u64));
         Self {
             opened_count: [0; 2],
@@ -175,11 +175,14 @@ impl Peer {
         stream.number() < *stream.direction().bind(&self.opened_count)
     }
 
-    fn open_through(&mut self, stream: streams::Relative) {
-        let dir = stream.direction();
-        let count = stream.number() + 1;
-        let opened = dir.bind_mut(&mut self.opened_count);
-        *opened = (*opened).max(count);
+    pub(in crate::conn) fn open(&mut self, id: Id, local: Initiator) {
+        let stream = streams::Relative::new(id, local);
+        if !stream.is_local() {
+            let dir = stream.direction();
+            let count = stream.number() + 1;
+            let opened = dir.bind_mut(&mut self.opened_count);
+            *opened = (*opened).max(count);
+        }
     }
 }
 
@@ -210,10 +213,7 @@ impl<B: stream::Recv> State<'_, B> {
     }
 
     pub(in crate::conn) fn open_peer(&mut self, id: Id) {
-        let stream = streams::Relative::new(id, self.local());
-        if !stream.is_local() {
-            self.peer_initiated.open_through(stream);
-        }
+        self.peer_initiated.open(id, self.local());
     }
 
     pub(in crate::conn) fn try_peer(&self, id: Id, access: Access) -> Result<(), detail::Access> {
@@ -391,7 +391,7 @@ impl<B: stream::Recv> State<'_, B> {
         let row = self.resident.lookup(id);
         if let Some((key, node)) = row
             && let Some(slot) = node.slot::<true>()
-            && self.transmit.map.core.current(slot).is_some()
+            && self.transmit.map.core().current(slot).is_some()
         {
             return Ok(stop.then(|| queue::Impact {
                 key: Some(key),
@@ -408,7 +408,7 @@ impl<B: stream::Recv> State<'_, B> {
 
     fn release_peer(&mut self, dir: Direction, ctrl: &mut control::State) {
         let closed = *dir.bind(&self.peer_initiated.closed) + 1;
-        let gate = (dir.bind(&self.peer_initiated.initial_max).bounded().get() / 2).max(1);
+        let gate = (dir.bind(&self.peer_initiated.initial_max).get() / 2).max(1);
         if closed < gate {
             *dir.bind_mut(&mut self.peer_initiated.closed) = closed;
             return;
@@ -435,4 +435,4 @@ impl<B: stream::Recv> State<'_, B> {
 
 const _: () = assert!(mem::size_of::<Peer>() == 10 * mem::size_of::<u64>());
 
-const _: () = assert!(mem::size_of::<State<'static, Vec<u8>>>() == 97 * mem::size_of::<usize>());
+const _: () = assert!(mem::size_of::<State<'static, Vec<u8>>>() == 96 * mem::size_of::<usize>());

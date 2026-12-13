@@ -28,7 +28,7 @@ pub struct Owned<R, E>(marker::PhantomData<fn() -> (R, E)>);
 
 /// External handshake admission preserving the exact pool lifetime.
 #[doc(hidden)]
-pub struct Pooled<'tls, R, E> {
+pub struct Pooled<'tls, R, E, const LB: bool = false> {
     lifetime: marker::PhantomData<&'tls ()>,
     route: marker::PhantomData<fn() -> R>,
     identity: marker::PhantomData<fn() -> E>,
@@ -99,7 +99,7 @@ where
     }
 }
 
-impl<'tls, 'd, R, G, const DOMAIN: u8> Mode<'d, DOMAIN> for Pooled<'tls, R, G>
+impl<'tls, 'd, R, G, const DOMAIN: u8, const LB: bool> Mode<'d, DOMAIN> for Pooled<'tls, R, G, LB>
 where
     R: routing::LocalRoute,
     G: issuer::Binding,
@@ -132,11 +132,14 @@ where
 
 const _: () = assert!(mem::size_of::<Pooled<'static, routing::Plain, id::Driver<'static>>>() == 0);
 
-pub(crate) trait Admission<T> {
+pub(crate) trait Admission<T>: Sized {
     type Authority;
 
     fn matches(&self, auth: &clients::Authority) -> bool;
-    fn reserve(self) -> Result<(Self::Authority, Option<T>), errors::Preflight>;
+    fn source(&self) -> Self::Authority;
+    fn reserve(self) -> Result<Option<T>, errors::Preflight> {
+        Ok(None)
+    }
 }
 
 impl<T> Admission<T> for () {
@@ -146,8 +149,8 @@ impl<T> Admission<T> for () {
         true
     }
 
-    fn reserve(self) -> Result<((), Option<T>), errors::Preflight> {
-        Ok(((), None))
+    fn source(&self) -> Self::Authority {
+        *self
     }
 }
 
@@ -158,8 +161,8 @@ impl<'auth, T> Admission<T> for &'auth clients::Authority {
         clients::Authority::matches(self, auth)
     }
 
-    fn reserve(self) -> Result<(Self::Authority, Option<T>), errors::Preflight> {
-        Ok((self, None))
+    fn source(&self) -> Self::Authority {
+        self
     }
 }
 
@@ -170,7 +173,11 @@ impl<'tls> Admission<Permit<'tls>> for &'tls clients::Pool {
         self.authority().matches(auth)
     }
 
-    fn reserve(self) -> Result<(Self::Authority, Option<Permit<'tls>>), errors::Preflight> {
-        Ok((self.authority(), Some(clients::Pool::reserve(self)?)))
+    fn source(&self) -> Self::Authority {
+        self.authority()
+    }
+
+    fn reserve(self) -> Result<Option<Permit<'tls>>, errors::Preflight> {
+        clients::Pool::reserve(self).map(Some)
     }
 }

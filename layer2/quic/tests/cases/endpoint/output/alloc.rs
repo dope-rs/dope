@@ -36,21 +36,19 @@ fn retains_output_failure() {
                 use crate::common::routes;
                 let route = routes(seed).1;
                 let mut events = Events::default();
-                let result: Result<
-                    endpoint::Endpoint<'_, 1, &mut Events<'_, 1>>,
-                    endpoint::BindError,
-                > = match budget {
-                    None => {
-                        let (result, allocs) = Tracker::count(|| {
+                let result: Result<crate::Host<'_, 1, &mut Events<'_, 1>>, endpoint::BindError> =
+                    match budget {
+                        None => {
+                            let (result, allocs) = Tracker::count(|| {
+                                plan.bind(&mut events, core.driver(), route, domains)
+                            });
+                            count = allocs;
+                            result
+                        }
+                        Some(budget) => Tracker::fail_after(budget, || {
                             plan.bind(&mut events, core.driver(), route, domains)
-                        });
-                        count = allocs;
-                        result
-                    }
-                    Some(budget) => Tracker::fail_after(budget, || {
-                        plan.bind(&mut events, core.driver(), route, domains)
-                    }),
-                };
+                        }),
+                    };
                 let result = result.map(drop);
                 assert!(events.error.is_none(), "{:?}", events.error);
                 assert!(events.transmitted.is_empty(), "{:?}", events.transmitted);

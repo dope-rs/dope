@@ -1,4 +1,4 @@
-use o3::base::num::bounded;
+use o3::{base::num::bounded, depot::map::keyed::ring};
 
 use crate::wire::{stream, varint};
 
@@ -41,12 +41,16 @@ impl Id {
         self.0
     }
 
+    pub(crate) const fn bounded(self) -> bounded::U64<0, { Self::MAX }> {
+        varint::bounded(self.0)
+    }
+
     pub const fn get(self) -> u64 {
         self.0.get()
     }
 
     pub const fn number(self) -> u64 {
-        self.get() >> stream::Kind::BITS
+        stream::Kind::number(self.0.get())
     }
 
     pub const fn kind(self) -> stream::Kind {
@@ -59,6 +63,12 @@ impl Id {
 
     pub const fn initiator(self) -> stream::Initiator {
         self.kind().initiator()
+    }
+}
+
+impl ring::Serial for Id {
+    fn ordinal(self) -> u64 {
+        stream::Kind::number(u64::from(self))
     }
 }
 

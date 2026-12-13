@@ -9,15 +9,15 @@ use crate::{
         stream::{
             self, resident,
             state::{
-                resident::{node, sides, table::Table},
+                resident::{sides, table::Table},
                 streams,
-                transmit::{self, queue},
+                transmit::queue,
             },
         },
     },
     errors,
     proto::param,
-    stream::{outbound, send},
+    stream::{cache::BufferCache, send},
     wire::stream::Direction,
 };
 use control::{kind, owner};
@@ -25,7 +25,13 @@ pub(in crate::conn) use credit::Credit;
 pub(in crate::conn) use entry::Entry;
 pub(in crate::conn) use error::Error;
 use o3::depot::{map, queue::pool};
-use o3::{alloc::VecExt as _, buffer::storage::inline};
+use o3::{
+    alloc::Global,
+    buffer::{
+        segments::scatter::lanes::{self, Member},
+        storage::inline,
+    },
+};
 use resident::slot::{self, plane, store};
 use send::admit;
 use std::{mem, num::NonZero};
@@ -35,10 +41,10 @@ pub(in crate::conn::stream) mod budget;
 mod credit;
 mod entry;
 mod error;
-mod occupied;
-mod schedule;
-pub(in crate::conn::stream) use occupied::Cursor;
-pub(in crate::conn) use occupied::Occupied;
+pub(super) mod schedule;
+mod sealed;
+pub(in crate::conn) use sealed::Occupied;
+pub(in crate::conn) use sealed::handle::Handle;
 mod target;
 pub(in crate::conn) use target::Target;
 pub(in crate::conn) mod recycle;
@@ -80,46 +86,35 @@ pub(in crate::conn) struct Impact {
 /// Send-map identity domain.
 pub(in crate::conn) struct Side;
 
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(in crate::conn) struct Handle(pub(in crate::conn::stream) slot::Handle<Side>);
-
-impl Handle {
-    pub(in crate::conn::stream) fn from_storage(handle: slot::Handle<Side>) -> Self {
-        Self(handle)
-    }
-}
-
 pub struct Map<'d> {
-    pub(in crate::conn) core: Core,
-    pub(in crate::conn) data: Data<'d>,
+    core: Core,
+    storage: Storage<'d>,
 }
 
 use crate::conn::stream::{Core, Slot};
 
 #[repr(C)]
-pub(in crate::conn) struct Data<'d> {
-    pub(in crate::conn::stream) lanes: pool::Lanes<send::Buffer<'d>>,
-    pub(in crate::conn::stream) pending: usize,
-    pub(in crate::conn::stream) buffers: outbound::BufferCache,
+struct Storage<'d> {
+    lanes: lanes::Lanes<'d>,
+    data: Data,
+}
+
+#[repr(C)]
+pub(in crate::conn::stream) struct Data {
+    pub(super) pending: usize,
+    buffers: BufferCache,
     pub(in crate::conn::stream) budget: budget::Budget,
     pub(super) schedule: schedule::Schedule,
 }
 
-impl Data<'_> {
-    pub(in crate::conn::stream) fn schedule(&mut self, slot: &mut Slot<'_>, active: bool) {
-        slot.set_active(active);
-        self.schedule.dirty |= active;
-    }
-}
-
-pub(in crate::conn::stream) fn bind<'a, T: Target, const CREATE_LOCAL: bool>(
-    core: &'a mut Core,
+pub(in crate::conn::stream) fn bind<'a, 'd, T: Target, const CREATE_LOCAL: bool>(
+    map: &'a mut Map<'d>,
     side: sides::Entry<'_, true>,
     id: stream::Id,
     relative: streams::Relative,
     params: Option<&param::Set>,
-) -> Result<Option<Slot<'a>>, stream::Error> {
+) -> Result<Option<Occupied<'a, 'd>>, stream::Error> {
+    let Map { core, storage } = map;
     let entry = match side {
         sides::Entry::Occupied(resident) => core
             .bind_at(resident.slot())
@@ -142,7 +137,7 @@ pub(in crate::conn::stream) fn bind<'a, T: Target, const CREATE_LOCAL: bool>(
         }
         sides::Entry::Unavailable => return Err(stream::Error::Capacity),
     };
-    Ok(Some(entry))
+    Ok(Some(Occupied { entry, storage }))
 }
 
 impl<'d> Map<'d> {
@@ -152,19 +147,21 @@ impl<'d> Map<'d> {
     ) -> Result<Self, queue::Error> {
         let plan = pool::Plan::new(limits.send_parts().get(), capacity.get())
             .map_err(queue::Error::Plan)?;
-        let lanes = pool::Lanes::try_new(plan).map_err(queue::Error::Alloc)?;
+        let lanes = lanes::Lanes::try_new(plan).map_err(queue::Error::Alloc)?;
         Ok(Self {
             core: Pool::try_new(capacity).map_err(queue::Error::Alloc)?,
-            data: Data {
+            storage: Storage {
                 lanes,
-                pending: 0,
-                buffers: outbound::BufferCache::new(),
-                budget: budget::Budget::new(
-                    limits.send_bytes(),
-                    limits.resident(),
-                    limits.send_parts(),
-                ),
-                schedule: schedule::Schedule::default(),
+                data: Data {
+                    pending: 0,
+                    buffers: BufferCache::new(),
+                    budget: budget::Budget::new(
+                        limits.send_bytes(),
+                        limits.resident(),
+                        limits.send_parts(),
+                    ),
+                    schedule: schedule::Schedule::default(),
+                },
             },
         })
     }
@@ -192,17 +189,7 @@ impl<'d> Map<'d> {
                 Err(stream::Error::Capacity)
             };
         };
-        let Some(entry) = bind::<stream::Id, false>(&mut self.core, side, id, relative, params)?
-        else {
-            return Ok(None);
-        };
-        Ok(Some((
-            key,
-            Occupied {
-                entry,
-                data: &mut self.data,
-            },
-        )))
+        Ok(bind::<stream::Id, false>(self, side, id, relative, params)?.map(|entry| (key, entry)))
     }
 
     pub(in crate::conn::stream) fn copy(
@@ -213,51 +200,47 @@ impl<'d> Map<'d> {
         relative: streams::Relative,
         registry: &mut Table,
     ) -> Result<(), stream::Error> {
-        use o3::depot::capacity::Shortage;
+        use o3::mem::credit;
 
-        let Self { core, data } = self;
         let mut charge;
         let mut entry = 'admit: {
-            let row = match registry.entry_with::<node::Slot<true>>(id) {
-                map::Entry::Occupied((row, slot)) => {
-                    if let Some(slot) = slot.index() {
-                        let entry = core.bind_at(slot);
-                        if let Some(entry) = &entry {
-                            entry.get().open().map_err(stream::Error::Discarded)?;
-                        } else if relative.is_local() {
-                            return Err(stream::Error::Discarded(admit::Cause::Retired));
-                        }
-                        charge = Charge::for_copy(bytes);
-                        data.budget.admit(charge)?;
-                        break 'admit entry.ok_or(stream::Error::Capacity)?;
-                    }
-                    map::Entry::Occupied(row)
+            let row = registry.entry(id);
+            if let Ok(map::Entry::Occupied(found)) = &row
+                && let Some(slot) = found.get().slot::<true>()
+            {
+                let entry = self.core.bind_at(slot);
+                if let Some(entry) = &entry {
+                    entry.get().open().map_err(stream::Error::Discarded)?;
+                } else if relative.is_local() {
+                    return Err(stream::Error::Discarded(admit::Cause::Retired));
                 }
-                map::Entry::Vacant(row) => map::Entry::Vacant(row),
-            };
+                charge = Charge::for_copy(bytes);
+                self.storage.data.budget.admit(charge)?;
+                break 'admit Occupied {
+                    entry: entry.ok_or(stream::Error::Capacity)?,
+                    storage: &mut self.storage,
+                };
+            }
             if relative.is_local() {
                 return Err(stream::Error::Discarded(admit::Cause::Retired));
             }
             charge = Charge::for_copy(bytes);
-            data.budget.admit(charge)?;
-            bind::<stream::Id, true>(core, row.claim(id), id, relative, params)?
+            self.storage.data.budget.admit(charge)?;
+            bind::<stream::Id, true>(self, row.claim(id), id, relative, params)?
                 .ok_or(stream::Error::Discarded(admit::Cause::Retired))?
         };
-        let (state, mut chunks, pending, budget, buffers) = transmit::raw::parts(&mut entry, data);
-        let Some(append) = state.pending.try_extend(bytes.len() as u64) else {
-            return Err(stream::Error::ValueOutOfRange);
-        };
-        let Some(next) = pending.checked_add(bytes.len()) else {
-            return Err(stream::Error::ValueOutOfRange);
-        };
+        let (append, next) = entry
+            .try_extend(bytes.len())
+            .ok_or(stream::Error::ValueOutOfRange)?;
+        let (state, mut chunks, pending, budget, buffers) = entry.parts();
         let Some(vacant) = chunks.vacant() else {
-            return Err(stream::Error::Chunks(Shortage {
+            return Err(stream::Error::Chunks(credit::Error {
                 requested: NonZero::<usize>::MIN,
                 available: 0,
             }));
         };
         match inline::Bytes::from_slice(bytes) {
-            Ok(buffer) => vacant.append(send::Buffer::Inline(buffer)),
+            Ok(buffer) => vacant.append(Member::Inline(buffer)),
             Err(_) => {
                 let fitting = buffers
                     .slots
@@ -269,7 +252,7 @@ impl<'d> Map<'d> {
                     .min_by_key(|slot| slot.as_ref().map(Vec::capacity));
                 let mut buffer = match fitting.and_then(Option::take) {
                     Some(buffer) => buffer,
-                    None => match Vec::try_new(bytes.len()) {
+                    None => match Global.try_vec(bytes.len()) {
                         Ok(buffer) => buffer,
                         Err(error) => {
                             return Err(stream::Error::Allocation {
@@ -282,19 +265,19 @@ impl<'d> Map<'d> {
                 charge.resident_bytes = buffer.capacity();
                 buffer.clear();
                 buffer.extend_from_slice(bytes);
-                vacant.append(send::Buffer::Copied(send::Copied(buffer)));
+                vacant.append(Member::Copied(buffer));
             }
         }
         budget.commit(charge, buffers);
         state.append(append, send::Boundary::More);
         *pending = next;
-        data.schedule(&mut entry, append.len() != 0);
+        entry.schedule(append.len() != 0);
         Ok(())
     }
 
     pub(in crate::conn) fn find(&self, id: stream::Id, registry: &Table) -> Option<&queue::Entry> {
         let (_, slot) = registry.find::<true>(id)?;
-        self.core.current(slot).map(|entry| entry.value())
+        self.core.current(slot)
     }
 
     pub(in crate::conn::stream) fn bind(
@@ -309,19 +292,31 @@ impl<'d> Map<'d> {
     pub(in crate::conn::stream) fn at(&mut self, slot: u32) -> Option<Occupied<'_, 'd>> {
         Some(Occupied {
             entry: self.core.bind_at(slot)?,
-            data: &mut self.data,
+            storage: &mut self.storage,
         })
     }
 
     pub(in crate::conn) fn occupied(&mut self, handle: Handle) -> Option<Occupied<'_, 'd>> {
         self.core.occupied(handle.0).map(|entry| Occupied {
             entry,
-            data: &mut self.data,
+            storage: &mut self.storage,
         })
     }
 
+    pub(in crate::conn::stream) fn core(&self) -> &Core {
+        &self.core
+    }
+
+    pub(in crate::conn::stream) const fn data(&self) -> &Data {
+        &self.storage.data
+    }
+
+    pub(super) fn data_mut(&mut self) -> &mut Data {
+        &mut self.storage.data
+    }
+
     pub(in crate::conn) fn pending(&self) -> usize {
-        self.data.pending
+        self.storage.data.pending
     }
 
     pub(in crate::conn) fn vacancy(&self) -> usize {
@@ -329,7 +324,7 @@ impl<'d> Map<'d> {
     }
 
     pub fn charge(&self) -> &Charge {
-        &self.data.budget.used
+        &self.storage.data.budget.used
     }
 
     pub fn resident(&self) -> usize {
@@ -337,7 +332,7 @@ impl<'d> Map<'d> {
     }
 
     pub fn cached(&self) -> usize {
-        self.data.buffers.resident()
+        self.storage.data.buffers.resident()
     }
 }
 
@@ -353,5 +348,5 @@ const _: () = {
 const _: () = assert!(
     mem::size_of::<Map<'static>>()
         == mem::size_of::<Pool<Side, queue::Entry, (), plane::RoundRobin>>()
-            + mem::size_of::<Data<'static>>()
+            + mem::size_of::<Storage<'static>>()
 );

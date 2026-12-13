@@ -1,37 +1,37 @@
+use crate::conn::StreamCount;
+use crate::conn::stream::{
+    Row,
+    resident::{Key, Local, Stale},
+    state::resident::{Store, node::Node, scopes},
+};
+use crate::wire::stream::Id;
 use o3::{
     alloc,
-    base::num::bounded,
-    depot::map::{self, resident},
+    base::{cell::region, num::bounded},
+    depot::map::{
+        self, Plan,
+        keyed::spool::{scope, sparse},
+    },
 };
-
-use crate::conn::stream::{
-    Count, Row,
-    resident::{Key, Local, MAX_GENERATION, Stale},
-    state,
-};
-
-use crate::wire::stream;
-use state::resident::{hash::Hash, node::Node, scopes, sides::Claim as _};
 
 #[derive(Clone, Copy)]
-pub(in crate::conn) struct Capacity {
-    plan: resident::Plan,
-}
+pub(in crate::conn) struct Capacity(Plan);
 
 impl Capacity {
-    pub(in crate::conn) const fn new(counts: [Count; 4]) -> Self {
-        Self {
-            plan: resident::Plan::counts([
-                counts[0].bounded(),
-                counts[1].bounded(),
-                counts[2].bounded(),
-                counts[3].bounded(),
-            ]),
-        }
+    pub(in crate::conn) const fn new(counts: [StreamCount; 4]) -> Self {
+        Self(Plan::counts(counts))
     }
 }
 
-type Store = resident::Table<Node, Hash, MAX_GENERATION>;
+type Wire = bounded::U64<0, { Id::MAX }>;
+
+pub(in crate::conn) struct Hash;
+
+impl sparse::Hash for Hash {
+    fn hash(&self, &id: &Wire) -> u64 {
+        id.get()
+    }
+}
 
 pub(in crate::conn) struct Table {
     pub(super) core: Store,
@@ -40,75 +40,56 @@ pub(in crate::conn) struct Table {
 impl Table {
     pub(in crate::conn) fn try_new(capacity: Capacity) -> Result<Self, alloc::Error> {
         Ok(Self {
-            core: resident::Table::try_new(capacity.plan, Hash)?,
+            core: Store::try_new(capacity.0, Hash)?,
         })
     }
 
-    pub(in crate::conn) fn scope<R>(
+    pub(in crate::conn) fn scope<'id>(
         &mut self,
-        run: impl for<'id> FnOnce(scopes::Scope<'_, 'id>) -> R,
-    ) -> R {
-        self.core.scope(|scope| run(scopes::Scope::new(scope)))
+        seed: region::Seed<'id>,
+    ) -> scopes::Scope<'_, 'id> {
+        scopes::Scope::new(scope::Scope::new(&mut self.core, seed))
     }
 
     pub(in crate::conn::stream) fn exact(&mut self, local: Local) -> Result<Row<'_>, Stale> {
-        let id = bounded::U64::mask(local.id().get());
+        let id = local.id().bounded();
         self.core
             .exact(local.key().0, id)
             .map_err(|owner| stale(owner, local, id))
     }
 
-    pub(in crate::conn::stream) fn row(&mut self, id: stream::Id) -> Option<Row<'_>> {
-        match self.entry(id) {
-            map::Entry::Occupied(entry) => Some(entry),
-            map::Entry::Vacant(_) => None,
+    pub(in crate::conn::stream) fn row(&mut self, id: Id) -> Option<Row<'_>> {
+        match self.core.entry(id.bounded()) {
+            Ok(map::Entry::Occupied(row)) => Some(row),
+            Ok(map::Entry::Vacant(_)) | Err(_) => None,
         }
     }
 
-    pub(in crate::conn::stream) fn entry_with<O: Copy + for<'a> From<&'a Node>>(
-        &mut self,
-        id: stream::Id,
-    ) -> map::Entry<(Row<'_>, O), Option<resident::Vacant<'_, Node, Hash, MAX_GENERATION>>> {
-        self.core.entry_with(bounded::U64::mask(id.get()))
-    }
-}
-
-pub(in crate::conn::stream) fn retire_idle(entry: Row<'_>) {
-    if !entry.get().is_live() {
-        entry.remove();
-    }
-}
-
-const _: () = assert!(std::mem::size_of::<Key>() == std::mem::size_of::<u64>());
-
-impl Table {
     pub(in crate::conn) const fn available(&self) -> usize {
         self.core.available()
     }
 
-    pub(in crate::conn) fn key(&self, id: stream::Id) -> Option<Key> {
+    pub(in crate::conn) fn key(&self, id: Id) -> Option<Key> {
         Some(self.lookup(id)?.0)
     }
 
-    pub(in crate::conn) fn id(&self, key: Key) -> Option<stream::Id> {
-        self.core.id(key.0).map(stream::Id::from_bounded)
+    pub(in crate::conn) fn id(&self, key: Key) -> Option<Id> {
+        self.core.id(key.0).map(Id::from_bounded)
     }
 
-    pub(in crate::conn) fn try_id(&self, local: Local) -> Result<stream::Id, Stale> {
+    pub(in crate::conn) fn try_id(&self, local: Local) -> Result<Id, Stale> {
         self.try_node(local)?;
         Ok(local.id())
     }
 
-    pub(in crate::conn) fn lookup(&self, id: stream::Id) -> Option<(Key, &Node)> {
+    pub(in crate::conn) fn lookup(&self, id: Id) -> Option<(Key, &Node)> {
         self.core
-            .find(bounded::U64::mask(id.get()))
+            .found(id.bounded())
             .map(|(key, node)| (Key(key), node))
     }
 
-    pub(in crate::conn) fn recv_exact(&self, id: stream::Id, key: Option<Key>) -> Option<u32> {
-        self.core
-            .lookup(key?.0, bounded::U64::mask(id.get()))?
-            .slot::<false>()
+    pub(in crate::conn) fn recv_exact(&self, id: Id, key: Option<Key>) -> Option<u32> {
+        self.core.lookup(key?.0, id.bounded())?.slot::<false>()
     }
 
     pub(in crate::conn) fn try_slot<const SEND: bool>(
@@ -118,24 +99,37 @@ impl Table {
         Ok(self.try_node(local)?.slot::<SEND>())
     }
 
-    pub(in crate::conn) fn find<const SEND: bool>(&self, id: stream::Id) -> Option<(Key, u32)> {
+    pub(in crate::conn) fn find<const SEND: bool>(&self, id: Id) -> Option<(Key, u32)> {
         let (key, node) = self.lookup(id)?;
         Some((key, node.slot::<SEND>()?))
     }
 
-    pub(in crate::conn) fn slot<const SEND: bool>(&self, key: Key) -> Option<u32> {
-        self.core.get(key.0)?.slot::<SEND>()
+    pub(in crate::conn::stream) fn recv_row(&mut self, key: Key, id: Id) -> Option<(Row<'_>, u32)> {
+        let row = self.core.exact(key.0, id.bounded()).ok()?;
+        let slot = row.get().slot::<false>()?;
+        Some((row, slot))
     }
 
     pub(in crate::conn::stream) fn try_node(&self, local: Local) -> Result<&Node, Stale> {
-        let id = bounded::U64::mask(local.id().get());
+        let id = local.id().bounded();
         self.core
             .lookup(local.key().0, id)
             .ok_or_else(|| stale(&self.core, local, id))
     }
 }
 
-#[cold]
-fn stale(core: &Store, local: Local, id: bounded::U64<0, { stream::Id::MAX }>) -> Stale {
-    Stale::new(local, core.key(id).map(Key))
+pub(in crate::conn::stream) fn retire_idle(entry: Row<'_>) {
+    if !entry.get().is_live() {
+        entry.remove();
+    }
 }
+
+#[cold]
+fn stale(core: &Store, local: Local, id: Wire) -> Stale {
+    Stale::new(local, core.found(id).map(|hit| Key(hit.0)))
+}
+
+const _: () = {
+    assert!(size_of::<Key>() == size_of::<u64>());
+    assert!(size_of::<Store>() == 5 * size_of::<usize>());
+};

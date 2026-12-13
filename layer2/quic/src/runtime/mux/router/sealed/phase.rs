@@ -13,7 +13,7 @@ use crate::{
     },
     stream::{self, release},
 };
-use o3::depot::{self, array::copy, queue::links};
+use o3::depot::array::copy;
 use std::{num::NonZero, pin, time};
 
 #[derive(Clone, Copy, Eq, PartialEq, dope::WorkGraph)]
@@ -47,6 +47,7 @@ impl Phase {
         H,
     >(
         root: &mut State<'d, A, C, DOMAIN, B>,
+        server: Option<&A::Server>,
         mut handler: pin::Pin<&mut H>,
         at: <A::Identity as id::Temporal>::Observation,
     ) -> Result<Option<Phase>, errors::Transmit<A::Identity, DOMAIN>>
@@ -86,165 +87,108 @@ impl Phase {
                     } else {
                         0
                     };
-                    let queue = &table.registry.entries.state()[mux::FLUSH_QUEUE];
-                    let Some(index) = queue.first() else {
+                    let entries = &mut table.registry.entries;
+                    let count = entries.state()[mux::FLUSH_QUEUE].len();
+                    let Some(head) = entries.head::<{ mux::FLUSH_QUEUE }>() else {
                         break 'flush Step::Idle;
                     };
-                    'group: {
-                        if queue.len() < 4 || outgoing.cache.gso.is_none() {
-                            break 'group;
+                    let head = 'group: {
+                        if count < 4 || outgoing.cache.gso.is_none() {
+                            break 'group head;
                         }
-                        let (limit, bytes, path, peer, mut next) = {
-                            let first =
-                                unsafe { table.registry.entries.get_unchecked(index.get()) };
-                            let slot = unsafe { first.value.project() };
-                            let Some((path, limit, bytes)) = Self::segment(slot, now) else {
-                                break 'group;
-                            };
-                            (
-                                limit,
-                                bytes,
-                                path,
-                                slot.peer_addr,
-                                first.hooks[mux::FLUSH_QUEUE].next_index(),
-                            )
+                        let first = head.get();
+                        let Some((path, limit, bytes)) = Self::segment(first, now) else {
+                            break 'group head;
                         };
-                        let room = outgoing.gso_room(limit.saturating_add(peer.overhead()));
+                        let peer = first.peer_addr;
+                        let width = limit.saturating_add(peer.overhead());
+                        let room = outgoing.gso_room(width);
                         if room < 4 {
-                            break 'group;
+                            break 'group head;
                         }
-                        let mut picks = copy::Vec::<
-                            (links::Index, NonZero<u64>),
-                            { conn::MAX_BATCH_PACKETS },
-                        >::from_one((index, path));
+                        let mut picks = copy::Vec::<_, { conn::MAX_BATCH_PACKETS }>::new();
+                        let mut scan = head.batch(&mut picks, path);
                         for _ in 0..conn::MAX_BATCH_PACKETS * 2 - 1 {
-                            let Some(index) = next else { break };
-                            let node = unsafe { table.registry.entries.get_unchecked(index.get()) };
-                            next = node.hooks[mux::FLUSH_QUEUE].next_index();
-                            let slot = unsafe { node.value.project() };
+                            let Some(item) = scan.candidate() else { break };
+                            let slot = item.get();
                             if slot.peer_addr == peer
                                 && let Some((path, maximum, encoded)) = Self::segment(slot, now)
                                 && maximum == limit
                                 && encoded == bytes
+                                && item.pick(path).is_none_or(|len| len == room)
                             {
-                                let Some(pick) = picks.vacancy() else { break };
-                                pick.insert((index, path));
-                                if picks.len() == room {
-                                    break;
-                                }
+                                break;
                             }
                         }
-                        let picks = &*picks;
-                        let len = picks.len();
+                        let len = scan.count();
                         if len < 4 {
-                            break 'group;
+                            break 'group scan.cancel();
                         }
-                        let wire = len * (limit.get() + peer.overhead());
-                        for &(index, _) in picks {
-                            // SAFETY: this bounded scan picked distinct members of this queue.
-                            // No hook mutation occurs between selection and these detachments.
-                            let queue = &table.registry.entries.state()[mux::FLUSH_QUEUE];
-                            let hook =
-                                &unsafe { table.registry.entries.get_unchecked(index.get()) }.hooks
-                                    [mux::FLUSH_QUEUE];
-                            unsafe {
-                                queue.detach_hook::<false, { mux::FLUSH_QUEUE }, _>(
-                                    &table.registry,
-                                    index,
-                                    hook,
-                                )
-                            }
-                            .0
-                            .idle();
-                            let storage = &mut unsafe {
-                                table.registry.entries.get_unchecked_mut(index.get())
-                            }
-                            .value;
-                            let slot = unsafe { storage.project_mut() };
+                        let wire = len * width.get();
+                        let mut selected = scan.select();
+                        while let Some(slot) = selected.detach() {
                             slot.conn.mark(conn::Effects::TRANSMIT);
                         }
                         let result = {
-                            let entries = &mut table.registry.entries;
                             let mut buffer = Vec::new();
                             match outgoing.gso(&mut buffer, len, wire, len) {
                                 Err(error) => {
-                                    let storage =
-                                        &unsafe { entries.get_unchecked(index.get()) }.value;
-                                    let handle = binding
-                                        .domain
-                                        .handle(index.position(), storage.metadata().get());
+                                    let (index, epoch) = selected.first();
+                                    let handle = binding.domain.handle(index.position(), epoch);
                                     Err((handle, error.into()))
                                 }
                                 Ok(None) => Ok(()),
                                 Ok(Some(mut flight)) => {
+                                    let mut rows = selected.into_rows();
                                     let result = 'emit: {
-                                        for &(index, path) in picks {
-                                            let storage = &mut unsafe {
-                                                entries.get_unchecked_mut(index.get())
-                                            }
-                                            .value;
-                                            let handle = binding
-                                                .domain
-                                                .handle(index.position(), storage.metadata().get());
-                                            let slot = unsafe { storage.project_mut() };
-                                            let before = flight.batch.packets();
+                                        while let Some((index, epoch, path, slot)) = rows.take() {
+                                            let handle =
+                                                binding.domain.handle(index.position(), epoch);
                                             let sizing = Limits::new(&slot.conn, limit.get());
                                             let result = batch::fill(
                                                 &mut slot.conn,
-                                                &mut flight.batch,
+                                                &mut flight.sink(handle, path),
                                                 &slot.peer_addr,
                                                 now,
                                                 1,
                                                 sizing,
+                                                (),
                                             );
-                                            flight.committed(handle, path, before);
                                             if let Err(error) = result {
                                                 break 'emit Err((handle, error));
                                             }
                                         }
                                         Ok(())
                                     };
-                                    flight.finish(peer.addr());
+                                    flight.finish(peer.addr(), None);
                                     result
                                 }
                             }
                         };
-                        for &(index, _) in picks {
+                        for &(index, _) in &*picks {
                             table.settle(binding, index, now, None);
                         }
                         if let Err((handle, cause)) = result {
                             return Err(errors::Transmit::new(handle, cause));
                         }
                         break 'flush Step::Driven;
-                    }
-                    // SAFETY: The unchanged queue retains this exact admitted front.
-                    unsafe {
-                        depot::raw::Hooks::<{ mux::FLUSH_QUEUE }>::chain_pop(
-                            &table.registry,
-                            queue,
-                            index,
-                        )
-                        .idle();
-                    }
-                    let (handle, round) = {
-                        let entries = &mut table.registry.entries;
-                        let storage = &mut unsafe { entries.get_unchecked_mut(index.get()) }.value;
-                        let handle = binding
-                            .domain
-                            .handle(index.position(), storage.metadata().get());
-                        let slot = unsafe { storage.project_mut() };
-                        slot.conn.mark(conn::Effects::TRANSMIT);
-                        (handle, outgoing.flush(slot, handle, now))
                     };
+                    let (index, epoch, slot) = head.pop();
+                    let handle = binding.domain.handle(index.position(), epoch);
+                    slot.conn.mark(conn::Effects::TRANSMIT);
+                    let mint = (
+                        server.map(|server| A::config(server).0),
+                        &mut binding.issuer,
+                    );
+                    let round = outgoing.flush(slot, handle, now, mint);
                     let ready = matches!(&round, Ok(Flush::More | Flush::Backpressure) | Err(_));
                     table.settle(binding, index, now, Some(ready));
                     let round = round.map_err(|cause| errors::Transmit::new(handle, cause))?;
-                    if matches!(round, Flush::Backpressure) {
-                        let node = unsafe { table.registry.entries.get_unchecked(index.get()) };
-                        if index.is_linked(&node.hooks[mux::FLUSH_QUEUE]) {
-                            *backlog = outgoing.pending.bytes();
-                            table.flush_blocked = blocked + 1;
-                        }
+                    if matches!(round, Flush::Backpressure)
+                        && table.registry.entries.state()[mux::FLUSH_QUEUE].last() == Some(index)
+                    {
+                        *backlog = outgoing.pending.bytes();
+                        table.flush_blocked = blocked + 1;
                     }
                     Step::Driven
                 }

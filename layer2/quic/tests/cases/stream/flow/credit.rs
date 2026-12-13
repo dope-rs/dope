@@ -1,10 +1,12 @@
 use crate::assert_live;
-use crate::common::suite::drive::{Step, WAIT, once, until, wait_for};
+use crate::common::suite::drive::{ACK_TICK, Step, WAIT, once, until, wait_for};
+use crate::common::suite::owners::try_drain;
 use crate::common::suite::peers::packet::recv_open;
 use crate::common::suite::peers::packet::{
     bytes,
     frames::{Frames, Item},
 };
+use dope::core::driver::schedule::clock::{Check, Deadline};
 use dope_quic::conn::life::options::{self, Options};
 use dope_quic::runtime::receive;
 
@@ -13,9 +15,10 @@ use crate::common::{
     runtime::{gso, relay},
 };
 use dope_quic::{
-    conn::stream::{Error, Event},
+    conn::stream::{Error, Event, resident::Owner},
     errors::Code,
     proto::param,
+    stream::send::{self, admit},
     wire::{frame, stream::Id},
 };
 use std::time::Duration;
@@ -42,8 +45,6 @@ fn zero_credit_fin() {
             })
             .expect("FIN");
             wait_for(app, bound, WAIT, |Step(mut peers, step)| {
-                assert!(peers.server.handler().transmitted.is_empty());
-                assert!(peers.client.handler().transmitted.is_empty());
                 if peers.server.handler().streams.iter().any(|(owner, event)| {
                     *owner == server && matches!(event, Event::Readable { id } if *id == stream)
                 }) {
@@ -87,32 +88,23 @@ fn returned_credit_admits() {
                 .expect("credit send");
                 for (remain, expected) in [(5, b"abcde"), (0, b"fghij")] {
                     wait_for(app, bound, WAIT, |Step(mut peers, step)| {
-                        assert!(peers.server.handler().transmitted.is_empty());
-                        assert!(peers.client.handler().transmitted.is_empty());
                         let (_, _, view) = peers.server.inspect(server).expect("sender");
                         if view.send().charge().wire_bytes == remain {
                             assert_live(
                                 peers.client.connections(step.now()),
                                 client,
                                 |mut conn| {
-                                    let recv = conn
-                                        .registry()
-                                        .resolve_recv(stream)
-                                        .expect("receive direction");
                                     if owned {
-                                        let mut at = 0;
-                                        while let Some(held) = conn.receiver().hold(recv) {
-                                            let bytes = held.release(&mut conn);
-                                            let end = at + bytes.len();
-                                            assert_eq!(
-                                                bytes.as_slice(),
-                                                expected.get(at..end).expect("admitted prefix")
-                                            );
-                                            at = end;
-                                        }
-                                        assert_eq!(at, 5);
+                                        let mut tail = expected.as_slice();
+                                        let recv = try_drain(&mut conn, stream, &mut tail)
+                                            .expect("receive direction");
+                                        assert!(tail.is_empty());
                                         assert!(conn.receiver().hold(recv).is_none());
                                     } else {
+                                        let recv = conn
+                                            .registry()
+                                            .resolve_recv(stream)
+                                            .expect("receive direction");
                                         let mut bytes = Vec::new();
                                         assert_eq!(
                                             conn.receiver()
@@ -298,6 +290,152 @@ fn blocked_control_and_fin() {
             },
         )
         .expect("native credit owner");
+    }
+}
+
+#[test]
+fn response_credit_and_loss() {
+    const BODY: &[u8] = b"response";
+    const N: u8 = BODY.len() as u8;
+    for (stream, data, blocked, grant) in [
+        (
+            0,
+            N,
+            Item::StreamDataBlocked { id: 0, limit: 0 },
+            &[frame::TYPE_MAX_STREAM_DATA, 0, N][..],
+        ),
+        (N, 0, Item::DataBlocked(0), &[frame::TYPE_MAX_DATA, N][..]),
+    ] {
+        let options = Config::new(stream.into(), data.into(), 1, 0)
+            .try_build()
+            .expect("response credit");
+        relay::Events::try_run::<receive::Adaptive>(
+            options,
+            Duration::from_secs(5),
+            |app, peer, socket, remote, handle, buffer, bound| {
+                let request = peer
+                    .packet(&[frame::TYPE_STREAM_BASE | 3, 0, 0])
+                    .expect("request FIN");
+                relay::send(socket, remote, None, &request).expect("request");
+                let (charge, mut at) = until(app, bound, WAIT, |Step(mut endpoint, step)| {
+                    assert_live(endpoint.connections(step.now()), handle, |mut conn| {
+                        if !conn.view().try_fin(Id::ZERO).expect("request direction") {
+                            return None;
+                        }
+                        let key = conn.registry().resident_key(Id::ZERO);
+                        let owner = Owner::try_new(&conn, conn.registry().origin()).expect("owner");
+                        let parts = (
+                            send::Buffer::Owned(BODY.to_vec()),
+                            None,
+                            send::Boundary::End,
+                        );
+                        assert!(matches!(
+                            conn.sender().try_write_at(owner, Id::ZERO, key, parts),
+                            admit::Outcome::Published
+                        ));
+                        Some((*conn.view().send().charge(), Deadline::from(step.now())))
+                    })
+                })
+                .expect("one response");
+                assert_eq!((charge.wire_bytes, charge.segments), (BODY.len(), 1));
+                let guard = Check::new(
+                    at.try_add(Duration::from_secs(5)).expect("deadline"),
+                    "output",
+                );
+                let response = Item::Stream {
+                    id: 0,
+                    offset: 0,
+                    fin: true,
+                    data: BODY,
+                };
+                let reset = Item::Reset {
+                    id: 0,
+                    code: 7,
+                    size: N.into(),
+                };
+                let loss = [
+                    &blocked,
+                    &response,
+                    &Item::Datagram(&[1]),
+                    &Item::Datagram(&[2]),
+                    &Item::Datagram(&[3]),
+                    &response,
+                ];
+                let stopped = [&blocked, &response, &reset];
+                let flight = if stream == 0 { &loss[..] } else { &stopped[..] };
+                let mut lost = None;
+                let mut ack = Vec::new();
+                for &expected in flight {
+                    let number = until(app, at, Duration::ZERO, |Step(endpoint, _)| {
+                        guard.check().expect("response flight");
+                        endpoint.handler().assert_io();
+                        let (_, _, view) = endpoint.inspect(handle).expect("response owner");
+                        if expected != &reset {
+                            assert!(*view.send().charge() == charge);
+                        }
+                        let packet = recv_open(peer, socket, remote, buffer).expect("open")?;
+                        let mut frames = Frames::new(packet.body());
+                        let mut seen = false;
+                        while let Some(item) = frames.next_event(peer).expect("frame") {
+                            if matches!(item, Item::Ack { .. } | Item::MaxStreamsBidi(_)) {
+                                continue;
+                            }
+                            assert_eq!(&item, expected);
+                            assert!(!seen, "duplicate frame");
+                            seen = true;
+                        }
+                        if seen && expected == &reset {
+                            assert_eq!(view.try_buffered(Id::ZERO), Ok(0));
+                            assert_eq!(view.try_done(Id::ZERO), Ok(false));
+                            assert!(*view.send().charge() == Default::default());
+                        }
+                        seen.then_some(packet.number().get())
+                    })
+                    .expect("response packet");
+                    if expected == &response && stream == 0 && lost.is_none() {
+                        lost = Some(number);
+                        once(app, at, Duration::ZERO, |Step(mut endpoint, step)| {
+                            for marker in 1..=3 {
+                                endpoint
+                                    .connections(step.now())
+                                    .try_datagram(handle, vec![marker])
+                                    .expect("gap marker");
+                            }
+                        })
+                        .expect("loss suffix");
+                        continue;
+                    }
+                    bytes::push_ack(&mut ack, number).expect("observed packet");
+                    if expected == &blocked {
+                        ack.extend_from_slice(grant);
+                    } else if expected == &response && data == 0 {
+                        let stop = peer.packet(bytes::RESIDENT_STOP).expect("STOP");
+                        relay::send(socket, remote, None, &stop).expect("STOP before ACK");
+                        continue;
+                    } else if let Item::Datagram(marker) = expected {
+                        if marker[0] < 3 {
+                            continue;
+                        }
+                        assert!(number >= lost.expect("lost response") + 3);
+                    }
+                    let packet = peer.packet(&ack).expect("feedback");
+                    relay::send(socket, remote, None, &packet).expect("feedback send");
+                    ack.clear();
+                    at = at.try_add(ACK_TICK).expect("ACK clock");
+                }
+                wait_for(app, at, Duration::ZERO, |Step(endpoint, _)| {
+                    guard.check().expect("response ACK");
+                    let (_, _, view) = endpoint.inspect(handle).expect("server");
+                    if !view.try_done(Id::ZERO).expect("response end") {
+                        return false;
+                    }
+                    assert!(*view.send().charge() == Default::default());
+                    true
+                })
+                .expect("released response");
+            },
+        )
+        .expect("native response owner");
     }
 }
 

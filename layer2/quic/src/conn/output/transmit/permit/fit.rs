@@ -1,5 +1,6 @@
 use crate::conn::output::control::encode;
 use crate::conn::output::transmit::permit;
+use crate::conn::stream::state::transmit::log;
 use std::{array, num::NonZero, time};
 
 use crate::conn::output::transmit::permit::CryptoIntent;
@@ -79,7 +80,6 @@ pub(in crate::conn::output::transmit) fn crypto<
     if K::TYPE == packet::LONG_ZERO_RTT
         && !PTO
         && (!permit::can_track(&conn.protocol.egress)
-            || !conn.streams.state.transmit.deliveries.has_room(1)
             || conn
                 .protocol
                 .egress
@@ -102,6 +102,29 @@ pub(in crate::conn::output::transmit) fn crypto<
         return None;
     }
     Some((number, limit, elicits))
+}
+
+pub(super) fn can_early<const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
+    conn: &conn::Machine<'_, DOMAIN, B, TRACKED>,
+) -> bool {
+    let egress = &conn.protocol.egress;
+    let address = &conn.protocol.path.address;
+    let mtu = egress
+        .cc
+        .metrics()
+        .mtu()
+        .get()
+        .min(usize::from(address.max_payload().get()));
+    let Some(max) = egress.activity.limit(address, mtu) else {
+        return false;
+    };
+    let Some((_, limit, _)) = crypto::<kind::ZeroRtt, false, _, _, _>(conn, max) else {
+        return false;
+    };
+    let streams = &conn.streams.state.transmit;
+    (streams.deliveries.has_room(1)
+        && streams.has_work(&conn.protocol.control, permit::can_control(conn)))
+        || log::fits(&streams.deliveries, limit.get())
 }
 
 pub(in crate::conn) fn can_probe<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
@@ -313,8 +336,8 @@ pub(super) fn can_app<
         return false;
     };
     let (route, cid, max, _) = match INTENT {
-        PACKET if ACTIVE_ONLY => path.output_route(control, max, &[]),
-        PACKET => path.output_route(control, max, array::from_ref(&number)),
+        PACKET if ACTIVE_ONLY => path.output_route::<false, 0>(control, max, &[]),
+        PACKET => path.output_route::<false, 1>(control, max, array::from_ref(&number)),
         _ => (path::OutputRoute::ACTIVE, path.peer.id(), max, None),
     };
     let width = Width::from_pn(number.encoding());
@@ -377,7 +400,7 @@ pub(super) fn has_app<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usiz
         .protocol
         .egress
         .derived
-        .is_sendable(&conn.protocol.path, &conn.protocol.control)
+        .is_sendable(&conn.protocol.path, &conn.protocol.control, valid)
         || conn.protocol.control.can_probe()
         || conn.streams.state.receive.can_ctrl(&conn.protocol.control)
         || (!valid && permit::has_stream(conn))

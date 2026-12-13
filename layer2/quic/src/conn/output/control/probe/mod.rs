@@ -7,7 +7,7 @@ use crate::wire::varint;
 use o3::depot::{array::copy, capacity};
 use std::num::NonZero;
 
-pub(super) mod raw;
+pub(super) mod split;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
@@ -118,10 +118,10 @@ const RETRY: u8 = 2;
 
 pub struct State {
     pub(super) challenges:
-        raw::Split<Entry<owner::Key<kind::Challenge>, Sent>, { conn::MAX_PATH_TOKENS }>,
+        split::Split<Entry<owner::Key<kind::Challenge>, Sent>, { conn::MAX_PATH_TOKENS }>,
     pub(super) response_controls:
-        raw::Split<Entry<owner::Key<kind::PathResponse>>, { conn::MAX_PATH_TOKENS }>,
-    pub(super) retirements: raw::Split<Retirement, { conn::MAX_PENDING_RETIRE_CONNECTION_IDS }>,
+        split::Split<Entry<owner::Key<kind::PathResponse>>, { conn::MAX_PATH_TOKENS }>,
+    pub(super) retirements: split::Split<Retirement, { conn::MAX_PENDING_RETIRE_CONNECTION_IDS }>,
     retired: u64,
     flags: u8,
     next_control_key: NonZero<u64>,
@@ -130,9 +130,9 @@ pub struct State {
 impl State {
     pub(super) fn new() -> Self {
         Self {
-            challenges: raw::Split::new(),
-            response_controls: raw::Split::new(),
-            retirements: raw::Split::new(),
+            challenges: split::Split::new(),
+            response_controls: split::Split::new(),
+            retirements: split::Split::new(),
             retired: 0,
             flags: 0,
             next_control_key: NonZero::<u64>::MIN,
@@ -188,8 +188,13 @@ impl State {
         data: [u8; 8],
         path: Option<path::Key>,
     ) -> Result<(), Error> {
-        if self.challenges.iter().any(|probe| probe.data == data) {
-            return Err(Error::Duplicate { data });
+        for probe in self.challenges.iter() {
+            if path.is_some() && probe.path == path && matches!(probe.sent, Sent::Pending) {
+                return Ok(());
+            }
+            if probe.data == data {
+                return Err(Error::Duplicate { data });
+            }
         }
         self.challenges
             .try_append(&mut self.next_control_key, data, path, Sent::Pending)

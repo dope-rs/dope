@@ -2,6 +2,7 @@ use crate::assert_live;
 use crate::common::peer::udp::{self, recv};
 use crate::common::suite::peers::packet::recv_open;
 use crate::common::{
+    protocol::DISPATCH,
     recovery,
     retry::{BIND, Events},
     suite::{
@@ -25,25 +26,11 @@ use dope::core::{
 };
 use dope_quic::{
     conn::{Epoch, life::tls::servers, stream::Event},
-    proto::cid::Rotation,
-    runtime::{
-        endpoint::{self, config::Config},
-        receive,
-    },
+    runtime::{endpoint, receive},
     wire::{packet::cid, stream},
 };
 use dope_test::harness::{observe::VecCellExt as _, peer::udp::Socket, scenario::TIMEOUT};
 use std::{num::NonZero, rc::Rc, sync::Arc, time::Duration};
-
-const ENDPOINT: Config = Config {
-    max_conns: 1,
-    outgoing_capacity: 16,
-    outgoing_bytes_capacity: 64 << 10,
-    packet_buffer_slots: 16,
-    packet_buffer_bytes: 2048,
-    cid_rotation: Rotation::disabled(),
-    opening_lifetime: None,
-};
 
 #[test]
 fn parks_until_established() {
@@ -70,9 +57,9 @@ fn parks_until_established() {
         } else {
             None
         };
-        let plan = endpoint::Plan::<0, receive::Copied>::new(ENDPOINT).expect("pooled server plan");
+        let plan = endpoint::Plan::<0, receive::Copied>::new(DISPATCH).expect("pooled server plan");
         let settings =
-            Events::layout::<true>(32, Len::fixed::<{ ENDPOINT.packet_buffer_bytes }>(), &plan)
+            Events::layout::<true>(32, Len::fixed::<{ DISPATCH.packet_buffer_bytes }>(), &plan)
                 .expect("native resources");
         let socket = Socket::bind(BIND).expect("client socket");
         socket.nonblock(true);

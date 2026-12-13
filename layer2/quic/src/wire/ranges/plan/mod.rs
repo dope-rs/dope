@@ -5,54 +5,67 @@ use o3::buffer::{
     bytes::Source,
     write::{self, Sink as _},
 };
+use o3::depot::array::Staging;
 
 use crate::conn::stream::resident::slot::store::recv::map;
 use crate::stream;
 use crate::wire::{
     frame,
-    ranges::{self, MAX, Mask, inserts},
+    ranges::{self, MAX, Mask, inserts, mask::Cuts},
     varint,
 };
 use frame::body;
 
-pub(crate) mod sealed;
+mod sealed;
 
-/// Range admission finishes before the same workspace stages resident leases.
-pub(crate) struct Shadow {
-    segments: [MaybeUninit<ops::Range<u64>>; MAX],
-    parts: [MaybeUninit<inserts::Part>; MAX],
+#[derive(Clone, Copy)]
+struct Segment {
+    start: u64,
+    end: u64,
 }
 
 pub(crate) struct Plan<'a> {
     next: u64,
-    len: usize,
-    shadow: &'a mut Shadow,
+    segments: Staging<'a, Segment, MAX>,
+    parts: Staging<'a, inserts::Part, MAX>,
 }
 
-impl<'a> Plan<'a> {
-    pub(crate) fn empty(shadow: &'a mut Shadow) -> Self {
+fn full(capacity: usize) -> detail::Ranges {
+    detail::Ranges::Ranges {
+        current: capacity,
+        additional: 1,
+        capacity,
+    }
+}
+
+impl<'a, const N: usize, const W: usize> From<&'a mut [MaybeUninit<[usize; W]>; N]> for Plan<'a> {
+    fn from(rows: &'a mut [MaybeUninit<[usize; W]>; N]) -> Self {
+        let (segments, parts) = Staging::pair(rows);
         Self {
             next: 0,
-            len: 0,
-            shadow,
+            segments,
+            parts,
         }
     }
+}
 
-    pub(crate) fn try_new(
-        shadow: &'a mut Shadow,
+impl Plan<'_> {
+    pub(crate) fn try_seed(
+        mut self,
         next: u64,
-        count: usize,
         ranges: impl Iterator<Item = ops::Range<u64>>,
     ) -> Result<Self, detail::Ranges> {
-        if count > MAX {
-            return Err(detail::Ranges::Ranges {
-                current: MAX,
-                additional: 1,
-                capacity: MAX,
-            });
+        self.next = next;
+        for range in ranges {
+            let segment = Segment {
+                start: range.start,
+                end: range.end,
+            };
+            if self.segments.try_push(segment, MAX).is_err() {
+                return Err(full(MAX));
+            }
         }
-        let len = sealed::seed(shadow, ranges);
-        Ok(Self { next, len, shadow })
+        Ok(self)
     }
 
     pub(crate) fn try_insert(
@@ -65,35 +78,43 @@ impl<'a> Plan<'a> {
         let start = offset.get();
         let end = record.end(offset);
         if start == end || end <= self.next {
-            return Ok(record.admit(Placement::Ready, &[], wire, mask));
+            return Ok(Record { bytes: 0, ..record });
         }
-        let (segments, slots) = sealed::split(self.shadow, self.len);
+        let segments = &self.segments;
         let prefix = start <= self.next;
         let admitted = if prefix && segments.first().is_none_or(|seg| seg.start >= end) {
-            record.admit(
-                Placement::Ready,
-                &[inserts::Part::new(start, self.next..end, 0)],
-                wire,
-                mask,
-            )
-        } else {
-            let (limit, place) = if prefix {
-                (MAX, Placement::Ready)
+            if start == self.next {
+                Record {
+                    place: Placement::Whole,
+                    ..record
+                }
             } else {
-                (MAX - self.len, Placement::Gap)
-            };
-            let parts = sealed::collect(slots, segments, start..end, self.next, limit)?;
-            let admitted = record.admit(place, parts, wire, mask);
-            if !prefix {
-                let count = parts.len();
-                sealed::merge(self.shadow, self.len, count);
-                self.len += count;
-                return Ok(admitted);
+                Record {
+                    cuts: Cuts::one((self.next - start) as usize),
+                    bytes: (end - self.next) as u16,
+                    ..record
+                }
             }
-            admitted
+        } else {
+            let limit = if prefix { MAX } else { MAX - segments.len() };
+            let parts = sealed::collect(&mut self.parts, segments, start..end, self.next, limit)?;
+            let place = if prefix {
+                Placement::Ready
+            } else {
+                sealed::try_merge(&mut self.segments, parts)?;
+                Placement::Gap
+            };
+            Record {
+                len: record.len,
+                bytes: parts.last().map_or(0, |part| part.compact_end() as u16),
+                cuts: mask.record(wire..wire + record.len(), parts),
+                place,
+            }
         };
-        self.next = end;
-        sealed::advance(self.shadow, &mut self.len, &mut self.next);
+        if prefix {
+            self.next = end;
+            sealed::advance(&mut self.segments, &mut self.next);
+        }
         Ok(admitted)
     }
 
@@ -102,14 +123,14 @@ impl<'a> Plan<'a> {
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.len
+        self.segments.len()
     }
 }
 
 pub(crate) enum Piece<'body, B: stream::Recv> {
     Ready {
-        part: inserts::Part,
-        bytes: <B::Ready as map::raw::Queue<B>>::Input<'body>,
+        end: u64,
+        bytes: <B::Ready as map::Queue<B>>::Input<'body>,
     },
     Gap {
         part: inserts::Part,
@@ -118,26 +139,34 @@ pub(crate) enum Piece<'body, B: stream::Recv> {
 }
 
 impl<'body, B: stream::Recv> Piece<'body, B> {
+    fn try_ready(
+        end: u64,
+        payload: Source<'body, stream::Projection<B>>,
+    ) -> Result<Self, stream::Capacity> {
+        Ok(Self::Ready {
+            end,
+            bytes: <B::Ready as map::Queue<B>>::try_prepare(payload)?,
+        })
+    }
+
     pub(super) fn try_new(
         part: inserts::Part,
         place: Placement,
         payload: Source<'body, stream::Projection<B>>,
     ) -> Result<Self, stream::Capacity> {
-        Ok(match place {
-            Placement::Ready => Self::Ready {
-                part,
-                bytes: <B::Ready as map::raw::Queue<B>>::try_prepare(payload)?,
-            },
-            Placement::Gap => Self::Gap {
+        match place {
+            Placement::Ready | Placement::Whole => Self::try_ready(part.end(), payload),
+            Placement::Gap => Ok(Self::Gap {
                 part,
                 bytes: stream::Projection::try_owned(payload)?,
-            },
-        })
+            }),
+        }
     }
 }
 
 #[derive(Clone, Copy, Default)]
 pub(super) enum Placement {
+    Whole,
     #[default]
     Ready,
     Gap,
@@ -164,8 +193,7 @@ impl<B: stream::Recv> Prepared<'_, B> {
 pub(crate) struct Record {
     len: u16,
     bytes: u16,
-    first: u16,
-    pieces: u16,
+    cuts: Cuts,
     place: Placement,
 }
 
@@ -190,41 +218,22 @@ impl Record {
         offset.get() + u64::from(self.len)
     }
 
-    pub(super) fn admit(
-        self,
-        place: Placement,
-        parts: &[inserts::Part],
-        wire: usize,
-        mask: &mut Mask,
-    ) -> Self {
-        if let [first, .., last] = parts {
-            mask.record(
-                wire..wire + self.len(),
-                first.range().start..last.range().start,
-                parts.array_windows(),
-            );
-        }
-        Self {
-            len: self.len,
-            bytes: parts.last().map_or(0, |part| part.compact_end() as u16),
-            first: parts.first().map_or(0, |part| part.range().start as u16),
-            pieces: parts.len() as u16,
-            place,
-        }
-    }
-
     pub(crate) fn try_copy(
         self,
         mask: &Mask,
-        offset: varint::VarInt,
         body: &[u8],
         wire: ops::Range<usize>,
         out: &mut write::raw::Spare<'_>,
     ) -> Result<(), detail::Copying> {
-        if self.pieces != 0 {
-            let bytes = body::resolve(body, wire.clone())?;
-            for part in mask.parts(offset, wire, self.first, self.bytes, self.pieces) {
-                out.write_slice(bytes.get(part.range()).ok_or(frame::Projection)?)?;
+        if self.bytes == 0 {
+            return Ok(());
+        }
+        let bytes = body::resolve(body, wire.clone())?;
+        if matches!(self.place, Placement::Whole) {
+            out.write_slice(bytes)?;
+        } else {
+            for span in self.cuts.spans(mask, wire, self.bytes) {
+                out.write_slice(bytes.get(span).ok_or(frame::Projection)?)?;
             }
         }
         Ok(())
@@ -235,20 +244,27 @@ impl Record {
         mask: &Mask,
         offset: varint::VarInt,
         wire: usize,
-        data: Source<'body, B>,
+        data: Source<'body, stream::Projection<B>>,
         prepared: &mut Prepared<'body, B>,
-    ) -> Result<(), ranges::Error> {
-        let layout = match &data {
-            Source::Borrowed(_) => stream::Layout::Full,
-            Source::Owned(bytes) => bytes.layout(),
+    ) -> Result<u64, ranges::Error> {
+        let end = self.end(offset);
+        if self.bytes == 0 {
+            return Ok(end);
+        }
+        if matches!(self.place, Placement::Whole) && matches!(prepared, Prepared::Empty) {
+            *prepared = Prepared::One(Piece::try_ready(end, data)?);
+            return Ok(end);
+        }
+        let (data, layout) = match data {
+            Source::Borrowed(bytes) => (Source::Borrowed(bytes), stream::Layout::Full),
+            Source::Owned(bytes) => {
+                let bytes = bytes.into_inner();
+                let layout = bytes.layout();
+                (Source::Owned(bytes), layout)
+            }
         };
-        let parts = mask.parts(
-            offset,
-            wire..wire + self.len(),
-            self.first,
-            self.bytes,
-            self.pieces,
-        );
-        sealed::append(prepared, parts, self.place, data, layout)
+        let spans = self.cuts.spans(mask, wire..wire + self.len(), self.bytes);
+        sealed::append(prepared, spans, offset.get(), self.place, data, layout)?;
+        Ok(end)
     }
 }

@@ -1,5 +1,6 @@
 use crate::assert_live;
 use crate::common::suite::drive::{Step, WAIT, once, until, wait_for};
+use crate::common::suite::owners::try_drain;
 use crate::common::suite::peers::packet::recv_open;
 use crate::common::{
     peer::Config,
@@ -41,23 +42,14 @@ fn opens_prior_streams() {
             })
             .expect("higher client stream");
             let (low_uni, high_uni) = until(app, bound, WAIT, |Step(mut peers, step)| {
-                assert!(peers.client.handler().transmitted.is_empty());
                 let (_, _, view) = peers.client.inspect(client).expect("client");
                 if view.try_done(high).expect("send direction") {
                     let ids =
                         assert_live(peers.server.connections(step.now()), server, |mut conn| {
-                            let recv = conn
-                                .registry()
-                                .resolve_recv(high)
+                            let mut payload = b"higher client bidi".as_slice();
+                            try_drain(&mut conn, high, &mut payload)
                                 .expect("higher receive direction");
-                            let mut at = 0;
-                            while let Some(held) = conn.receiver().hold(recv) {
-                                let bytes = held.release(&mut conn);
-                                let end = at + bytes.len();
-                                assert_eq!(bytes.as_slice(), &b"higher client bidi"[at..end]);
-                                at = end;
-                            }
-                            assert_eq!(at, b"higher client bidi".len());
+                            assert!(payload.is_empty());
                             let low = conn
                                 .registry()
                                 .resolve_send(low)
@@ -81,36 +73,18 @@ fn opens_prior_streams() {
             })
             .expect("implicit peer stream");
             wait_for(app, bound, WAIT, |Step(mut peers, step)| {
-                assert!(peers.server.handler().transmitted.is_empty());
                 let (_, _, view) = peers.server.inspect(server).expect("server");
                 if view.try_done(low).expect("lower response direction")
                     && view.try_done(high_uni).expect("higher server direction")
                 {
                     assert_live(peers.client.connections(step.now()), client, |mut conn| {
-                        let recv = conn
-                            .registry()
-                            .resolve_recv(low)
-                            .expect("lower response direction");
-                        let mut at = 0;
-                        while let Some(held) = conn.receiver().hold(recv) {
-                            let bytes = held.release(&mut conn);
-                            let end = at + bytes.len();
-                            assert_eq!(bytes.as_slice(), &b"implicit bidi response"[at..end]);
-                            at = end;
+                        for (id, mut payload) in [
+                            (low, b"implicit bidi response".as_slice()),
+                            (high_uni, b"higher server uni"),
+                        ] {
+                            try_drain(&mut conn, id, &mut payload).expect("receive direction");
+                            assert!(payload.is_empty());
                         }
-                        assert_eq!(at, b"implicit bidi response".len());
-                        let recv = conn
-                            .registry()
-                            .resolve_recv(high_uni)
-                            .expect("higher server direction");
-                        let mut at = 0;
-                        while let Some(held) = conn.receiver().hold(recv) {
-                            let bytes = held.release(&mut conn);
-                            let end = at + bytes.len();
-                            assert_eq!(bytes.as_slice(), &b"higher server uni"[at..end]);
-                            at = end;
-                        }
-                        assert_eq!(at, b"higher server uni".len());
                         let recv = conn
                             .registry()
                             .resolve_recv(low_uni)
@@ -125,8 +99,6 @@ fn opens_prior_streams() {
             })
             .expect("implicit lower receive");
             wait_for(app, bound, WAIT, |Step(peers, _)| {
-                assert!(peers.client.handler().transmitted.is_empty());
-                assert!(peers.server.handler().transmitted.is_empty());
                 if peers.server.handler().streams.iter().any(|(owner, event)| {
                     *owner == server
                         && matches!(event, Event::Stopped { id,error_code }

@@ -3,7 +3,6 @@ pub mod decode;
 pub mod header;
 pub mod kind;
 pub mod long;
-pub(crate) mod raw;
 pub mod short;
 pub mod version;
 

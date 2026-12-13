@@ -143,7 +143,8 @@ impl<'d> Driver<'d, Capture<'d, SERVER_ROUTE>, SERVER_ROUTE, Vec<u8>> for Load {
         };
         let receipt = step::Receipt::direct(permit);
         let sequence = self.fairness.admitted.get();
-        if self.fairness.ready_stage.get() == 0 {
+        let stage = self.fairness.ready_stage.get();
+        if stage == 0 {
             let stale = handle
                 .domain()
                 .handle(handle.position(), handle.generation().wrapping_add(1));
@@ -165,7 +166,7 @@ impl<'d> Driver<'d, Capture<'d, SERVER_ROUTE>, SERVER_ROUTE, Vec<u8>> for Load {
             self.fairness.ready_stage.set(1);
             return quota::Admission::Item(receipt.settle(step::Flow::Batch));
         }
-        if self.fairness.ready_stage.get() == 1 {
+        if stage == 1 {
             if let Err(error) = conns.run(handle, |selected| {
                 let (_, mut conn) = selected?;
                 conn.set_ready(true);
@@ -177,50 +178,35 @@ impl<'d> Driver<'d, Capture<'d, SERVER_ROUTE>, SERVER_ROUTE, Vec<u8>> for Load {
             self.fairness.ready_stage.set(2);
             return quota::Admission::Item(receipt.settle(step::Flow::Batch));
         }
-        if self.fairness.ready_stage.get() == 2 {
-            if !conns.has_ready() {
-                self.fairness.failures.push(Failure::Ready {
-                    expected: true,
-                    actual: false,
-                });
-                return quota::Admission::Item(receipt.settle(step::Flow::Yield));
-            }
-            let Some(()) = conns.next(|chosen, _, mut conn| {
+        let expected = matches!(stage, 2 | 3);
+        let actual = conns.has_ready();
+        if actual != expected {
+            self.fairness
+                .failures
+                .push(Failure::Ready { expected, actual });
+            return quota::Admission::Item(receipt.settle(step::Flow::Yield));
+        }
+        let result = if expected {
+            let Some(result) = conns.run_next(|chosen, _, mut conn| {
+                if stage != 2 {
+                    return Some(self.send(conn, chosen, handle, sequence));
+                }
                 if chosen == handle {
                     conn.set_ready(true);
                 } else {
                     self.fairness.failures.push(Failure::Handle);
                 }
+                None
             }) else {
                 self.fairness.failures.push(Failure::MissingReady);
                 return quota::Admission::Item(receipt.settle(step::Flow::Yield));
             };
-            self.fairness.ready_stage.set(3);
-            return quota::Admission::Item(receipt.settle(step::Flow::Batch));
-        }
-        let result = if self.fairness.ready_stage.get() == 3 {
-            if !conns.has_ready() {
-                self.fairness.failures.push(Failure::Ready {
-                    expected: true,
-                    actual: false,
-                });
-                return quota::Admission::Item(receipt.settle(step::Flow::Yield));
-            }
-            let Some(result) =
-                conns.next(|chosen, _, conn| self.send(conn, chosen, handle, sequence))
-            else {
-                self.fairness.failures.push(Failure::MissingReady);
-                return quota::Admission::Item(receipt.settle(step::Flow::Yield));
+            let Some(result) = result else {
+                self.fairness.ready_stage.set(3);
+                return quota::Admission::Item(receipt.settle(step::Flow::Batch));
             };
             result
         } else {
-            if conns.has_ready() {
-                self.fairness.failures.push(Failure::Ready {
-                    expected: false,
-                    actual: true,
-                });
-                return quota::Admission::Item(receipt.settle(step::Flow::Yield));
-            }
             conns.run(handle, |selected| {
                 let (_, conn) = selected.map_err(Failure::Selection)?;
                 self.send(conn, handle, handle, sequence)

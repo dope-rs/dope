@@ -4,131 +4,126 @@ use crate::{
     wire::ranges::{
         self, MAX,
         inserts::Part,
-        plan::{Piece, Placement, Prepared, Shadow},
+        mask::Spans,
+        plan::{Piece, Placement, Prepared, Segment},
     },
 };
-use o3::alloc::{self, VecExt as _};
+use o3::alloc;
 use o3::buffer::bytes::Source;
-use std::{
-    iter,
-    mem::{self, MaybeUninit},
-    ops::Range,
-    ptr,
-};
+use o3::depot::array::Staging;
+use std::{iter, mem, ops::Range};
 
 pub(super) fn append<'body, B: stream::Recv>(
     target: &mut Prepared<'body, B>,
-    mut parts: impl ExactSizeIterator<Item = Part>,
+    spans: Spans<'_>,
+    offset: u64,
     place: Placement,
     data: Source<'body, B>,
     layout: stream::Layout,
 ) -> Result<(), ranges::Error> {
-    let count = parts.len();
-    let Some(mut last) = parts.next() else {
+    let count = spans.pieces();
+    let mut compact = 0;
+    let mut parts = spans.map(|span| {
+        let range = offset + span.start as u64..offset + span.end as u64;
+        let part = Part::new(offset, range, compact);
+        compact = part.compact_end();
+        part
+    });
+    let Some(first) = parts.next() else {
         return Ok(());
     };
-    if count == 1 && matches!(target, Prepared::Empty) {
-        let payload = last.extent(layout).try_project(data)?;
-        *target = Prepared::One(Piece::try_new(last, place, payload)?);
-        return Ok(());
-    }
-    if !matches!(target, Prepared::Many(_)) {
-        let total = count + usize::from(matches!(target, Prepared::One(_)));
-        let mut pieces = Vec::try_new(total).map_err(|error| stream::Capacity::Allocation {
-            error,
-            requested: total,
-        })?;
-        if let Prepared::One(piece) = mem::replace(target, Prepared::Empty) {
-            // SAFETY: the reservation includes this existing piece.
-            unsafe { alloc::raw::Vacant::new(&mut pieces) }.insert(piece);
+    let prefix = match target {
+        Prepared::Empty if count == 1 => {
+            let payload = first.extent(layout).try_project(data)?;
+            *target = Prepared::One(Piece::try_new(first, place, payload)?);
+            return Ok(());
         }
-        *target = Prepared::Many(pieces);
-    } else if let Prepared::Many(pieces) = target {
-        pieces
-            .try_grow(count)
+        Prepared::Empty => 0,
+        Prepared::One(_) => 1,
+        Prepared::Many(pieces) => {
+            alloc::Global.try_grow(pieces, count).map_err(|error| {
+                stream::Capacity::Allocation {
+                    error,
+                    requested: count,
+                }
+            })?;
+            let start = pieces.len();
+            let result = fill(pieces, first, parts, place, data, layout);
+            if result.is_err() {
+                pieces.truncate(start);
+            }
+            return result;
+        }
+    };
+    let total = prefix + count;
+    let mut pieces =
+        alloc::Global
+            .try_vec(total)
             .map_err(|error| stream::Capacity::Allocation {
                 error,
-                requested: count,
+                requested: total,
             })?;
+    if let Prepared::One(piece) = mem::replace(target, Prepared::Empty) {
+        // SAFETY: the reservation includes this existing piece.
+        alloc::raw::Vacant::new(&mut pieces).insert(piece);
     }
-    let Prepared::Many(pieces) = target else {
-        unreachable!("pieces")
-    };
+    if let Err(error) = fill(&mut pieces, first, parts, place, data, layout) {
+        pieces.truncate(prefix);
+        if let Some(piece) = pieces.pop() {
+            *target = Prepared::One(piece);
+        }
+        return Err(error);
+    }
+    *target = Prepared::Many(pieces);
+    Ok(())
+}
+
+fn fill<'body, B: stream::Recv>(
+    pieces: &mut Vec<Piece<'body, B>>,
+    mut last: Part,
+    parts: impl Iterator<Item = Part>,
+    place: Placement,
+    data: Source<'body, B>,
+    layout: stream::Layout,
+) -> Result<(), ranges::Error> {
     for next in parts {
         let part = mem::replace(&mut last, next);
         let payload = part.extent(layout).try_slice(&data)?;
         let piece = Piece::try_new(part, place, payload)?;
         // SAFETY: the original reservation covers this exact admitted frame.
-        unsafe { alloc::raw::Vacant::new(pieces) }.insert(piece);
+        alloc::raw::Vacant::new(pieces).insert(piece);
     }
     let payload = last.extent(layout).try_project(data)?;
     let piece = Piece::try_new(last, place, payload)?;
     // SAFETY: the last reserved slot consumes the original owner.
-    unsafe { alloc::raw::Vacant::new(pieces) }.insert(piece);
+    alloc::raw::Vacant::new(pieces).insert(piece);
     Ok(())
 }
 
-pub(crate) fn shadow<const N: usize, const W: usize>(
-    rows: &mut [MaybeUninit<[usize; W]>; N],
-) -> &mut Shadow {
-    const {
-        assert!(size_of::<Shadow>() <= size_of::<[MaybeUninit<[usize; W]>; N]>());
-        assert!(align_of::<Shadow>() <= align_of::<[usize; W]>());
-    }
-    // SAFETY: every field permits uninitialized contents. The exclusive
-    // workspace loan ends before resident bindings reuse these same rows.
-    unsafe { &mut *rows.as_mut_ptr().cast::<Shadow>() }
-}
-
-pub(super) fn seed(shadow: &mut Shadow, input: impl Iterator<Item = Range<u64>>) -> usize {
-    shadow
-        .segments
-        .iter_mut()
-        .zip(input)
-        .map(|(slot, span)| {
-            slot.write(span);
-        })
-        .count()
-}
-
-pub(super) fn split(
-    shadow: &mut Shadow,
-    len: usize,
-) -> (&[Range<u64>], &mut [MaybeUninit<Part>; MAX]) {
-    // SAFETY: seed and merge establish this prefix; drain retains its live suffix.
-    (
-        unsafe { shadow.segments[..len].assume_init_ref() },
-        &mut shadow.parts,
-    )
-}
-
-pub(super) fn advance(shadow: &mut Shadow, len: &mut usize, next: &mut u64) {
-    let (rows, _) = split(shadow, *len);
+pub(super) fn advance(rows: &mut Staging<'_, Segment, MAX>, next: &mut u64) {
     let mut count = 0;
-    for span in rows {
+    for span in rows.iter() {
         if span.start > *next {
             break;
         }
         *next = (*next).max(span.end);
         count += 1;
     }
-    if count != 0 {
-        *len -= count;
-        let base = shadow.segments.as_mut_ptr();
-        // SAFETY: both overlapping ranges are within the original prefix.
-        unsafe { ptr::copy(base.add(count), base, *len) };
-    }
+    rows.advance(count);
 }
 
-pub(super) fn merge(shadow: &mut Shadow, old: usize, count: usize) {
-    // SAFETY: collection initialized count parts within the residual gap capacity.
-    let parts = unsafe { shadow.parts[..count].assume_init_ref() };
-    let mut end = old;
+pub(super) fn try_merge(
+    rows: &mut Staging<'_, Segment, MAX>,
+    parts: &[Part],
+) -> Result<(), detail::Ranges> {
+    let count = parts.len();
+    let Some(mut merge) = rows.try_merge(count) else {
+        return Err(super::full(MAX - rows.len()));
+    };
     for (index, part) in parts.iter().enumerate().rev() {
-        // SAFETY: backward place leaves this original prefix initialized.
-        let before = unsafe { shadow.segments[..end].assume_init_ref() };
+        let before = merge.before();
         let start = if before.last().is_none_or(|row| row.start < part.start()) {
-            end
+            before.len()
         } else if index + 1 == count {
             before.partition_point(|row| row.start < part.start())
         } else {
@@ -137,27 +132,25 @@ pub(super) fn merge(shadow: &mut Shadow, old: usize, count: usize) {
                 .rposition(|row| row.start < part.start())
                 .map_or(0, |at| at + 1)
         };
-        let base = shadow.segments.as_mut_ptr();
-        // SAFETY: old + count <= MAX, and the initialized suffix moves
-        // backward into its final positions before the gap is filled.
-        unsafe {
-            if start < end {
-                ptr::copy(base.add(start), base.add(start + index + 1), end - start);
-            }
-            (*base.add(start + index)).write(part.start()..part.end());
+        let segment = Segment {
+            start: part.start(),
+            end: part.end(),
+        };
+        if merge.insert(start, segment).is_err() {
+            unreachable!("merge")
         }
-        end = start;
     }
+    Ok(())
 }
 
 pub(super) fn collect<'a>(
-    parts: &'a mut [MaybeUninit<Part>; MAX],
-    segments: &[Range<u64>],
+    parts: &'a mut Staging<'_, Part, MAX>,
+    segments: &[Segment],
     extent: Range<u64>,
     next: u64,
     limit: usize,
 ) -> Result<&'a [Part], detail::Ranges> {
-    let mut slots = parts[..limit].iter_mut();
+    parts.clear();
     let mut cursor = extent.start.max(next);
     let segments = if segments.last().is_none_or(|row| row.end <= cursor) {
         &[]
@@ -167,24 +160,22 @@ pub(super) fn collect<'a>(
         segments
     };
     let mut compact = 0;
-    let tail = extent.end..extent.end;
+    let tail = Segment {
+        start: extent.end,
+        end: extent.end,
+    };
     for segment in segments.iter().chain(iter::once(&tail)) {
         if cursor >= extent.end {
             break;
         }
         if cursor < segment.start {
-            let slot = slots.next().ok_or(detail::Ranges::Ranges {
-                current: limit,
-                additional: 1,
-                capacity: limit,
-            })?;
             let part = Part::new(extent.start, cursor..segment.start.min(extent.end), compact);
             compact = part.compact_end();
-            slot.write(part);
+            if parts.try_push(part, limit).is_err() {
+                return Err(super::full(limit));
+            }
         }
         cursor = cursor.max(segment.end);
     }
-    let count = limit - slots.len();
-    // SAFETY: each of the consumed slots contains the part written above.
-    Ok(unsafe { parts[..count].assume_init_ref() })
+    Ok(parts)
 }

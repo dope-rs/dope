@@ -31,7 +31,7 @@ impl<'d> handler::Handler<'d, 0, Vec<u8>, id::Driver<'d>> for Reject<'d> {
 
     fn close(
         self: Pin<&mut Self>,
-        _: handler::Close<'_>,
+        _: handler::Close,
         conn: Self::Connection,
         handle: id::Handle<id::Driver<'d>, 0>,
     ) {

@@ -1,3 +1,8 @@
+use o3::depot::arena::linked;
+use storage::sealed::node;
+
+type Row = linked::Row<node::Head, node::Data>;
+
 mod half;
 mod lane;
 mod plan;

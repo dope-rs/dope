@@ -1,7 +1,7 @@
 use std::{
     fmt::Debug,
     fs::File,
-    io::Write,
+    io::{self, Write},
     mem::MaybeUninit,
     net::{Ipv4Addr, SocketAddr},
     process::ExitCode,
@@ -11,7 +11,10 @@ use std::{
 use dope::{
     core::{
         Backend, Errno,
-        dope_sys::{io::fd::Fd as _, thread::Thread as _},
+        dope_sys::{
+            io::fd::{Fd as _, Output},
+            thread::Thread as _,
+        },
         driver::settings::{self, claim::Needs},
         executor::{Build as _, drive::clock, session},
         io::datagram::payload::Len,
@@ -30,7 +33,6 @@ use dope_quic::{
 };
 
 mod peers;
-mod sealed;
 
 const WIRE_BYTES: usize = 1200;
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -49,7 +51,7 @@ fn run() -> Result<(), ExitCode> {
     let bytes = packet.payload_mut();
     let mut len = 0;
     loop {
-        let count = Backend::read::<Errno>(sealed::STDIN, &mut bytes[len..])
+        let count = Backend::read_stdin::<Errno>(&mut bytes[len..])
             .map_err(fail)?
             .len();
         if count == 0 {
@@ -180,9 +182,15 @@ fn run() -> Result<(), ExitCode> {
     retired.0
 }
 
+fn duplicate(output: Output) -> io::Result<File> {
+    output
+        .duplicate::<Backend, Errno>(3)
+        .map(File::from)
+        .map_err(|error| io::Error::from_raw_os_error(error.code().get()))
+}
+
 fn fail(cause: impl Debug) -> ExitCode {
-    sealed::STDERR
-        .try_clone_to_owned()
-        .and_then(|fd| writeln!(File::from(fd), "{cause:?}"))
+    duplicate(Output::Stderr)
+        .and_then(|mut file| writeln!(file, "{cause:?}"))
         .map_or(ExitCode::from(2), |()| ExitCode::FAILURE)
 }

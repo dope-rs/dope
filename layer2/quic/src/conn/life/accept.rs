@@ -9,17 +9,21 @@ use rustls::{
     server::{NoServerSessionStorage, ServerSessionMemoryCache},
 };
 
-use crate::{conn::life::options, errors, proto::early, security::secrets, wire::packet::cid};
+use crate::{
+    conn::life::options,
+    errors,
+    proto::{early, path::Peer},
+    runtime::mux::router::ingress::Ingress,
+    security::secrets,
+    wire::packet::cid,
+};
 
 /// Connection IDs required to construct one server-side QUIC connection.
 pub struct Ids {
     pub(super) initial_dcid: cid::Id,
     pub(super) local_cid: cid::Id,
     pub(super) peer_cid: cid::Id,
-    pub(super) tp_original_dcid: cid::Id,
-    pub(super) retry_scid: Option<cid::Id>,
-    pub(super) peer_address_validated: bool,
-    pub(super) issued_address_token: Option<[u8; secrets::Address::WIRE_LEN]>,
+    pub(super) proof: Option<secrets::Proof>,
 }
 
 impl Ids {
@@ -29,37 +33,19 @@ impl Ids {
             initial_dcid: dcid,
             local_cid: local,
             peer_cid: peer,
-            tp_original_dcid: dcid,
-            retry_scid: None,
-            peer_address_validated: false,
-            issued_address_token: None,
+            proof: None,
         }
     }
 
-    pub(crate) fn validated(
-        dcid: cid::Id,
-        local: cid::Id,
-        peer: cid::Id,
-        proof: secrets::Proof,
-    ) -> Self {
-        let (original, returned) = match proof.original() {
-            Some(original) => (original, Some(dcid)),
-            None => (dcid, None),
-        };
-        Self {
-            initial_dcid: dcid,
+    pub(crate) fn admitted(arrival: Ingress, local: cid::Id) -> (Self, Peer, u64) {
+        let (from, alias, peer_cid, proof) = arrival.into_parts();
+        let ids = Self {
+            initial_dcid: alias.0,
             local_cid: local,
-            peer_cid: peer,
-            tp_original_dcid: original,
-            retry_scid: returned,
-            peer_address_validated: true,
-            issued_address_token: None,
-        }
-    }
-
-    pub(crate) fn with_token(mut self, token: Option<[u8; secrets::Address::WIRE_LEN]>) -> Self {
-        self.issued_address_token = token;
-        self
+            peer_cid,
+            proof,
+        };
+        (ids, from, alias.1)
     }
 }
 

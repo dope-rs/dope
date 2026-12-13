@@ -1,75 +1,17 @@
-use crate::conn::Selected;
-use o3::depot::queue::{indexed::keyed, links};
-use o3::{base::num::Step, depot};
+use o3::base::num::Step;
 
 use crate::{
-    conn::stream::resident::slot::{self, Index, Vacancy, plane},
+    conn::stream::resident::slot::{self, Index, Vacancy},
     wire::stream,
 };
 
 #[must_use]
-pub(in crate::conn) struct Occupied<'a, Side, Value, Auxiliary> {
+pub(in crate::conn) struct Occupied<'a, Side, Value: slot::Reusable, Auxiliary> {
     pub(super) table: &'a mut slot::Table<Side, Value, Auxiliary>,
     pub(in crate::conn::stream::resident::slot) node: Index,
 }
 
-pub(in crate::conn) struct Activity<'b, 'a, S, V, A> {
-    pub(super) entry: &'b mut Occupied<'a, S, V, A>,
-    fifo: &'b mut keyed::Fifo<Index>,
-}
-
-impl<'b, 'a, S, V, A> Activity<'b, 'a, S, V, A> {
-    pub(in crate::conn::stream::resident::slot) fn new(
-        entry: &'b mut Occupied<'a, S, V, A>,
-        fifo: &'b mut keyed::Fifo<Index>,
-    ) -> Self {
-        Self { entry, fifo }
-    }
-
-    pub(in crate::conn::stream::resident::slot) fn front(self) -> Option<Index> {
-        keyed::Fifo::first(&self).map(|live| *live.key())
-    }
-}
-
-// SAFETY: the original occupied guard and its root's sole active FIFO remain
-// exclusively borrowed together; shared projections cannot change either.
-unsafe impl<S, V, A> depot::raw::KeyOwner for Activity<'_, '_, S, V, A> {
-    type Key = Index;
-    type Fifo = keyed::Fifo<Self::Key>;
-
-    fn parts(&self) -> (Self::Key, &keyed::Link<Self::Key>) {
-        let entry = &*self.entry;
-        (entry.node, &slot::raw::node(entry).link)
-    }
-
-    fn fifo(&self) -> &keyed::Fifo<Self::Key> {
-        self.fifo
-    }
-
-    fn link(live: Selected<&Self, links::Index, ()>) -> &keyed::Link<Self::Key> {
-        &slot::raw::selected(live).link
-    }
-}
-
-// SAFETY: the original occupied guard retains this FIFO's storage and excludes mutation.
-unsafe impl<S, V, A> depot::raw::KeySource for &Activity<'_, '_, S, V, A> {
-    type Key = Index;
-
-    fn fifo(&self) -> &keyed::Fifo<Self::Key> {
-        self.fifo
-    }
-}
-
-// SAFETY: the same exclusive slot and FIFO loans remain owned by the output.
-unsafe impl<S, V, A> depot::raw::KeyFinish<false> for Activity<'_, '_, S, V, A> {
-    type Output = Self;
-
-    unsafe fn finish(self) -> Self {
-        self
-    }
-}
-
-impl<'a, Side, Value, Auxiliary> Occupied<'a, Side, Value, Auxiliary> {
+impl<'a, Side, Value: slot::Reusable, Auxiliary> Occupied<'a, Side, Value, Auxiliary> {
     pub(in crate::conn::stream::resident::slot) fn new(
         table: &'a mut slot::Table<Side, Value, Auxiliary>,
         node: Index,
@@ -78,39 +20,44 @@ impl<'a, Side, Value, Auxiliary> Occupied<'a, Side, Value, Auxiliary> {
     }
 
     pub(in crate::conn) fn id(&self) -> stream::Id {
-        slot::raw::node(self).id
+        self.table.row(self.node).id
     }
 
     pub(in crate::conn) fn get_mut(&mut self) -> &mut Value {
-        &mut slot::raw::node_mut(self).value
+        &mut self.table.row_mut(self.node).value
     }
 
-    pub(in crate::conn::stream::resident::slot) fn handle(&self) -> slot::Handle<Side> {
-        slot::Handle::new(self.node, slot::raw::node(self).generation)
+    pub(super) fn set_active<P: slot::Policy>(&mut self, plane: &mut P, active: bool) {
+        let rows = &mut self.table.nodes;
+        match rows.set_active(self.node, active) {
+            Some(true) => plane.changed(active, rows.active_count()),
+            Some(false) => {}
+            None => unreachable!("row"),
+        }
     }
 
-    pub(in crate::conn::stream::resident::slot) fn retire<R, P>(
-        mut self,
-        plane: &mut plane::Plane<P>,
-        recycle: R,
-    ) where
-        Value: slot::Reusable,
+    pub(in crate::conn::stream::resident::slot) fn retire<R, P>(mut self, plane: &mut P, recycle: R)
+    where
         Auxiliary: Default,
         R: slot::Recycle<Value = Value>,
-        P: plane::Policy,
+        P: slot::Policy,
     {
-        plane.set_active(&mut self, false);
-        let free = self.table.free;
-        let entry = slot::raw::node_mut(&mut self);
+        self.set_active(plane, false);
+        let entry = self.table.row_mut(self.node);
         recycle.recycle(&mut entry.value);
         entry.auxiliary = Auxiliary::default();
         if let Some(next) = entry.generation.next() {
             entry.generation = next;
-            entry.vacancy = Vacancy::free(free);
-            self.table.free = Some(slot::Free(self.node));
-            self.table.available = self.table.available.wrapping_add(1);
+            self.vacate();
         } else {
             entry.vacancy = Vacancy::free(None);
         }
+    }
+
+    pub(in crate::conn::stream::resident::slot) fn vacate(self) {
+        let free = self.table.free;
+        self.table.row_mut(self.node).vacancy = Vacancy::free(free);
+        self.table.free = Some(slot::Free(self.node));
+        self.table.available += 1;
     }
 }

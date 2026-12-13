@@ -3,6 +3,8 @@ use std::{mem, ops};
 use crate::conn::stream::resident::slot;
 use crate::conn::stream::resident::slot::store::recv;
 use crate::stream;
+use o3::depot::queue::indexed::keyed;
+use recv::map;
 
 pub(in crate::conn) struct Entry<B: stream::Recv> {
     pub(in crate::conn::stream::resident::slot::store::recv) buffer: recv::Buffer<B>,
@@ -10,6 +12,7 @@ pub(in crate::conn) struct Entry<B: stream::Recv> {
 }
 
 impl<B: stream::Recv> slot::Reusable for Entry<B> {
+    type Layout = keyed::Parts<map::Node<B>, <B::Ready as map::Queue<B>>::Lane>;
     type Init = ();
 
     fn new((): Self::Init) -> Self {

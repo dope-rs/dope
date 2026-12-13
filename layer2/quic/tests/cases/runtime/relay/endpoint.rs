@@ -14,7 +14,7 @@ use dope::{
             drive::clock::{Bound, Span},
             session,
         },
-        io::datagram::payload,
+        io::datagram::{self, payload},
     },
     runtime::shutdown,
 };
@@ -32,11 +32,13 @@ use dope_test::{
     harness::{peer::udp::Socket, scenario::TIMEOUT},
     reclaim::Reports,
 };
+use o3::depot::capacity;
+use o3::mem::raw::Storage;
 
 use crate::common::{
     peer::Initial,
     recovery,
-    retry::Events,
+    retry::{BIND, Events},
     routing::{CONFIG, Capture},
     runtime::relay,
 };
@@ -100,7 +102,8 @@ fn bind_precedes_app() {
         }))
     ))) if io::Error::from_raw_os_error(fault.code().get()).kind() == io::ErrorKind::AddrInUse));
     drop(occupied);
-    assert!(matches!(attempt(Err("store")), (1, Ok(Err("store")))));
+    let (calls, bound) = attempt(Err("store"));
+    assert_eq!((calls, bound.expect("bound server")), (1, Err("store")));
     drop(UdpSocket::bind(address).expect("address reclaimed after builder failure"));
     let (calls, bound) = attempt(Ok(()));
     assert_eq!(
@@ -110,47 +113,39 @@ fn bind_precedes_app() {
 }
 
 #[test]
-fn extent_keeps_capacity() {
-    let bind = routing::Single::new(([127, 0, 0, 1], 0).into());
+fn relay_socket_capacity() {
+    let bind = routing::Single::new(BIND);
     let direct = endpoint::Plan::<0, receive::Copied>::new(CONFIG).expect("direct plan");
     let relay =
         endpoint::Plan::<0, receive::Copied>::for_socket(CONFIG, &bind).expect("relay plan");
     let baseline = config::Config::driver(settings::Datagram::fixed::<2, 1200>());
-    let direct = Needs::from_tree(&direct)
-        .expect("direct claims")
-        .apply_exact(baseline)
-        .expect("direct driver");
-    let relay = Needs::from_tree(&relay)
-        .expect("relay claims")
-        .apply_exact(baseline)
-        .expect("relay driver");
-    assert_eq!(
-        relay.receive().buffer_len().widen().get(),
-        direct.receive().buffer_len().widen().get() + Ticket::LEN,
-    );
-}
+    let [direct, relay] = [&direct, &relay].map(|plan| {
+        Needs::from_tree(plan)
+            .expect("receive claims")
+            .apply_exact(baseline)
+            .expect("driver capacity")
+            .receive()
+            .buffer_len()
+            .widen()
+            .get()
+    });
+    assert_eq!(relay, direct + Ticket::LEN);
 
-#[test]
-fn extent_precedes_bind() {
-    let bind = routing::Single::new(([127, 0, 0, 1], 0).into());
     let mut config = CONFIG;
     config.packet_buffer_bytes = 1199;
     assert!(matches!(
         endpoint::Plan::<0, receive::Copied>::for_socket(config, &bind),
         Err(config::Error::PacketBytes { got: 1199 }),
     ));
-    for (address, maximum) in [
-        (([127, 0, 0, 1], 0).into(), 65_507_u32),
-        ("[::1]:0".parse().expect("IPv6 address"), 65_527),
-    ] {
-        let bind = routing::Single::new(address);
+    let ipv6 = routing::Single::new("[::1]:0".parse().expect("IPv6 address"));
+    for (bind, maximum) in [(&bind, 65_507_u32), (&ipv6, 65_527)] {
         config.packet_buffer_bytes = maximum - Ticket::LEN as u32;
-        assert!(endpoint::Plan::<0, receive::Copied>::for_socket(config, &bind).is_ok());
+        assert!(endpoint::Plan::<0, receive::Copied>::for_socket(config, bind).is_ok());
         for inner in [config.packet_buffer_bytes + 1, u16::MAX as u32] {
             config.packet_buffer_bytes = inner;
             assert!(endpoint::Plan::<0, receive::Copied>::new(config).is_ok());
             assert!(matches!(
-                endpoint::Plan::<0, receive::Copied>::for_socket(config, &bind),
+                endpoint::Plan::<0, receive::Copied>::for_socket(config, bind),
                 Err(config::Error::Extent(payload::ExtentError::TooLarge {
                     actual, maximum: limit,
                 })) if actual.get() == inner as usize + Ticket::LEN
@@ -158,11 +153,7 @@ fn extent_precedes_bind() {
             ));
         }
     }
-}
 
-#[test]
-fn budget_charges_prefixes() {
-    let bind = routing::Single::new(([127, 0, 0, 1], 0).into());
     let mut config = CONFIG;
     config.outgoing_bytes_capacity = 1 << 30;
     assert!(endpoint::Plan::<0, receive::Copied>::new(config).is_ok());
@@ -252,21 +243,31 @@ fn bind_rejects_framing() {
 }
 
 #[test]
-#[ignore = "requires native reuse-port routing"]
 fn owned_routes_start_app() {
     use routing::{LocalRoute as _, Socket as _};
 
     let address = ([127, 0, 0, 1], 0).into();
     let count = routing::Count::try_from(2).expect("two shards");
-    let mut opened = [false; 2];
     for relay in [false, true] {
-        let mut group = if relay {
-            routing::Group::bind_relay(address, count)
+        let group = if relay {
+            routing::Group::bind_bpf(address, count)
         } else {
-            routing::Group::bind(address, count, routing::Direct)
+            routing::Group::bind(address, count, routing::Bpf(routing::Direct))
+        };
+        if let Err(datagram::Error::Unsupported {
+            address: actual,
+            plan,
+        }) = group
+        {
+            assert_eq!(std::env::consts::OS, "macos");
+            assert_eq!(actual, address);
+            assert_eq!(plan.count().encode(), count.get());
+            assert_eq!(plan.prefix().is_some(), relay);
+            continue;
         }
-        .expect("routing group");
-        let mut bindings = group.split().inspect(|binding| {
+        let group = group.expect("routing group");
+        let mut sockets = Storage::new(());
+        let mut bindings = group.bindings(sockets.clear()).inspect(|binding| {
             assert_eq!(
                 binding
                     .route()
@@ -285,7 +286,8 @@ fn owned_routes_start_app() {
             Options::default(),
             CONFIG,
         )
-        .expect("first plan");
+        .expect("first plan")
+        .with_early(capacity::Limit::fixed::<64>());
         let second = server::Plan::<1, receive::Copied>::new(
             bindings.next().expect("second binding"),
             crate::common::peer::raw(0x39)
@@ -351,12 +353,11 @@ fn owned_routes_start_app() {
                 received
             })
             .expect("driver retirement");
-        opened[usize::from(relay)] = received;
+        assert!(received, "Initial admission with relay={relay}");
         let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
         for event in report.into_events().expect("native ownership reports") {
             teardown.report(event);
         }
         teardown.verify().expect("native receive retirement");
     }
-    assert_eq!(opened, [true, true], "direct and relayed Initial admission");
 }

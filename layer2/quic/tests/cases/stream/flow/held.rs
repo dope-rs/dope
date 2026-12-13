@@ -1,6 +1,7 @@
 use crate::assert_live;
 use crate::common::suite::drive::{Step, once, until};
 use crate::common::suite::drive::{WAIT, run, wait_for};
+use crate::common::suite::owners::{try_detach, try_drain, try_release};
 use crate::common::{
     peer::Config,
     runtime::{self, gso},
@@ -32,55 +33,34 @@ fn held_defers_credit() -> Result<(), runtime::Error> {
             })
             .expect("stream send");
             let mut first = Vec::new();
-            let mut prefix = Vec::new();
+            let mut prefix = b"abcde".as_slice();
             wait_for(app, bound, WAIT, |mut turn| {
                 assert_live(turn.client(), client, |mut conn| {
-                    let recv = conn.registry().resolve_recv(id).expect("receive direction");
-                    while let Some(held) = conn.receiver().hold(recv) {
-                        prefix.extend_from_slice(held.as_ref());
-                        assert!(prefix.len() <= 5);
-                        first.push(held.detach(&mut conn));
-                    }
+                    let recv = try_detach(&mut conn, id, &mut prefix, &mut first)
+                        .expect("receive direction");
                     assert!(!conn.registry().is_recv_eof(recv));
                 });
-                if prefix.len() == 5 {
-                    assert_eq!(prefix, b"abcde");
-                    return true;
-                }
-                false
+                prefix.is_empty()
             })
             .expect("held prefix");
             once(app, bound, WAIT, |mut turn| {
                 assert_live(turn.client(), client, |mut conn| {
                     let recv = conn.registry().resolve_recv(id).expect("receive direction");
                     assert!(conn.receiver().hold(recv).is_none());
-                    let mut returned = Vec::new();
-                    for held in first {
-                        let Ok(bytes) = held.release(&mut conn) else {
-                            panic!("original held connection");
-                        };
-                        returned.extend_from_slice(&bytes);
-                    }
-                    assert_eq!(returned, b"abcde");
+                    try_release(&mut conn, first, b"abcde").expect("held origin");
                 });
             })
             .expect("held credit release");
-            let mut suffix = Vec::new();
+            let mut suffix = b"fghij".as_slice();
             wait_for(app, bound, WAIT, |mut turn| {
                 let eof = assert_live(turn.client(), client, |mut conn| {
-                    let recv = conn.registry().resolve_recv(id).expect("receive direction");
-                    while let Some(held) = conn.receiver().hold(recv) {
-                        suffix.extend_from_slice(held.as_ref());
-                        let bytes = held.release(&mut conn);
-                        assert!(!bytes.is_empty());
-                    }
+                    let recv = try_drain(&mut conn, id, &mut suffix).expect("receive direction");
                     conn.registry().is_recv_eof(recv)
                 });
                 if eof {
-                    assert_eq!(suffix, b"fghij");
-                    return true;
+                    assert!(suffix.is_empty());
                 }
-                false
+                eof
             })
             .expect("released suffix");
         },
@@ -104,22 +84,16 @@ fn split_credit_order() -> Result<(), runtime::Error> {
             })
             .expect("first batch");
             let mut held = Vec::new();
-            let mut received = Vec::new();
-            for expected in [b"first".as_slice(), b"firstlast!"] {
+            for (mut expected, finished) in [(b"first".as_slice(), false), (b"last!", true)] {
                 wait_for(app, bound, WAIT, |mut turn| {
                     let eof = assert_live(turn.client(), client, |mut conn| {
-                        let recv = conn.registry().resolve_recv(id).expect("receive direction");
-                        while let Some(value) = conn.receiver().hold(recv) {
-                            received.extend_from_slice(value.as_ref());
-                            assert!(received.len() <= expected.len());
-                            held.push(value.detach(&mut conn));
-                        }
+                        let recv = try_detach(&mut conn, id, &mut expected, &mut held)
+                            .expect("receive direction");
                         conn.registry().is_recv_eof(recv)
                     });
-                    if received.len() == expected.len() {
-                        assert_eq!(received, expected);
-                        assert_eq!(eof, expected.len() == 10);
-                        if expected.len() == 5 {
+                    if expected.is_empty() {
+                        assert_eq!(eof, finished);
+                        if !finished {
                             assert_live(turn.server(), server, |mut conn| {
                                 let send =
                                     conn.registry().resolve_send(id).expect("send direction");
@@ -276,25 +250,17 @@ fn connection_credit_moves() -> Result<(), runtime::Error> {
                 false
             })
             .expect("connection credit");
-            let mut progress = Vec::new();
+            let mut progress = b"other".as_slice();
             run(app, bound, WAIT, credits, |credits, mut turn| {
                 assert_live(turn.client(), client, |mut conn| {
-                    let recv = conn
-                        .registry()
-                        .resolve_recv(other)
-                        .expect("progress receive direction");
-                    while let Some(held) = conn.receiver().hold(recv) {
-                        progress.extend_from_slice(held.as_ref());
-                        held.release(&mut conn);
-                    }
+                    try_drain(&mut conn, other, &mut progress).expect("progress direction");
                     let recv = conn
                         .registry()
                         .resolve_recv(id)
                         .expect("held receive direction");
                     assert!(conn.receiver().hold(recv).is_none());
                 });
-                if progress.len() == 5 {
-                    assert_eq!(progress, b"other");
+                if progress.is_empty() {
                     assert_live(turn.client(), client, |mut conn| {
                         for credit in credits {
                             if credit.release(&mut conn).is_err() {
@@ -308,17 +274,12 @@ fn connection_credit_moves() -> Result<(), runtime::Error> {
                 ControlFlow::Continue(credits)
             })
             .expect("other stream progress");
-            let mut later = Vec::new();
+            let mut later = b"later".as_slice();
             wait_for(app, bound, WAIT, |mut turn| {
                 assert_live(turn.client(), client, |mut conn| {
-                    let recv = conn.registry().resolve_recv(id).expect("receive direction");
-                    while let Some(held) = conn.receiver().hold(recv) {
-                        later.extend_from_slice(held.as_ref());
-                        held.release(&mut conn);
-                    }
+                    try_drain(&mut conn, id, &mut later).expect("receive direction");
                 });
-                if later.len() == 5 {
-                    assert_eq!(later, b"later");
+                if later.is_empty() {
                     assert!(
                         buffers
                             .iter()
@@ -352,24 +313,19 @@ fn reset_waits_for_credit() -> Result<(), runtime::Error> {
             })
             .expect("held reset stream");
             let mut held = Vec::new();
-            let mut received = Vec::new();
+            let mut received = b"held!".as_slice();
             let code = Code::from_u8(0x51);
             wait_for(app, bound, WAIT, |mut turn| {
                 assert_live(turn.client(), client, |mut conn| {
-                    let recv = conn.registry().resolve_recv(id).expect("receive direction");
-                    while let Some(value) = conn.receiver().hold(recv) {
-                        received.extend_from_slice(value.as_ref());
-                        assert!(received.len() <= 5);
-                        held.push(value.detach(&mut conn));
-                    }
-                    if received.len() == 5 {
+                    let recv = try_detach(&mut conn, id, &mut received, &mut held)
+                        .expect("receive direction");
+                    if received.is_empty() {
                         conn.sender()
                             .stop(recv, Code::ZERO)
                             .expect("stop with outstanding credit");
                     }
                 });
-                if received.len() == 5 {
-                    assert_eq!(received, b"held!");
+                if received.is_empty() {
                     assert_live(turn.server(), server, |mut conn| {
                         let send = conn.registry().resolve_send(id).expect("send direction");
                         conn.sender()
@@ -394,14 +350,7 @@ fn reset_waits_for_credit() -> Result<(), runtime::Error> {
                         ));
                     });
                     assert_live(peers.client.connections(step.now()), client, |mut conn| {
-                        let mut returned = Vec::new();
-                        for value in held {
-                            let Ok(bytes) = value.release(&mut conn) else {
-                                panic!("held credit survives reset");
-                            };
-                            returned.extend_from_slice(&bytes);
-                        }
-                        assert_eq!(returned, b"held!");
+                        try_release(&mut conn, held, b"held!").expect("held credit survives reset");
                     });
                     return ControlFlow::Break(());
                 }
@@ -423,23 +372,12 @@ fn reset_waits_for_credit() -> Result<(), runtime::Error> {
                 })
             })
             .expect("replacement admission");
-            let mut next_buf = Vec::new();
+            let mut tail = b"next!".as_slice();
             wait_for(app, bound, WAIT, |mut turn| {
                 assert_live(turn.client(), client, |mut conn| {
-                    let recv = conn
-                        .registry()
-                        .resolve_recv(next)
-                        .expect("receive direction");
-                    while let Some(value) = conn.receiver().hold(recv) {
-                        next_buf.extend_from_slice(value.as_ref());
-                        value.release(&mut conn);
-                    }
+                    try_drain(&mut conn, next, &mut tail).expect("receive direction");
                 });
-                if next_buf.len() == 5 {
-                    assert_eq!(next_buf, b"next!");
-                    return true;
-                }
-                false
+                tail.is_empty()
             })
             .expect("replacement receive");
         },

@@ -1,12 +1,14 @@
-use std::ptr;
+use std::{num::NonZero, ops::ControlFlow};
 
 use o3::{
-    buffer::{Residency, hold::evidence},
-    depot::queue::pool,
+    buffer::{
+        hold::{self, evidence},
+        segments::scatter::lanes,
+    },
     mem::slot,
 };
 
-use crate::stream::{self, outbound, release::Mode, send};
+use crate::stream::{self, cache::BufferCache, release::Mode};
 
 /// Affine queue mutation awaiting its budget and mode-selected evidence.
 pub(crate) struct Batch<M: Mode> {
@@ -25,73 +27,79 @@ impl<M: Mode> Batch<M> {
         }
     }
 
-    fn owned(&mut self, logical: usize, resident: usize) -> (usize, usize) {
-        for proof in self.proof.as_mut() {
-            proof.logical_bytes += logical;
-            proof.resident_bytes += resident;
-            proof.owners += 1;
-        }
-        (resident, 1)
-    }
-
-    unsafe fn destroy<T>(
+    fn account<const N: usize>(
         &mut self,
-        logical: usize,
         resident: usize,
-        owner: &mut T,
-    ) -> (usize, usize) {
-        let charge = self.owned(logical, resident);
-        // SAFETY: the detached field has exactly one remaining destructor.
-        unsafe { ptr::drop_in_place(owner) };
-        charge
-    }
-
-    pub(crate) fn release<'a, 'd>(
-        &mut self,
-        mut front: pool::Front<'a, send::Buffer<'d>, ()>,
-        buffers: &mut outbound::BufferCache,
-    ) -> pool::raw::Lane<'a, send::Buffer<'d>> {
-        let value = ptr::from_mut(front.get_mut());
-        let lane = front.forget();
-        // SAFETY: forget refunds the node and writes only disjoint links and counters.
-        // The same exclusive Map/Lanes loan prevents reuse until this field is consumed.
-        // All evidence sums are bounded by the original admission.
-        let (resident, segments) = unsafe {
-            match &mut *value {
-                send::Buffer::Inline(_) => (0, 1),
-                send::Buffer::Copied(owner) => {
-                    let owner = ptr::read(owner).into_vec();
-                    let logical = if M::ENABLED { owner.len() } else { 0 };
-                    let charge = self.owned(logical, owner.capacity());
-                    buffers.recycle(owner);
-                    charge
-                }
-                send::Buffer::Owned(owner) => {
-                    let logical = if M::ENABLED { owner.len() } else { 0 };
-                    self.destroy(logical, owner.capacity(), owner)
-                }
-                send::Buffer::Allocated(owner) => {
-                    let logical = if M::ENABLED { owner.len() } else { 0 };
-                    self.destroy(logical, owner.capacity(), owner)
-                }
-                send::Buffer::Complete(owner) => {
-                    let resident = owner.resident();
-                    self.destroy(resident, resident, owner)
-                }
-                send::Buffer::Retained(source) => {
-                    let resident = source.resident();
-                    let segments = source.count().get() as usize;
-                    M::retained(
-                        &mut self.proof,
-                        slot::raw::Adopt::occupied(ptr::from_mut(source)),
-                    );
-                    (resident, segments)
-                }
-            }
-        };
+        segments: usize,
+        delta: [hold::Charge; N],
+    ) {
         self.budget.resident_bytes += resident;
         self.budget.segments += segments;
-        lane
+        for (proof, amount) in self.proof.as_mut().iter_mut().zip(delta) {
+            proof.logical += amount.logical;
+            proof.resident += amount.resident;
+            proof.owners += amount.owners;
+        }
+    }
+
+    pub(crate) fn drain(&mut self, mut chunks: lanes::Binding<'_, '_>, buffers: &mut BufferCache) {
+        while let Some(payload) = chunks.pop_front() {
+            if M::ENABLED {
+                self.release::<1>(payload, buffers);
+            } else {
+                self.release::<0>(payload, buffers);
+            }
+        }
+    }
+
+    fn release<const N: usize>(
+        &mut self,
+        payload: slot::Occupied<'_, lanes::Member<'_>>,
+        buffers: &mut BufferCache,
+    ) {
+        let item = lanes::Member::release::<N>(payload);
+        self.account(item.resident, item.segments, item.proof);
+        if let Some(owner) = item.copied {
+            buffers.recycle(owner);
+        }
+    }
+
+    pub(crate) fn retire(
+        &mut self,
+        chunks: &mut lanes::Binding<'_, '_>,
+        offset: &mut usize,
+        left: NonZero<usize>,
+        buffers: &mut BufferCache,
+    ) -> Option<NonZero<usize>> {
+        if M::ENABLED {
+            self.ack::<1>(chunks, offset, left, buffers)
+        } else {
+            self.ack::<0>(chunks, offset, left, buffers)
+        }
+    }
+
+    fn ack<const N: usize>(
+        &mut self,
+        chunks: &mut lanes::Binding<'_, '_>,
+        offset: &mut usize,
+        left: NonZero<usize>,
+        buffers: &mut BufferCache,
+    ) -> Option<NonZero<usize>> {
+        let Some(Ok(step)) = chunks.retire::<N>(*offset, left) else {
+            unreachable!("lane")
+        };
+        match step {
+            ControlFlow::Break((payload, rest)) => {
+                *offset = 0;
+                self.release::<N>(payload, buffers);
+                NonZero::new(rest)
+            }
+            ControlFlow::Continue(trim) => {
+                *offset = trim.front;
+                self.account(trim.resident, trim.segments, trim.proof);
+                None
+            }
+        }
     }
 }
 

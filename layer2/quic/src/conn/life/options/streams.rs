@@ -1,9 +1,12 @@
+use o3::depot::capacity;
 use std::num;
 
 use crate::conn;
 use crate::conn::life::options::{Field, Invalid};
 use crate::wire::ranges;
-use conn::stream::{self, event::queue};
+use conn::stream;
+
+type Events = capacity::Limit<{ conn::MAX_QUEUE_CAPACITY }>;
 
 pub struct Streams {
     pub events: usize,
@@ -17,13 +20,13 @@ pub struct Streams {
 
 #[derive(Clone, Copy)]
 pub(in crate::conn) struct Limits {
-    events: queue::Plan,
+    events: Events,
     receive_segments: Parts,
     max_send_bytes: num::NonZero<usize>,
     max_send_resident: num::NonZero<usize>,
     send_segments: Parts,
-    local: [stream::Count; 2],
-    peer: [stream::Count; 2],
+    local: [conn::StreamCount; 2],
+    peer: [conn::StreamCount; 2],
     capacities: stream::Capacities,
 }
 
@@ -33,7 +36,7 @@ pub(in crate::conn) struct Parts(num::NonZero<usize>);
 
 impl Streams {
     pub(super) const DEFAULT: Self = Self {
-        events: queue::Plan::DEFAULT.get(),
+        events: Events::fixed::<1024>().get(),
         receive_segments: ranges::MAX,
         max_send_bytes: 64 * 1024 * 1024,
         max_send_resident: 64 * 1024 * 1024,
@@ -42,10 +45,14 @@ impl Streams {
         local_uni: 1024,
     };
 
-    pub(super) const fn try_prove(self, peer: [stream::Count; 2]) -> Result<Limits, Invalid> {
-        let events = match queue::Plan::try_new(self.events) {
-            Ok(events) => events,
-            Err(error) => return Err(error),
+    pub(super) const fn try_prove(self, peer: [conn::StreamCount; 2]) -> Result<Limits, Invalid> {
+        let Some(events) = Events::new(self.events) else {
+            return Err(Invalid::new(
+                Field::StreamEvents,
+                self.events as u64,
+                1,
+                conn::MAX_QUEUE_CAPACITY as u64,
+            ));
         };
         let Some(recv) = Parts::new(self.receive_segments) else {
             return Err(Invalid::new(
@@ -69,7 +76,7 @@ impl Streams {
                 conn::MAX_QUEUE_CAPACITY as u64,
             ));
         };
-        let Some(bidi) = stream::Count::from_usize(self.local_bidi) else {
+        let Some(bidi) = conn::StreamCount::from_usize(self.local_bidi) else {
             return Err(Invalid::new(
                 Field::LocalBidi,
                 self.local_bidi as u64,
@@ -77,7 +84,7 @@ impl Streams {
                 conn::MAX_STREAMS,
             ));
         };
-        let Some(uni) = stream::Count::from_usize(self.local_uni) else {
+        let Some(uni) = conn::StreamCount::from_usize(self.local_uni) else {
             return Err(Invalid::new(
                 Field::LocalUni,
                 self.local_uni as u64,
@@ -117,7 +124,7 @@ impl Parts {
 }
 
 impl Limits {
-    pub(in crate::conn) const fn events(&self) -> queue::Plan {
+    pub(in crate::conn) const fn events(&self) -> Events {
         self.events
     }
 
@@ -141,11 +148,11 @@ impl Limits {
         self.send_segments
     }
 
-    pub(in crate::conn) const fn local(&self) -> [stream::Count; 2] {
+    pub(in crate::conn) const fn local(&self) -> [conn::StreamCount; 2] {
         self.local
     }
 
-    pub(in crate::conn) const fn peer(&self) -> [stream::Count; 2] {
+    pub(in crate::conn) const fn peer(&self) -> [conn::StreamCount; 2] {
         self.peer
     }
 
@@ -156,8 +163,8 @@ impl Limits {
             max_send_bytes: self.max_send_bytes.get(),
             max_send_resident: self.max_send_resident.get(),
             send_segments: self.send_segments.0.get(),
-            local_bidi: self.local[0].get(),
-            local_uni: self.local[1].get(),
+            local_bidi: self.local[0].into_usize(),
+            local_uni: self.local[1].into_usize(),
         }
     }
 }
@@ -174,8 +181,8 @@ const _: () = {
     assert!(
         std::mem::size_of::<Limits>()
             <= std::mem::size_of::<Streams>()
-                + std::mem::size_of::<queue::Plan>()
-                + std::mem::size_of::<[stream::Count; 2]>()
+                + std::mem::size_of::<Events>()
+                + std::mem::size_of::<[conn::StreamCount; 2]>()
                 + std::mem::size_of::<stream::Capacities>()
     );
 };

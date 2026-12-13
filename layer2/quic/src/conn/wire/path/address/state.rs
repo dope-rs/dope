@@ -140,6 +140,10 @@ impl Candidate {
         self.proof.is_complete()
     }
 
+    pub(in crate::conn::wire::path) const fn can_recover(self) -> bool {
+        matches!(self.proof, Proof::NonProbing) && !self.is_stopped()
+    }
+
     pub(in crate::conn::wire::path) const fn is_stopped(self) -> bool {
         matches!(self.attempt, Attempt::Stopped)
     }
@@ -316,7 +320,12 @@ impl State {
     }
 
     pub(in crate::conn::wire::path) fn remove(&mut self, key: path::Key) {
-        self.observed.retain(|path| path.key != key);
+        let mut sift = self.observed.sift();
+        while let Some(row) = sift.row() {
+            if row.get().key != key {
+                row.keep();
+            }
+        }
     }
 
     pub(in crate::conn) fn bind(&mut self, address: Peer) -> Peer {
@@ -362,11 +371,6 @@ impl State {
 
     pub(in crate::conn) fn deadline(&self) -> Option<time::Instant> {
         self.validation().map(|item| item.deadline)
-    }
-
-    pub fn is_retry_due(&self, now: time::Instant) -> bool {
-        self.validation()
-            .is_some_and(|item| now >= item.deadline && item.attempt.left() != 0)
     }
 
     pub fn overhead(&self) -> usize {

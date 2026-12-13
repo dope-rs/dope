@@ -1,3 +1,4 @@
+use crate::runtime::endpoint::{Bundle, Spec};
 use crate::runtime::mux::handler::Observe as _;
 use crate::{
     conn::{
@@ -5,10 +6,7 @@ use crate::{
         life::{self, options, tls::clients},
     },
     errors,
-    proto::{
-        datagram::{self, Sealed},
-        param,
-    },
+    proto::{datagram, param},
     runtime::{
         endpoint::{self, Endpoint, Idle, Native, SendError, Sender, Transport, owner, udp},
         mux::{handler, manage, router},
@@ -20,47 +18,37 @@ use crate::{
 };
 use dope::core::driver::schedule::clock;
 use dope::manifold::network::datagram::Rejected;
-use o3::{buffer, mem};
+use o3::{
+    buffer::{self, pool::borrowed::Frozen},
+    mem,
+};
 use std::{net, ops::Deref, pin};
 pub(in crate::runtime::endpoint) mod sender;
 
-type Packet<U> = udp::Packet<<U as udp::Protocol>::Buffer, <U as udp::Protocol>::Receipt>;
-
 #[repr(transparent)]
-pub struct Control<
-    'step,
-    'd,
-    const ID: u8,
-    H,
-    B = Vec<u8>,
-    A = Idle,
-    M = owner::Owned,
-    T = Native<'d, ID, H, B>,
-> where
+pub struct Control<'step, 'd, const ID: u8, S>
+where
     'd: 'step,
-    B: stream::Recv,
-    T: Transport<'d, ID, Buffer = B>,
-    H: handler::Handler<'d, ID, B, id::Driver<'d>>,
-    M: owner::Binding<'d, ID>,
+    S: Spec<'d, ID>,
 {
-    pub(in crate::runtime) endpoint: pin::Pin<&'step mut Endpoint<'d, ID, H, B, A, M, T>>,
+    pub(in crate::runtime) endpoint: pin::Pin<&'step mut Endpoint<'d, ID, S>>,
 }
 
-impl<'d, const ID: u8, H, B, T, A, M> Deref for Control<'_, 'd, ID, H, B, A, M, T>
+impl<'d, const ID: u8, H, B, T, A, M> Deref for Control<'_, 'd, ID, Bundle<H, A, M, T>>
 where
     T: Transport<'d, ID, Buffer = B>,
     H: handler::Handler<'d, ID, B, id::Driver<'d>>,
     B: stream::Recv,
     M: owner::Binding<'d, ID>,
 {
-    type Target = Endpoint<'d, ID, H, B, A, M, T>;
+    type Target = Endpoint<'d, ID, Bundle<H, A, M, T>>;
 
     fn deref(&self) -> &Self::Target {
         self.endpoint.as_ref().get_ref()
     }
 }
 
-impl<'d, const ID: u8, H, B, T, A, M> Control<'_, 'd, ID, H, B, A, M, T>
+impl<'d, const ID: u8, H, B, T, A, M> Control<'_, 'd, ID, Bundle<H, A, M, T>>
 where
     T: Transport<'d, ID, Buffer = B>,
     H: handler::Handler<'d, ID, B, id::Driver<'d>>,
@@ -91,9 +79,10 @@ where
         self.endpoint.as_mut().project().mux.connections(now)
     }
 
-    pub fn view(&mut self) -> H::View<'_>
+    pub fn view<'v>(&'v mut self) -> H::View<'v>
     where
-        H: endpoint::raw::Control<'d, ID, B>,
+        B: 'v,
+        H: crate::runtime::Control<'d>,
     {
         self.split().0
     }
@@ -101,14 +90,15 @@ where
     /// Lends the handler and connection access for the same driver turn.
     pub fn split<'v>(&'v mut self) -> endpoint::Split<'v, 'd, ID, H, B, M::Mode>
     where
-        H: endpoint::raw::Control<'d, ID, B>,
+        H: crate::runtime::Control<'d>,
     {
-        endpoint::raw::split(self)
+        let mux = self.endpoint.as_mut().project().mux.project();
+        (H::root(mux.handler), mux.state)
     }
 }
 
 impl<'d, const ID: u8, H, B, A, M, Q, U: udp::Protocol>
-    Control<'_, 'd, ID, H, B, A, M, Native<'d, ID, H, B, Q, U>>
+    Control<'_, 'd, ID, Bundle<H, A, M, Native<'d, ID, H, B, Q, U>>>
 where
     H: handler::Handler<'d, ID, B, id::Driver<'d>>,
     B: Storage<'d>,
@@ -123,11 +113,11 @@ where
     pub fn try_send_to(
         &mut self,
         peer: net::SocketAddr,
-        packet: Packet<U>,
-    ) -> Result<(), Rejected<Packet<U>>> {
+        packet: endpoint::Packet<U>,
+    ) -> Result<(), Rejected<endpoint::Packet<U>>> {
         let host = self.endpoint.as_mut().project();
         let bytes = packet.as_ref().len();
-        let queued = host.input.queue_to(packet, peer)?;
+        let queued = host.input.sender_mut().queue_right(packet, peer)?;
         let mux = host.mux.project();
         if let Some(observer) = H::observer(mux.handler, handler::Interest::Queued) {
             observer.observe(handler::SocketEvent::Accepted(
@@ -171,7 +161,7 @@ where
 }
 
 impl<'d, 'tls, const ID: u8, H, B, R, Q: buffer::Residency + buffer::raw::Source, U: udp::Protocol>
-    Control<'_, 'd, ID, H, B, Idle, owner::Pooled<'tls, R>, Native<'d, ID, H, B, Q, U>>
+    Control<'_, 'd, ID, Bundle<H, Idle, owner::Pooled<'tls, R>, Native<'d, ID, H, B, Q, U>>>
 where
     H: handler::Handler<'d, ID, B, id::Driver<'d>>,
     B: Storage<'d>,
@@ -194,7 +184,7 @@ where
 }
 
 impl<'pool, 'd, const ID: u8, H, B, A, M, U: udp::Protocol>
-    Control<'_, 'd, ID, H, B, A, M, Native<'d, ID, H, B, Sealed<'pool>, U>>
+    Control<'_, 'd, ID, Bundle<H, A, M, Native<'d, ID, H, B, Frozen<'pool>, U>>>
 where
     H: handler::Handler<'d, ID, B, id::Driver<'d>>,
     B: Storage<'d>,

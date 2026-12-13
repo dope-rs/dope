@@ -15,8 +15,12 @@ pub(crate) mod view;
 use crate::conn;
 use crate::proto::path::Peer;
 use crate::proto::recovery::numbers;
+use crate::runtime::mux::auth::Boundary;
+use crate::runtime::mux::router::routing::issuer;
 use crate::wire::frame::decode;
 use crate::wire::packet::{cid, header};
+use crate::wire::stream::Initiator;
+use setup::Tokens;
 
 use address::state;
 
@@ -92,7 +96,7 @@ pub(in crate::conn) enum Migration {
 pub(in crate::conn) struct Intent(header::Number);
 
 impl State {
-    pub(in crate::conn) fn new(setup: setup::Setup<'_>) -> Self {
+    pub(in crate::conn) fn bind(setup: setup::Setup<'_>) -> (Self, Initiator) {
         let setup::Setup {
             identities:
                 setup::Identities {
@@ -102,20 +106,23 @@ impl State {
                     peer_first_scid: first,
                 },
             tokens,
-            peer_shard: shard,
             stateless_reset_secret: reset,
             options,
         } = setup;
-        let side = tokens.initiator();
+        let side = match tokens {
+            Tokens::Client { .. } => Initiator::Client,
+            Tokens::Server(_) => Initiator::Server,
+        };
         let limit = options.cid_limit();
         let fixed = options.is_fixed();
-        Self {
-            peer: peer::Peer::new(peer, shard),
+        let state = Self {
+            peer: peer::Peer::new(peer),
             local: local::State::new(local, reset, limit),
             origin: origin::State::new(original, first, tokens),
             address: state::State::new(side, fixed),
             gso: Some(num::NonZero::<u64>::MIN),
-        }
+        };
+        (state, side)
     }
 
     pub const fn ingress(&self) -> view::Ingress<'_> {
@@ -137,7 +144,7 @@ impl State {
         &mut self,
         now: time::Instant,
         pto: time::Duration,
-        token: Option<[u8; 8]>,
+        issuer: &mut impl issuer::Source,
         control: &mut control::State,
     ) -> Result<conn::Effects<TRACKED>, capacity::Reason> {
         let Some((kind, item)) = state::Validation::next(
@@ -151,7 +158,7 @@ impl State {
         }
         let path = item.path();
         if !item.is_expired(now, pto)
-            && let Some(data) = token
+            && let Some(data) = issuer.challenge()
             && control.probe.try_probe(data, Some(path)).is_ok()
             && item.retry(pto).is_some()
         {
@@ -315,13 +322,18 @@ impl State {
         self.address.remove(path);
     }
 
-    pub(in crate::conn) fn set_peer(&mut self, id: cid::Id) -> Result<(), conn::Error> {
-        self.peer.replacement(&id)?.commit()?;
+    pub(in crate::conn) fn set_peer<A: Boundary>(
+        &mut self,
+        id: cid::Id,
+    ) -> Result<(), conn::Error> {
+        self.peer
+            .replacement::<A, false>(&self.origin, &id)?
+            .commit();
         self.origin.peer_first_scid = Some(id);
         Ok(())
     }
 
-    pub(in crate::conn) fn accept(
+    pub(in crate::conn) fn accept<A: Boundary>(
         &mut self,
         update: decode::Notice<cid::Id>,
         retire: decode::Retire,
@@ -334,7 +346,8 @@ impl State {
             )
         });
         let pending = self.candidate();
-        let result = self.peer.accept(
+        let result = self.peer.accept::<A>(
+            &self.origin,
             update,
             retire,
             self.local.active_connection_id_limit,
@@ -368,7 +381,7 @@ impl State {
         }
         Ok(result)
     }
-    pub(in crate::conn) fn output_route<const N: usize>(
+    pub(in crate::conn) fn output_route<const PTO: bool, const N: usize>(
         &self,
         control: &control::State,
         ceiling: usize,
@@ -379,18 +392,19 @@ impl State {
                 let Some(observed) = self.address.get(path) else {
                     continue;
                 };
-                let cid = if self.address.active.as_ref() == Some(&observed.address) {
+                let cid = if !PTO && self.address.active.as_ref() == Some(&observed.address) {
                     Some(self.peer.id())
                 } else if self
                     .address
                     .candidate
-                    .is_some_and(|item| item.path() == path)
+                    .is_some_and(|item| item.path() == path && (!PTO || item.can_recover()))
                 {
                     self.peer.spare()
-                } else if self
-                    .address
-                    .previous
-                    .is_some_and(|item| item.path() == path)
+                } else if !PTO
+                    && self
+                        .address
+                        .previous
+                        .is_some_and(|item| item.path() == path)
                 {
                     self.peer.previous()
                 } else {

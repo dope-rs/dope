@@ -1,6 +1,7 @@
 use crate::{
     conn::{self, life::status::phase, wire::path},
     wire::{
+        frame,
         packet::{self, header, header::widths, kind},
         varint,
     },
@@ -8,7 +9,7 @@ use crate::{
 
 use std::num::NonZero;
 
-pub(in crate::conn::output::transmit) mod raw;
+pub(super) mod ack;
 
 pub(in crate::conn::output::transmit) fn limit_for<K: kind::Long>(
     path: &path::State,
@@ -84,5 +85,26 @@ impl<'a> Close<'a> {
         let head = 1 + usize::from(code.encoded_len()) + usize::from(reason.is_none());
         let room = NonZero::new(limit.get().checked_sub(head)?)?;
         Some(Self { code, reason, room })
+    }
+
+    pub(super) fn write<W: frame::Writer>(self, out: &mut W) {
+        let (ty, kind, reason): (_, &[u8], &[u8]) = match self.reason {
+            Some(reason) => (frame::TYPE_CONNECTION_CLOSE_APP, &[], reason),
+            None => (frame::TYPE_CONNECTION_CLOSE, &[0], &[]),
+        };
+        let len = reason.len().min(
+            self.room
+                .get()
+                .saturating_sub(varint::VarInt::width(reason.len())),
+        );
+        let reason = &reason[..len];
+        let length = varint::VarInt::from_u16(len as u16);
+        out.write([
+            &[ty],
+            self.code.pack().as_ref(),
+            kind,
+            length.pack().as_ref(),
+            reason,
+        ])
     }
 }

@@ -29,7 +29,7 @@ use o3::{
 use aws_lc_rs::hmac;
 use packet::cid;
 use std::{
-    net::{Ipv4Addr, SocketAddr},
+    net::{Ipv4Addr, SocketAddrV4},
     time::{Duration, Instant},
 };
 
@@ -39,26 +39,62 @@ pub(crate) fn raw(seed: u8) -> Result<(keys::Identity, [u8; 32]), dope_tls::Erro
     Ok((identity, pin))
 }
 
+fn address_mac(secret: &[u8; 32], domain: &[u8], from: SocketAddrV4) -> hmac::Context {
+    let mut route = [0; 27];
+    route[0] = 4;
+    route[1..5].copy_from_slice(&from.ip().octets());
+    route[17..19].copy_from_slice(&from.port().to_be_bytes());
+    let mut mac = hmac::Context::with_key(&hmac::Key::new(hmac::HMAC_SHA256, secret));
+    mac.update(domain);
+    mac.update(&route);
+    mac
+}
+
+pub(crate) fn retry_tag(
+    secret: &[u8; 32],
+    from: SocketAddrV4,
+    prefix: &[u8],
+    issued: &[u8],
+    worker: Option<u8>,
+) -> hmac::Tag {
+    let mut mac = address_mac(secret, b"qretrytok", from);
+    mac.update(prefix);
+    mac.update(&[issued.len() as u8]);
+    mac.update(issued);
+    if let Some(index) = worker {
+        mac.update(&[index]);
+    }
+    mac.sign()
+}
+
+pub(crate) fn retry_token(
+    secret: &[u8; 32],
+    from: SocketAddrV4,
+    expiry: u64,
+    original: &[u8],
+    issued: &[u8],
+) -> Vec<u8> {
+    let mut token = Vec::with_capacity(9 + original.len() + 16);
+    token.extend_from_slice(&expiry.to_be_bytes());
+    token.push(original.len() as u8);
+    token.extend_from_slice(original);
+    let tag = retry_tag(secret, from, &token, issued, None);
+    token.extend_from_slice(&tag.as_ref()[..16]);
+    token
+}
+
 pub(crate) fn address_token(
     secret: &[u8; 32],
-    from: SocketAddr,
+    from: SocketAddrV4,
     expiry: u64,
     nonce: &[u8],
 ) -> Vec<u8> {
-    let SocketAddr::V4(from) = from else {
-        panic!("the token fixtures bind IPv4");
-    };
-    let mut auth = b"qnewtoken\x04".to_vec();
-    auth.extend_from_slice(&from.ip().octets());
-    auth.extend_from_slice(&[0; 12]);
-    auth.extend_from_slice(&from.port().to_be_bytes());
-    auth.extend_from_slice(&[0; 8]);
-    auth.extend_from_slice(&expiry.to_be_bytes());
-    auth.extend_from_slice(nonce);
-    let signed = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, secret), &auth);
-    let mut token = expiry.to_be_bytes().to_vec();
+    let mut mac = address_mac(secret, b"qnewtoken", from);
+    let mut token = Vec::with_capacity(8 + nonce.len() + 16);
+    token.extend_from_slice(&expiry.to_be_bytes());
     token.extend_from_slice(nonce);
-    token.extend_from_slice(&signed.as_ref()[..16]);
+    mac.update(&token);
+    token.extend_from_slice(&mac.sign().as_ref()[..16]);
     token
 }
 
@@ -112,6 +148,18 @@ impl Default for Config {
     }
 }
 
+pub(crate) fn deliver(
+    mut receiver: Packets<'_, '_, 0, Vec<u8>, 0>,
+    work: &mut conn::Workspace,
+    packets: impl IntoIterator<Item = impl AsMut<[u8]>>,
+    now: Instant,
+) -> Result<(), conn::Error> {
+    for mut packet in packets {
+        receiver.recv(work, packet.as_mut(), now)?;
+    }
+    Ok(())
+}
+
 pub struct Connections<'d>(
     pub conn::Machine<'d, 0, Vec<u8>, 0>,
     pub conn::Machine<'d, 0, Vec<u8>, 0>,
@@ -138,30 +186,31 @@ impl Connections<'_> {
         let mut work = conn::Workspace::try_new().map_err(Setup::Workspace)?;
         let now = Instant::now();
         for _ in 0..6 {
-            let (packets, result) = Packets::new(&mut client).send(now);
-            result.map_err(Setup::ClientOutput)?;
-            for mut packet in packets {
-                Packets::new(&mut server)
-                    .recv(&mut work, packet.as_mut(), now)
-                    .map_err(Setup::ServerInput)?;
-            }
-            let (packets, result) = Packets::new(&mut server).send(now);
-            result.map_err(Setup::ServerOutput)?;
-            for mut packet in packets {
-                Packets::new(&mut client)
-                    .recv(&mut work, packet.as_mut(), now)
-                    .map_err(Setup::ClientInput)?;
-            }
+            Self::exchange(&mut server, &mut client, &mut work, now)?;
         }
-        if !client.view().output().lifecycle.state.is_ready()
-            || !server.view().output().lifecycle.state.is_ready()
-        {
+        let cli = client.view().output().lifecycle.state;
+        let srv = server.view().output().lifecycle.state;
+        if !cli.is_ready() || !srv.is_ready() {
             return Err(Setup::Handshake {
-                client: client.view().output().lifecycle.state,
-                server: server.view().output().lifecycle.state,
+                client: cli,
+                server: srv,
             });
         }
         Ok(Self(server, client, work))
+    }
+
+    pub(crate) fn exchange(
+        server: &mut conn::Machine<'_, 0, Vec<u8>, 0>,
+        client: &mut conn::Machine<'_, 0, Vec<u8>, 0>,
+        work: &mut conn::Workspace,
+        now: Instant,
+    ) -> Result<(), Setup> {
+        let (packets, result) = Packets::new(client).send(now);
+        result.map_err(Setup::ClientOutput)?;
+        deliver(Packets::new(server), work, packets, now).map_err(Setup::ServerInput)?;
+        let (packets, result) = Packets::new(server).send(now);
+        result.map_err(Setup::ServerOutput)?;
+        deliver(Packets::new(client), work, packets, now).map_err(Setup::ClientInput)
     }
 }
 
@@ -196,6 +245,17 @@ pub enum Wire {
     VarInt(varint::Error),
     Allocation(alloc::Error),
     Seal(sealer::SealError),
+}
+
+pub(crate) fn early(dcid: &[u8], scid: &[u8]) -> Vec<u8> {
+    let mut wire = Vec::with_capacity(1200 + 8 + dcid.len() + scid.len() + 32);
+    wire.extend_from_slice(&[0xd3, 0, 0, 0, 1, dcid.len() as u8]);
+    wire.extend_from_slice(dcid);
+    wire.push(scid.len() as u8);
+    wire.extend_from_slice(scid);
+    wire.push(32);
+    wire.extend_from_slice(&[0x5a; 32]);
+    wire
 }
 
 pub struct Initial<'a> {

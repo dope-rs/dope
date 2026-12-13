@@ -6,13 +6,15 @@ use crate::{
     },
     wire::varint,
 };
+use o3::depot::array::Index;
 use rustls::quic;
 use std::{mem, num::NonZero};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Crypto {
     offset: u64,
-    len: NonZero<usize>,
+    len: NonZero<u32>,
+    pub(super) carriers: u16,
 }
 
 impl Crypto {
@@ -21,7 +23,7 @@ impl Crypto {
     }
 
     pub(super) const fn len(self) -> usize {
-        self.len.get()
+        self.len.get() as usize
     }
 
     pub(super) fn end(self) -> u64 {
@@ -29,14 +31,16 @@ impl Crypto {
     }
 
     pub(super) fn split(self, max: usize) -> Option<(Self, Option<Self>)> {
-        let len = NonZero::new(max.min(self.len()))?;
+        let len = NonZero::new(max.min(self.len()) as u32)?;
         let prefix = Self {
             offset: self.offset,
             len,
+            carriers: 1,
         };
-        let suffix = NonZero::new(self.len() - len.get()).map(|len| Self {
+        let suffix = NonZero::new(self.len.get() - len.get()).map(|len| Self {
             offset: prefix.end(),
             len,
+            carriers: 0,
         });
         Some((prefix, suffix))
     }
@@ -93,10 +97,11 @@ impl Store {
 
     pub(super) fn peek_unsent(&self, epoch: conn::Epoch) -> Option<Crypto> {
         let space = epoch.bind(&self.spaces);
-        let len = usize::try_from(space.end_offset().checked_sub(space.next_unsent)?).ok()?;
+        let len = space.end_offset().checked_sub(space.next_unsent)? as u32;
         Some(Crypto {
             offset: space.next_unsent,
             len: NonZero::new(len)?,
+            carriers: 0,
         })
     }
 
@@ -107,8 +112,8 @@ impl Store {
         space.bytes.get(start..end)
     }
 
-    pub(super) fn advance(&mut self, epoch: conn::Epoch, record: Crypto) {
-        epoch.bind_mut(&mut self.spaces).next_unsent = record.end();
+    pub(super) fn advance(&mut self, route: Index<3>, record: Crypto) {
+        route.get_mut(&mut self.spaces).next_unsent = record.end();
     }
 
     pub(super) fn reclaim_to(&mut self, epoch: conn::Epoch, offset: u64) {
@@ -137,11 +142,12 @@ impl Store {
         space.next_unsent = space.stored;
     }
 
-    pub(super) fn bytes(&self, epoch: conn::Epoch) -> &[u8] {
-        &epoch.bind(&self.spaces).bytes
+    pub(in crate::conn::wire) fn is_empty(&self, epoch: conn::Epoch) -> bool {
+        epoch.bind(&self.spaces).bytes.is_empty()
     }
 }
 
 const _: () = {
     assert!(usize::BITS <= u64::BITS);
+    assert!(tls::MAX_CRYPTO_BYTES <= u32::MAX as usize);
 };

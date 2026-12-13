@@ -11,16 +11,15 @@ pub mod suite;
 pub mod routing;
 pub mod runtime;
 
-use dope::core::dope_sys::table::token::host;
-use dope::core::driver::retained::flight::Arena;
 use dope::core::driver::route::{Identity, KeyTag};
-use dope_quic::{
-    proto::datagram::Sealed,
-    runtime::endpoint::{self, owner},
+use dope::core::ring::{Engine, Spec};
+use dope_quic::runtime::endpoint::{self, owner};
+use o3::{
+    base::cell::region,
+    buffer::{pool::borrowed::Frozen, resident},
 };
-use o3::{base::cell::region, buffer::resident};
 
-type Reported = <Arena as host::raw::Drain>::Reported;
+type Reported = <Engine as Spec>::Reported;
 type Domains = (resident::Domain, resident::Domain);
 type Seed<'d, const ID: u8> = region::Seed<'d, <KeyTag<ID> as Identity>::Path>;
 type Routes<'d> = (Seed<'d, 0>, Seed<'d, 1>, Seed<'d, 2>);
@@ -32,12 +31,5 @@ pub(crate) fn routes(seed: region::Seed<'_, ((), ())>) -> Routes<'_> {
     (first.rank::<0>(), second.rank::<1>(), third.rank::<2>())
 }
 
-type PooledClient<'d, 'pool, H> = endpoint::Endpoint<
-    'd,
-    1,
-    H,
-    Vec<u8>,
-    endpoint::Idle,
-    owner::Owned,
-    endpoint::Native<'d, 1, H, Vec<u8>, Sealed<'pool>>,
->;
+type PooledClient<'d, 'pool, H> =
+    crate::Host<'d, 1, H, Vec<u8>, endpoint::Idle, owner::Owned, Frozen<'pool>>;

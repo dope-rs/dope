@@ -1,20 +1,30 @@
 use crate::{
-    conn::stream::state::transmit::{log, queue},
+    conn::{
+        self,
+        stream::state::transmit::{self, FRAME_FIN, FRAME_HEADER, FRAME_WHOLE, emit, queue},
+    },
     proto::recovery::pmtud,
-    stream::outbound,
+    stream::send::Boundary,
+    wire::varint,
 };
-use o3::depot::arena::slab::key;
-use o3::depot::queue::links::{self, Hook, Index};
-use std::{mem, num};
+use o3::base::num::bounded;
+use o3::buffer::write::consume;
+use o3::buffer::{self, write};
+use o3::depot::{
+    arena::{linked, slab::key},
+    array,
+    map::keyed,
+};
+use std::{mem, num::NonZero};
 
 pub(in crate::conn) mod journal;
-pub(in crate::conn) mod raw;
+mod selected;
+use selected::Selected;
 
-struct GroupNodes {
-    all: links::raw::Chain,
-    retry: links::raw::Chain,
-    inflight: links::raw::Chain,
-}
+type Records = keyed::Grouped<Group, Node, GroupTag, NodeTag, queue::Handle>;
+type Pair<'a> = keyed::Pair<'a, Group, Node, GroupTag, NodeTag, queue::Handle>;
+type Track<'a, const PROBE: bool> =
+    keyed::Track<'a, Group, Node, GroupTag, NodeTag, PROBE, queue::Handle>;
 
 /// Exact encoder-observed STREAM-frame work linked into retry topology.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -59,134 +69,46 @@ impl RetryLedger {
 pub(in crate::conn) enum GroupTag {}
 pub(in crate::conn) enum NodeTag {}
 
-/// Retry traversal capability tied to one packet-building turn.
-/// Every candidate consumes one unit, including size or duplicate rejections,
-/// and the capability cannot outlive its borrowed counter.
-pub(in crate::conn) struct RetryWork<'turn> {
-    remaining: &'turn mut usize,
-    cursor: Cursor,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Position {
-    group: key::Handle<GroupTag>,
-    node: key::Handle<NodeTag>,
-}
-
-enum Cursor {
-    Start,
-    At(Position),
-    End,
-}
-
-impl<'turn> RetryWork<'turn> {
-    pub(in crate::conn) fn new(left: &'turn mut usize) -> Self {
-        Self {
-            remaining: left,
-            cursor: Cursor::Start,
-        }
-    }
-}
-
-pub(in crate::conn) struct ProbeWork {
-    cursor: Option<Position>,
-}
-
-const _: () = {
-    assert!(std::mem::size_of::<Option<Position>>() == 16);
-    assert!(std::mem::size_of::<ProbeWork>() == 16);
-    assert!(std::mem::size_of::<RetryWork<'static>>() == 32);
-};
-
 struct Node {
-    group: key::Handle<GroupTag>,
-    range: outbound::Range,
-    wire_len: num::NonZero<u16>,
+    end: varint::VarInt,
+    bytes: u16,
+    boundary: Boundary,
+    wire_len: NonZero<u16>,
     carriers: u16,
-    all: Hook,
-    delivery: Hook,
-}
-
-impl
-    From<(
-        Index,
-        (key::Handle<GroupTag>, outbound::Range, num::NonZero<u16>),
-    )> for Node
-{
-    fn from(
-        (index, (group, range, wire_len)): (
-            Index,
-            (key::Handle<GroupTag>, outbound::Range, num::NonZero<u16>),
-        ),
-    ) -> Self {
-        Self {
-            group,
-            range,
-            wire_len,
-            carriers: 1,
-            all: Hook::new(index),
-            delivery: Hook::new(index),
-        }
-    }
 }
 
 impl Node {
-    /// An acknowledged node remains in its stream-order list until every
-    /// preceding node is acknowledged. Its existing link state is the tag, so
-    /// retaining an ACK hole costs no extra storage in the fixed node pool.
-    fn is_acked(&self, key: key::Handle<NodeTag>) -> bool {
-        self.carriers == 0 && !self.delivery.is_linked(key.index() as usize)
-    }
-
-    fn hook<const PLANE: usize>(&self) -> &Hook {
-        const { assert!(PLANE < 2) };
-        if PLANE == 0 {
-            &self.all
-        } else {
-            &self.delivery
-        }
+    fn replay<L: buffer::raw::Length>(
+        &self,
+        owner: queue::Occupied<'_, '_>,
+        frames: &mut write::raw::Slice<'_, &mut L, L>,
+    ) -> Result<(), consume::Error> {
+        let offset = self.end.get() - u64::from(self.bytes);
+        let start = varint::VarInt::from_bounded(bounded::U64::mask(offset));
+        emit::write::<true, _>(owner, start, self.bytes, self.boundary, frames)
     }
 }
 
 struct Group {
     owner: queue::Handle,
-    active: bool,
+    active: u16,
     retry_work: RetryLedger,
-    /// Capacity-bounded resident count preserving the group slot layout.
-    len: u16,
-    nodes: GroupNodes,
-    retry: Hook,
-    reclaim: Hook,
-    probe: Hook,
 }
 
-impl From<(Index, queue::Handle)> for Group {
-    fn from((index, owner): (Index, queue::Handle)) -> Self {
+impl From<queue::Handle> for Group {
+    fn from(owner: queue::Handle) -> Self {
         Self {
             owner,
-            active: true,
+            active: 1,
             retry_work: RetryLedger::default(),
-            len: 0,
-            nodes: GroupNodes {
-                all: links::raw::Chain::new(),
-                retry: links::raw::Chain::new(),
-                inflight: links::raw::Chain::new(),
-            },
-            retry: Hook::new(index),
-            reclaim: Hook::new(index),
-            probe: Hook::new(index),
         }
     }
 }
 
-impl Group {
-    fn hook<const PLANE: usize>(&self) -> &Hook {
-        const { assert!(PLANE < 3) };
-        match PLANE {
-            0 => &self.retry,
-            1 => &self.probe,
-            _ => &self.reclaim,
-        }
+fn owner(parent: Result<&Group, queue::Handle>) -> queue::Handle {
+    match parent {
+        Ok(group) => group.owner,
+        Err(single) => single,
     }
 }
 
@@ -195,27 +117,196 @@ const _: () = assert!(
     u16::MAX as u64 * pmtud::MAX_PMTU <= u32::MAX as u64,
     "every capacity-bounded retry record must fit the aggregate wire ledger"
 );
-const _: () = assert!(std::mem::size_of::<Node>() == 48);
-const _: () = assert!(std::mem::size_of::<Option<Node>>() == 48);
-const _: () = assert!(std::mem::size_of::<Option<Group>>() == 72);
+const _: () = assert!(pmtud::MAX_PMTU <= u16::MAX as u64);
+const _: () = assert!(Records::NODE_SIZE == 48);
+const _: () = assert!(Records::GROUP_SIZE == 72);
 
 pub(in crate::conn) mod acks;
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-#[repr(transparent)]
-pub(in crate::conn) struct Retry(key::Handle<log::NodeTag>);
+pub(in crate::conn) fn commit_streams<const N: usize>(
+    state: &mut transmit::State<'_>,
+    entries: &mut array::Vec<journal::Entry, N>,
+    fresh: &[[u8; 4]],
+    pending: usize,
+    sent: u64,
+    streams: &mut linked::Push<'_, key::Handle<NodeTag>>,
+) {
+    if !fresh.is_empty() {
+        state.map.data_mut().schedule.consumed = true;
+    }
+    for entry in entries.drain() {
+        let handle = Selected::commit(&mut state.deliveries, entry);
+        if streams.push(handle).is_err() {
+            unreachable!("carrier")
+        }
+    }
+    for &[window, flags, low, high] in fresh {
+        let Some(&owner) = state.scratch_pending.get(usize::from(window)) else {
+            unreachable!("window")
+        };
+        let mut slot = owner.project(&mut state.map).into_entry();
+        let entry = slot.get_mut();
+        let extent = entry.pending;
+        let bytes = u16::from_le_bytes([low, high]);
+        let whole = flags & FRAME_WHOLE != 0;
+        let pending = if whole {
+            varint::Span::empty(extent.end())
+        } else {
+            extent.suffix(bytes)
+        };
+        let fin = flags & FRAME_FIN != 0;
+        let header = u16::from(flags & FRAME_HEADER);
+        let node = Node {
+            end: pending.start(),
+            bytes,
+            boundary: if fin { Boundary::End } else { Boundary::More },
+            wire_len: NonZero::<u16>::MIN.saturating_add(bytes + (header - 1)),
+            carriers: 1,
+        };
+        let journal::Journal { records, ledger } = &mut state.deliveries;
+        let key = if let Some(id) = entry.delivery_group {
+            let Ok(mut group) = records.group(id) else {
+                unreachable!("group")
+            };
+            let Ok((key, body)) = group.push(node) else {
+                unreachable!("node")
+            };
+            body.active += 1;
+            key
+        } else {
+            let Ok((anchor, key)) = records.insert(owner, node) else {
+                unreachable!("record")
+            };
+            entry.delivery_group = Some(anchor);
+            key
+        };
+        ledger.active += 1;
+        entry.pending = pending;
+        if fin {
+            entry.phase = queue::Phase::Sent;
+        }
+        if whole {
+            slot.set_active(false);
+        }
+        if streams.push(key).is_err() {
+            unreachable!("carrier")
+        }
+    }
+    state.map.data_mut().pending = pending;
+    state.peer.total_sent = sent;
+}
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub(in crate::conn) struct Probe {
-    key: key::Handle<log::NodeTag>,
-    carriers: num::NonZero<u16>,
+pub(in crate::conn) fn fits(journal: &journal::Journal, room: usize) -> bool {
+    if journal.has_floor(room, 1) {
+        return true;
+    }
+    let mut next = journal.records.first::<false>();
+    for left in (0..conn::RECOVERY_STREAM_LIMIT).rev() {
+        let Some(scan) = next else { break };
+        if usize::from(scan.node().wire_len.get()) <= room {
+            return true;
+        }
+        if left == 0 {
+            break;
+        }
+        next = scan.advance();
+    }
+    false
+}
+
+pub(super) fn retry<L: buffer::raw::Length, const N: usize>(
+    state: &mut transmit::State<'_>,
+    entries: &mut array::Vec<journal::Entry, N>,
+    frames: &mut write::raw::Slice<'_, &mut L, L>,
+    limit: usize,
+) {
+    if limit != 0 {
+        replay(
+            state.deliveries.records.first::<false>(),
+            &mut state.map,
+            entries,
+            limit,
+            frames.remaining(),
+            frames,
+        );
+    }
+}
+
+pub(in crate::conn) fn probe<L: buffer::raw::Length, const N: usize>(
+    state: &mut transmit::State<'_>,
+    entries: &mut array::Vec<journal::Entry, N>,
+    frames: &mut write::raw::Slice<'_, &mut L, L>,
+    limit: usize,
+) {
+    replay(
+        state.deliveries.records.probe(),
+        &mut state.map,
+        entries,
+        N,
+        limit.saturating_sub(frames.len()),
+        frames,
+    );
+}
+
+fn replay<const PROBE: bool, L: buffer::raw::Length, const N: usize>(
+    mut next: Option<Track<'_, PROBE>>,
+    map: &mut queue::Map<'_>,
+    entries: &mut array::Vec<journal::Entry, N>,
+    mut room: usize,
+    mut free: usize,
+    frames: &mut write::raw::Slice<'_, &mut L, L>,
+) {
+    let Some(mut vacant) = entries.vacancy() else {
+        return;
+    };
+    let mut left = conn::RECOVERY_STREAM_LIMIT;
+    while let Some(scan) = next {
+        let node = scan.node();
+        let probe = if PROBE {
+            NonZero::<u16>::MIN.checked_add(node.carriers)
+        } else {
+            None
+        };
+        if !PROBE || probe.is_some() {
+            let size = usize::from(node.wire_len.get());
+            if size <= free {
+                let sender = owner(scan.parent()).project(map);
+                if node.replay(sender, frames).is_err() {
+                    return;
+                }
+                vacant.insert(journal::Entry {
+                    key: scan.key(),
+                    probe,
+                });
+                free -= size;
+                if !PROBE {
+                    room -= 1;
+                    if room == 0 {
+                        return;
+                    }
+                }
+                let Some(slot) = entries.vacancy() else {
+                    return;
+                };
+                vacant = slot;
+            } else if PROBE {
+                return;
+            }
+        }
+        if !PROBE {
+            left -= 1;
+            if left == 0 {
+                return;
+            }
+        }
+        next = scan.advance();
+    }
 }
 
 const _: () = {
-    assert!(mem::size_of::<Retry>() == mem::size_of::<u64>());
-    assert!(mem::size_of::<Probe>() == 2 * mem::size_of::<u64>());
-    assert!(mem::size_of::<Option<Retry>>() == mem::size_of::<Retry>());
-    assert!(mem::size_of::<Option<Probe>>() == mem::size_of::<Probe>());
-    assert!(!mem::needs_drop::<Retry>());
-    assert!(!mem::needs_drop::<Probe>());
+    assert!(mem::size_of::<Track<'static, false>>() <= 48);
+    assert!(
+        mem::size_of::<Option<Track<'static, false>>>() == mem::size_of::<Track<'static, false>>()
+    );
+    assert!(mem::size_of::<Track<'static, true>>() == mem::size_of::<Track<'static, false>>());
 };

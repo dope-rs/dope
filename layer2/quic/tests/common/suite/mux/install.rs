@@ -31,7 +31,7 @@ impl<'d, const ID: u8> handler::Handler<'d, ID, Vec<u8>, id::Driver<'d>> for &mu
 
     fn close(
         self: Pin<&mut Self>,
-        _: handler::Close<'_>,
+        _: handler::Close,
         _: (),
         handle: id::Handle<id::Driver<'d>, ID>,
     ) {

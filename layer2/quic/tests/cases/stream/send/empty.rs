@@ -1,6 +1,6 @@
 use crate::assert_live;
 use crate::common::peer::udp::{self, recv};
-use crate::common::suite::drive::{Step, WAIT, until};
+use crate::common::suite::drive::{Step, WAIT, try_deadline, until};
 use dope_quic::conn::life::options::{self, Options};
 
 use crate::common::retry;
@@ -10,10 +10,11 @@ use crate::common::{
     suite::{
         mux::dispatch::ReplyEvents,
         owners::Capture,
-        peers::packet::{self, Session},
+        peers::{cid, packet},
     },
 };
 use dope::core::{driver::route::Id, executor::session, io::datagram::payload::Len};
+use dope_quic::stream::send::{Batch, Buffer, admit::Outcome};
 use dope_quic::{
     conn::stream::SendOutcome,
     errors::Code,
@@ -25,20 +26,15 @@ use dope_quic::{
     wire::stream::Direction,
 };
 use dope_test::harness::{peer::udp::Socket, scenario::TIMEOUT};
-use dope_tls::config::keys;
-use std::time::Duration;
+use o3::{depot::capacity::Count, mem::slot::Vacant};
+use std::{mem::MaybeUninit, time::Duration};
 
 #[test]
 fn empty_owners() {
-    let (identity, public) = peer::raw(0x39).expect("original identity");
     let defaults = peer::Config::default()
         .try_build()
         .expect("original peer options");
-    let mut peer = Session::try_new(
-        keys::Identity::client(public).expect("client TLS"),
-        defaults.params(),
-    )
-    .expect("peer session");
+    let (tls, mut peer) = cid::server(0x39, &defaults).expect("peer session");
     let initial = peer.initial().expect("client Initial");
     let mut options: options::Config = defaults.into();
     options.streams.max_send_bytes = 64;
@@ -47,7 +43,7 @@ fn empty_owners() {
     let options = Options::try_from(options).expect("original local send budgets");
     let plan = server::Plan::<0, receive::Copied>::new(
         retry::BIND,
-        identity.server().expect("server TLS"),
+        tls,
         options,
         Config {
             packet_buffer_bytes: 1200,
@@ -66,20 +62,10 @@ fn empty_owners() {
     socket.nonblock(true);
     recovery::Teardown::new([Id::fixed::<0>()])
         .try_drive(settings, |core, stop, [d0], seeds| {
-            let (endpoint, timeout) = {
-                let driver = core.driver();
-                let timeout = driver
-                    .driver_ref()
-                    .clock()
-                    .now()
-                    .try_add(TIMEOUT)
-                    .expect("native deadline");
-                (
-                    plan.bind(ReplyEvents::default(), driver, seeds.0, d0)
-                        .expect("native endpoint"),
-                    timeout,
-                )
-            };
+            let timeout = try_deadline(core.driver_ref(), TIMEOUT).expect("native deadline");
+            let endpoint = plan
+                .bind(ReplyEvents::default(), core.driver(), seeds.0, d0)
+                .expect("native endpoint");
             let remote = endpoint.local_addr();
             session::PROPAGATE
                 .run(core, endpoint, TIMEOUT, |app| {
@@ -129,7 +115,7 @@ fn empty_owners() {
                                 .expect("local send direction");
                             assert!(matches!(
                                 conn.sender()
-                                    .try_send(stream, send::Buffer::Owned(Vec::with_capacity(64))),
+                                    .try_send(stream, Buffer::Owned(Vec::with_capacity(64))),
                                 SendOutcome::Accepted,
                             ));
                             assert_eq!(conn.view().send().resident(), 0);
@@ -142,6 +128,33 @@ fn empty_owners() {
                             assert!(source.id() == stream.id());
                             assert!(matches!(cause, release::Cause::Reset));
                             assert!(charge.is_empty());
+
+                            let next = conn.sender().open_bidi().expect("inline stream").send();
+                            let empty = Buffer::inline(b"").expect("empty inline");
+                            let mut storage = MaybeUninit::uninit();
+                            let demand = empty
+                                .demand(Vacant::new(&mut storage))
+                                .expect("inline demand");
+                            assert!(!demand.plan);
+                            assert_eq!(demand.chunks, Count::EMPTY);
+                            assert!(matches!(
+                                conn.sender().try_submit(next, empty),
+                                Outcome::Published
+                            ));
+                            assert_eq!(conn.view().send().charge().segments, 0);
+                            let pair = (
+                                Buffer::inline(b"a").expect("first byte"),
+                                Some(Buffer::inline(b"b").expect("second byte")),
+                                send::Boundary::More,
+                            );
+                            assert!(matches!(
+                                conn.sender().try_submit(next, pair),
+                                Outcome::Published
+                            ));
+                            assert_eq!(conn.view().send().charge().segments, 2);
+                            conn.sender()
+                                .reset(next, Code::ZERO, &mut ())
+                                .expect("release both nodes");
                         });
                         Some(())
                     })

@@ -1,4 +1,4 @@
-use std::time;
+use std::{num::NonZero, time};
 
 const INITIAL_MINIMUM: u64 = 14_720;
 const INITIAL_PACKETS: u64 = 10;
@@ -9,15 +9,15 @@ const LOSS_REDUCTION_DENOMINATOR: u64 = 2;
 pub(crate) struct NewReno {
     cwnd: u64,
     ssthresh: u64,
-    max_datagram_size: u64,
+    max_datagram_size: NonZero<u16>,
     congestion_avoidance_acked: u64,
     last_congestion_event: Option<time::Instant>,
 }
 
 impl NewReno {
-    pub(crate) fn new(mtu: u64) -> Self {
+    pub(crate) fn new(mtu: NonZero<u16>) -> Self {
         Self {
-            cwnd: Self::initial(mtu),
+            cwnd: Self::initial(mtu.get().into()),
             ssthresh: u64::MAX,
             max_datagram_size: mtu,
             congestion_avoidance_acked: 0,
@@ -26,7 +26,7 @@ impl NewReno {
     }
 
     pub(crate) fn allows_send(&self, flight: u64) -> bool {
-        self.cwnd.saturating_sub(flight) >= self.max_datagram_size
+        self.cwnd.saturating_sub(flight) >= self.mtu()
     }
 
     pub(crate) fn packet_acked(&mut self, bytes: u64, sent: time::Instant, tracked: bool) {
@@ -46,7 +46,7 @@ impl NewReno {
             if self.congestion_avoidance_acked >= self.cwnd {
                 self.congestion_avoidance_acked =
                     self.congestion_avoidance_acked.saturating_sub(self.cwnd);
-                self.cwnd = self.cwnd.saturating_add(self.max_datagram_size);
+                self.cwnd = self.cwnd.saturating_add(self.mtu());
             }
         }
     }
@@ -59,22 +59,21 @@ impl NewReno {
         if !active {
             self.last_congestion_event = Some(now);
             self.congestion_avoidance_acked = 0;
-            self.ssthresh =
-                (self.cwnd / LOSS_REDUCTION_DENOMINATOR).max(Self::minimum(self.max_datagram_size));
+            self.ssthresh = (self.cwnd / LOSS_REDUCTION_DENOMINATOR).max(self.minimum());
             self.cwnd = self.ssthresh;
         }
     }
 
     pub(crate) fn collapse(&mut self) {
-        let minimum = Self::minimum(self.max_datagram_size);
+        let minimum = self.minimum();
         self.congestion_avoidance_acked = 0;
         self.cwnd = minimum;
         self.ssthresh = minimum;
     }
 
-    pub(crate) fn set_mtu(&mut self, mtu: u64) {
+    pub(crate) fn set_mtu(&mut self, mtu: NonZero<u16>) {
         self.max_datagram_size = mtu;
-        let minimum = Self::minimum(mtu);
+        let minimum = self.minimum();
         self.cwnd = self.cwnd.max(minimum);
         self.ssthresh = self.ssthresh.max(minimum);
     }
@@ -84,6 +83,10 @@ impl NewReno {
     }
 
     pub(crate) const fn mtu(&self) -> u64 {
+        self.max_datagram_size.get() as u64
+    }
+
+    pub(crate) const fn size(&self) -> NonZero<u16> {
         self.max_datagram_size
     }
 
@@ -98,8 +101,8 @@ impl NewReno {
         if ten < floor { ten } else { floor }
     }
 
-    const fn minimum(mtu: u64) -> u64 {
-        mtu.saturating_mul(MINIMUM_PACKETS)
+    const fn minimum(&self) -> u64 {
+        self.mtu() * MINIMUM_PACKETS
     }
 }
 

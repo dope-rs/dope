@@ -95,48 +95,30 @@ fn reap_precedes_reuse() {
                                         peers.client.connections(step.now()),
                                         handle,
                                         |conn| {
-                                            conn.view().output().lifecycle.state.is_ready()
-                                                && [
-                                                    Epoch::Initial,
-                                                    Epoch::Handshake,
-                                                    Epoch::Application,
-                                                ]
-                                                .into_iter()
-                                                .all(|epoch| {
-                                                    conn.view()
-                                                        .output()
-                                                        .recovery
-                                                        .packet_journals
-                                                        .count(epoch)
-                                                        == 0
-                                                })
+                                            let output = conn.view().output();
+                                            let journals = &output.recovery.packet_journals;
+                                            output.lifecycle.state.is_ready()
+                                                && Epoch::ALL
+                                                    .into_iter()
+                                                    .all(|epoch| journals.count(epoch) == 0)
                                         },
                                     );
-                                    let deadline =
-                                        assert_live(
-                                            peers.server.connections(step.now()),
-                                            peer_id,
-                                            |conn| {
-                                                if [
-                                                    Epoch::Initial,
-                                                    Epoch::Handshake,
-                                                    Epoch::Application,
-                                                ]
+                                    let deadline = assert_live(
+                                        peers.server.connections(step.now()),
+                                        peer_id,
+                                        |conn| {
+                                            let view = conn.view();
+                                            let journals = &view.output().recovery.packet_journals;
+                                            if Epoch::ALL
                                                 .into_iter()
-                                                .all(|epoch| {
-                                                    conn.view()
-                                                        .output()
-                                                        .recovery
-                                                        .packet_journals
-                                                        .count(epoch)
-                                                        == 0
-                                                }) {
-                                                    conn.view().next_timer()
-                                                } else {
-                                                    None
-                                                }
-                                            },
-                                        );
+                                                .all(|epoch| journals.count(epoch) == 0)
+                                            {
+                                                view.next_timer()
+                                            } else {
+                                                None
+                                            }
+                                        },
+                                    );
                                     deadline
                                         .filter(|at| settled && *at > step.now().into_raw())
                                         .map(|at| (peer_id, at))
@@ -260,7 +242,7 @@ fn reap_precedes_reuse() {
                                         assert_eq!(*owner, handle);
                                         assert_eq!(source.id(), stream);
                                         assert!(matches!(cause, Cause::Closed));
-                                        assert_eq!(charge.logical_bytes, b"retained".len());
+                                        assert_eq!(charge.logical, b"retained".len());
                                         assert_eq!(charge.owners, 1);
                                         assert!(server.released.is_empty());
                                         if peers.client.len() == 1 && peers.server.len() == 1 {

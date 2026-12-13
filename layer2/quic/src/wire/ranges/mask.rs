@@ -1,7 +1,7 @@
-use crate::wire::ranges::inserts::Part;
-use crate::{proto::recovery::pmtud, wire::varint::VarInt};
-use o3::alloc::{self, BoxArrayExt as _};
-use std::ops::Range;
+use crate::proto::recovery::pmtud;
+use crate::wire::ranges::{MAX, inserts::Part};
+use o3::alloc;
+use std::{ops::Range, slice};
 
 const BITS: usize = u32::BITS as usize;
 const WORDS: usize = (u16::MAX as usize + 1) / BITS;
@@ -10,26 +10,50 @@ const WORDS: usize = (u16::MAX as usize + 1) / BITS;
 /// words within a frame; densely fragmented frames use one bit per position.
 pub(crate) struct Mask(Box<[u32; WORDS]>);
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct Cuts {
+    first: u16,
+    pairs: u8,
+    dense: bool,
+}
+
+pub(super) struct Spans<'a> {
+    words: slice::Iter<'a, u32>,
+    cuts: Cuts,
+    bits: u32,
+    end: usize,
+    bytes: u16,
+}
+
 impl Mask {
     pub(crate) fn try_new() -> Result<Self, alloc::Exhausted> {
-        Ok(Self(Box::try_repeat(0)?))
+        Ok(Self(alloc::Global.try_filled(0)?))
     }
 
-    pub(super) fn record<'a>(
-        &mut self,
-        wire: Range<usize>,
-        span: Range<usize>,
-        pairs: impl ExactSizeIterator<Item = &'a [Part; 2]>,
-    ) {
-        if let Some(word) = packed(&wire, pairs.len()) {
-            for (slot, pair) in self.0[word..].iter_mut().zip(pairs) {
+    pub(super) fn record(&mut self, wire: Range<usize>, parts: &[Part]) -> Cuts {
+        let [first, rest @ ..] = parts else {
+            return Cuts::default();
+        };
+        let first = first.range().start;
+        let Some(last) = rest.last() else {
+            return Cuts::one(first);
+        };
+        let word = wire.start.div_ceil(BITS);
+        let cuts = Cuts {
+            first: first as u16,
+            pairs: rest.len() as u8,
+            dense: word + rest.len() > wire.end / BITS,
+        };
+        let pairs = parts.array_windows::<2>();
+        if !cuts.dense {
+            for (slot, pair) in self.0[word..word + rest.len()].iter_mut().zip(pairs) {
                 *slot = ((pair[0].range().end as u32) << 16) | pair[1].range().start as u32;
             }
-            return;
+            return cuts;
         }
         let base = wire.start;
-        let low = base + span.start;
-        let high = base + span.end;
+        let low = base + first;
+        let high = base + last.range().start;
         let (a, b) = (low / BITS, high / BITS);
         let left = u32::MAX << (low % BITS);
         let right = u32::MAX >> (BITS - 1 - high % BITS);
@@ -45,60 +69,85 @@ impl Mask {
                 self.0[at / BITS] |= 1 << (at % BITS);
             }
         }
+        cuts
+    }
+}
+
+impl Cuts {
+    pub(super) fn one(first: usize) -> Self {
+        Self {
+            first: first as u16,
+            ..Self::default()
+        }
     }
 
-    fn next(&self, start: usize) -> usize {
-        let word = start / BITS;
-        let first = self.0[word] & (u32::MAX << (start % BITS));
-        if first != 0 {
-            return word * BITS + first.trailing_zeros() as usize;
+    pub(super) fn spans(self, mask: &Mask, wire: Range<usize>, bytes: u16) -> Spans<'_> {
+        let (words, bits, end) = if self.dense {
+            let low = wire.start + usize::from(self.first);
+            let next = low / BITS + 1;
+            let bits = mask.0[next - 1] & (u32::MAX << (low % BITS));
+            (
+                &mask.0[next..wire.end.div_ceil(BITS)],
+                bits,
+                next * BITS - wire.start,
+            )
+        } else {
+            let word = wire.start.div_ceil(BITS);
+            (&mask.0[word..word + usize::from(self.pairs)], 0, 0)
+        };
+        Spans {
+            words: words.iter(),
+            bits,
+            end,
+            cuts: self,
+            bytes,
         }
-        for (index, &value) in self.0[word + 1..].iter().enumerate() {
-            if value != 0 {
-                return (word + index + 1) * BITS + value.trailing_zeros() as usize;
-            }
+    }
+}
+
+impl Spans<'_> {
+    fn edge(&mut self) -> Option<u16> {
+        while self.bits == 0 {
+            self.bits = *self.words.next()?;
+            self.end += BITS;
         }
-        unreachable!("boundary")
+        let bit = self.bits.trailing_zeros() as usize;
+        self.bits &= self.bits - 1;
+        Some((self.end + bit - BITS) as u16)
     }
 
-    pub(super) fn parts(
-        &self,
-        offset: VarInt,
-        wire: Range<usize>,
-        from: u16,
-        bytes: u16,
-        count: u16,
-    ) -> impl ExactSizeIterator<Item = Part> + '_ {
-        let word = (count > 1)
-            .then(|| packed(&wire, usize::from(count) - 1))
-            .flatten();
-        let wire = wire.start;
-        let mut first = usize::from(from);
-        let mut compact = 0;
-        (0..count).map(move |index| {
-            let start = first;
-            let end = if index + 1 == count {
-                start + usize::from(bytes) - compact
-            } else if let Some(word) = word {
-                let pair = self.0[word + usize::from(index)];
-                first = usize::from(pair as u16);
-                (pair >> 16) as usize
+    pub(super) fn pieces(&self) -> usize {
+        usize::from(self.cuts.pairs) + usize::from(self.bytes != 0)
+    }
+}
+
+impl Iterator for Spans<'_> {
+    type Item = Range<usize>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.bytes == 0 {
+            return None;
+        }
+        let start = self.cuts.first;
+        let end = if self.cuts.pairs == 0 {
+            start + self.bytes
+        } else {
+            self.cuts.pairs -= 1;
+            let (end, first) = if self.cuts.dense {
+                (self.edge()?, self.edge()?)
             } else {
-                let end = self.next(wire + start + 1);
-                first = self.next(end + 1) - wire;
-                end - wire
+                let &pair = self.words.next()?;
+                ((pair >> 16) as u16, pair as u16)
             };
-            let base = offset.get();
-            let part = Part::new(base, base + start as u64..base + end as u64, compact as u32);
-            compact += end - start;
-            part
-        })
+            self.cuts.first = first;
+            end
+        };
+        self.bytes -= end - start;
+        Some(usize::from(start)..usize::from(end))
     }
 }
 
-fn packed(wire: &Range<usize>, gaps: usize) -> Option<usize> {
-    let word = wire.start.div_ceil(BITS);
-    (word + gaps <= wire.end / BITS).then_some(word)
-}
-
-const _: () = assert!(pmtud::MAX_PMTU < (WORDS * BITS) as u64);
+const _: () = {
+    assert!(pmtud::MAX_PMTU < (WORDS * BITS) as u64);
+    assert!(MAX <= u8::MAX as usize + 1);
+};

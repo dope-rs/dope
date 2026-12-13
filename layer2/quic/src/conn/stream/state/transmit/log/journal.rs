@@ -1,37 +1,26 @@
-use crate::conn::stream::state::transmit;
-use crate::conn::stream::state::transmit::log::NodeTag;
 use crate::conn::{
-    life::options::capacity, machine::storage::compact, stream::state::transmit::log,
+    self,
+    life::options::capacity,
+    stream::state::transmit::{
+        self,
+        log::{Group, GroupTag, NodeTag, Records, RetryLedger, Selected},
+    },
 };
-use o3::depot::arena::slab::key;
 use o3::depot::{
-    arena::slab::key::Generation,
+    arena::slab::key,
     capacity::{Count, Reason},
-    queue::links,
 };
-use std::mem;
-
-pub(super) struct ProbeQueue {
-    pub(super) chain: links::raw::Chain,
-    pub(super) cursor: Option<log::Position>,
-}
-
-pub(super) struct Queues {
-    pub(super) retry: links::raw::Chain,
-    pub(super) reclaim: links::raw::Chain,
-    pub(super) probe: ProbeQueue,
-    pub(super) ledger: Ledger,
-    pub(super) work: log::RetryLedger,
-}
+use std::{mem, num::NonZero};
 
 pub(super) struct Ledger {
     pub(super) active: u16,
-    pub(super) limit: u16,
+    limit: u16,
+    work: RetryLedger,
 }
 
-pub(in crate::conn) enum Entry {
-    Retry(log::Retry),
-    Probe(log::Probe),
+pub(in crate::conn) struct Entry {
+    pub(super) key: key::Handle<NodeTag>,
+    pub(super) probe: Option<NonZero<u16>>,
 }
 
 #[derive(Debug)]
@@ -57,7 +46,7 @@ pub(in crate::conn) fn reserve(
             })?;
         }
     }
-    if let Err(reason) = log::raw::try_grow(&mut state.deliveries, fresh.len()) {
+    if let Err(reason) = state.deliveries.try_grow(fresh.len()) {
         return Err(ReserveError::Capacity {
             reason,
             records: fresh.len(),
@@ -67,10 +56,15 @@ pub(in crate::conn) fn reserve(
 }
 
 impl Ledger {
-    fn new(limit: capacity::Capacity<capacity::Stream>) -> Self {
-        Self {
-            active: 0,
-            limit: limit.get(),
+    pub(super) fn retry<const REMOVE: bool>(&mut self, group: &mut Group, wire_len: u16) {
+        for ledger in [&mut self.work, &mut group.retry_work] {
+            if REMOVE {
+                ledger.remove(1, u32::from(wire_len));
+            } else {
+                ledger.frames += 1;
+                ledger.wire_bytes += u32::from(wire_len);
+                ledger.wire_ceiling = ledger.wire_ceiling.max(wire_len);
+            }
         }
     }
 
@@ -82,79 +76,94 @@ impl Ledger {
 }
 
 /// Fixed-capacity owner for stream records whose bytes remain retained.
-/// Cancellation invalidates a group in O(1); nodes remain reachable until
-/// ACK/loss while becoming immediately eligible for generation-safe reuse.
 pub(in crate::conn) struct Journal {
-    pub(super) nodes: compact::raw::Core<log::Node, Generation<{ u32::MAX }>>,
-    pub(super) groups: compact::raw::Core<log::Group, Generation<{ u32::MAX }>>,
-    pub(super) queues: Queues,
+    pub(super) records: Records,
+    pub(super) ledger: Ledger,
 }
 
 impl Journal {
     pub(in crate::conn) fn new(capacity: capacity::Capacity<capacity::Stream>) -> Self {
+        let limit = capacity.get();
         Self {
-            nodes: compact::raw::Core::empty(Count::new(capacity.as_u32())),
-            groups: compact::raw::Core::empty(Count::new(capacity.as_u32())),
-            queues: Queues {
-                retry: links::raw::Chain::new(),
-                reclaim: links::raw::Chain::new(),
-                probe: ProbeQueue {
-                    chain: links::raw::Chain::new(),
-                    cursor: None,
-                },
-                ledger: Ledger::new(capacity),
-                work: log::RetryLedger::default(),
+            records: Records::new(limit),
+            ledger: Ledger {
+                active: 0,
+                limit,
+                work: RetryLedger::default(),
             },
         }
     }
 
+    fn reclaim<const WHOLE: bool>(&mut self) -> Result<(), Reason> {
+        let mut pair = self.records.reclaim().ok_or(Reason::Full)?.first();
+        if WHOLE {
+            while let Some(next) = pair.discard_next() {
+                pair = next;
+            }
+        } else {
+            let _ = pair.discard_next();
+        }
+        Ok(())
+    }
+
+    fn try_grow(&mut self, upper: usize) -> Result<(), Reason> {
+        if !self.has_room(upper) {
+            return Err(Reason::Full);
+        }
+        while self.records.group_room() < upper {
+            self.reclaim::<true>()?;
+        }
+        while self.records.node_room() < upper {
+            self.reclaim::<false>()?;
+        }
+        self.records
+            .try_grow(Count::new(upper as u32), conn::BATCH_FLOOR)
+    }
+
     pub(in crate::conn) fn has_room(&self, needed: usize) -> bool {
-        self.queues.ledger.has_room(needed)
+        self.ledger.has_room(needed)
     }
 
     pub(in crate::conn) fn resident(&self) -> usize {
-        (self.nodes.capacity().get()
-            * compact::raw::Core::<log::Node, Generation<{ u32::MAX }>>::SLOT_SIZE)
-            .saturating_add(
-                self.groups.capacity().get()
-                    * compact::raw::Core::<log::Group, Generation<{ u32::MAX }>>::SLOT_SIZE,
-            )
+        self.records.resident()
     }
 
     pub(in crate::conn) fn has_retry(&self) -> bool {
-        !self.queues.work.is_empty()
+        !self.ledger.work.is_empty()
     }
 
     pub(in crate::conn) fn has_floor(&self, bytes: usize, minimum: usize) -> bool {
-        self.queues.work.has_floor(bytes, minimum)
+        self.ledger.work.has_floor(bytes, minimum)
     }
 
     pub(in crate::conn) fn arm_probes(&mut self) {
-        self.queues.probe.cursor = log::raw::Scan::<true>::first(self)
-            .as_ref()
-            .map(log::raw::Scan::position);
+        self.records.arm();
     }
 
-    pub(in crate::conn) fn probe_work(&self) -> log::ProbeWork {
-        log::ProbeWork {
-            cursor: self.queues.probe.cursor,
-        }
-    }
-
-    pub(in crate::conn) fn cancel(&mut self, key: key::Handle<log::GroupTag>) {
-        if let Some(group) = log::raw::active_group(&mut self.groups, key) {
-            log::raw::cancel(group, &self.nodes, &mut self.queues);
+    pub(in crate::conn) fn cancel(&mut self, key: key::Handle<GroupTag>) {
+        if let Ok(mut group) = self.records.group(key) {
+            if let Some(value) = group.get_mut() {
+                self.ledger
+                    .work
+                    .remove(value.retry_work.frames, value.retry_work.wire_bytes);
+                self.ledger.active -= value.active;
+                value.active = 0;
+            } else {
+                self.ledger.active -= 1;
+            }
+            group.cancel();
         }
     }
 
     pub(in crate::conn) fn lose(&mut self, handle: key::Handle<NodeTag>) {
-        if let Some(pending) = log::raw::Pending::take(self, handle) {
+        if let Some(pending) = Selected::take(self, handle) {
             pending.lose();
         }
     }
 }
 
 const _: () = {
-    assert!(mem::size_of::<Ledger>() == mem::size_of::<u32>());
-    assert!(mem::size_of::<Entry>() <= 3 * mem::size_of::<u64>());
+    assert!(mem::size_of::<Ledger>() == mem::size_of::<u32>() + mem::size_of::<RetryLedger>());
+    assert!(mem::size_of::<Entry>() == 2 * mem::size_of::<u64>());
+    assert!(!mem::needs_drop::<Entry>());
 };

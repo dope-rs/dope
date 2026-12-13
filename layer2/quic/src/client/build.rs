@@ -10,14 +10,15 @@ use dope::core::{driver, executor};
 use crate::client;
 use crate::client::life;
 use crate::client::protocol;
+use crate::client::sealed::Store;
 use crate::conn::id;
 use crate::conn::life::tls::clients;
 use crate::runtime::endpoint;
-use crate::runtime::endpoint::owner;
+use crate::runtime::endpoint::{owner, udp};
 use crate::runtime::mux;
-use crate::runtime::mux::auth::{Mode, Owned};
+use crate::runtime::mux::auth::{self, Mode, Owned};
 use crate::runtime::receive;
-use crate::runtime::routing;
+use crate::runtime::routing::{self, lb};
 use endpoint::client::Plan;
 use life::topology;
 
@@ -78,6 +79,20 @@ impl Dense<&clients::Pool> for routing::Count {
     }
 }
 
+pub struct Routed<'tls>(pub &'tls clients::Pool);
+
+impl Dense<Routed<'_>> for routing::Count {
+    type Route = routing::Shard;
+
+    fn count(self) -> routing::Count {
+        self
+    }
+}
+
+impl<'d, 'tls, const ID: u8> owner::Binding<'d, ID> for Routed<'tls> {
+    type Mode = auth::Pooled<'tls, routing::Routed<routing::Direct, lb::Key>, id::Driver<'d>, true>;
+}
+
 pub struct Builder<P, A, B, C, R: routing::PeerRoute = routing::Plain> {
     topology: topology::Topology<A, R>,
     config_provider: C,
@@ -136,7 +151,12 @@ impl<P, A, B, C, R: routing::PeerRoute> Builder<P, A, B, C, R> {
 
     pub fn bind<'pool, 'd, const ID: u8>(
         self,
-        endpoint: Plan<ID, impl receive::Policy<Buffer<'d> = P::Receive>>,
+        endpoint: Plan<
+            ID,
+            impl receive::Policy<Buffer<'d> = P::Receive>,
+            udp::Off,
+            impl routing::Socket<Route = <A::Mode as Mode<'d, ID>>::LocalRoute> + 'd,
+        >,
         driver: &mut driver::Local<'d>,
         seed: crate::Seed<'d, ID>,
         domains: &'d mut crate::Domains,
@@ -145,12 +165,8 @@ impl<P, A, B, C, R: routing::PeerRoute> Builder<P, A, B, C, R> {
         P: protocol::Protocol<'d>,
         B: client::Backoff,
         A: owner::Binding<'d, ID>,
-        A::Mode: Mode<
-                'd,
-                ID,
-                LocalRoute = routing::Plain,
-                Random = <Owned<routing::Plain, id::Driver<'d>> as Mode<'d, ID>>::Random,
-            >,
+        A::Mode:
+            Mode<'d, ID, Random = <Owned<routing::Plain, id::Driver<'d>> as Mode<'d, ID>>::Random>,
         C: client::ConfigSource,
         client::Dialer<'pool, 'd, ID, P, B, A, C, R>: executor::raw::App<'d>,
     {
@@ -163,7 +179,7 @@ impl<P, A, B, C, R: routing::PeerRoute> Builder<P, A, B, C, R> {
             });
         }
         let now = driver.driver_ref().clock().now().into_raw();
-        let state = client::raw::Store::try_new(capacity, now)?;
+        let state = Store::try_new(capacity, now)?;
         let bridge = client::Bridge::new(self.protocol, state, self.backoff);
         let endpoint = endpoint
             .bind::<_, A>(bridge, driver, seed, domains)

@@ -9,14 +9,21 @@ use crate::conn::{
 use crate::stream::Recv;
 
 /// Zero-size resident auth for one lexical connection access.
-#[derive(Clone, Copy)]
-pub struct Owner<'conn> {
-    _brand: region::Identity<'conn>,
+pub struct Owner<'conn, Z = ()> {
+    brand: region::Identity<'conn, 0, Z>,
 }
 
-impl<'conn> Owner<'conn> {
+impl<Z> Clone for Owner<'_, Z> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<Z> Copy for Owner<'_, Z> {}
+
+impl<'conn, Z> Owner<'conn, Z> {
     pub fn try_new<'d, const DOMAIN: u8, B: Recv, const TRACKED: usize>(
-        access: &Access<'conn, 'd, DOMAIN, B, TRACKED>,
+        access: &Access<'conn, 'd, DOMAIN, B, TRACKED, Z>,
         origin: Origin,
     ) -> Result<Self, Foreign> {
         let current = access.registry().origin();
@@ -24,17 +31,17 @@ impl<'conn> Owner<'conn> {
             return Err(Foreign::new(current, origin));
         }
         Ok(Self {
-            _brand: access.brand(),
+            brand: access.brand(),
         })
     }
 
     pub fn bind<'d, const DOMAIN: u8, B: Recv, const TRACKED: usize>(
         self,
-        access: &Access<'conn, 'd, DOMAIN, B, TRACKED>,
+        access: &Access<'conn, 'd, DOMAIN, B, TRACKED, Z>,
         local: Local,
-    ) -> Result<Handle<'conn>, Stale> {
+    ) -> Result<Handle<'conn, Z>, Stale> {
         access.machine.streams.state.resident.try_id(local)?;
-        Ok(Handle::new(local))
+        Ok(Handle::new(local, self.brand))
     }
 }
 

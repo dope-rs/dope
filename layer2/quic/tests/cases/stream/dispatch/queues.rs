@@ -1,29 +1,16 @@
 use crate::assert_live;
 use crate::common::suite::drive::{Step, WAIT, once, wait_for};
 use crate::common::{peer::Config, runtime::gso};
-use dope_quic::conn::life::options::{self, Options};
 use dope_quic::{conn::stream::Event, errors::Code};
 use std::time::Duration;
 
 #[test]
 fn traverses_after_removal() {
-    let mut srv_opts: options::Config = Config::new(32, 1 << 20, 0, 128)
-        .try_build()
-        .expect("server transport")
-        .into();
-    srv_opts.streams.local_bidi = 0;
-    srv_opts.streams.local_uni = 128;
-    let srv_opts = Options::try_from(srv_opts).expect("server stream capacity");
-    let mut cli_opts: options::Config = Config::new(32, 1 << 20, 0, 128)
-        .try_build()
-        .expect("client transport")
-        .into();
-    cli_opts.streams.local_bidi = 0;
-    cli_opts.streams.local_uni = 128;
-    let cli_opts = Options::try_from(cli_opts).expect("client stream capacity");
+    let mut config = Config::new(32, 1 << 20, 0, 128);
+    config.local = Some([0, 128]);
     gso::Pair::try_run(
-        srv_opts,
-        cli_opts,
+        config.try_build().expect("server transport"),
+        config.try_build().expect("client transport"),
         Duration::from_secs(5),
         |app, server, client, bound| {
             let ids = once(app, bound, WAIT, |Step(mut peers, step)| {

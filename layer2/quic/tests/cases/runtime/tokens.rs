@@ -1,6 +1,6 @@
 use crate::common::peer::udp;
 use crate::common::retry::{BIND, ENDPOINT, Events};
-use crate::common::suite::drive::{Step, WAIT, once};
+use crate::common::suite::drive::{Step, WAIT, try_deadline, wait_for};
 
 use crate::common::{
     peer, protocol, recovery,
@@ -8,7 +8,7 @@ use crate::common::{
     suite::peers::{
         cid::advance,
         packet::{
-            self, Session,
+            self, Session, bytes,
             frames::{Frames, Item},
             initial_key, server_initial,
         },
@@ -38,7 +38,7 @@ use dope_quic::{
 };
 use dope_test::harness::{peer::udp::Socket, scenario::TIMEOUT};
 use rustls::Side;
-use std::{sync::Arc, time::Duration};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 #[test]
 fn admits_address_tokens() {
@@ -67,6 +67,9 @@ fn admits_address_tokens() {
     let other_at = other.local_addr().expect("other endpoint address");
     assert_eq!(address.ip(), other_at.ip());
     assert_ne!(address.port(), other_at.port());
+    let SocketAddr::V4(address) = address else {
+        panic!("the token fixtures bind IPv4");
+    };
     let issued = civil::Source::read(&civil::System::NEW).expect("actual token epoch");
     let expiry = issued
         .try_add(Duration::from_secs(7 * 24 * 60 * 60))
@@ -87,6 +90,9 @@ fn admits_address_tokens() {
             session::PROPAGATE
                 .run(core, endpoint, TIMEOUT, |app| {
                     let mut buffer = [0; 2048];
+                    let mut scratch = Vec::new();
+                    let odcid = cid::Ref::new(&original).expect("original CID");
+                    let client = cid::Ref::new(&scid).expect("client CID");
                     for (expires, corrupt, port, nonce) in [
                         (expiry, true, false, &[][..]),
                         (0, false, false, &[]),
@@ -106,51 +112,36 @@ fn admits_address_tokens() {
                             .expect("authenticated Initial with address token");
                         let socket = if port { &other } else { &socket };
                         udp::send(socket, remote, &packet).expect("token Initial");
-                        let len = loop {
-                            if let Some(wire) =
-                                udp::recv(socket, remote, &mut buffer).expect("token response")
-                            {
-                                break wire.len();
-                            }
-                            let mut turn = app.turn(bound).expect("token input turn");
-                            let _ = turn.step();
-                            turn.wait(bound, Duration::from_millis(10))
-                                .expect("token input wait");
-                        };
                         let admitted = expires != 0 && !corrupt && !port;
-                        if admitted {
-                            let wire = &mut buffer[..len];
-                            assert_eq!(wire.get(5), Some(&(scid.len() as u8)));
-                            assert_eq!(wire.get(6..6 + scid.len()), Some(scid.as_slice()));
-                            server_initial(wire, &read).expect("one authenticated server Initial");
-                        } else {
-                            let packet = retry::Ref::decode(&buffer[..len]).expect("fresh Retry");
-                            let mut scratch = Vec::new();
-                            let _ = packet
-                                .verify_into(
-                                    cid::Ref::new(&original).expect("original CID"),
-                                    cid::Ref::new(&scid).expect("client CID"),
-                                    &mut scratch,
-                                )
-                                .expect("Retry integrity")
-                                .expect("bound Retry");
-                        }
-                        once(app, bound, WAIT, |Step(endpoint, _)| {
+                        wait_for(app, bound, WAIT, |Step(endpoint, _)| {
+                            let Some(wire) =
+                                udp::recv(socket, remote, &mut buffer).expect("token response")
+                            else {
+                                return false;
+                            };
+                            if admitted {
+                                assert_eq!(wire.get(5), Some(&(scid.len() as u8)));
+                                assert_eq!(wire.get(6..6 + scid.len()), Some(scid.as_slice()));
+                                server_initial(wire, &read)
+                                    .expect("one authenticated server Initial");
+                            } else {
+                                let packet = retry::Ref::decode(wire).expect("fresh Retry");
+                                let _ = packet
+                                    .verify_into(odcid, client, &mut scratch)
+                                    .expect("Retry integrity")
+                                    .expect("bound Retry");
+                            }
                             let events = endpoint.handler();
                             assert_eq!(events.created.len(), usize::from(admitted));
                             assert!(events.established.is_empty());
-                            assert!(events.received.is_empty());
+                            events.assert_io();
                             assert!(events.diagnostics.is_none());
                             assert_eq!(events.certificates, 0);
-                            assert!(
-                                events.socket_failures.is_none(),
-                                "{:?}",
-                                events.socket_failures
-                            );
                             if let Some(&handle) = events.created.first() {
                                 let (_, _, view) = endpoint.inspect(handle).expect("admitted row");
                                 assert!(view.output().activity.peer_address_validated);
                             }
+                            true
                         })
                         .expect("token observation");
                     }
@@ -158,22 +149,19 @@ fn admits_address_tokens() {
                 })
                 .expect("native retirement")
                 .expect("application");
-            assert!(
-                events.socket_failures.is_none(),
-                "{:?}",
-                events.socket_failures
-            );
-            assert!(events.received.is_empty(), "{:?}", events.received);
+            events.assert_io();
         })
         .expect("QUIC driver and receive retirement");
 }
 
 #[test]
 fn issues_distinct_tokens() {
-    let (client, server, _) = protocol::configs::<0x3b, 8>().expect("TLS");
+    let (client, mut server, _) = protocol::configs::<0x3b, 8>().expect("TLS");
+    server.send_tls13_tickets = 16;
     let client = Arc::new(client);
     let params = param::Set::builder()
         .idle_ms(30_000)
+        .udp_max(1200)
         .initial_data(1 << 20)
         .try_build()
         .expect("parameters");
@@ -207,12 +195,7 @@ fn issues_distinct_tokens() {
     socket.nonblock(true);
     recovery::Teardown::new([Id::fixed::<0>()])
         .try_drive(settings, |core, stop, [d0], seeds| {
-            let deadline = core
-                .driver_ref()
-                .clock()
-                .now()
-                .try_add(TIMEOUT)
-                .expect("deadline");
+            let deadline = try_deadline(core.driver_ref(), TIMEOUT).expect("deadline");
             let mut events = relay::Events::default();
             let endpoint = plan
                 .bind(&mut events, core.driver(), seeds.0, d0)
@@ -225,30 +208,51 @@ fn issues_distinct_tokens() {
                         udp::send(&socket, remote, &initial).expect("Initial datagram");
                         let mut buffer = [0; 2048];
                         let mut finished = false;
+                        let mut done = None;
+                        let mut held = None;
                         loop {
                             if let Some(wire) =
                                 udp::recv(&socket, remote, &mut buffer).expect("server datagram")
                                 && wire.get(if wire[0] & 0x80 == 0 { 1..9 } else { 6..14 })
                                     == Some(peer.local.as_slice())
                             {
-                                let mut issued = None;
                                 if let Some(short) = peer
                                     .receive(wire, &socket, remote, None)
                                     .expect("server flight")
                                 {
                                     let opened = peer.open(short).expect("server packet");
+                                    let number = opened.number().get();
+                                    let mut ack = false;
                                     for item in Frames::new(opened.body()) {
                                         match item.expect("server frame") {
-                                            Item::NewToken(token) => issued = Some(token.to_vec()),
+                                            Item::Done => {
+                                                assert!(done.replace(number).is_none());
+                                                ack = true;
+                                            }
+                                            Item::NewToken(token) => {
+                                                assert!(done.is_some_and(|n| n < number));
+                                                if let Some((prior, data)) = &held {
+                                                    assert!(*prior < number);
+                                                    assert_eq!(data, token);
+                                                    ack = true;
+                                                } else {
+                                                    held = Some((number, token.to_vec()));
+                                                }
+                                            }
                                             Item::Crypto { offset, data } => peer
                                                 .crypto_data(Epoch::Application, offset, data)
                                                 .expect("post-handshake TLS"),
                                             _ => {}
                                         }
                                     }
-                                }
-                                if let Some(token) = issued {
-                                    break token;
+                                    if ack {
+                                        let ack = bytes::ack(number).expect("ACK number");
+                                        let wire = peer.packet(&ack).expect("protected ACK");
+                                        udp::send(&socket, remote, &wire).expect("send ACK");
+                                        if let Some((_, token)) = held {
+                                            break token;
+                                        }
+                                    }
                                 }
                                 if !finished {
                                     match peer.finish(None) {

@@ -1,6 +1,5 @@
 use crate::conn::stream::{Row, resident::Key, state};
 use crate::wire::stream;
-use o3::base::num::bounded;
 
 use state::resident::{node, table};
 
@@ -24,11 +23,7 @@ impl<'a, const SEND: bool> State<'a, SEND> {
     }
 
     pub(in crate::conn) fn hold(self, key: Key, id: stream::Id) -> Option<(Hold, Held<'a, SEND>)> {
-        let entry = self
-            .table
-            .core
-            .exact(key.0, bounded::U64::mask(id.get()))
-            .ok()?;
+        let entry = self.table.core.exact(key.0, id.bounded()).ok()?;
         Held::hold(entry)
     }
 
@@ -37,11 +32,7 @@ impl<'a, const SEND: bool> State<'a, SEND> {
     }
 
     pub(in crate::conn) fn held(self, key: Key, id: stream::Id) -> Option<Held<'a, SEND>> {
-        let entry = self
-            .table
-            .core
-            .exact(key.0, bounded::U64::mask(id.get()))
-            .ok()?;
+        let entry = self.table.core.exact(key.0, id.bounded()).ok()?;
         Held::from_row(entry)
     }
 }
@@ -61,7 +52,7 @@ impl<'a, const SEND: bool> Held<'a, SEND> {
         Some((hold, Self { entry }))
     }
 
-    fn from_row(entry: Row<'a>) -> Option<Self> {
+    pub(in crate::conn::stream) fn from_row(entry: Row<'a>) -> Option<Self> {
         entry.get().has_event::<SEND>().then_some(Self { entry })
     }
 

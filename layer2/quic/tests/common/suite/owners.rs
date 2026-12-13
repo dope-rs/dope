@@ -15,21 +15,90 @@ use dope_quic::{
         self, State, id,
         life::status::phase::Close,
         scope::Access,
-        stream::recv::{credit, hold},
+        stream::{
+            self, event,
+            id::Identity,
+            recv::{credit, hold},
+        },
         wire::ingress::events,
     },
     errors::{self, Code},
     runtime::{
-        endpoint::{self, Endpoint},
+        Control,
         mux::{
             handler::{self, Handler, writable},
             router,
         },
     },
-    stream::{self, release, send::admit},
+    stream::{Recv, release, send::admit},
+    wire::stream::Id,
 };
 use o3::buffer::hold::{Charge, evidence};
 use std::{net::SocketAddr, ops::ControlFlow, pin::Pin};
+
+fn consume(tail: &mut &[u8], bytes: &[u8]) {
+    assert_eq!(tail.split_off(..bytes.len()), Some(bytes));
+}
+
+pub(crate) fn readable<const DOMAIN: u8>(
+    conn: &mut Access<'_, '_, DOMAIN, Vec<u8>>,
+    expected: Id,
+    tail: &mut &[u8],
+) {
+    while let Some(event) = conn.receiver().poll_event() {
+        match event {
+            event::Item::Readable { id } => {
+                assert_eq!(id.id(), expected);
+                while let (Some(held), _) = conn.receiver().hold_eof(id) {
+                    consume(tail, held.as_ref());
+                    held.release(conn);
+                }
+            }
+            other => assert!(matches!(other, event::Item::Writable)),
+        }
+    }
+}
+
+pub(crate) fn try_drain<'conn, const DOMAIN: u8>(
+    conn: &mut Access<'conn, '_, DOMAIN, Vec<u8>>,
+    id: Id,
+    tail: &mut &[u8],
+) -> Result<Identity<'conn, 1>, stream::Error> {
+    let recv = conn.registry().resolve_recv(id)?;
+    while let Some(held) = conn.receiver().hold(recv) {
+        let bytes = held.release(conn);
+        assert!(!bytes.is_empty());
+        consume(tail, &bytes);
+    }
+    Ok(recv)
+}
+
+pub(crate) fn try_detach<'conn>(
+    conn: &mut Access<'conn, '_, 1, Vec<u8>>,
+    id: Id,
+    tail: &mut &[u8],
+    held: &mut Vec<hold::Detached<Vec<u8>>>,
+) -> Result<Identity<'conn, 1>, stream::Error> {
+    let recv = conn.registry().resolve_recv(id)?;
+    while let Some(value) = conn.receiver().hold(recv) {
+        consume(tail, value.as_ref());
+        held.push(value.detach(conn));
+    }
+    Ok(recv)
+}
+
+pub(crate) fn try_release(
+    conn: &mut Access<'_, '_, 1, Vec<u8>>,
+    held: Vec<hold::Detached<Vec<u8>>>,
+    mut tail: &[u8],
+) -> Result<(), hold::ErrorKind> {
+    for value in held {
+        let bytes = value.release(conn).map_err(|error| error.kind())?;
+        consume(&mut tail, &bytes);
+    }
+    assert!(tail.is_empty());
+    Ok(())
+}
 
 pub struct Capture<'a>(pub &'a mut Vec<(admit::Source, Charge, release::Cause)>);
 
@@ -39,24 +108,24 @@ pub struct Capture<'a>(pub &'a mut Vec<(admit::Source, Charge, release::Cause)>)
 pub struct Pair<'case: 'd, 'd> {
     #[pin]
     #[app(control)]
-    pub server: Endpoint<'d, 0, &'case mut Events>,
+    pub server: crate::Host<'d, 0, &'case mut Events>,
     #[pin]
     #[app(control)]
-    pub client: Endpoint<'d, 1, Capture<'case>>,
+    pub client: crate::Host<'d, 1, Capture<'case>>,
 }
 
-// SAFETY: the view retains the same exclusively pinned capture for its full borrow.
-unsafe impl<'case: 'd, 'd> endpoint::raw::Control<'d, 1> for Capture<'case> {
+impl<'case: 'd, 'd> Control<'d> for Capture<'case> {
     type View<'step>
-        = Pin<&'step mut Self>
+        = &'step Self
     where
         Self: 'step,
         'd: 'step;
-    unsafe fn root<'step>(owner: Pin<&'step mut Self>) -> Self::View<'step>
+
+    fn root<'step>(owner: Pin<&'step mut Self>) -> Self::View<'step>
     where
         'd: 'step,
     {
-        owner
+        owner.into_ref().get_ref()
     }
 }
 
@@ -90,13 +159,7 @@ impl<'case, 'd> Pair<'case, 'd> {
                             let (terminal, conn) = server.map_err(Error::Access)?;
                             router::Set::new(root, now.into_raw()).run(client, |client| {
                                 let (_, sender) = client.map_err(Error::Access)?;
-                                Ok::<_, Error>(observe(
-                                    conn,
-                                    sender,
-                                    terminal,
-                                    capture.as_ref().get_ref(),
-                                    now,
-                                ))
+                                Ok::<_, Error>(observe(conn, sender, terminal, capture, now))
                             })
                         })
                     }?;
@@ -181,7 +244,7 @@ impl<'case: 'd, 'd> events::Sink<id::Handle<id::Driver<'d>, 1>, &SocketAddr>
 
 pub struct QueuedClose(pub Result<(), errors::Receive>);
 
-impl<'d, B: stream::Recv> Handler<'d, 0, B, id::Driver<'d>> for &mut QueuedClose {
+impl<'d, B: Recv> Handler<'d, 0, B, id::Driver<'d>> for &mut QueuedClose {
     type Connection = ();
     type Writable = writable::Off;
     const STREAMS: Delivery = Delivery::Pull;
@@ -244,7 +307,7 @@ pub struct PeerClosing<'d> {
     pub errors: Vec<errors::Receive>,
 }
 
-impl<'d, B: stream::Recv> Handler<'d, 0, B, id::Driver<'d>> for PeerClosing<'d> {
+impl<'d, B: Recv> Handler<'d, 0, B, id::Driver<'d>> for PeerClosing<'d> {
     type Connection = ();
     type Writable = writable::Off;
     const CLOSING: bool = true;

@@ -1,5 +1,5 @@
 use crate::conn;
-use std::{mem, ptr};
+use std::mem;
 
 pub(in crate::conn::wire::crypto::tx) struct Space {
     pub(in crate::conn::wire::crypto::tx) bytes: Vec<u8>,
@@ -65,13 +65,7 @@ impl Space {
         if start == 0 {
             return;
         }
-        let len = self.bytes.len() - start;
-        let bytes = self.bytes.as_mut_ptr();
-        // SAFETY: reclaim retains this initialized prefix in the same exclusive allocation.
-        unsafe {
-            ptr::copy(bytes.add(start), bytes, len);
-            self.bytes.set_len(len);
-        }
+        drop(self.bytes.drain(..start));
         self.stored += start as u64;
         self.reclaim = 0;
     }

@@ -1,6 +1,6 @@
 use std::{mem, ops};
 
-use o3::buffer::{bytes, storage::inline, write::consume};
+use o3::buffer::{bytes::bounded::Value, storage::inline, write::consume};
 
 use crate::wire::packet;
 
@@ -35,7 +35,7 @@ impl Id {
 
     /// Borrows this ID for no longer than its owner.
     pub fn as_ref_id(&self) -> Ref<'_> {
-        Ref(bytes::Prefix::from(&self.0))
+        Ref(Value::from(&self.0))
     }
 }
 
@@ -104,11 +104,11 @@ impl TryFrom<u8> for Len {
 /// A validated connection ID borrowing its wire storage.
 #[repr(transparent)]
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
-pub struct Ref<'wire>(pub(super) bytes::Prefix<'wire, CAPACITY>);
+pub struct Ref<'wire>(pub(super) Value<&'wire [u8], CAPACITY>);
 
 impl<'wire> Ref<'wire> {
     pub fn new(bytes: &'wire [u8]) -> Result<Self, consume::Error> {
-        Ok(Self(bytes::Prefix::try_new(bytes)?))
+        Ok(Self(Value::try_from(bytes)?))
     }
 
     pub const fn into_slice(self) -> &'wire [u8] {

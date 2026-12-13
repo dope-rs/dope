@@ -1,5 +1,5 @@
 use crate::cases::stream::receive::resident;
-use crate::common::suite::owners::Capture;
+use crate::common::suite::owners::{Capture, readable};
 use crate::common::{recovery, runtime, suite::owners::Pair};
 use dope::core::executor::{drive::clock, session};
 use dope::runtime::shutdown;
@@ -108,8 +108,8 @@ pub(super) fn released<'case: 'd, 'd>(
                 for (source, charge, cause) in capture.0.iter() {
                     if source.id() == id {
                         assert!(matches!(cause, release::Cause::Acked));
-                        logical += charge.logical_bytes;
-                        physical += charge.resident_bytes;
+                        logical += charge.logical;
+                        physical += charge.resident;
                         owners += charge.owners;
                     }
                 }
@@ -215,7 +215,7 @@ pub(super) fn released<'case: 'd, 'd>(
                 assert!(source.id() == owned.local().id());
                 assert!(matches!(cause, release::Cause::Reset));
                 assert_eq!(
-                    (charge.logical_bytes, charge.resident_bytes, charge.owners),
+                    (charge.logical, charge.resident, charge.owners),
                     (257, capacity, 1),
                 );
                 assert_eq!(sender.view().try_done(local.id()), Ok(false));
@@ -267,26 +267,11 @@ pub(super) fn released<'case: 'd, 'd>(
         ));
         ControlFlow::Break((stream.id(), resident))
     })?;
-    let mut read = 0;
+    let mut payload = [0x5a; 257].as_slice();
     let duplex = Pair::until(app, client, bound, |mut conn, mut sender, _, capture, _| {
         resident::writable(&mut sender);
-        while let Some(event) = conn.receiver().poll_event() {
-            match event {
-                event::Item::Writable => {}
-                event::Item::Readable { id: actual } => {
-                    assert_eq!(actual.id(), id);
-                    while let (Some(held), _) = conn.receiver().hold_eof(actual) {
-                        let bytes = held.as_ref();
-                        let end = read + bytes.len();
-                        assert_eq!([0x5a; 257].get(read..end), Some(bytes));
-                        read = end;
-                        held.release(&mut conn);
-                    }
-                }
-                _ => panic!("owned receive event"),
-            }
-        }
-        if read != 257 || sender.view().send().charge().wire_bytes != 0 {
+        readable(&mut conn, id, &mut payload);
+        if !payload.is_empty() || sender.view().send().charge().wire_bytes != 0 {
             return ControlFlow::Continue(());
         }
         let mut returned = 0;
@@ -295,7 +280,7 @@ pub(super) fn released<'case: 'd, 'd>(
                 assert!(matches!(cause, release::Cause::Acked));
                 if !charge.is_empty() {
                     assert_eq!(
-                        (charge.logical_bytes, charge.resident_bytes, charge.owners),
+                        (charge.logical, charge.resident, charge.owners),
                         (257, resident, 1),
                     );
                     returned += 1;

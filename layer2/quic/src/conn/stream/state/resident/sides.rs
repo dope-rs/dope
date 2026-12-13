@@ -6,11 +6,9 @@ use crate::{
     },
     wire::stream,
 };
-use o3::{
-    base::num::bounded,
-    depot::map::{self, resident},
-};
-use state::resident::{hash::Hash, node, table};
+use o3::depot::capacity::Full;
+use o3::depot::map::{self, keyed::spool::sparse};
+use state::resident::{node, table};
 
 pub(in crate::conn) enum Entry<'a, const SEND: bool> {
     Occupied(Occupied),
@@ -90,16 +88,16 @@ impl<'a, const SEND: bool> State<'a, SEND> {
 }
 
 type Lookup<'a> =
-    map::Entry<Row<'a>, Option<resident::Vacant<'a, node::Node, Hash, MAX_GENERATION>>>;
+    Result<map::Entry<Row<'a>, sparse::Vacant<'a, node::Node, table::Hash, MAX_GENERATION>>, Full>;
 
 pub(in crate::conn) trait Claim<'a>: Sized {
     fn entry(self, id: stream::Id) -> Lookup<'a>;
 
     fn claim<const SEND: bool>(self, id: stream::Id) -> Entry<'a, SEND> {
         let mut entry = match self.entry(id) {
-            map::Entry::Occupied(entry) => entry,
-            map::Entry::Vacant(Some(entry)) => entry.insert(node::Node::new()),
-            map::Entry::Vacant(None) => return Entry::Unavailable,
+            Ok(map::Entry::Occupied(entry)) => entry,
+            Ok(map::Entry::Vacant(entry)) => entry.insert(node::Node::new()),
+            Err(Full) => return Entry::Unavailable,
         };
         let word = entry.get_mut().word_mut::<SEND>();
         match *word & node::SLOT_MASK {
@@ -118,13 +116,13 @@ pub(in crate::conn) trait Claim<'a>: Sized {
 
 impl<'a> Claim<'a> for &'a mut table::Table {
     fn entry(self, id: stream::Id) -> Lookup<'a> {
-        self.core.entry(bounded::U64::mask(id.get()))
+        self.core.entry(id.bounded())
     }
 }
 
 impl<'a> Claim<'a> for Row<'a> {
     fn entry(self, _: stream::Id) -> Lookup<'a> {
-        map::Entry::Occupied(self)
+        Ok(map::Entry::Occupied(self))
     }
 }
 

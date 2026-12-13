@@ -20,6 +20,12 @@ impl Probe {
     }
 }
 
+impl From<Probe> for NonZero<u16> {
+    fn from(probe: Probe) -> Self {
+        probe.0
+    }
+}
+
 pub(crate) struct Pmtud {
     upper_bound: u64,
     attempts: NonZero<u8>,

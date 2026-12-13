@@ -22,17 +22,17 @@ use crate::{
 use conn::life::{self, status, status::phase::Close};
 
 #[repr(C)]
-pub struct Access<'conn, 'd, const DOMAIN: u8, B: Recv, const TRACKED: usize = 1> {
+pub struct Access<'conn, 'd, const DOMAIN: u8, B: Recv, const TRACKED: usize = 1, Z = ()> {
     pub(in crate::conn) machine: &'conn mut conn::Machine<'d, DOMAIN, B, TRACKED>,
-    brand: Identity<'conn>,
+    brand: Identity<'conn, 0, Z>,
 }
 
-impl<'conn, 'd, const DOMAIN: u8, B: Recv, const TRACKED: usize>
-    Access<'conn, 'd, DOMAIN, B, TRACKED>
+impl<'conn, 'd, const DOMAIN: u8, B: Recv, const TRACKED: usize, Z>
+    Access<'conn, 'd, DOMAIN, B, TRACKED, Z>
 {
-    pub(crate) fn new(
+    pub(crate) fn new<N>(
         machine: &'conn mut conn::Machine<'d, DOMAIN, B, TRACKED>,
-        seed: region::Seed<'conn>,
+        seed: region::Seed<'conn, Z, N>,
     ) -> Self {
         Self {
             machine,
@@ -40,7 +40,7 @@ impl<'conn, 'd, const DOMAIN: u8, B: Recv, const TRACKED: usize>
         }
     }
 
-    pub(crate) const fn brand(&self) -> Identity<'conn> {
+    pub(crate) const fn brand(&self) -> Identity<'conn, 0, Z> {
         self.brand
     }
 
@@ -52,7 +52,7 @@ impl<'conn, 'd, const DOMAIN: u8, B: Recv, const TRACKED: usize>
         self.machine.streams.send_limit()
     }
 
-    pub fn sender(&mut self) -> Sender<'_, 'conn, 'd, B, TRACKED> {
+    pub fn sender(&mut self) -> Sender<'_, 'conn, 'd, B, TRACKED, Z> {
         Sender {
             ready: sender::can_send(self.machine),
             streams: &mut self.machine.streams,
@@ -62,7 +62,7 @@ impl<'conn, 'd, const DOMAIN: u8, B: Recv, const TRACKED: usize>
         }
     }
 
-    pub fn receiver(&mut self) -> Receiver<'_, 'conn, 'd, B, TRACKED> {
+    pub fn receiver(&mut self) -> Receiver<'_, 'conn, 'd, B, TRACKED, Z> {
         Receiver {
             closing: self.machine.protocol.egress.lifecycle.state.is_closing(),
             streams: &mut self.machine.streams,
@@ -72,7 +72,7 @@ impl<'conn, 'd, const DOMAIN: u8, B: Recv, const TRACKED: usize>
         }
     }
 
-    pub fn registry(&self) -> Registry<'_, 'conn, 'd, B> {
+    pub fn registry(&self) -> Registry<'_, 'conn, 'd, B, Z> {
         Registry {
             streams: &self.machine.streams,
             brand: self.brand,
@@ -131,13 +131,20 @@ impl<'conn, 'd, const DOMAIN: u8, B: Recv, const TRACKED: usize>
         let Some(route) = self.saved_route() else {
             return Ok(None);
         };
-        self.machine.protocol.handshake.peer.try_saved(route)
+        let protocol = &mut self.machine.protocol;
+        protocol
+            .handshake
+            .peer
+            .try_saved(route, &protocol.path.origin)
     }
 
     pub(crate) fn take_final(&mut self) -> Option<life::Reconnect> {
         let route = self.saved_route()?;
-        let (token, auth, peer) = self.machine.protocol.handshake.peer.take_final()?;
-        Some(life::Reconnect::new(token, auth, peer, route))
+        let protocol = &mut self.machine.protocol;
+        protocol
+            .handshake
+            .peer
+            .take_final(route, &mut protocol.path.origin)
     }
 
     fn saved_route(&self) -> Option<cid::Id> {

@@ -1,5 +1,4 @@
 use crate::{conn, proto::datagram::Size, proto::param};
-use conn::stream;
 
 pub mod capacity;
 mod dgram;
@@ -36,7 +35,7 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        const PATH: (Transport, [stream::Count; 2]) = const {
+        const PATH: (Transport, [conn::StreamCount; 2]) = const {
             match Path::DEFAULT.try_prove() {
                 Ok(value) => value,
                 Err(_) => panic!("path"),

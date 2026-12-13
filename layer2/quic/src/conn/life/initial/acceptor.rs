@@ -2,7 +2,11 @@ use std::sync::Arc;
 
 use rustls::{ServerConfig, quic};
 
-use crate::{conn, errors, security::qkdf, stream};
+use crate::{
+    conn, errors,
+    security::{qkdf, secrets},
+    stream,
+};
 use conn::{life, wire};
 use life::{accept, initial::assembly, options};
 use wire::{path::setup, tls};
@@ -25,20 +29,22 @@ impl<'a> Acceptor<'a> {
     where
         B: stream::Recv,
     {
-        let reset = self
-            .input
+        let Self { ids, input } = self;
+        let reset = input
             .security
             .stateless_reset_secret
             .as_ref()
-            .map(|secret| secret.token_for(&self.ids.local_cid));
+            .map(|secret| secret.token_for(&ids.local_cid));
+        let valid = ids.proof.is_some();
+        let original = ids.proof.and_then(secrets::Proof::original);
         let mut params = Vec::new();
-        self.input
+        input
             .transport
             .params()
             .bind_server(
-                &self.ids.local_cid,
-                &self.ids.tp_original_dcid,
-                self.ids.retry_scid.as_ref(),
+                &ids.local_cid,
+                original.as_ref().unwrap_or(&ids.initial_dcid),
+                original.is_some().then_some(&ids.initial_dcid),
                 reset.as_ref(),
             )
             .encode(&mut params)?;
@@ -46,19 +52,13 @@ impl<'a> Acceptor<'a> {
             .map_err(errors::Connect::Setup)?;
         let keys = match keys {
             Some(keys) => keys,
-            None => qkdf::Initial::try_new(&self.ids.initial_dcid)
+            None => qkdf::Initial::try_new(&ids.initial_dcid)
                 .and_then(qkdf::Pair::try_server)
                 .map_err(|error| errors::Connect::Protocol(error.into()))?,
         };
-        let hs = tls::Handshake::try_new(
-            state.into(),
-            keys.peer,
-            keys.local,
-            self.input.journals.crypto,
-            None,
-        )
-        .map_err(errors::Connect::TlsCrypto)?;
-        let Self { ids, input } = self;
+        let hs =
+            tls::Handshake::try_new(state.into(), keys.peer, keys.local, input.journals.crypto)
+                .map_err(errors::Connect::TlsCrypto)?;
         assembly::Assembly {
             input,
             wire: hs,
@@ -68,9 +68,8 @@ impl<'a> Acceptor<'a> {
                 peer_cid: ids.peer_cid,
                 peer_first_scid: Some(ids.peer_cid),
             },
-            tokens: setup::Tokens::Server(ids.issued_address_token),
-            shard: None,
-            valid: ids.peer_address_validated,
+            tokens: setup::Tokens::Server(None),
+            valid,
         }
         .try_finish(input.security.stateless_reset_secret.clone(), &mut None)
     }

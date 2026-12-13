@@ -1,6 +1,7 @@
 use std::ops::Deref;
 
 use crate::{
+    client::build::Routed,
     conn::life::tls::clients,
     runtime::{endpoint::owner, mux::auth},
 };
@@ -32,5 +33,16 @@ impl<'d, const ID: u8> Auth<'d, ID> for &clients::Pool {
 
     fn admission(&self) -> Self::Admission<'_> {
         *self
+    }
+}
+
+impl<'d, 'tls, const ID: u8> Auth<'d, ID> for Routed<'tls> {
+    type Admission<'a>
+        = &'tls clients::Pool
+    where
+        Self: 'a;
+
+    fn admission(&self) -> Self::Admission<'_> {
+        self.0
     }
 }

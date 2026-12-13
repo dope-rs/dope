@@ -1,6 +1,8 @@
 use crate::security::crypto::error;
+use dope::runtime::civil;
 use o3::{
     alloc,
+    base::{Zero, time},
     depot::capacity::{self, Reason},
 };
 
@@ -19,7 +21,7 @@ mod stage;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Limits {
-    pub(crate) mtu: usize,
+    mtu: usize,
     maximum: usize,
 }
 
@@ -29,7 +31,26 @@ impl Limits {
         maximum: usize,
     ) -> Self {
         Self {
-            mtu: maximum.min(conn.protocol.egress.cc.metrics().current_mtu() as usize),
+            mtu: maximum.min(conn.protocol.egress.cc.metrics().mtu().get()),
+            maximum,
+        }
+    }
+
+    pub(crate) fn bounded<const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
+        conn: &conn::Machine<'_, DOMAIN, B, TRACKED>,
+        maximum: NonZero<usize>,
+    ) -> (Self, NonZero<usize>) {
+        let mtu = maximum.min(conn.protocol.egress.cc.metrics().mtu());
+        let limits = Self {
+            mtu: mtu.get(),
+            maximum: maximum.get(),
+        };
+        (limits, mtu)
+    }
+
+    pub(in crate::conn) const fn fixed(maximum: usize) -> Self {
+        Self {
+            mtu: maximum,
             maximum,
         }
     }
@@ -49,6 +70,11 @@ pub enum Admission<P = error::Error> {
         reason: Reason,
     },
     Protection(P),
+    EmptyPacket(Zero),
+    Contributor(crate::Contributor),
+    Civil(civil::Error),
+    Expiry(time::Shift),
+    ConnectionIdLimit,
     Timing(conn::Timing),
     Datagram(datagram::Error),
     Datagrams(collections::TryReserveError),
@@ -142,6 +168,11 @@ impl Admission<error::Dimensions> {
             }
             Self::Crypto { needed, reason } => Admission::Crypto { needed, reason },
             Self::Protection(error) => Admission::Protection(error.into()),
+            Self::EmptyPacket(error) => Admission::EmptyPacket(error),
+            Self::Contributor(record) => Admission::Contributor(record),
+            Self::Civil(error) => Admission::Civil(error),
+            Self::Expiry(error) => Admission::Expiry(error),
+            Self::ConnectionIdLimit => Admission::ConnectionIdLimit,
             Self::Timing(error) => Admission::Timing(error),
             Self::Datagram(error) => Admission::Datagram(error),
             Self::Datagrams(error) => Admission::Datagrams(error),

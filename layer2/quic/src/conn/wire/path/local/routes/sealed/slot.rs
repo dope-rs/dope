@@ -3,19 +3,17 @@ use crate::{
     conn::{self, id, output::transmit, stream::BoundEvent, wire::path::local},
     errors,
     proto::{datagram::Size, path::Peer},
-    runtime::mux::{self, handler},
+    runtime::mux::{self, handler, output::Opening, router::routing::issuer},
     stream::{self, release},
     wire::{
         packet::{self, version::Negotiation},
         stream::Initiator,
     },
 };
-use o3::{base::cell::region, mem};
 use std::{num::NonZero, pin, time};
 
 pub(crate) struct Slot<'d, C, const DOMAIN: u8, B: stream::Recv, T> {
     pub(crate) conn: conn::Machine<'d, DOMAIN, B>,
-    pub(crate) alias: mem::raw::Storage<local::Assigned>,
     pub(crate) tls: Option<T>,
     pub(crate) connection: Option<C>,
     pub(crate) peer_addr: Peer,
@@ -36,7 +34,24 @@ pub(crate) enum Notification {
     Retained,
 }
 
+pub(super) fn close<'d, B: stream::Recv, I: id::Temporal, H, const DOMAIN: u8>(
+    handler: pin::Pin<&mut H>,
+    now: time::Instant,
+    app: H::Connection,
+    handle: id::Handle<I, DOMAIN>,
+) where
+    H: handler::Handler<'d, DOMAIN, B, I>,
+{
+    H::close(handler, handler::Close::new(now), app, handle);
+}
+
 impl<'d, C, const DOMAIN: u8, B: stream::Recv, T> Slot<'d, C, DOMAIN, B, T> {
+    pub(crate) fn opening<I: Copy>(&self, handle: id::Handle<I, DOMAIN>) -> Option<Opening> {
+        let origin = &self.conn.protocol.path.origin;
+        (origin.peer_first_scid.is_none() && origin.retry_source_cid.is_none())
+            .then(|| handle.into())
+    }
+
     pub(crate) fn rotate(&mut self) -> local::Rotation {
         let conn = &mut self.conn;
         if conn.protocol.egress.lifecycle.state == conn::State::Established
@@ -96,7 +111,6 @@ impl<'d, C, const DOMAIN: u8, B: stream::Recv, T> Slot<'d, C, DOMAIN, B, T> {
         mut handler: pin::Pin<&mut H>,
         handle: id::Handle<I, DOMAIN>,
         at: I::Observation,
-        seed: region::Seed<'_>,
     ) where
         I: id::Temporal,
         H: handler::Handler<'d, DOMAIN, B, I, Connection = C>,
@@ -104,18 +118,19 @@ impl<'d, C, const DOMAIN: u8, B: stream::Recv, T> Slot<'d, C, DOMAIN, B, T> {
     {
         if self.conn.protocol.egress.lifecycle.state.is_closing() {
             if let Some(app) = self.take_app(handler.as_mut(), handle) {
-                H::close(handler, handler::Close::new(at.into(), seed), app, handle);
+                close::<B, _, _, DOMAIN>(handler, at.into(), app, handle);
             }
             return;
         }
         let Self {
             conn,
-            connection: stored,
+            connection: Some(app),
             flags,
             ..
-        } = self;
-        // SAFETY: only closing and retirement take the installed application.
-        let app = unsafe { &mut *stored.as_mut_slice().as_mut_ptr() };
+        } = self
+        else {
+            return;
+        };
         if conn
             .peer
             .reconcile
@@ -228,7 +243,7 @@ impl<'d, C, const DOMAIN: u8, B: stream::Recv, T> Slot<'d, C, DOMAIN, B, T> {
     pub(super) fn service(
         &mut self,
         now: time::Instant,
-        token: Option<[u8; 8]>,
+        issuer: &mut impl issuer::Source,
     ) -> Result<(), transmit::Error> {
         let conn = &mut self.conn;
         conn.peer.reconcile.insert(conn::Effects::SCHEDULER);
@@ -246,7 +261,7 @@ impl<'d, C, const DOMAIN: u8, B: stream::Recv, T> Slot<'d, C, DOMAIN, B, T> {
             let effects = conn
                 .protocol
                 .path
-                .try_service(now, pto, token, &mut conn.protocol.control)
+                .try_service(now, pto, issuer, &mut conn.protocol.control)
                 .map_err(transmit::Error::Path)?;
             conn.peer.reconcile.merge(effects);
         }

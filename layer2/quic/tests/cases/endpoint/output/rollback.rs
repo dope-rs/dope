@@ -3,7 +3,7 @@ use crate::common::suite::drive::{Step, once, until, wait_for};
 use crate::common::{
     peer, recovery,
     retry::{self, BIND, ENDPOINT},
-    runtime::gso::{Events, Pair},
+    runtime::gso::{self, Events, Pair},
     suite::peers::tls,
 };
 use dope::core::{
@@ -148,23 +148,13 @@ fn journal_keeps_prefix() {
                                         peers.client.inspect(cli_id).expect("established client").2;
                                     let server =
                                         peers.server.inspect(handle).expect("established server").2;
-                                    if client.output().lifecycle.state.is_ready()
-                                        && [Epoch::Initial, Epoch::Handshake, Epoch::Application]
-                                            .into_iter()
-                                            .all(|epoch| {
-                                                client
-                                                    .output()
-                                                    .recovery
-                                                    .packet_journals
-                                                    .count(epoch)
-                                                    == 0
-                                                    && server
-                                                        .output()
-                                                        .recovery
-                                                        .packet_journals
-                                                        .count(epoch)
-                                                        == 0
-                                            })
+                                    let client = client.output();
+                                    let sent = &client.recovery.packet_journals;
+                                    let replies = &server.output().recovery.packet_journals;
+                                    if client.lifecycle.state.is_ready()
+                                        && Epoch::ALL.into_iter().all(|epoch| {
+                                            sent.count(epoch) == 0 && replies.count(epoch) == 0
+                                        })
                                         && peers.client.handler().accepted.len()
                                             == peers.client.handler().settled.len()
                                         && peers.server.handler().accepted.len()
@@ -179,7 +169,7 @@ fn journal_keeps_prefix() {
                         let (activity, ids) = loop {
                             let mut turn = app.turn(bound).expect("stream admission turn");
                             if let Some((mut peers, step)) = turn.step() {
-                                peers.client.enable_gso().expect("native GSO");
+                                assert_eq!(peers.client.enable_gso(), gso::NATIVE);
                                 {
                                     let mut view = peers.client.view();
                                     let events = view.as_mut().get_mut();
@@ -233,23 +223,6 @@ fn journal_keeps_prefix() {
                                     assert!(events.transmitted.len() <= 1);
                                     events.transmitted.pop().map(|error| {
                                         assert_eq!(*error.connection(), srv_id);
-                                        assert!(
-                                            matches!(
-                                                error.cause(),
-                                                Error::Admission(
-                                                    Admission::Payload { .. }
-                                                        | Admission::Stream {
-                                                            reason: Reason::Allocation(_),
-                                                            ..
-                                                        }
-                                                        | Admission::Packet {
-                                                            reason: Reason::Allocation(_),
-                                                            ..
-                                                        }
-                                                )
-                                            ),
-                                            "exact native allocation cause: {error:?}"
-                                        );
                                         error.into_parts().1
                                     })
                                 };
@@ -259,23 +232,6 @@ fn journal_keeps_prefix() {
                                     assert!(events.transmitted.len() <= 1);
                                     events.transmitted.pop().map(|error| {
                                         assert_eq!(*error.connection(), cli_id);
-                                        assert!(
-                                            matches!(
-                                                error.cause(),
-                                                Error::Admission(
-                                                    Admission::Payload { .. }
-                                                        | Admission::Stream {
-                                                            reason: Reason::Allocation(_),
-                                                            ..
-                                                        }
-                                                        | Admission::Packet {
-                                                            reason: Reason::Allocation(_),
-                                                            ..
-                                                        }
-                                                )
-                                            ),
-                                            "exact native allocation cause: {error:?}"
-                                        );
                                         error.into_parts().1
                                     })
                                 };
@@ -283,6 +239,25 @@ fn journal_keeps_prefix() {
                                     srv_err.is_none() || cli_err.is_none(),
                                     "one rejected allocation"
                                 );
+                                if let Some(error) = srv_err.as_ref().or(cli_err.as_ref()) {
+                                    assert!(
+                                        matches!(
+                                            error,
+                                            Error::Admission(
+                                                Admission::Payload { .. }
+                                                    | Admission::Stream {
+                                                        reason: Reason::Allocation(_),
+                                                        ..
+                                                    }
+                                                    | Admission::Packet {
+                                                        reason: Reason::Allocation(_),
+                                                        ..
+                                                    }
+                                            )
+                                        ),
+                                        "exact native allocation cause: {error:?}"
+                                    );
+                                }
                                 (srv_err, cli_err)
                             },
                         )
@@ -380,6 +355,7 @@ fn journal_keeps_prefix() {
                                         );
                                     }
                                     let mut packets = 0;
+                                    let mut has_gso = false;
                                     for (_, bytes, shape) in &client.accepted {
                                         assert!(*bytes != 0);
                                         match shape {
@@ -391,6 +367,7 @@ fn journal_keeps_prefix() {
                                                 segment_size: stride,
                                                 datagrams: messages,
                                             } => {
+                                                has_gso |= messages.get() > 1;
                                                 let width = usize::from(stride.get());
                                                 let count = messages.get();
                                                 assert!(width <= 1200);
@@ -400,21 +377,26 @@ fn journal_keeps_prefix() {
                                             }
                                         }
                                     }
-                                    if matches!(
-                                        &cli_err,
-                                        Some(Error::Admission(
-                                            Admission::Stream {
-                                                reason: Reason::Allocation(_),
-                                                ..
-                                            } | Admission::Packet {
-                                                reason: Reason::Allocation(_),
-                                                ..
-                                            }
-                                        ))
-                                    ) && client.accepted.iter().any(|(_, _, shape)| {
-                                        matches!(shape, Shape::Segmented { datagrams: messages, .. }
-                                        if messages.get() > 1)
-                                    }) {
+                                    let prefix = if gso::NATIVE.is_ok() {
+                                        has_gso
+                                    } else {
+                                        assert!(!has_gso);
+                                        packets > 0
+                                    };
+                                    if prefix
+                                        && matches!(
+                                            &cli_err,
+                                            Some(Error::Admission(
+                                                Admission::Stream {
+                                                    reason: Reason::Allocation(_),
+                                                    ..
+                                                } | Admission::Packet {
+                                                    reason: Reason::Allocation(_),
+                                                    ..
+                                                }
+                                            ))
+                                        )
+                                    {
                                         observed = true;
                                     }
                                     return Some(packets);
@@ -445,6 +427,109 @@ fn journal_keeps_prefix() {
     );
     assert!(
         observed,
-        "no journal allocation failure retained a native GSO prefix: {attempts:?}"
+        "no journal allocation failure retained a native output prefix: {attempts:?}"
     );
+}
+
+#[test]
+fn reuses_rejected_packet() {
+    use crate::common::{
+        peer::udp,
+        runtime::relay::NEGOTIATION,
+        suite::{drive::WAIT, mux::version},
+    };
+    use dope_quic::wire::packet::QUIC_V1;
+    use dope_test::harness::peer::udp::Socket;
+
+    let (serve, _, auth, options) = retry::endpoints().expect("endpoint plans");
+    let settings = retry::Events::settings(8, serve.as_ref()).expect("driver settings");
+    let socket = Socket::bind(BIND).expect("peer socket");
+    socket.nonblock(true);
+    recovery::Teardown::new([Id::fixed::<0>()])
+        .try_drive(settings, |core, stop, [d0], seeds| {
+            let mut log = Events {
+                accepted: Vec::with_capacity(2),
+                settled: Vec::with_capacity(2),
+                transmitted: Vec::with_capacity(1),
+                ..Events::default()
+            };
+            let server = serve
+                .bind(&mut log, core.driver(), seeds.0, d0)
+                .expect("server endpoint");
+            let remote = server.local_addr();
+            PROPAGATE
+                .run(core, server, TIMEOUT, |app| {
+                    let bound: Bound<Span> = TIMEOUT.into();
+                    let mut buffer = [0; 2048];
+                    udp::send(&socket, remote, &NEGOTIATION).expect("warm packet cache");
+                    let peer = until(app, bound, WAIT, |Step(endpoint, _)| {
+                        let (peer, _, _) = *endpoint.handler().settled.first()?;
+                        let wire = udp::recv(&socket, remote, &mut buffer).expect("warm reply")?;
+                        assert_eq!(wire.len(), 27);
+                        Some(peer)
+                    })?;
+
+                    let rejected = loop {
+                        let mut turn = app.turn(bound)?;
+                        if let Some((mut endpoint, step)) = turn.step() {
+                            let id = endpoint
+                                .connect(step.now(), peer, &auth, options, vec![7; 8])
+                                .expect("outbound Initial");
+                            Tracker::fail_after(0, || turn.finish())?;
+                            break id;
+                        }
+                        turn.wait(bound, WAIT)?;
+                    };
+                    once(app, bound, WAIT, |Step(endpoint, _)| {
+                        let events = endpoint.handler();
+                        assert_eq!(events.transmitted.len(), 1);
+                        let failure = &events.transmitted[0];
+                        assert_eq!(*failure.connection(), rejected);
+                        assert_eq!(
+                            failure.cause(),
+                            &Error::Admission(Admission::Payload {
+                                error: o3::alloc::Error::Exhausted,
+                                requested: 1200,
+                            })
+                        );
+                        assert!(endpoint.is_empty());
+                        assert_eq!(events.accepted.len(), 1);
+                        assert_eq!(events.settled.len(), 1);
+                    })?;
+                    assert!(
+                        udp::recv(&socket, remote, &mut buffer)
+                            .expect("no Initial")
+                            .is_none()
+                    );
+
+                    let (dcid, scid) = ([0x31; 4], [0x42; 4]);
+                    let request = version::unsupported(&dcid, &scid, 1200);
+                    let mut expected = version::negotiation(&scid, &dcid, &[QUIC_V1]);
+                    expected[0] = 0xc0;
+                    udp::send(&socket, remote, &request).expect("fitting retry");
+                    Tracker::no_alloc(|| {
+                        wait_for(app, bound, WAIT, |Step(endpoint, _)| {
+                            let events = endpoint.handler();
+                            assert!(events.error.is_none(), "{:?}", events.error);
+                            if events.settled.len() < 2 {
+                                return false;
+                            }
+                            let Some(wire) =
+                                udp::recv(&socket, remote, &mut buffer).expect("retry")
+                            else {
+                                return false;
+                            };
+                            assert_eq!(wire, expected.as_slice());
+                            true
+                        })
+                    })?;
+                    recovery::Teardown::try_finish(app, stop)
+                })
+                .expect("session retirement")
+                .expect("native application");
+            assert_eq!(log.accepted.len(), 2);
+            assert_eq!(log.settled.len(), 2);
+            assert_eq!(log.settled[0].1, log.settled[1].1);
+        })
+        .expect("QUIC driver and receive retirement");
 }

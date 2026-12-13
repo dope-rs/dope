@@ -11,17 +11,19 @@ use dope::core::driver::{
 use dope::core::executor::session::PROPAGATE;
 use dope::manifold::network::datagram::plan::{Config, Plan};
 use dope::manifold::network::datagram::send;
-use dope_quic::{
-    runtime::endpoint::{self, Payload},
-    wire::packet::long::retry::Suffix,
-};
+use dope_quic::runtime::endpoint;
 use dope_test::harness::Executor;
-use dope_test::{fibers, harness::signals::Gate};
-use o3::buffer::write::Sink as _;
+use dope_test::{harness::signals::Gate, turn};
+use o3::{
+    base::{
+        Either::{Left, Right},
+        num::Epoch,
+    },
+    buffer::{bytes::bounded::Suffix, write::Sink as _},
+};
 
 use crate::common::runtime::suffix::{App, Observed, Sender};
 use crate::common::{recovery, routes};
-use o3::base::num::Epoch;
 use settings::claim::Needs;
 
 #[test]
@@ -30,7 +32,9 @@ fn returns_allocation() {
     storage.extend_from_slice(b"pseudo-prefix");
     let pointer = storage.as_ptr();
     let bytes = storage.capacity();
-    let mut suffix = Suffix::new(storage, b'r').expect("suffix");
+    let start = storage.len();
+    storage.push(b'r');
+    let mut suffix = Suffix::try_new(storage, start).expect("suffix");
     suffix.append().write_slice(b"etry-wire").expect("wire");
     {
         let mut tail = suffix.append();
@@ -62,7 +66,7 @@ fn returns_allocation() {
                     .expect("prepare");
                 let sender = Sender {
                     addr: receiver.local_addr().expect("address"),
-                    pending: Some(Payload::Retry(suffix)),
+                    pending: Some(Left(Right(suffix))),
                     observed: observed.clone(),
                     settled: settled.clone(),
                 };
@@ -74,7 +78,7 @@ fn returns_allocation() {
             assert!(
                 PROPAGATE
                     .run(core, app, Duration::from_secs(2), |app| {
-                        fibers::TEST
+                        turn::TEST
                             .try_wait(app, &settled, 1)
                             .expect("settlement progress");
                     })

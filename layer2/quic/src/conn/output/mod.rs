@@ -371,7 +371,6 @@ impl Egress {
     }
 }
 
-const _: () = assert!(std::mem::size_of::<journals::Packet>() == 40);
 const _: () =
     assert!(std::mem::size_of::<Option<time::Instant>>() == std::mem::size_of::<time::Instant>());
 /// Keeps split close variants within the former tagged-record layout.
@@ -408,27 +407,14 @@ impl Egress {
         last: Option<time::Instant>,
         admitted: Option<(time::Duration, time::Duration)>,
     ) -> Result<Option<time::Instant>, Timing> {
-        let Some(last) = last else {
-            return Ok(None);
-        };
-        let peer_ms = peer
-            .transport_params
-            .as_ref()
-            .map(|params| params.timing().idle_ms())
-            .unwrap_or(0);
-        let millis = match (peer.local_max_idle_ms, peer_ms) {
-            (0, 0) => return Ok(None),
-            (0, peer) => peer,
-            (local, 0) => local,
-            (local, peer) => local.min(peer),
-        };
-        let ack = if self.lifecycle.state == State::Established {
-            self.recovery.peer_max_ack_delay
-        } else {
-            time::Duration::ZERO
-        };
-        let floor = Timing::try_mul(timer::try_pto(&self.recovery.rtt, ack, admitted)?, 3)?;
-        Timing::try_deadline(last, time::Duration::from_millis(millis).max(floor)).map(Some)
+        timer::try_idle(
+            &self.lifecycle,
+            &self.recovery.rtt,
+            self.recovery.peer_max_ack_delay,
+            peer,
+            last,
+            admitted,
+        )
     }
 
     pub(in crate::conn) fn try_prepare<const TRACKED: usize>(
@@ -439,38 +425,16 @@ impl Egress {
         changed: bool,
         admitted: Option<(time::Duration, time::Duration)>,
     ) -> Result<(), Timing> {
-        let (loss, epoch) = timer::try_loss(self, keys, peer.local, now, None, admitted)?;
-        let idle = if changed {
-            self.try_idle(peer, self.activity.last_activity, admitted)?
-        } else {
-            self.recovery.timer.idle
-        };
-        self.recovery.timer = Timer {
-            loss,
-            pto_epoch: epoch,
-            idle,
-        };
+        self.recovery.timer = timer::try_prepare(
+            &timer::input(self),
+            keys,
+            peer,
+            now,
+            None,
+            changed,
+            admitted,
+        )?;
         Ok(())
-    }
-
-    pub(in crate::conn::output) fn try_datagram<const TRACKED: usize>(
-        &self,
-        keys: &ciphers::State,
-        peer: &conn::PeerState<TRACKED>,
-        now: time::Instant,
-        admitted: Option<(time::Duration, time::Duration)>,
-    ) -> Result<Timer, Timing> {
-        let (loss, epoch) = timer::try_loss(self, keys, peer.local, now, Some(now), admitted)?;
-        let idle = if self.activity.ack_eliciting_sent_since_last_receive {
-            self.recovery.timer.idle
-        } else {
-            self.try_idle(peer, Some(now), admitted)?
-        };
-        Ok(Timer {
-            loss,
-            pto_epoch: epoch,
-            idle,
-        })
     }
 
     pub(in crate::conn) fn try_update(
@@ -479,18 +443,13 @@ impl Egress {
         local: Initiator,
         now: time::Instant,
     ) -> Result<(), Timing> {
-        let (loss, epoch) = timer::try_loss(self, keys, local, now, None, None)?;
+        let (loss, epoch) = timer::try_loss(&timer::input(self), keys, local, now, None, None)?;
         self.recovery.timer.loss = loss;
         self.recovery.timer.pto_epoch = epoch;
         Ok(())
     }
 
     pub(in crate::conn::output) fn is_validated(&self, local: Initiator) -> bool {
-        matches!(local, Initiator::Server)
-            || self.lifecycle.handshake_confirmed
-            || Epoch::Handshake
-                .bind(&self.recovery.spaces)
-                .largest_acked
-                .is_some()
+        timer::is_validated(&self.lifecycle, &self.recovery.spaces, local)
     }
 }

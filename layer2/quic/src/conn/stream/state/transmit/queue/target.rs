@@ -52,7 +52,7 @@ impl Target for resident::Local {
 
 fn terminal(core: &queue::Core, slot: Option<u32>, local: bool) -> Option<admit::Cause> {
     match slot {
-        Some(slot) => core.current(slot)?.value().open().err(),
+        Some(slot) => core.current(slot)?.open().err(),
         None => local.then_some(admit::Cause::Retired),
     }
 }

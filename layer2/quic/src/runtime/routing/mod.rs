@@ -3,61 +3,32 @@
 
 use std::{mem, net, num::NonZero};
 
+use crate::runtime::mux::builder::Failure;
+use crate::wire::packet::cid;
 use dope::core::io::datagram;
 use dope::manifold::network::datagram::Source;
-use dope_sys::io::socket::route::{
-    Plan, count,
-    selector::{Bootstrap, PrefixPlan, Selector},
-};
+use dope_sys::io::socket::route::{Plan, count, selector::PrefixPlan};
+use sealed::{BOOTSTRAP, PREFIX, SELECTOR};
 
-use crate::security::relay::Ticket;
-use crate::wire::packet::{self, cid};
-
+mod encode;
+mod group;
+pub mod lb;
 mod parts;
 mod sealed;
 mod spread;
+use crate::runtime::mux::router::Install;
+pub use encode::Encode;
+pub use group::Group;
 pub(crate) use parts::Parts;
 pub(crate) use sealed::Sealed;
 pub use spread::Spread;
-pub(crate) use spread::{Placed, Turn};
+pub(in crate::runtime) use spread::{Dispatch, Offer, Placed, Turn};
 
 /// Unmodified entropy carried by both plain and routed connection IDs.
 pub const ENTROPY_LEN: usize = 8;
 /// One shard byte followed by [`ENTROPY_LEN`] bytes of entropy.
 pub const CONNECTION_ID_LEN: usize = ENTROPY_LEN + 1;
-
-const SHORT_KEY_OFFSET: u8 = 1;
-const LONG_LENGTH_OFFSET: u8 = 5;
-const LONG_KEY_OFFSET: u8 = 6;
-const SHORT_MINIMUM_LEN: u8 = SHORT_KEY_OFFSET + CONNECTION_ID_LEN as u8;
-const LONG_MINIMUM_LEN: u8 = LONG_KEY_OFFSET + CONNECTION_ID_LEN as u8 + 1;
-
-const SELECTOR: Selector = Selector::fixed::<
-    0,
-    { packet::FORM_LONG },
-    SHORT_KEY_OFFSET,
-    SHORT_MINIMUM_LEN,
-    LONG_LENGTH_OFFSET,
-    { CONNECTION_ID_LEN as u8 },
-    LONG_KEY_OFFSET,
-    LONG_MINIMUM_LEN,
->();
-
-const BOOTSTRAP: Bootstrap = Bootstrap::fixed::<
-    1,
-    { packet::QUIC_V1 },
-    0xe0,
-    { packet::FORM_LONG | packet::FIXED_BIT },
-    8,
-    { packet::MAX_CONNECTION_ID_LEN as u8 },
->();
-
-const PREFIX: PrefixPlan = PrefixPlan::fixed::<
-    { Ticket::LEN as u8 },
-    { packet::FORM_LONG | packet::FIXED_BIT },
-    { Ticket::MARKERS[0] },
-    { Ticket::MARKERS[1] },
->();
+const RETRY_ID_LEN: usize = CONNECTION_ID_LEN + 1;
 
 /// Validated number of densely numbered QUIC shards.
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -69,6 +40,10 @@ impl Count {
 
     pub const fn get(self) -> u16 {
         self.0.encode()
+    }
+
+    fn plan(self) -> Plan {
+        Plan::new(self.0, SELECTOR).with_boot(BOOTSTRAP)
     }
 
     pub fn resolve(self, paths: usize, index: usize) -> Option<(Shard, usize)> {
@@ -123,8 +98,9 @@ impl Shard {
         self.0
     }
 
-    fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        (bytes.len() == CONNECTION_ID_LEN).then(|| Self(bytes[0]))
+    pub(crate) fn from_bytes<const RETRY: bool>(bytes: &[u8]) -> Option<Self> {
+        (bytes.len() == CONNECTION_ID_LEN || RETRY && bytes.len() == RETRY_ID_LEN)
+            .then(|| Self(bytes[0]))
     }
 }
 
@@ -135,6 +111,7 @@ impl From<count::Index> for Shard {
 }
 
 impl Sealed for Shard {}
+impl Sealed for (Shard, &lb::Cipher) {}
 impl Sealed for Count {}
 
 /// Compile-time local-CID auth carried by one mux.
@@ -143,6 +120,8 @@ impl Sealed for Count {}
 pub trait LocalRoute: Sealed {
     type Native<'g>: Into<Source<'g>>;
     type Format: PeerRoute;
+    type Place: Install<Self::Format>;
+    type Bound: Encode;
 
     fn format(&self) -> Self::Format;
 
@@ -151,9 +130,7 @@ pub trait LocalRoute: Sealed {
     }
 
     #[doc(hidden)]
-    fn spread(&self) -> Option<(Spread, (Count, Shard))> {
-        None
-    }
+    fn into_local(self) -> Result<(Self::Bound, Self::Place), Failure>;
 }
 
 /// Initial CID issuance and peer routing policy for one client topology.
@@ -184,7 +161,7 @@ pub trait PeerRoute: Sealed + Copy {
 }
 
 pub(crate) fn matches_peer(shard: Option<Shard>, cid: cid::Ref<'_>) -> bool {
-    shard.is_none_or(|expected| Shard::from_bytes(cid.as_ref()) == Some(expected))
+    shard.is_none_or(|expected| Shard::from_bytes::<false>(cid.into_slice()) == Some(expected))
 }
 
 /// A local endpoint whose CIDs carry only the full entropy payload.
@@ -195,7 +172,13 @@ impl Sealed for Plain {}
 
 impl LocalRoute for Plain {
     type Native<'g> = net::SocketAddr;
+    type Bound = Self;
     type Format = Self;
+    type Place = Direct;
+
+    fn into_local(self) -> Result<(Self, Direct), Failure> {
+        Ok((self, Direct))
+    }
 
     fn format(&self) -> Self::Format {
         *self
@@ -222,7 +205,7 @@ impl PeerRoute for Shard {
     const CONNECTION_ID_LEN: usize = CONNECTION_ID_LEN;
 
     fn matches(self, cid: &cid::Id) -> bool {
-        matches_peer(Some(self), cid.as_ref_id())
+        Self::from_bytes::<false>(cid.as_slice()) == Some(self)
     }
 
     fn shard(self) -> Option<Shard> {
@@ -312,7 +295,13 @@ impl Sealed for SingleRoute {}
 
 impl LocalRoute for SingleRoute {
     type Native<'g> = net::SocketAddr;
+    type Bound = Self;
     type Format = Plain;
+    type Place = Direct;
+
+    fn into_local(self) -> Result<(Self, Direct), Failure> {
+        Ok((self, Direct))
+    }
 
     fn format(&self) -> Self::Format {
         Plain
@@ -324,10 +313,13 @@ impl LocalRoute for SingleRoute {
 }
 
 #[doc(hidden)]
-pub trait Placement: Sealed + Clone {
+pub trait Placement: Install<Shard> + Sized {
     #[doc(hidden)]
-    fn spread(&self) -> Option<Spread> {
-        None
+    fn seed(&self, shard: Shard) -> Self;
+
+    #[doc(hidden)]
+    fn steered(self, _: Count) -> Self {
+        self
     }
 }
 
@@ -335,27 +327,95 @@ pub trait Placement: Sealed + Clone {
 pub struct Direct;
 
 impl Sealed for Direct {}
-impl Placement for Direct {}
 
-impl Placement for Spread {
-    fn spread(&self) -> Option<Spread> {
-        Some(self.clone())
+impl Placement for Direct {
+    fn seed(&self, _: Shard) -> Self {
+        Self
+    }
+}
+
+pub trait Steering: Sealed {
+    type Place: Placement;
+    type Code: Strategy + Default;
+
+    fn setup(self, count: Count) -> (Self::Place, impl datagram::Steering);
+}
+
+pub trait Strategy: Sealed + Clone {
+    type Bound: Encode;
+
+    fn prepare(&self, shard: Shard, prefix: Option<PrefixPlan>) -> Result<Self::Bound, Failure>;
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Classic;
+
+impl Sealed for Classic {}
+
+impl Strategy for Classic {
+    type Bound = Routed<Direct, Self>;
+
+    fn prepare(&self, shard: Shard, prefix: Option<PrefixPlan>) -> Result<Self::Bound, Failure> {
+        Ok(Routed::new(shard, prefix, *self))
+    }
+}
+
+impl Strategy for Plain {
+    type Bound = Routed<Direct>;
+
+    fn prepare(&self, shard: Shard, _: Option<PrefixPlan>) -> Result<Self::Bound, Failure> {
+        Ok(Routed::new(shard, None, *self))
+    }
+}
+
+pub struct Bpf<P>(pub P);
+
+impl<P> Sealed for Bpf<P> {}
+
+impl Steering for Direct {
+    type Place = Self;
+    type Code = Plain;
+
+    fn setup(self, count: Count) -> (Self, impl datagram::Steering) {
+        (self, count.0)
+    }
+}
+
+impl<P: Placement> Steering for Bpf<P> {
+    type Place = P;
+    type Code = Classic;
+
+    fn setup(self, count: Count) -> (P, impl datagram::Steering) {
+        (self.0.steered(count), count.plan())
     }
 }
 
 /// Local endpoint auth recovered only by consuming its affine binding.
-pub struct Routed<P = Spread> {
+pub struct Routed<P = Spread, E = Plain> {
     shard: Shard,
-    count: Count,
     prefix: Option<PrefixPlan>,
     place: P,
+    code: E,
 }
 
-impl<P> Sealed for Routed<P> {}
+impl<P, E> Sealed for Routed<P, E> {}
 
-impl<P: Placement> LocalRoute for Routed<P> {
+impl<E> Routed<Direct, E> {
+    fn new(shard: Shard, prefix: Option<PrefixPlan>, code: E) -> Self {
+        Self {
+            shard,
+            prefix,
+            place: Direct,
+            code,
+        }
+    }
+}
+
+impl<P: Placement, E: Strategy> LocalRoute for Routed<P, E> {
     type Native<'g> = datagram::Lease<'g>;
     type Format = Shard;
+    type Bound = E::Bound;
+    type Place = P;
 
     fn format(&self) -> Self::Format {
         self.shard
@@ -365,25 +425,22 @@ impl<P: Placement> LocalRoute for Routed<P> {
         self.prefix
     }
 
-    fn spread(&self) -> Option<(Spread, (Count, Shard))> {
-        self.place
-            .spread()
-            .map(|spread| (spread, (self.count, self.shard)))
+    fn into_local(self) -> Result<(Self::Bound, Self::Place), Failure> {
+        Ok((self.code.prepare(self.shard, self.prefix)?, self.place))
     }
 }
 
-/// One affine socket paired with the only QUIC shard that its selector admits.
-pub struct Binding<'g, P = Spread> {
+pub struct Binding<'g, P = Spread, E = Plain> {
     socket: datagram::Lease<'g>,
-    route: Routed<P>,
+    route: Routed<P, E>,
 }
 
-impl<P> Sealed for Binding<'_, P> {}
+impl<P, E> Sealed for Binding<'_, P, E> {}
 
-impl<P: Placement> Socket for Binding<'_, P> {
-    type Route = Routed<P>;
+impl<P: Placement, E: Strategy> Socket for Binding<'_, P, E> {
+    type Route = Routed<P, E>;
 
-    fn route(&self) -> &Routed<P> {
+    fn route(&self) -> &Self::Route {
         &self.route
     }
 
@@ -391,7 +448,7 @@ impl<P: Placement> Socket for Binding<'_, P> {
         self.socket.local_addr()
     }
 
-    fn into_parts<'g>(self) -> Parts<'g, Routed<P>>
+    fn into_parts<'g>(self) -> Parts<'g, Self::Route>
     where
         Self: 'g,
     {
@@ -399,70 +456,18 @@ impl<P: Placement> Socket for Binding<'_, P> {
     }
 }
 
-/// A completely installed QUIC routing group.
-pub struct Group<P = Spread> {
-    native: datagram::Group,
-    count: Count,
-    prefix: Option<PrefixPlan>,
-    place: P,
-}
-
-impl<P: Placement> Group<P> {
-    pub fn bind(addr: net::SocketAddr, count: Count, place: P) -> Result<Self, datagram::Error> {
-        Self::install(addr, count, Plan::new(count.0, SELECTOR), place)
-    }
-
-    fn install(
-        addr: net::SocketAddr,
-        count: Count,
-        plan: Plan,
-        place: P,
-    ) -> Result<Self, datagram::Error> {
-        Ok(Self {
-            native: datagram::Group::bind::<true>(addr, plan.with_boot(BOOTSTRAP))?,
-            count,
-            prefix: plan.prefix(),
-            place,
-        })
-    }
-
-    pub fn split(&mut self) -> impl ExactSizeIterator<Item = Binding<'_, P>> {
-        let (count, prefix, place) = (self.count, self.prefix, &self.place);
-        self.native.entries().map(move |(index, socket)| Binding {
-            socket,
-            route: Routed {
-                shard: Shard::from(index),
-                count,
-                prefix,
-                place: place.clone(),
-            },
-        })
-    }
-}
-
-impl Group<Direct> {
-    /// Admits both direct QUIC packets and packets carrying one return ticket.
-    pub fn bind_relay(addr: net::SocketAddr, count: Count) -> Result<Self, datagram::Error> {
-        let plan = Plan::new(count.0, SELECTOR).with_prefix(PREFIX);
-        Self::install(addr, count, plan, Direct)
-    }
-}
-
 const _: () = {
-    assert!(CONNECTION_ID_LEN <= cid::Id::MAX_LEN);
-    assert!(Ticket::LEN <= u8::MAX as usize);
+    assert!(RETRY_ID_LEN <= cid::Id::MAX_LEN);
     assert!(mem::size_of::<Count>() == mem::size_of::<u16>());
     assert!(mem::size_of::<Result<Count, count::Error>>() == 2 * mem::size_of::<u16>());
     assert!(mem::size_of::<Shard>() == 1);
     assert!(mem::size_of::<Plain>() == 0);
     assert!(mem::size_of::<SingleRoute>() == 0);
     assert!(!mem::needs_drop::<SingleRoute>());
-    assert!(
-        mem::size_of::<Routed<Direct>>() == mem::size_of::<(Shard, Count, Option<PrefixPlan>)>()
-    );
+    assert!(mem::size_of::<Routed<Direct>>() == mem::size_of::<(Shard, Option<PrefixPlan>)>());
     assert!(!mem::needs_drop::<Routed<Direct>>());
     assert!(
         mem::size_of::<Binding<'static, Direct>>()
-            == mem::size_of::<(datagram::Lease<'static>, Shard, Count, Option<PrefixPlan>)>()
+            == mem::size_of::<(datagram::Lease<'static>, Shard, Option<PrefixPlan>)>()
     );
 };

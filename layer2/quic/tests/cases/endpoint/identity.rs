@@ -63,16 +63,12 @@ fn retired<'d>(driver: &mut Local<'d>) -> id::Handle<id::Driver<'d>, 0> {
 }
 
 #[test]
-fn drop_retires_router() {
+fn alias_and_handle_owners() {
     Executor((), settings::Config::default())
         .try_clean::<()>(|core, (), _| {
             retired(core.driver());
         })
         .expect("driver");
-}
-
-#[test]
-fn alias_and_handle_owners() {
     let (identity, pin) = raw(0x7a).expect("identity");
     let client = Arc::new(Identity::client(pin).expect("client TLS"));
     let tls = identity.server().expect("TLS");
@@ -302,7 +298,7 @@ fn shares_server_cid() {
                             udp::recv(&socket, remote, &mut buffer).expect("receive datagram")
                         {
                             if let Ok(long::Parsed::Initial(header)) =
-                                long::raw::Sequence::first(&mut &mut *wire)
+                                long::Sequence::first(&mut &mut *wire)
                             {
                                 let header = header.scid();
                                 assert_ne!(header.as_slice(), original.as_slice());

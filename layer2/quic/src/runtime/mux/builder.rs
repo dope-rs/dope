@@ -1,4 +1,4 @@
-use dope::core::driver::schedule::ready::task::owner;
+use dope::core::driver::schedule::ready::node::owner;
 use dope::core::io::datagram;
 use o3::alloc;
 use o3::base::time::Positive;
@@ -8,7 +8,10 @@ use crate::wire::packet::long::retry;
 use crate::{
     conn::{id, life::accept},
     errors,
-    runtime::{mux, routing::Plain},
+    runtime::{
+        mux,
+        routing::{Plain, lb},
+    },
     stream::{self, release::Sink},
 };
 use dope::core::driver;
@@ -27,6 +30,7 @@ pub enum Error {
 #[derive(Debug)]
 pub enum Failure {
     Connection(errors::Connect),
+    Steering(lb::Error),
     Retry(retry::Crypto),
     Storage(router::Error),
     Workspace(alloc::Error),
@@ -115,11 +119,10 @@ impl Plan {
         B: stream::Recv,
         H: handler::Handler<'d, ID, B>,
     {
-        let (state, retry) = router::State::try_new(self, driver, Plain, server.as_ref())?;
+        let (state, server) = router::State::try_new(self, driver, Plain, server)?;
         Ok(router::Router {
             state,
             server,
-            retry,
             handler,
         })
     }

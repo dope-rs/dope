@@ -1,5 +1,5 @@
 use crate::common::{
-    peer::{Config, Connections},
+    peer::{Config, Connections, deliver},
     suite::owners::Capture,
 };
 use dope_quic::conn::Packets;
@@ -70,11 +70,7 @@ fn abandons_late_data() {
     let now = Instant::now() + Duration::from_secs(1);
     let (packets, result) = Packets::new(&mut client).send(now);
     result.expect("late request output");
-    for mut packet in packets {
-        Packets::new(&mut server)
-            .recv(&mut work, packet.as_mut(), now)
-            .expect("late request arrival");
-    }
+    deliver(Packets::new(&mut server), &mut work, packets, now).expect("late request arrival");
     server.access(|mut streams| {
         let stream = streams
             .registry()
@@ -91,11 +87,7 @@ fn abandons_late_data() {
     let at = now + Duration::from_millis(1);
     let (packets, result) = Packets::new(&mut server).send(at);
     result.expect("reset output");
-    for mut packet in packets {
-        Packets::new(&mut client)
-            .recv(&mut work, packet.as_mut(), at)
-            .expect("reset delivery");
-    }
+    deliver(Packets::new(&mut client), &mut work, packets, at).expect("reset delivery");
     client.access(|mut streams| {
         assert!(
             matches!(streams.receiver().poll_event(), Some(event::Item::Reset { id: reset, error_code })
@@ -106,18 +98,12 @@ fn abandons_late_data() {
     for _ in 0..2 {
         let (packets, result) = Packets::new(&mut client).send(at);
         result.expect("reset acknowledgement output");
-        for mut packet in packets {
-            Packets::new(&mut server)
-                .recv(&mut work, packet.as_mut(), at)
-                .expect("reset acknowledgement input");
-        }
+        deliver(Packets::new(&mut server), &mut work, packets, at)
+            .expect("reset acknowledgement input");
         let (packets, result) = Packets::new(&mut server).send(at);
         result.expect("server acknowledgement output");
-        for mut packet in packets {
-            Packets::new(&mut client)
-                .recv(&mut work, packet.as_mut(), at)
-                .expect("server acknowledgement input");
-        }
+        deliver(Packets::new(&mut client), &mut work, packets, at)
+            .expect("server acknowledgement input");
     }
     let releases = released.len();
     server.access(|mut streams| {
@@ -185,7 +171,7 @@ fn preserves_held_frontier() {
         }
         assert_eq!(streams.view().try_buffered(local.id()), Ok(0));
         assert!(released.iter().any(|(source, charge, cause)| source.id() == local.id()
-            && *cause == release::Cause::Stopped && charge.logical_bytes == 4
+            && *cause == release::Cause::Stopped && charge.logical == 4
             && charge.owners == 1));
     });
 }

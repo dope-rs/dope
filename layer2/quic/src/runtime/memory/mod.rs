@@ -1,4 +1,5 @@
 use crate::{
+    Packet,
     conn::{
         id,
         life::{options, tls::clients},
@@ -6,7 +7,7 @@ use crate::{
     },
     errors,
     runtime::{
-        endpoint::{self, Control, Endpoint, Schedule, Transport, owner},
+        endpoint::{Bundle, Control, Endpoint, Schedule, Transport, owner, sealed::Cache},
         mux::{self, builder, handler, output, router::ingress},
         routing,
     },
@@ -20,10 +21,11 @@ use dope::core::driver::{
     schedule::{self, app, clock, ready},
     settings,
 };
-use dope::core::executor;
-use dope::manifold::network::datagram::packet::{Packet, Retainer};
+use dope::core::executor::{self, session::Permit};
+use dope::manifold::network::datagram::packet::Retainer;
 use mux::app::{Driver, drive, has_work};
-use o3::buffer::{resident, storage::provided};
+use o3::base::cell::region;
+use o3::buffer::{Residency as _, resident, storage::provided};
 use o3::mem::quota;
 use output::{gate::Gate, quantum::Quantum};
 use std::{convert, net, num, ops::ControlFlow, pin};
@@ -33,6 +35,8 @@ mod linkplan;
 mod plan;
 pub use linkplan::LinkPlan;
 pub use plan::Plan;
+
+type Unlinked<'d, const ID: u8, H, A = ()> = Endpoint<'d, ID, Bundle<H, A, owner::Owned, ()>>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PlanError {
@@ -83,7 +87,7 @@ impl<'d, const FROM: u8, const TO: u8> Provided<'d, FROM, TO> {
         })
     }
 
-    fn recycle(&self, cache: &mut endpoint::raw::Cache) {
+    fn recycle(&self, cache: &mut Cache) {
         if let Some(flight) = self.arena.pop_returned() {
             cache.recycle(flight.into_storage());
         }
@@ -91,8 +95,8 @@ impl<'d, const FROM: u8, const TO: u8> Provided<'d, FROM, TO> {
 
     pub fn attach<H, A>(
         self,
-        endpoint: Endpoint<'d, FROM, H, stream::RecvBuffer<'d, false>, A, owner::Owned, ()>,
-    ) -> Endpoint<'d, FROM, H, stream::RecvBuffer<'d, false>, A, owner::Owned, Self>
+        endpoint: Unlinked<'d, FROM, H, A>,
+    ) -> Endpoint<'d, FROM, Bundle<H, A, owner::Owned, Self>>
     where
         H: handler::Handler<'d, FROM, stream::RecvBuffer<'d, false>, id::Driver<'d>>,
     {
@@ -138,7 +142,7 @@ pub enum Error<'d, const FROM: u8, const TO: u8> {
 }
 
 impl<'d, const ID: u8, const TO: u8, H, A>
-    Control<'_, 'd, ID, H, stream::RecvBuffer<'d, false>, A, owner::Owned, Provided<'d, ID, TO>>
+    Control<'_, 'd, ID, Bundle<H, A, owner::Owned, Provided<'d, ID, TO>>>
 where
     H: handler::Handler<'d, ID, stream::RecvBuffer<'d, false>, id::Driver<'d>>,
 {
@@ -155,23 +159,14 @@ where
 }
 
 impl<'d, const ID: u8, const TO: u8, H, A>
-    Control<'_, 'd, ID, H, stream::RecvBuffer<'d, false>, A, owner::Owned, Provided<'d, ID, TO>>
+    Control<'_, 'd, ID, Bundle<H, A, owner::Owned, Provided<'d, ID, TO>>>
 where
     H: handler::Handler<'d, ID, stream::RecvBuffer<'d, false>, id::Driver<'d>>,
     for<'h> pin::Pin<&'h mut H>: release::Sink<id::Handle<id::Driver<'d>, ID>>,
 {
     pub fn relay<DH, DA>(
         &mut self,
-        dst: &mut Control<
-            '_,
-            'd,
-            TO,
-            DH,
-            stream::RecvBuffer<'d, false>,
-            DA,
-            owner::Owned,
-            Provided<'d, TO, ID>,
-        >,
+        dst: &mut Control<'_, 'd, TO, Bundle<DH, DA, owner::Owned, Provided<'d, TO, ID>>>,
         now: clock::Moment<'d>,
     ) -> Result<usize, Error<'d, ID, TO>>
     where
@@ -187,10 +182,10 @@ where
             .recycle(&mut source.mux.as_mut().project().state.outgoing.cache);
         source.mux.as_mut().try_output(now).map_err(Error::Source)?;
         let mut quantum = Quantum::new();
-        loop {
-            if source.mux.state.outgoing.pending.is_empty() {
-                break;
-            }
+        let outgoing = &mut source.mux.as_mut().project().state.outgoing;
+        let pending = &mut outgoing.pending;
+        let plan = source.transport.arena.context();
+        while let Some(front) = pending.flights.front_entry() {
             let Some(vacant) = source.transport.arena.vacant() else {
                 source.transport.flush.block();
                 break;
@@ -198,18 +193,12 @@ where
             let Some(credit) = quantum.credit() else {
                 break;
             };
-            let project = source.mux.as_mut().project();
-            let pending = &mut project.state.outgoing.pending;
-            let Some(front) = pending.flights.front_entry() else {
-                break;
-            };
-            let count = front.get().packet_count();
+            let (flight, target) = front.get();
+            let count = flight.packet_count().into();
             let Some(grant) = credit.try_reserve(count) else {
                 break;
             };
-            let flight = front.get();
-            let plan = source.transport.arena.context();
-            let actual = flight.addr();
+            let actual = target.addr;
             if actual != plan.peer {
                 return Err(Error::WrongPeer {
                     actual,
@@ -224,14 +213,14 @@ where
                     limit,
                 });
             }
-            let segment = flight.segment_len();
-            let bytes = flight.byte_len();
+            let segment = output::Flight::segment_len(flight);
+            let bytes = flight.as_ref().len();
             let (flight, restore) = front.take();
-            let mut transfer = match vacant.try_insert(flight, resident as u32) {
+            let mut transfer = match vacant.try_insert(output::Flight(flight), resident as u32) {
                 Ok(transfer) => transfer.bill::<provided::raw::Paid<crate::Path<TO>>>(),
                 Err(rejected) => {
                     let (flight, error) = rejected.into_parts();
-                    restore.push_front(flight);
+                    restore.push_front(flight.0);
                     return Err(Error::Projection {
                         projected: error.projected(),
                         resident: error.resident(),
@@ -256,7 +245,7 @@ where
             };
             drop(transfer);
             pending.consume(count, bytes);
-            source.transport.recycle(&mut project.state.outgoing.cache);
+            source.transport.recycle(&mut outgoing.cache);
             received.map_err(Error::Receive)?;
             if grant.commit().is_exhausted() {
                 break;
@@ -278,8 +267,8 @@ impl<'d, const ID: u8, const TO: u8> Transport<'d, ID> for Provided<'d, ID, TO> 
     type Scope = convert::Infallible;
 }
 
-impl<'d, const ID: u8, const TO: u8, H> Schedule<'d>
-    for Endpoint<'d, ID, H, stream::RecvBuffer<'d, false>, (), owner::Owned, Provided<'d, ID, TO>>
+impl<'d, const ID: u8, const TO: u8, H> Schedule<'d, ID>
+    for Endpoint<'d, ID, Bundle<H, (), owner::Owned, Provided<'d, ID, TO>>>
 where
     H: handler::Handler<'d, ID, stream::RecvBuffer<'d, false>, id::Driver<'d>>,
     for<'h> pin::Pin<&'h mut H>: release::Sink<id::Handle<id::Driver<'d>, ID>>,
@@ -303,16 +292,8 @@ where
     }
 }
 
-impl<'d, const ID: u8, const TO: u8, H, A> Schedule<'d>
-    for Endpoint<
-        'd,
-        ID,
-        H,
-        stream::RecvBuffer<'d, false>,
-        Run<'d, ID, A>,
-        owner::Owned,
-        Provided<'d, ID, TO>,
-    >
+impl<'d, const ID: u8, const TO: u8, H, A> Schedule<'d, ID>
+    for Endpoint<'d, ID, Bundle<H, Run<'d, ID, A>, owner::Owned, Provided<'d, ID, TO>>>
 where
     H: handler::Handler<'d, ID, stream::RecvBuffer<'d, false>, id::Driver<'d>>,
     A: Driver<'d, H, ID, stream::RecvBuffer<'d, false>>,
@@ -320,7 +301,6 @@ where
 {
     type Cycle = Work;
     type Context = ();
-    const ROUTES: settings::Routes = settings::Routes::singleton::<route::KeyTag<ID>>();
 
     fn cursor(self: pin::Pin<&mut Self>) -> &mut Work {
         &mut self.project().app.work
@@ -368,57 +348,57 @@ where
 // SAFETY: each installed root retains the exact router, provided arena loan and
 // optional ready slot until retirement. Explicit relay owns all ciphertext transfer.
 unsafe impl<'d, const ID: u8, const TO: u8, H, A> executor::raw::App<'d>
-    for Endpoint<'d, ID, H, stream::RecvBuffer<'d, false>, A, owner::Owned, Provided<'d, ID, TO>>
+    for Endpoint<'d, ID, Bundle<H, A, owner::Owned, Provided<'d, ID, TO>>>
 where
     H: handler::Handler<'d, ID, stream::RecvBuffer<'d, false>, id::Driver<'d>>,
     for<'h> pin::Pin<&'h mut H>: release::Sink<id::Handle<id::Driver<'d>, ID>>,
-    Self: Schedule<'d, Context = ()>,
+    Self: Schedule<'d, ID, Context = ()>,
 {
-    const ROUTES: settings::Routes = <Self as Schedule<'d>>::ROUTES;
+    type Access = Self;
+    const ROUTES: settings::Routes = <Self as Schedule<'d, ID>>::ROUTES;
     const DISPATCH_ROUTES: settings::Routes = settings::Routes::EMPTY;
-    const WAKE_ROUTES: settings::Routes = <Self as Schedule<'d>>::ROUTES;
+    const WAKE_ROUTES: settings::Routes = <Self as Schedule<'d, ID>>::ROUTES;
     const PARK: bool = true;
 
-    unsafe fn park<'a, 'driver, 'turn>(
-        owner: pin::Pin<&'a mut Self>,
-        turn: schedule::Turn<'turn, 'd>,
-        driver: &'driver mut Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) where
-        'd: 'driver + 'turn,
-    {
+    fn parked(
+        owner: pin::Pin<&mut Self>,
+        turn: schedule::Turn<'_, 'd>,
+        driver: &mut Lifecycle<'d, impl Report<Event = crate::Reported>>,
+    ) -> ControlFlow<()> {
         let now = driver.driver_ref().clock().now();
         if owner.as_ref().get_ref().mux.state.lifecycle.shutting_down {
             owner.drain(now, turn.app());
         } else {
             owner.drive_work(now, turn.app(), driver.context(), &mut ());
         }
+        ControlFlow::Break(())
     }
 
     fn install(owner: pin::Pin<&mut Self>, _: Install<'_, 'd>) {
         owner.project().mux.opened();
     }
 
-    unsafe fn activate<'a, 'driver, 'turn>(
-        _: pin::Pin<&'a mut Self>,
+    fn observed(
+        _: pin::Pin<&mut Self>,
         target: route::Erased<'d, kind::Any>,
-        _: schedule::Turn<'turn, 'd>,
-        _: &'driver mut Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) -> ControlFlow<()>
-    where
-        'd: 'driver + 'turn,
-    {
-        if <Self as Schedule<'d>>::ROUTES.has_route(target.route()) {
+        _: schedule::Turn<'_, 'd>,
+        _: &mut region::Cells<region::Identity<'d, 1>>,
+    ) -> ControlFlow<()> {
+        if <Self as Schedule<'d, ID>>::ROUTES.has_route(target.route()) {
             ControlFlow::Break(())
         } else {
             ControlFlow::Continue(())
         }
     }
 
-    fn shutdown(
+    fn shutdown<'i>(
         mut owner: pin::Pin<&mut Self>,
         turn: schedule::Turn<'_, 'd>,
         driver: &mut Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) {
+        _: Permit<'i, 'd>,
+    ) where
+        Self: 'i,
+    {
         owner.as_mut().project().mux.shutdown();
         owner.drain(driver.driver_ref().clock().now(), turn.app());
     }
@@ -436,7 +416,7 @@ where
                 ControlFlow::Break(())
             };
         }
-        if <Self as Schedule<'d>>::has_work(owner) {
+        if <Self as Schedule<'d, ID>>::has_work(owner) {
             return ControlFlow::Break(());
         }
         let output = !this.mux.state.outgoing.pending.is_empty()

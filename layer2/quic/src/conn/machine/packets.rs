@@ -1,6 +1,6 @@
 use crate::{
     conn::{
-        self, Effects, Machine,
+        self, Effects, Machine, id,
         output::transmit::{self, Admission, batch},
         wire::{
             ingress::{self, events},
@@ -10,10 +10,11 @@ use crate::{
     },
     errors,
     proto::recovery::pmtud,
+    runtime::{mux::auth::Owned, routing::Plain},
     stream,
-    wire::packet::long::{Datagram, retry},
+    wire::packet::long::Datagram,
 };
-use o3::alloc;
+use o3::{alloc::Global, buffer::bytes::bounded::Suffix};
 use std::{ops, time};
 
 pub struct Packets<'a, 'd, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
@@ -87,7 +88,7 @@ impl<'d, const DOMAIN: u8, B: stream::Recv> Packets<'_, 'd, DOMAIN, B, 0> {
         now: time::Instant,
     ) -> Result<(), conn::Error> {
         let len = wire.len();
-        ingress::receive(
+        ingress::receive::<Owned<Plain, id::Static>, DOMAIN, B, 0, _, _, _, _, _>(
             self.0,
             work,
             None,
@@ -99,10 +100,7 @@ impl<'d, const DOMAIN: u8, B: stream::Recv> Packets<'_, 'd, DOMAIN, B, 0> {
         .0
     }
 
-    pub fn send(
-        &mut self,
-        now: time::Instant,
-    ) -> (Vec<retry::Suffix>, Result<(), transmit::Error>) {
+    pub fn send(&mut self, now: time::Instant) -> (Vec<Suffix>, Result<(), transmit::Error>) {
         let packets = if self.0.protocol.control.has_output() {
             1
         } else {
@@ -116,7 +114,7 @@ impl<'d, const DOMAIN: u8, B: stream::Recv> Packets<'_, 'd, DOMAIN, B, 0> {
             .pending_datagrams
             .len()
             .min(packets);
-        let mut out = match alloc::VecExt::try_new(capacity) {
+        let mut out = match Global.try_vec(capacity) {
             Ok(out) => out,
             Err(error) => {
                 return (
@@ -130,7 +128,8 @@ impl<'d, const DOMAIN: u8, B: stream::Recv> Packets<'_, 'd, DOMAIN, B, 0> {
             }
         };
         let limits = transmit::Limits::new(self.0, pmtud::MAX_PMTU as usize);
-        let result = batch::fill::<DOMAIN, B, 0, _, 1>(self.0, &mut out, &(), now, packets, limits);
+        let result =
+            batch::fill::<DOMAIN, B, 0, _, 1>(self.0, &mut out, &(), now, packets, limits, ());
         (out, result)
     }
 
@@ -154,6 +153,6 @@ impl<'d, const DOMAIN: u8, B: stream::Recv> Packets<'_, 'd, DOMAIN, B, 0> {
                 } else {
                     conn::MAX_BATCH_PACKETS
                 });
-        packet::raw::fill(self.0, bytes, ranges, now, packets, maximum)
+        packet::fill(self.0, bytes, ranges, now, packets, maximum)
     }
 }

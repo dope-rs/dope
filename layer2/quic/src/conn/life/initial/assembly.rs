@@ -1,10 +1,10 @@
 use crate::conn::output::control;
-use o3::alloc::VecExt as _;
+use o3::alloc::Global;
 use std::collections;
 
 use crate::{
-    conn, errors, proto, proto::recovery::numbers, proto::recovery::pmtud, runtime::routing,
-    security::secrets, stream,
+    conn, errors, proto, proto::recovery::numbers, proto::recovery::pmtud, security::secrets,
+    stream,
 };
 use conn::stream::Streams;
 use conn::{life::options, output, wire};
@@ -20,7 +20,6 @@ pub(super) struct Assembly<'a, const DOMAIN: u8> {
     pub(super) wire: tls::Handshake<DOMAIN>,
     pub(super) identities: setup::Identities,
     pub(super) tokens: setup::Tokens,
-    pub(super) shard: Option<routing::Shard>,
     pub(super) valid: bool,
 }
 
@@ -38,7 +37,6 @@ impl<const DOMAIN: u8> Assembly<'_, DOMAIN> {
             wire,
             identities: ids,
             tokens,
-            shard,
             valid,
         } = self;
         let options::Options {
@@ -54,11 +52,9 @@ impl<const DOMAIN: u8> Assembly<'_, DOMAIN> {
         let pkt = logs.packet;
         let ctrl = logs.control;
         let strm = logs.stream;
-        let side = tokens.initiator();
-        let route = path::State::new(setup::Setup {
+        let (route, side) = path::State::bind(setup::Setup {
             identities: ids,
             tokens,
-            peer_shard: shard,
             stateless_reset_secret: reset,
             options: cfg.identity(),
         });
@@ -87,8 +83,8 @@ impl<const DOMAIN: u8> Assembly<'_, DOMAIN> {
                 local_max_datagram_frame_size: flow.datagram(),
             },
             scratch: conn::Scratch {
-                frames: Vec::try_new(pmtud::BASE_PMTU as usize)?,
-                header: Vec::try_new(128)?,
+                frames: Global.try_vec(pmtud::BASE_PMTU as usize)?,
+                header: Global.try_vec(128)?,
             },
             peer: conn::PeerState {
                 local: side,

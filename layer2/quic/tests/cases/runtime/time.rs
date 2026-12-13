@@ -71,18 +71,13 @@ fn bad_domain_drops() {
                 .expect("session retirement")
                 .expect("application completion");
             assert!(events.created.is_empty());
-            assert!(events.received.is_empty(), "{:?}", events.received);
+            events.assert_io();
             assert!(events.diagnostics.is_none(), "{:?}", events.diagnostics);
             assert_eq!(events.certificates, 0);
             assert_eq!(
                 events.accepted.len(),
                 1,
                 "only the processing barrier replies"
-            );
-            assert!(
-                events.socket_failures.is_none(),
-                "{:?}",
-                events.socket_failures
             );
         })
         .expect("QUIC driver and receive retirement");

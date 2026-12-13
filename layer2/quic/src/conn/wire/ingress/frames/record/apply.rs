@@ -10,14 +10,14 @@ use crate::conn::{
     },
 };
 use crate::errors::detail::Diagnostic;
-use crate::proto::{path::Peer, recovery::RttTracker};
 use crate::wire::stream::Direction;
-use crate::{conn, stream};
+use crate::{conn, runtime::mux::auth::Boundary, stream};
 use o3::{alloc, depot::capacity};
 use record::{Kind, check, records::sealed::datagrams, sources, spaces, streams};
 
 pub(super) fn packet<
     'slots,
+    A: Boundary,
     const DOMAIN: u8,
     B: stream::Recv,
     const TRACKED: usize,
@@ -203,10 +203,7 @@ pub(super) fn packet<
                     }
                 }
                 Kind::NewToken(token) => {
-                    if let Err(error) = hs
-                        .peer
-                        .try_store(token, path.ingress().peer().map(Peer::addr))
-                    {
+                    if let Err(error) = hs.peer.try_store(token, path) {
                         observer.diagnostic(&Diagnostic::AddressToken {
                             length: token.len(),
                             error,
@@ -217,7 +214,7 @@ pub(super) fn packet<
                     break 'apply Ok(frames::Disposition::Drop);
                 }
                 Kind::NewConnectionId { notice, retire } => {
-                    match path.accept(notice.clone().into_owned(), *retire, ctrl) {
+                    match path.accept::<A>(notice.clone().into_owned(), *retire, ctrl) {
                         Ok(path::Migration::Committed) => {
                             migrated = true;
                             peer.reconcile.insert(conn::Effects::PATH);
@@ -332,18 +329,11 @@ pub(super) fn packet<
             }
         }
         if migrated {
-            let epoch = conn::Epoch::Application;
-            egress
-                .recovery
-                .packet_journals
-                .requeue::<false, DOMAIN, B>(ctrl, hs, state);
-            egress.recovery.probe.count.reset();
-            egress.recovery.probe.allowance.clear();
-            egress.recovery.probe.epoch = None;
-            *epoch.bind_mut(&mut egress.recovery.streaks) = Default::default();
-            egress.recovery.rtt = RttTracker::default();
-            egress.cc.restart_path(path.ingress().peer());
+            epochs::restart::<false, DOMAIN, B>(egress, ctrl, hs, state, path.ingress().peer());
             egress.activity.peer_address_validated = true;
+            if egress.lifecycle.handshake_confirmed {
+                path.origin.migrate(&mut egress.derived);
+            }
             if let Err(error) = egress.try_update(&hs.keys, local, now) {
                 break 'settle Err(error.into());
             }

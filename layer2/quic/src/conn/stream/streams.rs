@@ -25,7 +25,7 @@ use crate::{
     },
     wire::stream::{Direction, Id, Initiator},
 };
-use o3::alloc::VecExt as _;
+use o3::alloc::Global;
 use queue::Target;
 use std::{
     mem,
@@ -53,7 +53,7 @@ impl<B: stream::Recv> ops::DerefMut for Streams<'_, B> {
 
 impl<B: stream::Recv> Streams<'_, B> {
     pub(in crate::conn) const fn send_limit(&self) -> &Limit {
-        self.state.transmit.map.data.budget.limit()
+        self.state.transmit.map.data().budget.limit()
     }
 
     pub(in crate::conn) fn try_new(
@@ -80,7 +80,9 @@ impl<B: stream::Recv> Streams<'_, B> {
             state: State {
                 resident: table::Table::try_new(resident).map_err(Build::Resident)?,
                 transmit: transmit::State::new(
-                    Vec::try_new(conn::STREAM_SCHEDULE_CAPACITY).map_err(Build::Schedule)?,
+                    Global
+                        .try_vec(conn::STREAM_SCHEDULE_CAPACITY)
+                        .map_err(Build::Schedule)?,
                     send_map,
                     journal,
                 ),
@@ -166,7 +168,7 @@ impl<B: stream::Recv> Streams<'_, B> {
     ) {
         let Streams { state, events } = self;
         let transmit = &mut state.transmit;
-        for index in (0..transmit.map.core.slot_count()).rev() {
+        for index in (0..transmit.map.core().slot_count()).rev() {
             let Some(mut occupied) = transmit.map.at(index) else {
                 continue;
             };
@@ -228,7 +230,7 @@ impl<B: stream::Recv> Streams<'_, B> {
         let (registry, transmit) = (&mut state.resident, &mut state.transmit);
         let row = local.select(registry)?;
         queue::bind::<resident::Local, false>(
-            &mut transmit.map.core,
+            &mut transmit.map,
             row.claim(id),
             id,
             stream,
@@ -318,7 +320,7 @@ impl<B: stream::Recv> Streams<'_, B> {
         let (registry, transmit) = (&mut state.resident, &mut state.transmit);
         let side = registry.claim(id);
         let key = side.key().ok_or(Error::Capacity)?;
-        queue::bind::<Id, true>(&mut transmit.map.core, side, id, stream, params)?;
+        queue::bind::<Id, true>(&mut transmit.map, side, id, stream, params)?;
         let local = &mut self.state.local_initiated;
         *dir.bind_mut(&mut local.next) = next;
         *dir.bind_mut(&mut local.opened) = opened;
@@ -344,18 +346,14 @@ impl<'d, B: stream::Recv> Streams<'d, B> {
             let Streams { state, events } = self;
             let transmit = &mut state.transmit;
             let row = target.select(&mut state.resident)?;
-            if let Some(entry) = queue::bind::<T, false>(
-                &mut transmit.map.core,
+            if let Some(mut sender) = queue::bind::<T, false>(
+                &mut transmit.map,
                 row.claim(id),
                 id,
                 stream,
                 peer.transport_params.as_ref(),
             )? {
-                queue::Occupied {
-                    entry,
-                    data: &mut transmit.map.data,
-                }
-                .reset(
+                sender.reset(
                     &mut transmit.deliveries,
                     control,
                     code,
@@ -370,4 +368,4 @@ impl<'d, B: stream::Recv> Streams<'d, B> {
     }
 }
 
-const _: () = assert!(mem::size_of::<Streams<'static, Vec<u8>>>() == 103 * mem::size_of::<usize>());
+const _: () = assert!(mem::size_of::<Streams<'static, Vec<u8>>>() == 102 * mem::size_of::<usize>());

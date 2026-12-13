@@ -5,6 +5,7 @@ use crate::conn::output::transmit::{permit, stage};
 use crate::conn::stream::state::receive::control;
 use crate::conn::wire::packet;
 use crate::proto::recovery::{numbers, pmtud};
+use crate::runtime::mux::router::routing::issuer::Mint;
 use crate::wire::{
     packet::{LONG_HANDSHAKE, LONG_INITIAL, LONG_ZERO_RTT, kind},
     stream::Initiator,
@@ -16,7 +17,7 @@ pub(crate) fn fill<
     const DOMAIN: u8,
     B: stream::Recv,
     const TRACKED: usize,
-    S: packet::raw::Sink<RANGE>,
+    S: packet::Sink<RANGE>,
     const RANGE: usize,
 >(
     conn: &mut conn::Machine<'_, DOMAIN, B, TRACKED>,
@@ -25,6 +26,7 @@ pub(crate) fn fill<
     now: time::Instant,
     packets: usize,
     Limits { mtu, maximum }: Limits,
+    mut mint: impl Mint,
 ) -> Result<(), transmit::Error> {
     let pto = match stage::prepare(conn, now) {
         Ok(pto) => pto,
@@ -36,23 +38,7 @@ pub(crate) fn fill<
     match conn.protocol.egress.lifecycle.state {
         conn::State::Draining | conn::State::Closed => return Ok(()),
         conn::State::Closing => {
-            if conn.protocol.egress.lifecycle.deadline.is_none() {
-                conn.try_terminal(now).map_err(transmit::Error::Timing)?;
-            }
-            if packets != 0 && conn.protocol.egress.lifecycle.close().is_some() {
-                let protocol = &conn.protocol;
-                if let Some(max) = protocol.egress.activity.limit(&protocol.path.address, mtu) {
-                    sealed::emit::<false, 0, true, false, false, false, 0, 0, _, _, _, _, _, _, 0>(
-                        conn,
-                        sink,
-                        active,
-                        now,
-                        max,
-                        ([], []),
-                    )?;
-                }
-            }
-            return Ok(());
+            return sealed::try_close(conn, sink, active, now, packets, mtu);
         }
         conn::State::Handshaking | conn::State::Established => {}
     }
@@ -63,7 +49,12 @@ pub(crate) fn fill<
     conn.protocol
         .egress
         .derived
-        .reconcile(&mut conn.protocol.path, &mut conn.protocol.control)
+        .reconcile(
+            &mut conn.protocol.path,
+            &mut conn.protocol.control,
+            conn.protocol.egress.activity.peer_address_validated,
+            &mint,
+        )
         .map_err(transmit::Admission::from)?;
     let work = packets
         .min(conn::MAX_BATCH_PACKETS)
@@ -85,7 +76,7 @@ pub(crate) fn fill<
         sent: false,
         handshake_done: false,
     };
-    let result = batch.transmit(sink, control, work, mtu, maximum);
+    let result = batch.transmit(sink, control, work, mtu, maximum, &mut mint);
     let conn = batch.conn;
     if batch.handshake_done && matches!(conn.peer.local, Initiator::Server) {
         conn.discard(conn::Epoch::Handshake);
@@ -127,7 +118,7 @@ struct Batch<
     const DOMAIN: u8,
     B: stream::Recv,
     const TRACKED: usize,
-    S: packet::raw::Sink<RANGE>,
+    S: packet::Sink<RANGE>,
     const RANGE: usize,
 > {
     conn: &'batch mut conn::Machine<'d, DOMAIN, B, TRACKED>,
@@ -142,7 +133,7 @@ impl<
     const DOMAIN: u8,
     B: stream::Recv,
     const TRACKED: usize,
-    S: packet::raw::Sink<RANGE>,
+    S: packet::Sink<RANGE>,
     const RANGE: usize,
 > Batch<'_, '_, DOMAIN, B, TRACKED, S, RANGE>
 {
@@ -166,9 +157,10 @@ impl<
         max: usize,
         probes: [pmtud::Probe; P],
         chosen: [numbers::Packet; N],
+        mint: &mut impl Mint,
     ) -> Result<Option<(bool, bool)>, transmit::Admission> {
-        let emit = if DATAGRAM {
-            sealed::emit::<LONG, TYPE, false, PTO, ACK, true, 0, 0, _, _, _, S, RANGE, P, N>
+        let emit = if DATAGRAM || ACK || P != 0 || (LONG && TYPE != LONG_ZERO_RTT) {
+            sealed::emit::<LONG, TYPE, false, PTO, ACK, DATAGRAM, 0, 0, _, _, _, S, RANGE, P, N>
         } else {
             sealed::emit::<
                 LONG,
@@ -194,13 +186,31 @@ impl<
             self.active,
             self.now,
             max,
-            (probes, chosen),
+            (probes, chosen, mint),
         )?;
         if emitted.is_some() {
-            self.sent = true;
+            if !self.sent {
+                self.sent = true;
+                sink.try_record()?;
+            }
             self.remaining -= usize::from(P == 0);
         }
         Ok(emitted)
+    }
+
+    fn one_rtt<const PTO: bool>(
+        &mut self,
+        sink: &mut S,
+        max: usize,
+        mint: &mut impl Mint,
+    ) -> Result<Option<(bool, bool)>, transmit::Admission> {
+        let Some(pn) = conn::Epoch::Application
+            .bind(&self.conn.protocol.egress.recovery.spaces)
+            .next()
+        else {
+            return Ok(None);
+        };
+        self.publish::<false, 0, PTO, false, false, 0, 1>(sink, max, [], [pn], mint)
     }
 
     fn probes(&mut self, sink: &mut S, mtu: usize) -> Result<bool, transmit::Admission> {
@@ -239,17 +249,33 @@ impl<
                 break;
             };
             let emitted = match epoch {
-                conn::Epoch::Initial => {
-                    self.publish::<true, LONG_INITIAL, true, false, false, 0, 0>(sink, max, [], [])
-                }
+                conn::Epoch::Initial => self
+                    .publish::<true, LONG_INITIAL, true, false, false, 0, 0>(
+                        sink,
+                        max,
+                        [],
+                        [],
+                        &mut (),
+                    ),
                 conn::Epoch::Handshake => self
-                    .publish::<true, LONG_HANDSHAKE, true, false, false, 0, 0>(sink, max, [], []),
+                    .publish::<true, LONG_HANDSHAKE, true, false, false, 0, 0>(
+                        sink,
+                        max,
+                        [],
+                        [],
+                        &mut (),
+                    ),
                 conn::Epoch::Application if self.conn.protocol.handshake.keys.has_write() => {
-                    self.publish::<false, 0, true, false, false, 0, 0>(sink, max, [], [])
+                    self.one_rtt::<true>(sink, max, &mut ())
                 }
-                conn::Epoch::Application => {
-                    self.publish::<true, LONG_ZERO_RTT, true, false, false, 0, 0>(sink, max, [], [])
-                }
+                conn::Epoch::Application => self
+                    .publish::<true, LONG_ZERO_RTT, true, false, false, 0, 0>(
+                        sink,
+                        max,
+                        [],
+                        [],
+                        &mut (),
+                    ),
             }?;
             if emitted.is_none() {
                 break;
@@ -288,11 +314,10 @@ impl<
             };
             let emitted = match intent {
                 permit::CryptoIntent::AckOnly => {
-                    self.publish::<true, TYPE, false, true, false, 0, 0>(sink, max, [], [])
+                    self.publish::<true, TYPE, false, true, false, 0, 0>(sink, max, [], [], &mut ())
                 }
-                permit::CryptoIntent::CongestionControlledPacket => {
-                    self.publish::<true, TYPE, false, false, false, 0, 0>(sink, max, [], [])
-                }
+                permit::CryptoIntent::CongestionControlledPacket => self
+                    .publish::<true, TYPE, false, false, false, 0, 0>(sink, max, [], [], &mut ()),
             }?;
             if emitted.is_none() {
                 break;
@@ -318,7 +343,13 @@ impl<
                 break;
             };
             if self
-                .publish::<true, LONG_ZERO_RTT, false, false, false, 0, 0>(sink, max, [], [])?
+                .publish::<true, LONG_ZERO_RTT, false, false, false, 0, 0>(
+                    sink,
+                    max,
+                    [],
+                    [],
+                    &mut (),
+                )?
                 .is_none()
             {
                 break;
@@ -334,6 +365,7 @@ impl<
         work: usize,
         mtu: usize,
         max_len: usize,
+        mint: &mut impl Mint,
     ) -> Result<bool, transmit::Admission> {
         let state = &mut self.conn.streams.state;
         state.transmit.snapshot(
@@ -372,17 +404,10 @@ impl<
                     break;
                 };
                 let emitted = match intent {
-                    permit::AppIntent::AckOnly => {
-                        self.publish::<false, 0, false, true, false, 0, 0>(sink, max, [], [])
-                    }
+                    permit::AppIntent::AckOnly => self
+                        .publish::<false, 0, false, true, false, 0, 0>(sink, max, [], [], &mut ()),
                     permit::AppIntent::CongestionControlledPacket => {
-                        let Some(pn) = conn::Epoch::Application
-                            .bind(&self.conn.protocol.egress.recovery.spaces)
-                            .next()
-                        else {
-                            break;
-                        };
-                        self.publish::<false, 0, false, false, false, 0, 1>(sink, max, [], [pn])
+                        self.one_rtt::<false>(sink, max, mint)
                     }
                     permit::AppIntent::CongestionControlledDatagram(_) => break,
                 }?;
@@ -405,7 +430,7 @@ impl<
                 .is_ack_ready::<kind::OneRtt>(self.now)
             && let Some(max) = self.limit(mtu)
         {
-            self.publish::<false, 0, false, true, false, 0, 0>(sink, max, [], [])?;
+            self.publish::<false, 0, false, true, false, 0, 0>(sink, max, [], [], &mut ())?;
         }
         if !S::GSO {
             self.mtu_probe(sink, max_len)?;
@@ -420,7 +445,7 @@ impl<
             && let Some(max) = self.limit(mtu)
         {
             return self
-                .publish::<false, 0, false, false, false, 1, 0>(sink, max, [probe], [])
+                .publish::<false, 0, false, false, false, 1, 0>(sink, max, [probe], [], &mut ())
                 .map(|sent| sent.is_some());
         }
         Ok(false)
@@ -455,7 +480,7 @@ impl<
                 break;
             };
             if self
-                .publish::<false, 0, false, false, true, 0, 0>(sink, max, [], [])?
+                .publish::<false, 0, false, false, true, 0, 0>(sink, max, [], [], &mut ())?
                 .is_none()
             {
                 break;

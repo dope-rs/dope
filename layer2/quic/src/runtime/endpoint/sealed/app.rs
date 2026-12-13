@@ -1,0 +1,251 @@
+use crate::{
+    conn::{id, wire::ingress::events},
+    runtime::{
+        endpoint::{Host, Native, Schedule, owner, udp},
+        mux::{
+            handler::{self, Observe, SocketEvent},
+            output::quantum::Quantum,
+        },
+        receive::Storage,
+    },
+};
+use dope::core::{
+    dope_sys::io::reactor::event::Report,
+    driver::{
+        life::{Install, Lifecycle, finish::Finish},
+        route::{self, Tag as _, kind},
+        schedule, settings,
+    },
+    executor::{self, session::Permit},
+    io::{datagram::ReceiveError, event::Dispatch},
+};
+use dope::manifold::network::datagram::{
+    send,
+    socket::{Event, Step},
+};
+use o3::{base::cell::region, buffer};
+use std::{net, ops::ControlFlow, pin};
+
+// SAFETY: the native input, router, and tail retain their exact pinned root until retirement.
+unsafe impl<
+    'd,
+    const ID: u8,
+    H,
+    B,
+    A,
+    M,
+    Q: buffer::Residency + buffer::raw::Source,
+    U: udp::Protocol,
+> executor::raw::App<'d> for Host<'d, ID, H, B, A, M, Q, U>
+where
+    H: handler::Handler<'d, ID, B, id::Driver<'d>>,
+    B: Storage<'d>,
+    M: owner::Binding<'d, ID>,
+    Self: Schedule<'d, ID, Context = Quantum>,
+    for<'h, 'peer> pin::Pin<&'h mut H>:
+        events::Sink<id::Handle<id::Driver<'d>, ID>, &'peer net::SocketAddr>,
+{
+    type Access = Self;
+    const ROUTES: settings::Routes = <Self as Schedule<'d, ID>>::ROUTES;
+    const WAKE_ROUTES: settings::Routes = <Self as Schedule<'d, ID>>::ROUTES;
+    const PARK: bool = true;
+
+    fn parked(
+        mut owner: pin::Pin<&mut Self>,
+        turn: schedule::Turn<'_, 'd>,
+        driver: &mut Lifecycle<'d, impl Report<Event = crate::Reported>>,
+    ) -> ControlFlow<()> {
+        let drive = |mut endpoint: pin::Pin<&mut Self>,
+                     turn: schedule::Turn<'_, 'd>,
+                     driver: &mut Lifecycle<'d, _>| {
+            let now = driver.driver_ref().clock().now();
+            let this = endpoint.as_mut().project();
+            if !this.input.sender().is_accepting() {
+                this.transport
+                    .retire(this.mux, this.input, turn.maint(), now);
+                Native::drive(endpoint.as_mut(), now, turn.app(), driver.context());
+                endpoint.project().input.receive().retry_stop(&mut *driver);
+                return;
+            }
+            for step in this.input.steps(turn.app()) {
+                let result = match step {
+                    Step::Application => {
+                        Native::drive(endpoint.as_mut(), now, turn.app(), driver.context());
+                        Ok(())
+                    }
+                    Step::Receive => endpoint
+                        .as_mut()
+                        .project()
+                        .input
+                        .arm(turn.app(), &mut *driver),
+                    Step::Send => loop {
+                        let this = endpoint.as_mut().project();
+                        match this.input.send(turn.app(), &mut *driver) {
+                            Ok(Some(sent)) => {
+                                let mux = this.mux.project();
+                                if let Some(observer) =
+                                    H::observer(mux.handler, handler::Interest::Flight)
+                                {
+                                    observer.observe(SocketEvent::Transferred(
+                                        mux.state.domain(),
+                                        sent.queued(),
+                                        sent.flight(),
+                                    ));
+                                }
+                            }
+                            Ok(None) => break Ok(()),
+                            Err(error) => break Err(error),
+                        }
+                    },
+                };
+                if let Err(error) = result {
+                    let this = endpoint.project();
+                    let fault = Err(ReceiveError::Submit(error));
+                    this.transport
+                        .packet(this.mux, fault, this.input, turn.clock());
+                    return;
+                }
+            }
+        };
+        drive(owner.as_mut(), turn.reborrow(), &mut *driver);
+        let now = driver.driver_ref().clock().now().into_raw();
+        let started = {
+            let mut host = owner.as_mut().project();
+            host.mux
+                .as_mut()
+                .project()
+                .state
+                .rotate(&mut host.transport.rotation, now)
+        };
+        if started != 0 {
+            drive(owner, turn, driver);
+        }
+        ControlFlow::Break(())
+    }
+
+    fn shutdown<'i>(
+        owner: pin::Pin<&mut Self>,
+        turn: schedule::Turn<'_, 'd>,
+        driver: &mut Lifecycle<'d, impl Report<Event = crate::Reported>>,
+        _: Permit<'i, 'd>,
+    ) where
+        Self: 'i,
+    {
+        let mut this = owner.project();
+        let now = driver.driver_ref().clock().now();
+        this.input.as_mut().stop(&mut *driver);
+        this.transport.stop(this.mux.as_mut());
+        this.transport
+            .retire(this.mux, this.input, turn.maint(), now);
+    }
+
+    fn progress<const STOP: bool>(
+        owner: pin::Pin<&Self>,
+        view: executor::raw::Progress<'_, '_, 'd>,
+        mut state: Option<&mut schedule::Waits<'d>>,
+    ) -> ControlFlow<()> {
+        let this = owner.project_ref();
+        let socket = this.input.progress(&view.regions().0, state.as_deref_mut());
+        let state = {
+            if this.mux.state.lifecycle.shutting_down {
+                if this.mux.is_done() {
+                    ControlFlow::Continue(())
+                } else {
+                    ControlFlow::Break(())
+                }
+            } else {
+                let writable = this.mux.handler().has_writable();
+                let output = this.transport.has_output(&this.mux.state.outgoing.pending);
+                let now = view.clock().now();
+                let native = this.mux.state.schedule(now.into_raw());
+                let app = <Self as Schedule<'d, ID>>::has_work(owner);
+                if writable || output || native.is_break() || app {
+                    ControlFlow::Break(())
+                } else {
+                    if socket.is_continue()
+                        && let Some(waits) = state
+                    {
+                        if let ControlFlow::Continue(Some(at)) = native {
+                            waits.until(now.deadline_at(at));
+                        }
+                        if let Some(until) = this.transport.rotation.deadline() {
+                            waits.until(view.clock().deadline_at(until));
+                        }
+                    }
+                    ControlFlow::Continue(())
+                }
+            }
+        };
+        socket?;
+        state
+    }
+
+    fn install(owner: pin::Pin<&mut Self>, _: Install<'_, 'd>) {
+        owner.project().mux.opened();
+    }
+
+    fn observed(
+        owner: pin::Pin<&mut Self>,
+        target: route::Erased<'d, kind::Any>,
+        _: schedule::Turn<'_, 'd>,
+        _: &mut region::Cells<region::Identity<'d, 1>>,
+    ) -> ControlFlow<()> {
+        if target.route() != route::KeyTag::<ID>::ROUTE {
+            return ControlFlow::Continue(());
+        }
+        owner.project().input.receive().resume();
+        ControlFlow::Break(())
+    }
+
+    fn dispatch<'event, 'i>(
+        owner: pin::Pin<&mut Self>,
+        event: Dispatch<'event, 'd, Self::Scope>,
+        _: schedule::Turn<'_, 'd>,
+        driver: &mut Lifecycle<'d, impl Report<Event = crate::Reported>>,
+        _: Permit<'i, 'd>,
+    ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>>
+    where
+        Self: 'i,
+    {
+        let clock = driver.driver_ref().clock();
+        let mut this = owner.project();
+        match this.input.as_mut().receive().dispatch(event, driver) {
+            Event::Receive(packet) => this.transport.packet(this.mux, packet, this.input, clock),
+            Event::Send(member) => {
+                let owner = member.operation();
+                if let Some((outcome, done)) = this.input.settle(member)? {
+                    this.transport.settle::<false, _>(
+                        this.mux.as_mut(),
+                        send::Owner::Flight(owner),
+                        outcome,
+                        done,
+                        clock.now(),
+                    );
+                }
+            }
+            Event::Return(flow) => return flow,
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn finish(
+        owner: pin::Pin<&mut Self>,
+        _: Install<'_, 'd>,
+        proof: &mut Finish<'_, 'd, impl Report<Event = crate::Reported>>,
+    ) {
+        let mut this = owner.project();
+        this.transport.rotation.seal();
+        this.mux.as_mut().finish(proof);
+        if proof.is_forced() || !this.input.sender().is_empty() {
+            let at = proof.clock().now();
+            let mut sends = this.input.as_mut().sender_mut().finish(proof.split().0);
+            while let Some((owner, outcome, done)) = sends.pop() {
+                this.transport
+                    .settle::<true, _>(this.mux.as_mut(), owner, outcome, done, at);
+            }
+        }
+        this.input.as_mut().receive().finish(proof);
+        let resident = this.input.retainer().residency();
+        this.mux.as_mut().finalized(resident);
+    }
+}

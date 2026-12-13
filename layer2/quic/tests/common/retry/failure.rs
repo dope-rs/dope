@@ -110,9 +110,7 @@ impl<'d, W: writable::Interest, const N: usize> protocol::Protocol<'d> for &mut 
                 }
             }
             protocol::Notice::Diagnostic { detail, .. } => {
-                self.get_mut()
-                    .error
-                    .get_or_insert(Error::Diagnostic(detail.clone()));
+                Error::diagnostic(&mut self.get_mut().error, detail);
             }
             protocol::Notice::Closing(_, _) => {}
         }
@@ -124,8 +122,6 @@ impl<'d, W: writable::Interest, const N: usize> protocol::Protocol<'d> for &mut 
         _: SocketAddr,
         error: &rustls::Error,
     ) {
-        self.get_mut()
-            .error
-            .get_or_insert(Error::Certificate(error.clone()));
+        Error::certificate(&mut self.get_mut().error, error);
     }
 }

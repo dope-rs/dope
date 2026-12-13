@@ -3,7 +3,7 @@ mod retry;
 
 use crate::common::{
     peer, recovery,
-    retry::{BIND, ENDPOINT, Events, domains, failure, traces::Immediate},
+    retry::{BIND, ENDPOINT, Events, budget, domains, failure, traces::Immediate},
     suite::peers::tls,
 };
 use dope::core::{
@@ -44,10 +44,7 @@ fn rejects_foreign_attempt() {
                     .try_add(domains::TIMEOUT)
                     .expect("test deadline");
                 let bound: Bound<Span> = domains::TIMEOUT.into();
-                let config = client::Config {
-                    event_budget: 1,
-                    retry_budget: 1,
-                };
+                let config = budget(1);
                 let first = build::Builder::flat(
                     vec![client::EndpointSpec {
                         addr: address,

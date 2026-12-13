@@ -4,7 +4,6 @@ use dope_quic::runtime::mux::handler::writable;
 use dope_quic::stream::release;
 use dope_quic::{
     conn::{id, scope::Access, wire::ingress::events},
-    proto::datagram::Sealed,
     runtime::{
         endpoint::{self, owner},
         mux::handler,
@@ -12,7 +11,7 @@ use dope_quic::{
     },
     stream,
 };
-use o3::buffer::hold::evidence;
+use o3::buffer::{hold::evidence, pool::borrowed::Frozen};
 use std::{net::SocketAddr, pin::Pin};
 
 #[pin_project::pin_project]
@@ -48,22 +47,16 @@ impl<'d> events::Sink<id::Handle<id::Driver<'d>, 1>, &SocketAddr> for Pin<&mut C
 pub struct App<'events, 'd, 'tls, 'pool> {
     #[pin]
     #[app(control)]
-    pub server: endpoint::Endpoint<
+    pub server: crate::Host<
         'd,
         0,
         &'events mut relay::Events<'d>,
         stream::RecvBuffer<'d>,
         endpoint::Idle,
         owner::Pooled<'tls, routing::SingleRoute>,
-        endpoint::Native<
-            'd,
-            0,
-            &'events mut relay::Events<'d>,
-            stream::RecvBuffer<'d>,
-            Sealed<'pool>,
-        >,
+        Frozen<'pool>,
     >,
     #[pin]
     #[app(control)]
-    pub client: endpoint::Endpoint<'d, 1, Client<'d>>,
+    pub client: crate::Host<'d, 1, Client<'d>>,
 }

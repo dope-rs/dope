@@ -6,7 +6,7 @@ use crate::common::{
     runtime::{self, loopback},
     suite::{
         owners::{Capture, Events, Pair},
-        peers::tls,
+        peers::{cid, tls},
     },
 };
 use dope::{
@@ -33,7 +33,6 @@ use dope_quic::{
 };
 use dope_test::harness::Executor;
 use dope_test::harness::scenario::TIMEOUT;
-use dope_tls::config::keys;
 use std::{net::SocketAddr, time::Duration};
 
 mod backing;
@@ -128,7 +127,7 @@ fn reused_slot_is_clear() {
 #[test]
 fn releases_final_size_hold() {
     use crate::common::suite::peers::packet::{
-        self, bytes,
+        bytes,
         frames::{Frames, Item},
     };
     use dope_quic::wire::frame;
@@ -137,18 +136,10 @@ fn releases_final_size_hold() {
     let mut limits = peer::Config::new(5, 5, 1, 0);
     limits.local = Some([0, 0]);
     let options = limits.try_build().expect("original held limits");
-    let params = options.params().clone();
-    let (identity, key) = peer::raw(0x39).expect("identity");
-    let config = keys::Identity::client(key).expect("client TLS");
-    let mut peer = packet::Session::try_new(config, &params).expect("wire peer");
+    let (tls, mut peer) = cid::server(0x39, &options).expect("wire peer");
     let initial = peer.initial().expect("Initial");
-    let plan = server::Plan::<0, receive::Copied>::new(
-        retry::BIND,
-        identity.server().expect("server TLS"),
-        options,
-        retry::ENDPOINT,
-    )
-    .expect("receiver plan");
+    let plan = server::Plan::<0, receive::Copied>::new(retry::BIND, tls, options, retry::ENDPOINT)
+        .expect("receiver plan");
     let settings = retry::Events::settings(32, plan.as_ref()).expect("native claims");
     let socket = Socket::bind(retry::BIND).expect("wire socket");
     socket.nonblock(true);

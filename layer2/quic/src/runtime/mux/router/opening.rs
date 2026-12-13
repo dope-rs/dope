@@ -1,8 +1,5 @@
 use crate::{
-    conn::{
-        life::{initial, options},
-        wire::path::local::routes,
-    },
+    conn::life::{initial, options, tls::clients},
     errors,
     proto::datagram::Size,
     runtime::{
@@ -15,12 +12,12 @@ use crate::{
     stream,
     wire::packet::cid,
 };
-use o3::depot::queue::links;
+use o3::depot::queue::indexed::fifo;
 use std::time;
 
 pub(crate) struct Opening<'a, 'd, A: auth::Mode<'d, DOMAIN>, C, const DOMAIN: u8, B: stream::Recv> {
     pub(crate) root: &'a mut State<'d, A, C, DOMAIN, B>,
-    pub(crate) front: routes::raw::Front,
+    pub(crate) front: fifo::Front,
     pub(crate) limit: Size,
     pub(crate) now: time::Instant,
     local: (cid::Id, u64),
@@ -31,7 +28,7 @@ impl<'a, 'd, A: auth::Mode<'d, DOMAIN>, C, const DOMAIN: u8, B: stream::Recv>
 {
     pub(super) fn new(
         root: &'a mut State<'d, A, C, DOMAIN, B>,
-        front: routes::raw::Front,
+        front: fifo::Front,
         limit: Size,
         local: (cid::Id, u64),
         now: time::Instant,
@@ -43,6 +40,10 @@ impl<'a, 'd, A: auth::Mode<'d, DOMAIN>, C, const DOMAIN: u8, B: stream::Recv>
             local,
             now,
         }
+    }
+
+    pub(crate) fn local(&self) -> &(cid::Id, u64) {
+        &self.local
     }
 
     pub(super) fn preflight(
@@ -81,24 +82,25 @@ impl<'a, 'd, A: auth::Mode<'d, DOMAIN>, C, const DOMAIN: u8, B: stream::Recv>
     pub(super) fn client<'o>(
         root: &'a mut State<'d, A, C, DOMAIN, B>,
         options: &'o mut options::Options,
-        route: impl PeerRoute,
+        peer: (impl PeerRoute, &clients::Authority),
         now: time::Instant,
     ) -> Result<(Self, initial::Client<'o>), errors::Preflight> {
         let open = Self::preflight(root, options, now)?;
-        let remote = open
-            .root
-            .binding
-            .issuer
-            .cid(route)
-            .ok_or(errors::Preflight::IdentifierSpaceExhausted)?;
+        let issuer = &mut open.root.binding.issuer;
+        let remote = match peer {
+            (route, auth)
+                if let Some(shard) = route.shard()
+                    && let Some(cipher) = auth.cipher() =>
+            {
+                if !A::PEER_LB {
+                    return Err(errors::Preflight::InvalidConfig);
+                }
+                issuer.cid(&(shard, cipher))
+            }
+            (route, _) => issuer.cid(&route),
+        }
+        .ok_or(errors::Preflight::IdentifierSpaceExhausted)?;
         let client = open.request(remote, options);
         Ok((open, client))
-    }
-
-    pub(crate) fn activate(self, index: links::Index, alias: Option<(cid::Id, u64)>) {
-        self.root.table.publish_cids(index, self.local, alias);
-        self.root
-            .table
-            .settle(&mut self.root.binding, index, self.now, None);
     }
 }

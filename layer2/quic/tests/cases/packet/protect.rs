@@ -90,7 +90,11 @@ fn protection_failures() {
         let address = socket.local_addr().expect("peer address");
         Teardown::new([Id::fixed::<0>()])
             .try_drive(settings, |core, stop, [d0], seeds| {
-                let mut faults = sealer::Faults::default();
+                let mut faults = sealer::Faults {
+                    receive_error: None,
+                    rejected: None,
+                    reports: core.driver().region_token().bind((None, None)),
+                };
                 let endpoint = plan
                     .bind(&mut faults, core.driver(), seeds.0, d0)
                     .expect("bound endpoint");
@@ -102,8 +106,9 @@ fn protection_failures() {
                         .expect("send datagram");
                     let mut buffer = [0; 2048];
                     if matches!(fault, Fault::Dimensions(..) | Fault::Seal) {
-                        let (received, sent) = until(app, bound, wait, |Step(mut endpoint, _)| {
-                            let (receive, transmit) = endpoint.view();
+                        let (received, sent) = until(app, bound, wait, |Step(endpoint, mut step)| {
+                            let (receive, transmit) =
+                                step.region().borrow_mut(&endpoint.handler().reports);
                             let result = (receive.take(), transmit.take());
                             if result.0.is_some() || result.1.is_some() {
                                 if matches!(fault, Fault::Dimensions(..)) {
@@ -191,9 +196,11 @@ fn protection_failures() {
                         };
                         udp::send(&socket, remote, &finished).expect("send datagram");
                         if matches!(fault, Fault::Limit) {
-                            let handle = until(app, bound, wait, |Step(endpoint, _)| {
-                                assert!(endpoint.handler().receive.is_none());
-                                assert!(endpoint.handler().transmit.is_none());
+                            let handle = until(app, bound, wait, |Step(endpoint, mut step)| {
+                                let (receive, transmit) =
+                                    step.region().borrow(&endpoint.handler().reports);
+                                assert!(receive.is_none());
+                                assert!(transmit.is_none());
                                 if let Some(handle) = endpoint.sole() {
                                     let (_, _, view) = endpoint.inspect(handle).expect("handshake");
                                     if view.output().lifecycle.state.is_ready() {
@@ -211,8 +218,9 @@ fn protection_failures() {
                             *corrupt.last_mut().expect("authentication tag") ^= 1;
                             for failed in 1..=64 {
                                 udp::send(&socket, remote, &corrupt).expect("send datagram");
-                                until(app, bound, wait, |Step(mut endpoint, step)| {
-                                    let (receive, transmit) = endpoint.view();
+                                until(app, bound, wait, |Step(mut endpoint, mut step)| {
+                                    let (receive, transmit) =
+                                        step.region().borrow_mut(&endpoint.handler().reports);
                                     assert!(transmit.is_none());
                                     let error = receive.take()?;
                                     if failed == 64 {
@@ -248,8 +256,9 @@ fn protection_failures() {
                             }
                             udp::send(&socket, remote, &valid).expect("send datagram");
                         } else {
-                            until(app, bound, wait, |Step(mut endpoint, _)| {
-                                let (receive, transmit) = endpoint.view();
+                            until(app, bound, wait, |Step(endpoint, mut step)| {
+                                let (receive, transmit) =
+                                    step.region().borrow_mut(&endpoint.handler().reports);
                                 assert!(transmit.is_none());
                                 let error = receive.take()?;
                                 if matches!(fault, Fault::Open) {
@@ -281,8 +290,9 @@ fn protection_failures() {
                 })
                 .expect("endpoint retirement")
                 .expect("application");
-                assert!(faults.receive.is_none(), "{:?}", faults.receive);
-                assert!(faults.transmit.is_none(), "{:?}", faults.transmit);
+                let (receive, transmit) = faults.reports.into_inner();
+                assert!(receive.is_none(), "{receive:?}");
+                assert!(transmit.is_none(), "{transmit:?}");
                 assert!(faults.receive_error.is_none(), "{:?}", faults.receive_error);
                 assert!(faults.rejected.is_none(), "{:?}", faults.rejected);
             })

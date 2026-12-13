@@ -1,13 +1,11 @@
 use crate::common::runtime::Error;
+use crate::common::suite;
 use dope::core::driver::schedule::clock;
 use dope_quic::runtime::mux::{Disposition, handler::Change};
 use dope_quic::{
     conn::{id, scope::Access, wire::ingress::events},
     errors,
-    runtime::{
-        endpoint::Endpoint,
-        mux::handler::{self, writable},
-    },
+    runtime::mux::handler::{self, writable},
     stream::{release, send::admit},
 };
 use o3::buffer::hold::{self, evidence};
@@ -45,10 +43,7 @@ impl<'d, const ID: u8> handler::Handler<'d, ID, Vec<u8>, id::Driver<'d>> for &mu
         handle: id::Handle<id::Driver<'d>, ID>,
         change: Change<clock::Moment<'d>>,
     ) -> Disposition {
-        if let Change::Established(_) = change {
-            self.get_mut().established.push(handle);
-        }
-        Disposition::Accept
+        suite::established(&mut self.get_mut().established, handle, change)
     }
 
     fn datagram<'scope>(
@@ -64,7 +59,7 @@ impl<'d, const ID: u8> handler::Handler<'d, ID, Vec<u8>, id::Driver<'d>> for &mu
 
     fn close(
         self: Pin<&mut Self>,
-        _: handler::Close<'_>,
+        _: handler::Close,
         _: (),
         handle: id::Handle<id::Driver<'d>, ID>,
     ) {
@@ -104,10 +99,7 @@ impl<'d, const ID: u8> release::Observer<id::Handle<id::Driver<'d>, ID>>
 
 impl<I, P, const ID: u8> events::Certificate<I, P> for Pin<&mut &mut Events<'_, ID>> {
     fn certificate(&mut self, _: I, _: P, error: &rustls::Error) {
-        self.as_mut()
-            .get_mut()
-            .failure
-            .get_or_insert(Error::Certificate(error.clone()));
+        Error::certificate(&mut self.as_mut().get_mut().failure, error);
     }
 }
 
@@ -117,8 +109,8 @@ impl<I, P, const ID: u8> events::Certificate<I, P> for Pin<&mut &mut Events<'_, 
 pub struct Pair<'a, 'd> {
     #[pin]
     #[app(control)]
-    pub server: Endpoint<'d, 0, &'a mut Events<'d, 0>>,
+    pub server: crate::Host<'d, 0, &'a mut Events<'d, 0>>,
     #[pin]
     #[app(control)]
-    pub client: Endpoint<'d, 1, &'a mut Events<'d, 1>>,
+    pub client: crate::Host<'d, 1, &'a mut Events<'d, 1>>,
 }

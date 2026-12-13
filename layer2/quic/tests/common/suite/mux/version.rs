@@ -19,20 +19,20 @@ pub(crate) fn try_wire(
 ) -> Result<Vec<u8>, Wire> {
     let dcid = cid::Ref::new(echo).map_err(Wire::Destination)?;
     let scid = cid::Ref::new(new_scid).map_err(Wire::Source)?;
-    let mut wire = retry::Suffix::encode_into(Vec::new(), QUIC_V1, dcid, scid, token)
-        .map_err(|rejected| Wire::Allocation(rejected.into_parts().1))?;
+    let mut wire = Vec::new();
+    retry::Ref::encode_into(&mut wire, QUIC_V1, dcid, scid, token).map_err(Wire::Allocation)?;
     let tag = {
         let odcid = cid::Ref::new(odcid).map_err(Wire::Original)?;
         let mut aad = Vec::new();
-        aad.write_slices([&[odcid.length().get()], odcid.into_slice(), wire.as_ref()])
+        aad.write_slices([&[odcid.length().get()], odcid.into_slice(), wire.as_slice()])
             .map_err(Wire::Allocation)?;
         retry::Key::try_new()
             .map_err(Wire::Crypto)?
             .tag_from_aad(&aad)
             .map_err(Wire::Crypto)?
     };
-    wire.append().write_slice(&tag).map_err(Wire::Allocation)?;
-    Ok(wire.into_storage())
+    wire.write_slice(&tag).map_err(Wire::Allocation)?;
+    Ok(wire)
 }
 
 pub(crate) fn unsupported(dcid: &[u8], scid: &[u8], len: usize) -> Vec<u8> {

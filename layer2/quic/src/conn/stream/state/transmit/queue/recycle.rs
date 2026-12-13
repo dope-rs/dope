@@ -38,7 +38,6 @@ impl slot::Recycle for Recycle<'_> {
         value.pending = varint::Span::ZERO;
         value.phase = Phase::Open;
         value.stop_error = None;
-        value.cursor.clear();
         value.credit = queue::Credit::new(varint::VarInt::ZERO);
     }
 }

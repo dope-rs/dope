@@ -14,7 +14,8 @@ use crate::conn::{
     life::{options, tls::clients},
 };
 use crate::runtime::mux::router;
-use crate::{proto::datagram, runtime::endpoint};
+use crate::{Host, runtime::endpoint};
+use o3::buffer::pool::borrowed::Frozen;
 
 mod auth;
 mod bridge;
@@ -23,29 +24,23 @@ pub mod control;
 mod dialer;
 pub mod life;
 pub mod protocol;
-pub mod raw;
+mod sealed;
 
 type Split<'view, 'd, const ID: u8, P, M> = (
-    <P as raw::Control<'d>>::View<'view>,
+    <P as crate::runtime::Control<'d>>::View<'view>,
     &'view life::Table<'d, ID>,
     &'view mut router::State<'d, M, (), ID, <P as protocol::Protocol<'d>>::Receive>,
 );
 
 /// The dialer binds its protocol bridge and receive storage to the same endpoint.
-type Endpoint<'pool, 'd, const ID: u8, P, B, A> = endpoint::Endpoint<
+type Endpoint<'pool, 'd, const ID: u8, P, B, A> = Host<
     'd,
     ID,
     Bridge<'d, ID, P, B>,
     <P as protocol::Protocol<'d>>::Receive,
     endpoint::Idle,
     A,
-    endpoint::Native<
-        'd,
-        ID,
-        Bridge<'d, ID, P, B>,
-        <P as protocol::Protocol<'d>>::Receive,
-        datagram::Sealed<'pool>,
-    >,
+    Frozen<'pool>,
 >;
 
 /// Stable identity of one configured remote endpoint.

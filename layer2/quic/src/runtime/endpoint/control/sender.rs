@@ -4,14 +4,17 @@ use crate::{
         output::transmit::{self, packet::sealed::try_pooled},
     },
     errors,
-    proto::datagram::{self, Sealed},
+    proto::datagram,
     runtime::{
         endpoint::{Host, SendError, owner, udp},
         mux::{auth, handler, router},
     },
     stream,
 };
-use o3::{buffer::Residency as _, mem};
+use o3::{
+    buffer::{Residency as _, pool::borrowed::Frozen},
+    mem::{self, slot},
+};
 use std::{net, num, pin, time};
 
 /// Exclusive pooled-output admission retaining its endpoint and clock sample.
@@ -25,7 +28,7 @@ pub struct Sender<
     B: stream::Recv,
     M: auth::Mode<'d, ID, Identity = id::Driver<'d>>,
 > {
-    slot: mem::raw::Vacant<'a, (net::SocketAddr, Sealed<'pool>)>,
+    slot: slot::Vacant<'a, (net::SocketAddr, Frozen<'pool>), (), slot::Tagged>,
     mux: pin::Pin<&'a mut router::Router<'d, H, ID, B, M>>,
     now: time::Instant,
 }
@@ -37,7 +40,7 @@ where
     A: auth::Mode<'d, DOMAIN, Identity = id::Driver<'d>>,
 {
     pub(crate) fn try_new<C, M: owner::Binding<'d, DOMAIN, Mode = A>, U: udp::Protocol>(
-        endpoint: pin::Pin<&'a mut Host<'d, DOMAIN, H, B, C, M, Sealed<'pool>, U>>,
+        endpoint: pin::Pin<&'a mut Host<'d, DOMAIN, H, B, C, M, Frozen<'pool>, U>>,
         now: time::Instant,
     ) -> Result<Self, SendError> {
         let host = endpoint.project();
@@ -53,10 +56,6 @@ where
 
     pub fn handler(&self) -> &H {
         self.mux.as_ref().get_ref().handler()
-    }
-
-    pub(crate) fn close(&mut self, handle: id::Handle<id::Driver<'d>, DOMAIN>) {
-        let _ = router::Set::new(self.mux.as_mut().project().state, self.now).try_close(handle);
     }
 
     pub fn try_send(

@@ -6,7 +6,6 @@ use dope_quic::{
     conn::{Epoch, id, output::Egress, scope, stream, wire::ingress::events},
     errors::{self, detail::Diagnostic},
     runtime::{
-        endpoint::Endpoint,
         mux::handler::{self, writable},
         receive::{self, Storage},
     },
@@ -73,10 +72,7 @@ impl<'d, const DOMAIN: u8> release::Sink<id::Handle<id::Driver<'d>, DOMAIN>>
 
 impl<I, P, const DOMAIN: u8> events::Certificate<I, P> for Pin<&mut &mut Server<'_, DOMAIN>> {
     fn certificate(&mut self, _: I, _: P, error: &rustls::Error) {
-        self.as_mut()
-            .get_mut()
-            .error
-            .get_or_insert_with(|| Error::Certificate(error.clone()));
+        Error::certificate(&mut self.as_mut().get_mut().error, error);
     }
 
     fn packets(&mut self) -> Option<&mut (impl events::Packet<P> + '_)> {
@@ -86,10 +82,16 @@ impl<I, P, const DOMAIN: u8> events::Certificate<I, P> for Pin<&mut &mut Server<
 
 impl<P, const DOMAIN: u8> events::Packet<P> for Pin<&mut &mut Server<'_, DOMAIN>> {
     fn packet(&mut self, _: P, _: usize, error: &Diagnostic) {
-        self.as_mut()
-            .get_mut()
-            .error
-            .get_or_insert_with(|| Error::Diagnostic(error.clone()));
+        Error::diagnostic(&mut self.as_mut().get_mut().error, error);
+    }
+}
+
+fn notice<'d, const ID: u8>(
+    out: &mut Option<Error>,
+    event: &protocol::Notice<'_, 'd, ID, impl Storage<'d>>,
+) {
+    if let protocol::Notice::Diagnostic { detail, .. } = event {
+        Error::diagnostic(out, detail);
     }
 }
 
@@ -202,13 +204,9 @@ impl<'d, S: Streams<'d>, W: writable::Interest> protocol::Protocol<'d> for &mut 
 
     fn notice<const DOMAIN: u8>(
         self: Pin<&mut Self>,
-        notice: protocol::Notice<'_, 'd, DOMAIN, Self::Receive>,
+        event: protocol::Notice<'_, 'd, DOMAIN, Self::Receive>,
     ) {
-        if let protocol::Notice::Diagnostic { detail: error, .. } = notice {
-            self.get_mut()
-                .error
-                .get_or_insert_with(|| Error::Diagnostic(error.clone()));
-        }
+        notice(&mut self.get_mut().error, &event);
     }
 
     fn certificate<const DOMAIN: u8>(
@@ -217,9 +215,7 @@ impl<'d, S: Streams<'d>, W: writable::Interest> protocol::Protocol<'d> for &mut 
         _: SocketAddr,
         error: &rustls::Error,
     ) {
-        self.get_mut()
-            .error
-            .get_or_insert_with(|| Error::Certificate(error.clone()));
+        Error::certificate(&mut self.get_mut().error, error);
     }
 }
 
@@ -295,13 +291,9 @@ impl<'d> protocol::Protocol<'d> for &mut StreamPush {
 
     fn notice<const DOMAIN: u8>(
         self: Pin<&mut Self>,
-        notice: protocol::Notice<'_, 'd, DOMAIN, Self::Receive>,
+        event: protocol::Notice<'_, 'd, DOMAIN, Self::Receive>,
     ) {
-        if let protocol::Notice::Diagnostic { detail: error, .. } = notice {
-            self.get_mut()
-                .error
-                .get_or_insert_with(|| Error::Diagnostic(error.clone()));
-        }
+        notice(&mut self.get_mut().error, &event);
     }
 
     fn certificate<const DOMAIN: u8>(
@@ -310,9 +302,7 @@ impl<'d> protocol::Protocol<'d> for &mut StreamPush {
         _: SocketAddr,
         error: &rustls::Error,
     ) {
-        self.get_mut()
-            .error
-            .get_or_insert_with(|| Error::Certificate(error.clone()));
+        Error::certificate(&mut self.get_mut().error, error);
     }
 }
 
@@ -322,7 +312,7 @@ impl<'d> protocol::Protocol<'d> for &mut StreamPush {
 pub struct DatagramApp<'events, 'd, 'pool, P: protocol::Protocol<'d> = &'events mut Pull<usize>> {
     #[pin]
     #[app(control)]
-    pub server: Endpoint<'d, 0, &'events mut Server<'d, 0>>,
+    pub server: crate::Host<'d, 0, &'events mut Server<'d, 0>>,
     #[pin]
     #[app(control)]
     pub client: client::Dialer<'pool, 'd, 1, P, Immediate>,
@@ -334,10 +324,10 @@ pub struct DatagramApp<'events, 'd, 'pool, P: protocol::Protocol<'d> = &'events 
 pub struct StreamApp<'events, 'd> {
     #[pin]
     #[app(control)]
-    pub first: Endpoint<'d, 0, &'events mut Server<'d, 0>>,
+    pub first: crate::Host<'d, 0, &'events mut Server<'d, 0>>,
     #[pin]
     #[app(control)]
-    pub second: Endpoint<'d, 2, &'events mut Server<'d, 2>>,
+    pub second: crate::Host<'d, 2, &'events mut Server<'d, 2>>,
     #[pin]
     #[app(control)]
     pub client: client::Dialer<'d, 'd, 1, &'events mut Pull, Immediate>,

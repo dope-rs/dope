@@ -37,7 +37,7 @@ use dope_quic::{
     },
     errors,
     proto::param,
-    runtime::endpoint::{Endpoint, config::Config, server},
+    runtime::endpoint::{config::Config, server},
     security::crypto::error,
     stream::RecvBuffer,
     wire::{
@@ -53,7 +53,7 @@ use std::{
     time::Duration,
 };
 
-type Installed<'d> = Endpoint<'d, 0, Auth<'d, 0>, RecvBuffer<'d, false>>;
+type Installed<'d> = crate::Host<'d, 0, Auth<'d, 0>, RecvBuffer<'d, false>>;
 type App<'a, 'env, 'd> = session::App<'a, 'env, 'd, Installed<'d>, Teardown<1>, shutdown::Source>;
 type Handle<'d> = id::Handle<id::Driver<'d>, 0>;
 type View<'a, 'd> = status::View<'a, 'd, 0, RecvBuffer<'d, false>>;

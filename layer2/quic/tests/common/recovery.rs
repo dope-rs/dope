@@ -1,7 +1,10 @@
 use crate::common::{Domains, Routes, routes, runtime};
-use dope::core::dope_sys::io::reactor::{
-    complete::flags::Flow,
-    event::{Reclaimed, Report},
+use dope::core::dope_sys::{
+    io::reactor::{
+        complete::flags::Flow,
+        event::{Reclaimed, Report},
+    },
+    table::closed::File,
 };
 use dope::core::driver::life::creation::Cause;
 use dope::core::{
@@ -62,16 +65,18 @@ impl<const N: usize> Teardown<N> {
         app.run(TIMEOUT).map(drop).map_err(runtime::Error::Drive)
     }
 
-    pub fn try_run<B: Build, R>(
+    pub fn try_run<'env, B: Build, R>(
         mut self,
         Executor(source, config): Executor<B>,
-        body: impl for<'env, 'd> FnOnce(
+        body: impl 'env
+        + for<'d> FnOnce(
             &mut Core<'env, 'd, B::Shutdown, Self>,
             &'d mut [Domains; N],
             Routes<'d>,
         ) -> R,
     ) -> Result<Result<R, Error>, runtime::Error>
     where
+        B::Shutdown: 'env,
         [Domains; N]: Default,
     {
         let mut place = Default::default();
@@ -127,6 +132,11 @@ impl<const N: usize> Report for Teardown<N> {
                 return;
             }
             Reclaimed::Shutdown => Error::DuplicateShutdown,
+            Reclaimed::Close {
+                file: File::Closed(Ok(())),
+                reactor: Ok(()),
+                ..
+            } => return,
             _ => Error::Unexpected(event),
         };
         self.state = Err(cause);

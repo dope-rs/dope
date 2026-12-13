@@ -2,11 +2,21 @@ use crate::common::Reported;
 use dope::core::{
     control,
     dope_sys::io::reactor::event::Report,
+    driver::{Reference, schedule::clock},
     executor::{Startup, drive, drive::clock::Input, session::App},
 };
+use dope_quic::proto::param;
 use std::{ops::ControlFlow, time::Duration};
 
+pub(crate) const ACK_TICK: Duration = Duration::from_micros(1 << param::DEFAULT_ACK_DELAY_EXPONENT);
 pub(crate) const WAIT: Duration = Duration::from_millis(10);
+
+pub(crate) fn try_deadline(
+    driver: Reference<'_>,
+    budget: Duration,
+) -> Result<clock::Deadline<'_>, clock::Range> {
+    driver.clock().now().try_add(budget)
+}
 
 pub(crate) struct Step<'s, 'd: 's, D: control::raw::Project<'d> + 's>(
     pub D::View<'s>,

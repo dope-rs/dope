@@ -1,5 +1,7 @@
 use crate::common::{
-    peer, recovery,
+    peer,
+    protocol::INSTALL,
+    recovery,
     retry::{BIND, Events},
     suite::{
         mux::pinned::{Capture, Counts},
@@ -16,24 +18,14 @@ use dope::core::{
 };
 use dope_quic::{
     conn::life::options::Options,
-    proto::{cid::Rotation, param},
+    proto::param,
     runtime::{
-        endpoint::{self, client, config::Config, server},
+        endpoint::{client, server},
         receive,
     },
 };
 use dope_test::harness::{observe::VecCellExt as _, scenario::TIMEOUT};
 use std::time::Duration;
-
-const ENDPOINT: Config = Config {
-    max_conns: 1,
-    outgoing_capacity: 8,
-    outgoing_bytes_capacity: 16 << 10,
-    packet_buffer_slots: 8,
-    packet_buffer_bytes: 2048,
-    cid_rotation: Rotation::disabled(),
-    opening_lifetime: None,
-};
 
 #[pin_project::pin_project]
 #[derive(dope::Application)]
@@ -41,10 +33,10 @@ const ENDPOINT: Config = Config {
 struct Borrowed<'d, 'a> {
     #[pin]
     #[app(control)]
-    server: endpoint::Endpoint<'d, 0, Capture<'a>>,
+    server: crate::Host<'d, 0, Capture<'a>>,
     #[pin]
     #[app(control)]
-    client: endpoint::Endpoint<'d, 1, Capture<'a>>,
+    client: crate::Host<'d, 1, Capture<'a>>,
 }
 
 #[test]
@@ -62,13 +54,13 @@ fn pin_keeps_address() {
         BIND,
         signing.server().expect("fixture server TLS configuration"),
         Options::try_from(params.clone()).expect("fixture connection options"),
-        ENDPOINT,
+        INSTALL,
     )
     .expect("server plan");
-    let client = client::Plan::<1, receive::Copied>::new(BIND, ENDPOINT).expect("client plan");
+    let client = client::Plan::<1, receive::Copied>::new(BIND, INSTALL).expect("client plan");
     let settings = Events::layout::<true>(
         32,
-        Len::fixed::<{ ENDPOINT.packet_buffer_bytes }>(),
+        Len::fixed::<{ INSTALL.packet_buffer_bytes }>(),
         (server.as_ref(), client.as_ref()),
     )
     .expect("native resources");

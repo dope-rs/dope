@@ -1,5 +1,5 @@
 use crate::assert_live;
-use crate::common::suite::drive::{Step, WAIT, once, until};
+use crate::common::suite::drive::{Step, WAIT, once, try_deadline, until, wait_for};
 use crate::common::{
     peer::udp,
     protocol,
@@ -11,6 +11,7 @@ use crate::common::{
             self,
             frames::{Frames, Item},
         },
+        path::{bind_alt, token_frame},
         tls::Auth,
     },
 };
@@ -24,10 +25,7 @@ use dope::{
 use dope_quic::{
     conn::id,
     proto::{param, path::Peer},
-    runtime::{
-        endpoint::{Endpoint, server::Plan},
-        receive,
-    },
+    runtime::{endpoint::server::Plan, receive},
     security::crypto::error,
     wire::{frame, packet::cid},
 };
@@ -35,30 +33,46 @@ use dope_test::harness::{peer::udp::Socket, scenario::TIMEOUT};
 use std::time::Duration;
 
 fn receive_datagram<'d>(
-    app: &mut session::App<'_, '_, 'd, Endpoint<'d, 0, Auth<'d, 0>>, Teardown<1>, shutdown::Source>,
+    app: &mut session::App<
+        '_,
+        '_,
+        'd,
+        crate::Host<'d, 0, Auth<'d, 0>>,
+        Teardown<1>,
+        shutdown::Source,
+    >,
     handle: id::Handle<id::Driver<'d>, 0>,
     deadline: Deadline<'d>,
     expected: u8,
 ) {
-    loop {
-        let mut turn = app.turn(()).expect("datagram turn");
-        if let Some((mut end, step)) = turn.step() {
-            assert!(!deadline.is_due(step.now()));
-            assert!(end.handler().errors.is_empty());
-            if assert_live(end.connections(step.now()), handle, |mut conn| {
-                let Some(buffer) = conn.packets().pop_datagram() else {
-                    return false;
-                };
-                assert_eq!(buffer.as_slice(), &[expected]);
-                assert!(conn.packets().pop_datagram().is_none());
-                true
-            }) {
-                let _ = turn.finish().expect("finish datagram");
-                return;
+    wait_for(app, (), WAIT, |Step(mut end, step)| {
+        assert!(!deadline.is_due(step.now()));
+        assert!(end.handler().errors.is_empty());
+        assert_live(end.connections(step.now()), handle, |mut conn| {
+            let Some(buffer) = conn.packets().pop_datagram() else {
+                return false;
+            };
+            assert_eq!(buffer.as_slice(), &[expected]);
+            assert!(conn.packets().pop_datagram().is_none());
+            true
+        })
+    })
+    .expect("datagram turn");
+}
+
+fn responses(peer: &mut packet::Session, wire: &mut [u8], multi: bool, replies: &mut Vec<u64>) {
+    assert_eq!(&wire[1..9], &[0x59, 65, 0, 0, 0, 0, 0, 0]);
+    let opened = peer.open(wire).expect("authenticated response");
+    let mut frames = Frames::new(opened.body());
+    while let Some(frame) = frames.read().expect("native frame") {
+        match frame {
+            Item::Response(token) => replies.push(u64::from_be_bytes(token)),
+            Item::Padding => {
+                assert!(frames.all(|item| item.expect("native frame") == Item::Padding));
+                break;
             }
+            frame => assert!(multi && matches!(frame, Item::Challenge(_))),
         }
-        turn.wait((), Duration::from_millis(10))
-            .expect("datagram wait");
     }
 }
 
@@ -72,19 +86,15 @@ fn retain_cid_path_owners() {
             Plan::<0, receive::Copied>::new(BIND, server, options, ENDPOINT).expect("server");
         let settings = Events::settings(32, plan.as_ref()).expect("claims");
         let active = Socket::bind(BIND).expect("active socket");
-        let probe = Socket::bind(([127, 0, 0, 2], 0).into()).expect("candidate socket");
+        let probe = bind_alt().expect("candidate socket");
         active.nonblock(true);
         probe.nonblock(true);
         let address = active.local_addr().expect("active address");
         let target = probe.local_addr().expect("candidate address");
         Teardown::new([Id::fixed::<0>()])
             .try_drive(settings, |core, stop, [d0], seeds| {
-                let deadline = core
-                    .driver_ref()
-                    .clock()
-                    .now()
-                    .try_add(Duration::from_secs(2))
-                    .expect("deadline");
+                let deadline =
+                    try_deadline(core.driver_ref(), Duration::from_secs(2)).expect("deadline");
                 let endpoint = plan
                     .bind(Auth::<0>::default(), core.driver(), seeds.0, d0)
                     .expect("bind");
@@ -276,28 +286,7 @@ fn retain_cid_path_owners() {
                                 }
                                 sent += wire.len();
                                 assert!(sent <= credit);
-                                assert_eq!(&wire[1..9], &[0x59, 65, 0, 0, 0, 0, 0, 0]);
-                                let opened = peer.open(wire).expect("authenticated response");
-                                let mut frames = Frames::new(opened.body());
-                                while let Some(frame) = frames.read().expect("native frame") {
-                                    match frame {
-                                        Item::Response(token) => {
-                                            replies.push(u64::from_be_bytes(token))
-                                        }
-                                        Item::Padding => {
-                                            assert!(
-                                                frames.all(|item| item.expect("native frame")
-                                                    == Item::Padding)
-                                            );
-                                            break;
-                                        }
-                                        frame => {
-                                            assert!(
-                                                wanted != 1 && matches!(frame, Item::Challenge(_))
-                                            )
-                                        }
-                                    }
-                                }
+                                responses(&mut peer, wire, wanted != 1, &mut replies);
                             }
                             if sent == credit {
                                 break;
@@ -346,15 +335,13 @@ fn retain_cid_path_owners() {
                                     advance(app, deadline).expect("QUIC turn");
                                 }
                                 if minimum < 1200 {
-                                    let mut response = [frame::TYPE_PATH_RESPONSE; 9];
-                                    response[1..].copy_from_slice(token);
+                                    let response = token_frame(frame::TYPE_PATH_RESPONSE, *token);
                                     wire = peer.packet(&response).expect("short response");
                                 }
                             }
                             let [short, expanded] = tokens;
                             assert_ne!(short, expanded);
-                            let mut response = [frame::TYPE_PATH_RESPONSE; 9];
-                            response[1..].copy_from_slice(&short);
+                            let response = token_frame(frame::TYPE_PATH_RESPONSE, short);
                             udp::send(
                                 &probe,
                                 remote,
@@ -451,8 +438,7 @@ fn retain_cid_path_owners() {
                             advance(app, deadline).expect("QUIC turn");
                         }
                         if let Some(expanded) = delayed {
-                            let mut response = [frame::TYPE_PATH_RESPONSE; 9];
-                            response[1..].copy_from_slice(&expanded);
+                            let response = token_frame(frame::TYPE_PATH_RESPONSE, expanded);
                             udp::send(
                                 &probe,
                                 remote,
@@ -494,24 +480,7 @@ fn retain_cid_path_owners() {
                                     else {
                                         break;
                                     };
-                                    assert_eq!(&wire[1..9], &[0x59, 65, 0, 0, 0, 0, 0, 0]);
-                                    let opened = peer.open(wire).expect("authenticated response");
-                                    let mut frames = Frames::new(opened.body());
-                                    while let Some(frame) = frames.read().expect("native frame") {
-                                        match frame {
-                                            Item::Response(token) => {
-                                                replies.push(u64::from_be_bytes(token))
-                                            }
-                                            Item::Padding => {
-                                                assert!(
-                                                    frames.all(|item| item.expect("native frame")
-                                                        == Item::Padding)
-                                                );
-                                                break;
-                                            }
-                                            frame => assert!(matches!(frame, Item::Challenge(_))),
-                                        }
-                                    }
+                                    responses(&mut peer, wire, true, &mut replies);
                                 }
                                 if !replies.is_empty() {
                                     assert_eq!(replies, [pending]);

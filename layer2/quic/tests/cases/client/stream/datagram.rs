@@ -4,7 +4,7 @@ use crate::common::{
     peer,
     receive::client::{PREFIX, Pull, RESET, STOPPED, SUFFIX, Server, StreamApp, is_datagram_idle},
     recovery,
-    retry::{BIND, ENDPOINT, Events, traces::Immediate},
+    retry::{BIND, ENDPOINT, Events, budget, traces::Immediate},
     suite::peers::tls,
 };
 use dope::core::{
@@ -15,7 +15,7 @@ use dope::core::{
     },
 };
 use dope_quic::{
-    client::{self, EndpointSpec, build, protocol::Stream},
+    client::{EndpointSpec, build, protocol::Stream},
     conn::life::options::Options,
     proto::param,
     runtime::{
@@ -93,10 +93,7 @@ fn retains_mixed_pull() {
                     Options::try_from(params).expect("client options"),
                     &mut protocol,
                     retry.clone(),
-                    client::Config {
-                        event_budget: 1,
-                        retry_budget: 1,
-                    },
+                    budget(1),
                 )
                 .bind(plan, driver, seeds.1, d1)
                 .expect("client endpoint");
@@ -215,73 +212,54 @@ fn retains_mixed_pull() {
                     })?;
                     let mut held = None;
                     let mut attempts = [None; 2];
-                    let mut owner = None;
-                    once(app, bound, WAIT, |Step(mut ends, step)| {
-                        for _ in 0..4 {
-                            if held.is_none() {
-                                match ends.client.recv_stream(step.now()).expect("stream access") {
-                                    Some((
-                                        attempt,
+                    for (expected, last) in [(PREFIX, false), (SUFFIX, true)] {
+                        once(app, bound, WAIT, |Step(mut ends, step)| {
+                            let client = &mut ends.client;
+                            for _ in 0..4 {
+                                if (last || held.is_none())
+                                    && let Some((attempt, event)) =
+                                        client.recv_stream(step.now()).expect("stream access")
+                                {
+                                    match event {
                                         Stream::Readable {
                                             id,
                                             data: Some(data),
                                             end,
-                                        },
-                                    )) => {
-                                        assert_eq!(attempt.slot().index(), 0);
-                                        assert_eq!(id, stream);
-                                        assert_eq!(data.as_ref(), PREFIX);
-                                        assert!(!end);
-                                        attempts[0] = Some(attempt);
-                                        owner = Some((data.as_ref().as_ptr(), data.resident()));
-                                        held = Some(data);
+                                        } => {
+                                            assert_eq!(id, stream);
+                                            assert_eq!(data.as_ref(), expected);
+                                            assert_eq!(end, last);
+                                            if last {
+                                                assert_eq!(Some(attempt), attempts[0]);
+                                                return;
+                                            }
+                                            assert_eq!(attempt.slot().index(), 0);
+                                            attempts[0] = Some(attempt);
+                                            let pointer = data.as_ref().as_ptr();
+                                            held = Some((pointer, data.resident(), data));
+                                        }
+                                        Stream::Writable => {}
+                                        _ => panic!("expected stream data {expected:?}"),
                                     }
-                                    Some((_, Stream::Writable)) | None => {}
-                                    Some(_) => panic!("expected prefix"),
+                                }
+                                if last {
+                                    continue;
+                                }
+                                if attempts[1].is_none()
+                                    && let Some((attempt, data)) =
+                                        client.datagram(step.now()).expect("datagram access")
+                                {
+                                    assert_eq!(attempt.slot().index(), 1);
+                                    assert_eq!(data.as_ref(), b"first");
+                                    attempts[1] = Some(attempt);
+                                }
+                                if held.is_some() && attempts[1].is_some() {
+                                    return;
                                 }
                             }
-                            if attempts[1].is_none()
-                                && let Some((attempt, data)) =
-                                    ends.client.datagram(step.now()).expect("datagram access")
-                            {
-                                assert_eq!(attempt.slot().index(), 1);
-                                assert_eq!(data.as_ref(), b"first");
-                                attempts[1] = Some(attempt);
-                            }
-                            if held.is_some() && attempts[1].is_some() {
-                                break;
-                            }
-                        }
-                        assert!(
-                            held.is_some() && attempts[1].is_some(),
-                            "opposite-kind sources progress within four pull pairs"
-                        );
-                    })?;
-                    once(app, bound, WAIT, |Step(mut ends, step)| {
-                        let mut suffix = false;
-                        for _ in 0..4 {
-                            match ends.client.recv_stream(step.now()).expect("stream access") {
-                                Some((
-                                    attempt,
-                                    Stream::Readable {
-                                        id,
-                                        data: Some(data),
-                                        end,
-                                    },
-                                )) => {
-                                    assert_eq!(Some(attempt), attempts[0]);
-                                    assert_eq!(id, stream);
-                                    assert_eq!(data.as_ref(), SUFFIX);
-                                    assert!(end);
-                                    suffix = true;
-                                    break;
-                                }
-                                Some((_, Stream::Writable)) | None => {}
-                                Some(_) => panic!("expected suffix"),
-                            }
-                        }
-                        assert!(suffix, "stream progresses while the other datagram remains");
-                    })?;
+                            panic!("missing input after four pulls for {expected:?}");
+                        })?;
+                    }
                     once(app, bound, WAIT, |Step(mut ends, step)| {
                         let (attempt, data) = ends
                             .client
@@ -372,9 +350,11 @@ fn retains_mixed_pull() {
                         assert_eq!(data.as_ref(), b"last");
                         client.seal();
                         client.close_all(step.now());
-                        let prefix = held.take().expect("original retained owner");
+                        let (pointer, resident, prefix) =
+                            held.take().expect("original retained owner");
                         assert_eq!(prefix.as_ref(), PREFIX);
-                        assert_eq!(Some((prefix.as_ref().as_ptr(), prefix.resident())), owner);
+                        assert_eq!(prefix.as_ref().as_ptr(), pointer);
+                        assert_eq!(prefix.resident(), resident);
                         drop(prefix);
                         assert_eq!(client.protocol().connected, 3);
                         stop.fire().expect("shutdown signal");

@@ -9,13 +9,13 @@ use o3::buffer::{
     storage::{self, provided},
 };
 
-use crate::stream;
+use crate::stream::{Projection, RecvBuffer};
 
 pub(crate) trait Retain<'d> {
     fn try_get<const ADAPTIVE: bool>(
         &self,
         range: ops::Range<usize>,
-    ) -> Result<stream::RecvBuffer<'d, ADAPTIVE>, detail::Retention>;
+    ) -> Result<Projection<RecvBuffer<'d, ADAPTIVE>>, detail::Retention>;
 }
 
 impl<'d, L: provided::raw::Layout> Retain<'d>
@@ -27,12 +27,12 @@ where
     fn try_get<const ADAPTIVE: bool>(
         &self,
         range: ops::Range<usize>,
-    ) -> Result<stream::RecvBuffer<'d, ADAPTIVE>, detail::Retention> {
+    ) -> Result<Projection<RecvBuffer<'d, ADAPTIVE>>, detail::Retention> {
         let view = buffer::View::new(self)
             .try_get(range)
             .map_err(detail::Retention::Range)?;
         let bytes = view.try_retain().map_err(detail::Retention::Retain)?;
-        Ok(stream::RecvBuffer::retained(bytes.into()))
+        Ok(Projection(RecvBuffer::retained(bytes.into())))
     }
 }
 
@@ -45,11 +45,11 @@ where
     fn try_get<const ADAPTIVE: bool>(
         &self,
         range: ops::Range<usize>,
-    ) -> Result<stream::RecvBuffer<'d, ADAPTIVE>, detail::Retention> {
+    ) -> Result<Projection<RecvBuffer<'d, ADAPTIVE>>, detail::Retention> {
         let view = buffer::View::new(self)
             .try_get(range)
             .map_err(detail::Retention::Range)?;
         let bytes = view.try_retain().map_err(detail::Retention::Retain)?;
-        Ok(stream::RecvBuffer::retained(bytes.into_inner().into()))
+        Ok(Projection(RecvBuffer::retained(bytes.into_inner().into())))
     }
 }

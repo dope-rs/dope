@@ -13,7 +13,7 @@ use dope::{
 use dope_quic::{
     conn::{Epoch, State, life::status::phase::Close, output::Egress},
     errors::{Access, Code},
-    runtime::endpoint::{Endpoint, Idle, owner::Pooled},
+    runtime::endpoint::{Idle, owner::Pooled},
     stream::RecvBuffer,
     wire::{packet::short::Protected, stream::Id},
 };
@@ -33,7 +33,7 @@ pub(super) fn exhaust<'d>(
         '_,
         '_,
         'd,
-        Endpoint<'d, 0, &mut Events<'d>, RecvBuffer<'d>, Idle, Pooled<'_>>,
+        crate::Host<'d, 0, &mut Events<'d>, RecvBuffer<'d>, Idle, Pooled<'_>>,
         Teardown<1>,
         shutdown::Source,
     >,

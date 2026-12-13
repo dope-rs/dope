@@ -1,11 +1,13 @@
 use crate::security::crypto::error;
-use layout::{Layout, Prefix};
+pub(in crate::wire::packet) use sealed::Sealed;
+use sealed::{Layout, Prefix};
 use std::{marker, mem, num::NonZero, ops};
 
-use crate::wire::packet::{self, header};
-use dope::manifold::network::datagram::packet::{Head, Packet};
+use crate::wire::packet::header;
+use crate::{Head, Packet};
 use o3::buffer::write::consume;
-use o3::buffer::{self, storage::provided};
+use o3::buffer::{self, bytes::scope, storage::provided};
+use o3::mem::Rejected;
 
 use crate::security::crypto::{self, op};
 use crate::wire::packet::{cid, decode, kind};
@@ -14,9 +16,11 @@ use crate::{
     security::qkdf::{self, origin},
 };
 
-mod layout;
-pub mod raw;
+mod fields;
+pub(crate) use fields::Fields;
+pub(in crate::wire::packet) use sealed::Ids;
 pub mod retry;
+mod sealed;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Plain<'wire, const ZERO_RTT: bool> {
@@ -40,6 +44,33 @@ impl<'wire, const ZERO_RTT: bool> Plain<'wire, ZERO_RTT> {
             scid: layout.ids.scid(),
             length: layout.length,
         })
+    }
+}
+
+pub trait Sequence: Sealed + AsRef<[u8]> + Sized {
+    type First: Buffer;
+
+    fn first(self) -> Result<Parsed<Self::First>, decode::Error> {
+        let read = Read::first(self.as_ref())?;
+        Ok(read.bind(self.take(read.len)?))
+    }
+
+    fn take(self, len: NonZero<usize>) -> Result<Self::First, decode::Error>;
+}
+
+impl<'a, 'turn, 'd, T: provided::Mutable<'d>> Sequence for &'a mut Packet<'turn, 'd, T> {
+    type First = Head<'a, 'turn, 'd, T::Prefix<'a>>;
+
+    fn take(self, len: NonZero<usize>) -> Result<Self::First, decode::Error> {
+        self.try_take(len).map_err(decode::Error::Packet)
+    }
+}
+
+impl<'a> Sequence for &'a mut &mut [u8] {
+    type First = &'a mut [u8];
+
+    fn take(self, len: NonZero<usize>) -> Result<Self::First, decode::Error> {
+        consume::Error::take_mut(self, len.get()).map_err(decode::Error::Packet)
     }
 }
 
@@ -77,7 +108,7 @@ impl Type {
 
 #[derive(Clone, Copy)]
 struct Proof {
-    ids: packet::raw::Ends,
+    ids: sealed::Ends,
     pn_offset: NonZero<usize>,
 }
 
@@ -87,7 +118,7 @@ pub(crate) const fn is_initial_size(len: usize) -> bool {
 
 struct Route {
     start: usize,
-    ids: packet::raw::Ends,
+    ids: sealed::Ends,
     token: ops::Range<usize>,
     pn_offset: NonZero<usize>,
     len: NonZero<usize>,
@@ -98,7 +129,7 @@ impl Route {
         Self {
             start,
             ids: read.ids.ends(),
-            token: read.token,
+            token: start + read.token.start..start + read.token.end,
             pn_offset: read.pn_offset,
             len: read.packet_len,
         }
@@ -161,25 +192,26 @@ impl<P: buffer::raw::Source> Admission<P> {
         };
         Ok(Self { packet, route })
     }
+}
+
+impl<P: AsRef<[u8]>> Admission<P> {
+    fn ids(&self) -> Ids<'_> {
+        Ids::new(
+            &self.packet.as_ref()[self.route.start..self.route.token.start],
+            self.route.ids,
+        )
+    }
 
     pub fn dcid(&self) -> cid::Ref<'_> {
-        raw::fields(self).0.dcid()
+        self.ids().dcid()
     }
 
     pub fn scid(&self) -> cid::Ref<'_> {
-        raw::fields(self).0.scid()
+        self.ids().scid()
     }
 
     pub fn token(&self) -> &[u8] {
-        raw::fields(self).1
-    }
-
-    pub(crate) fn datagram_len(&self) -> usize {
-        self.packet.as_ref().len()
-    }
-
-    pub(crate) fn is_single(&self) -> bool {
-        self.route.start == 0 && self.route.len.get() == self.packet.as_ref().len()
+        &self.packet.as_ref()[self.route.token.clone()]
     }
 
     pub fn into_inner(self) -> P {
@@ -189,10 +221,56 @@ impl<P: buffer::raw::Source> Admission<P> {
 
 impl<P: buffer::raw::Mutable> Admission<P> {
     pub fn decrypt(
-        self,
+        mut self,
         key: &crypto::Key<kind::Initial, origin::Peer, op::Open>,
     ) -> Result<(Admission<Datagram<P>>, Option<error::Error>), conn::Error> {
-        raw::open(self, key)
+        let mut failure = None;
+        loop {
+            let start = self.route.start;
+            let len = self.route.len.saturating_add(start);
+            let packet = &mut self.packet.as_mut()[start..len.get()];
+            let plain = Protected::<kind::Initial, _>::new(
+                packet,
+                Proof {
+                    ids: self.route.ids,
+                    pn_offset: self.route.pn_offset,
+                },
+            )
+            .decrypt(key, 0);
+            let error = match plain {
+                Ok(plain) => {
+                    let (number, opened) = plain.into_bound();
+                    let (_, body) = opened.into_parts();
+                    let body = start + body.start..start + body.end;
+                    return Ok((
+                        Admission {
+                            packet: Datagram {
+                                packet: self.packet,
+                                initial: Some(Initial { len, number, body }),
+                            },
+                            route: self.route,
+                        },
+                        failure,
+                    ));
+                }
+                Err(error) if error.is_skippable() => error,
+                Err(error) => return Err(error.into()),
+            };
+            let original = self.dcid();
+            match Route::next(self.packet.as_ref(), len.get(), original) {
+                Ok(Some(route)) => {
+                    failure.get_or_insert(error);
+                    self.route = route;
+                }
+                Ok(None) | Err(_) => {
+                    let error = match failure {
+                        Some(first) => first,
+                        None => error,
+                    };
+                    return Err(error.into());
+                }
+            }
+        }
     }
 }
 
@@ -222,18 +300,20 @@ impl<P> Datagram<P> {
 
     pub fn initial<'a>(
         &'a mut self,
-    ) -> Option<Result<Decrypted<kind::Initial, <&'a mut P as raw::Sequence>::First>, decode::Error>>
+    ) -> Option<Result<Decrypted<kind::Initial, <&'a mut P as Sequence>::First>, decode::Error>>
     where
-        &'a mut P: raw::Sequence,
+        &'a mut P: Sequence,
     {
-        use raw::Sequence as _;
-
         let Initial { len, number, body } = self.initial.take()?;
-        Some((&mut self.packet).take(len).map(|packet| Decrypted {
-            packet,
-            packet_number: number,
-            body,
-            marker: marker::PhantomData,
+        Some((&mut self.packet).take(len).map(|packet| {
+            let Ok(packet) = scope::Selection::try_range(packet, body) else {
+                unreachable!("initial")
+            };
+            Decrypted {
+                packet,
+                packet_number: number,
+                marker: marker::PhantomData,
+            }
         }))
     }
 }
@@ -316,9 +396,9 @@ impl<P: buffer::raw::Source> Parsed<P> {
 
     pub(crate) fn scid_ref(&self) -> cid::Ref<'_> {
         match self {
-            Self::Initial(packet) => raw::scid(packet),
-            Self::ZeroRtt(packet) => raw::scid(packet),
-            Self::Handshake(packet) => raw::scid(packet),
+            Self::Initial(packet) => packet.scid_ref(),
+            Self::ZeroRtt(packet) => packet.scid_ref(),
+            Self::Handshake(packet) => packet.scid_ref(),
         }
     }
 }
@@ -335,30 +415,34 @@ impl<K: kind::Long, P> Protected<K, P> {
 
 impl<K: kind::Long, P: buffer::raw::Source> Protected<K, P> {
     pub fn scid(&self) -> cid::Id {
-        raw::scid(self).into_owned()
+        self.scid_ref().into_owned()
+    }
+
+    fn scid_ref(&self) -> cid::Ref<'_> {
+        Ids::new(self.packet.as_ref(), self.proof.ids).scid()
     }
 }
 
 impl<K: kind::Long, P: buffer::raw::Mutable> Protected<K, P> {
     pub fn decrypt<O: qkdf::KeyOrigin>(
-        mut self,
+        self,
         key: &crypto::Key<K, O, op::Open>,
         next: u64,
     ) -> Result<Decrypted<K, P>, error::Error> {
-        let (number, body) = key.open_long(self.packet.as_mut(), self.proof.pn_offset, next)?;
+        let (number, packet) = key
+            .open_long(self.packet, self.proof.pn_offset, next)
+            .map_err(Rejected::discard)?;
         Ok(Decrypted {
-            packet: self.packet,
+            packet,
             packet_number: number,
-            body,
             marker: marker::PhantomData,
         })
     }
 }
 
 pub struct Decrypted<K: kind::Long, P> {
-    packet: P,
+    packet: scope::Selection<P>,
     packet_number: header::Number,
-    body: ops::Range<usize>,
     marker: marker::PhantomData<fn() -> K>,
 }
 
@@ -368,15 +452,16 @@ impl<K: kind::Long, P: buffer::raw::Source> Decrypted<K, P> {
     }
 
     pub fn body(&self) -> &[u8] {
-        raw::body(self)
+        self.packet.as_slice()
     }
 
     pub fn into_parts(self) -> (u64, P, ops::Range<usize>) {
-        (self.packet_number.get(), self.packet, self.body)
+        let (packet, body) = self.packet.into_parts();
+        (self.packet_number.get(), packet, body)
     }
 
-    pub(crate) fn into_bound(self) -> (header::Number, P, ops::Range<usize>) {
-        (self.packet_number, self.packet, self.body)
+    pub(crate) fn into_bound(self) -> (header::Number, scope::Selection<P>) {
+        (self.packet_number, self.packet)
     }
 }
 

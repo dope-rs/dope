@@ -1,13 +1,14 @@
 use crate::common::peer;
 use crate::common::recovery;
 use crate::common::retry;
+use crate::common::suite::drive::ACK_TICK;
 use crate::common::suite::peers::tls;
 use capture::Capture;
-use capture::Connect;
 use capture::Events;
 use capture::Observed;
 use dope::core::driver::route::Id;
-use dope::core::executor::session;
+use dope::core::driver::schedule::clock::Deadline;
+use dope::core::executor::{drive, session};
 use dope::manifold::network::datagram;
 use dope::runtime::shutdown;
 use dope_quic::conn::life::options::Options;
@@ -16,8 +17,8 @@ use dope_quic::runtime::endpoint::config::Config;
 use dope_quic::runtime::endpoint::server;
 use dope_quic::runtime::endpoint::{self, client};
 use dope_quic::runtime::receive;
-use dope_test::harness::Executor;
 use dope_test::harness::scenario::TIMEOUT;
+use dope_test::harness::{Executor, GUARD};
 use dope_test::quic::{Lane, Oracle};
 use load::Load;
 use load::{Fairness, Packets};
@@ -25,7 +26,7 @@ use std::cell::Cell;
 use std::mem;
 use std::net::SocketAddr;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::common::runtime::loopback::{
     APPLICATION_PAYLOAD, App, CLIENT_ROUTE, ENDPOINT, SATURATED_DATAGRAMS, SERVER_ROUTE, capture,
@@ -57,7 +58,6 @@ fn saturated_progress() {
                 .expect("shutdown pair capacity must be available")
                 .split();
             let stop = Rc::new(Cell::new(Some(stop)));
-            let gso = Rc::new(Cell::new((!want_gso).then_some(false)));
             let srv_plan = server::Plan::<SERVER_ROUTE, receive::Copied>::new(
                 "127.0.0.1:0"
                     .parse::<SocketAddr>()
@@ -82,38 +82,31 @@ fn saturated_progress() {
             let claims = (srv_plan.as_ref(), cli_plan.as_ref());
             let config = retry::Events::settings(128, claims)
                 .expect("composed endpoint claims must fit the driver baseline");
-            let (srv_out, cli_out) = {
-                let mut teardown = recovery::Teardown::new([
-                    Id::fixed::<SERVER_ROUTE>(),
-                    Id::fixed::<CLIENT_ROUTE>(),
-                ]);
-                let output = Executor(source, config).try_run(&mut teardown, |core, [d0,d1]: &mut [_;2], seed| {
+            let mut teardown =
+                recovery::Teardown::new([Id::fixed::<SERVER_ROUTE>(), Id::fixed::<CLIENT_ROUTE>()]);
+            let output = Executor(source, config)
+                .try_run(&mut teardown, |core, [d0, d1]: &mut [_; 2], seed| {
                     use crate::common::routes;
                     let seeds = routes(seed);
                     let srv_log = Rc::new(Events::default());
                     let cli_log = Rc::new(Events::default());
                     let elapsed = Rc::new(Cell::new(false));
                     let fair = Rc::new(Fairness::saturated().expect("saturated scenario"));
-                    let (server, client, timeout) = {
+                    let start = core.driver_ref().clock().now();
+                    let mut at = Deadline::from(start);
+                    let timeout = at.try_add(TIMEOUT).expect("fixture deadline range");
+                    let app = {
                         let driver = core.driver();
-                        let timeout = driver
-                            .driver_ref()
-                            .clock()
-                            .now()
-                            .try_add(Duration::from_secs(2))
-                            .expect("fixture deadline range");
                         let socket = srv_plan
-                            .prepare(driver,seeds.0,d0)
+                            .prepare(driver, seeds.0, d0)
                             .expect("server plan must bind its capture and load driver");
                         let server = endpoint::Endpoint::new(
                             socket,
                             Capture {
                                 events: Rc::clone(&srv_log),
                                 stop: Rc::clone(&stop),
-                                connect: None,
                                 timed_out: Rc::clone(&elapsed),
                                 fairness: Rc::clone(&fair),
-                                gso_active: Rc::clone(&gso),
                                 network: srv_net.clone(),
                             },
                             endpoint::Run::new(Load {
@@ -122,38 +115,60 @@ fn saturated_progress() {
                                 pending: None,
                             }),
                         );
-                        let srv_addr = server.local_addr();
+                        let auth = tls::client(key).expect("client TLS authority");
                         let client = cli_plan
                             .bind(
                                 Capture {
                                     events: Rc::clone(&cli_log),
                                     stop: Rc::clone(&stop),
-                                    connect: Some(Connect {
-                                        peer: srv_addr,
-                                        authority: tls::client(key).expect("client TLS authority"),
-                                        params,
-                                    }),
                                     timed_out: Rc::clone(&elapsed),
                                     fairness: Rc::clone(&fair),
-                                    gso_active: Rc::clone(&gso),
                                     network: cli_net.clone(),
                                 },
                                 driver,
-                                seeds.1,d1,
+                                seeds.1,
+                                d1,
                             )
                             .expect("client plan must bind its capture");
-                        (server, client, timeout)
-                    };
-
-                    session::PROPAGATE.run(
-                        core,
                         App {
                             server,
                             client,
+                            connect: Some((auth, params)),
+                            gso_active: (!want_gso).then_some(false),
                             timeout,
+                        }
+                    };
+
+                    let active = session::PROPAGATE.run(
+                        core,
+                        app,
+                        (at, TIMEOUT),
+                        |app| {
+                            let mut prior = 0;
+                            let mut progress = Instant::now();
+                            loop {
+                                let received = fair.received.get();
+                                if received != prior {
+                                    prior = received;
+                                    progress = Instant::now();
+                                } else if progress.elapsed() >= GUARD {
+                                    return Err(drive::Error::Timeout);
+                                }
+                                match app.turn(at)?.wait(at, Duration::ZERO) {
+                                    Err(drive::Error::Shutdown) => break,
+                                    result => result?,
+                                }
+                                if prior == SATURATED_DATAGRAMS
+                                    && let Some(next) = app.inspect().close_at(start.moment_at(at.into_raw()))
+                                    && next > at
+                                {
+                                    at = next;
+                                } else {
+                                    at = at.try_add(ACK_TICK).expect("turn clock");
+                                }
+                            }
+                            Ok(app.inspect().gso_active == Some(true))
                         },
-                        TIMEOUT,
-                        |app| app.run(TIMEOUT).map(|_| ()),
                     )
                     .expect("session completion")
                     .expect("application completion");
@@ -217,14 +232,13 @@ fn saturated_progress() {
                         .expect("every saturated payload must be delivered");
                     assert_eq!(done.delivered(), SATURATED_DATAGRAMS);
                     assert_eq!(done.bytes(), SATURATED_DATAGRAMS * APPLICATION_PAYLOAD);
-                    (srv_done, cli_done)
-                }).expect("domain completion");
-                teardown
-                    .verify()
-                    .expect("both endpoint receive operations must retire exactly once");
-                output
-            };
-            (gso.get() == Some(true), [srv_out, cli_out])
+                    (active, [srv_done, cli_done])
+                })
+                .expect("domain completion");
+            teardown
+                .verify()
+                .expect("both endpoint receive operations must retire exactly once");
+            output
         };
         if !lane.is_gso() {
             assert!(!active);

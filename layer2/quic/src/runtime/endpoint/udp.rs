@@ -1,6 +1,9 @@
 use crate::runtime::mux::handler::Observe;
 use dope::manifold::network::datagram::send;
-use o3::{buffer, depot::queue::ring};
+use o3::{
+    buffer::{self, storage::inline},
+    depot::queue::ring,
+};
 use std::{convert::Infallible, net::SocketAddr, ops::ControlFlow};
 
 /// Classifies a borrowed datagram before QUIC parsing or application buffering.
@@ -14,45 +17,12 @@ pub trait Protocol {
 
 pub struct Off;
 
-#[derive(Debug)]
-pub enum NoBuffer {}
-
-impl AsRef<[u8]> for NoBuffer {
-    fn as_ref(&self) -> &[u8] {
-        match *self {}
-    }
-}
-
-impl buffer::Residency for NoBuffer {
-    fn resident(&self) -> usize {
-        match *self {}
-    }
-}
-
 impl Protocol for Off {
-    type Buffer = NoBuffer;
+    type Buffer = inline::Bytes<0>;
     type Receipt = Infallible;
 
     fn receive(&mut self, _: SocketAddr, _: &[u8]) -> ControlFlow<()> {
         ControlFlow::Continue(())
-    }
-}
-
-#[derive(Debug)]
-pub struct Packet<B, R> {
-    pub buffer: B,
-    pub receipt: R,
-}
-
-impl<B: AsRef<[u8]>, R> AsRef<[u8]> for Packet<B, R> {
-    fn as_ref(&self) -> &[u8] {
-        self.buffer.as_ref()
-    }
-}
-
-impl<B: buffer::Residency, R> buffer::Residency for Packet<B, R> {
-    fn resident(&self) -> usize {
-        self.buffer.resident()
     }
 }
 

@@ -2,12 +2,12 @@ use crate::conn::output::control;
 use crate::wire::frame::decode;
 use crate::{
     conn::{self, wire::path},
-    runtime::routing,
+    runtime::mux::auth::Boundary,
     wire::{packet, varint},
 };
 use o3::depot::capacity;
 use packet::cid;
-use path::reset;
+use path::{origin, reset};
 use std::{iter, mem};
 
 mod sealed;
@@ -24,6 +24,12 @@ pub(super) struct Cid {
     pub(super) id: cid::Id,
     pub(super) reset_token: Option<reset::Token>,
     pub(super) used: bool,
+}
+
+impl AsRef<varint::VarInt> for Cid {
+    fn as_ref(&self) -> &varint::VarInt {
+        &self.sequence
+    }
 }
 
 impl Cid {
@@ -50,7 +56,6 @@ impl Cid {
 pub(in crate::conn) struct Peer {
     pub(super) active: Cid,
     pub(super) spare: Spares,
-    shard: Option<routing::Shard>,
     pub(super) retire_prior_to: varint::VarInt,
     pub(super) reset_tokens_dirty: bool,
 }
@@ -58,19 +63,15 @@ pub(in crate::conn) struct Peer {
 pub(in crate::conn) struct Replacement<'a>(&'a mut Cid, &'a cid::Id);
 
 impl Replacement<'_> {
-    pub(in crate::conn) fn commit(self) -> Result<(), conn::Error> {
+    pub(in crate::conn) fn commit(self) {
         let Self(active, id) = self;
-        if active.sequence != varint::VarInt::ZERO {
-            return Err(conn::Error::ProtocolViolation);
-        }
         active.used = active.used && active.id == *id;
         active.id = *id;
-        Ok(())
     }
 }
 
 impl Peer {
-    pub(super) fn new(initial: cid::Id, shard: Option<routing::Shard>) -> Self {
+    pub(super) fn new(initial: cid::Id) -> Self {
         Self {
             active: Cid {
                 sequence: varint::VarInt::ZERO,
@@ -79,24 +80,20 @@ impl Peer {
                 used: false,
             },
             spare: Spares::new(),
-            shard,
             retire_prior_to: varint::VarInt::ZERO,
             reset_tokens_dirty: false,
         }
     }
 
-    fn validate_id(&self, id: cid::Ref<'_>) -> Result<(), conn::Error> {
-        if !routing::matches_peer(self.shard, id) {
-            return Err(conn::Error::ProtocolViolation);
-        }
-        Ok(())
-    }
-
-    pub(in crate::conn) fn replacement<'a>(
+    pub(in crate::conn) fn replacement<'a, A: Boundary, const RETRY: bool>(
         &'a mut self,
+        origin: &origin::State,
         id: &'a cid::Id,
     ) -> Result<Replacement<'a>, conn::Error> {
-        self.validate_id(id.as_ref_id())?;
+        if self.active.sequence != varint::VarInt::ZERO {
+            return Err(conn::Error::ProtocolViolation);
+        }
+        origin.validate_id::<A, RETRY>(id)?;
         Ok(Replacement(&mut self.active, id))
     }
 
@@ -181,8 +178,9 @@ impl Peer {
         }
     }
 
-    pub(super) fn accept(
+    pub(super) fn accept<A: Boundary>(
         &mut self,
+        origin: &origin::State,
         update: decode::Notice<cid::Id>,
         retire: decode::Retire,
         limit: u64,
@@ -194,13 +192,15 @@ impl Peer {
         if self.active.id.is_empty() {
             return Err(Error::Connection(conn::Error::ProtocolViolation));
         }
-        self.validate_id(id.as_ref_id())
+        origin
+            .validate_id::<A, false>(&id)
             .map_err(Error::Connection)?;
         let token = reset::Token::new(token);
         let prior = self.retire_prior_to.max(prior);
         let mut retained = 0;
         let mut known = false;
-        for cid in iter::once(&self.active).chain(self.spare.iter()) {
+        let live = iter::once(&self.active).chain(self.spare.iter());
+        for cid in live.clone() {
             if cid.sequence == sequence {
                 if !cid.matches(id, token) {
                     return Err(Error::Connection(conn::Error::ProtocolViolation));
@@ -211,8 +211,7 @@ impl Peer {
         }
         let admit = !known && sequence.get() > control.probe.retired() && sequence >= prior;
         let obsolete = (!known && !admit).then_some((sequence, false));
-        let total = retained + usize::from(admit);
-        if total == 0 || total as u64 > limit {
+        if retained == 0 && !admit {
             return Err(Error::Connection(conn::Error::ConnectionIdLimit));
         }
 
@@ -222,43 +221,44 @@ impl Peer {
             reset_token: Some(token),
             used: false,
         });
+        let removed = retained <= self.spare.iter().len();
         let changed = self.active.sequence < prior;
-        let selected = self.spare.selected();
-        let occupied = match selected {
-            Selection::Candidate(cid) | Selection::Previous(cid) if cid.used => Some(cid.sequence),
-            Selection::Idle | Selection::Candidate(_) | Selection::Previous(_) => None,
-        };
-        let promoted = match selected {
-            Selection::Candidate(cid) if pending && changed && cid.sequence >= prior => Some(*cid),
-            _ => None,
-        };
-        let next = if changed {
-            Some(
-                promoted
-                    .or_else(|| {
-                        self.spare
-                            .iter()
-                            .filter(|cid| cid.sequence >= prior && Some(cid.sequence) != occupied)
-                            .copied()
-                            .chain(incoming)
-                            .min_by_key(|cid| cid.sequence)
-                    })
-                    .ok_or(Error::Connection(conn::Error::ConnectionIdUnavailable))?,
-            )
+        let (next, result) = if changed {
+            let selected = self.spare.selected();
+            if let Selection::Candidate(cid) = selected
+                && pending
+                && cid.sequence >= prior
+            {
+                (Some(*cid), path::Migration::Committed)
+            } else {
+                let occupied = match selected {
+                    Selection::Candidate(cid) | Selection::Previous(cid) if cid.used => {
+                        Some(cid.sequence)
+                    }
+                    Selection::Idle | Selection::Candidate(_) | Selection::Previous(_) => None,
+                };
+                let next = self
+                    .spare
+                    .iter()
+                    .filter(|cid| cid.sequence >= prior && Some(cid.sequence) != occupied)
+                    .chain(&incoming)
+                    .min_by_key(|cid| cid.sequence)
+                    .ok_or(Error::Connection(conn::Error::ConnectionIdUnavailable))?;
+                (Some(*next), path::Migration::Pending)
+            }
         } else {
-            None
+            (None, path::Migration::Pending)
         };
-        if prior > self.retire_prior_to || obsolete.is_some() {
+        if removed || obsolete.is_some() {
             control
                 .probe
                 .try_retire(
                     varint::VarInt::saturate(u128::from(prior.get().saturating_sub(1))),
-                    iter::once((self.active.sequence, self.active.sequence >= prior))
-                        .chain(
-                            self.spare
-                                .iter()
-                                .map(|cid| (cid.sequence, cid.sequence >= prior)),
-                        )
+                    removed
+                        .then_some(live)
+                        .into_iter()
+                        .flatten()
+                        .map(|cid| (cid.sequence, cid.sequence >= prior))
                         .chain(obsolete),
                 )
                 .map_err(|reason| match reason {
@@ -266,18 +266,24 @@ impl Peer {
                     capacity::Reason::Allocation(_) => Error::Capacity(reason),
                 })?;
         }
+        let chosen = next.as_ref().map(|cid| cid.sequence);
+        if removed {
+            self.spare
+                .update(prior, chosen, &mut self.reset_tokens_dirty);
+        }
+        if let Some(cid) = incoming
+            && chosen != Some(cid.sequence)
+        {
+            self.spare
+                .try_insert(cid, limit)
+                .map_err(Error::Connection)?;
+        }
         self.retire_prior_to = prior;
-        self.spare
-            .update(prior, next, incoming, &mut self.reset_tokens_dirty);
         if let Some(next) = next {
             self.active = next;
         }
         self.reset_tokens_dirty |= changed;
-        Ok(if promoted.is_some() {
-            path::Migration::Committed
-        } else {
-            path::Migration::Pending
-        })
+        Ok(result)
     }
 
     pub(in crate::conn) fn set_token(&mut self, token: [u8; 16]) {

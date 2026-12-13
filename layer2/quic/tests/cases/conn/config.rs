@@ -1,293 +1,134 @@
-use dope_quic::conn::life::options::capacity::{self, Capacity};
-use dope_quic::conn::life::options::{self, Options};
-
-use dope_quic::proto::param;
+use dope_quic::{
+    conn::life::options::{
+        self, Field, Options,
+        capacity::{self, Capacity},
+    },
+    proto::param,
+    wire::varint::VarInt,
+};
 
 #[test]
 fn param_bounds() {
-    assert!(matches!(
-        param::Set::builder().udp_max(1_199).try_build(),
-        Err(param::Error::OutOfRange {
-            id: 0x03,
-            value: 1_199,
-            minimum: 1_200,
-            ..
-        })
-    ));
-    for value in [21, u64::MAX] {
-        assert!(
-            param::Set::builder().ack_exponent(value).try_build()
-                == Err(param::Error::OutOfRange {
-                    id: 0x0a,
-                    value,
-                    minimum: 0,
-                    maximum: 20,
-                })
+    for (draft, id, value, minimum, maximum) in [
+        (
+            param::Set::builder().udp_max(1199),
+            3,
+            1199,
+            1200,
+            VarInt::MAX,
+        ),
+        (param::Set::builder().ack_exponent(21), 10, 21, 0, 20),
+        (
+            param::Set::builder().ack_exponent(u64::MAX),
+            10,
+            u64::MAX,
+            0,
+            20,
+        ),
+        (param::Set::builder().cid_limit(1), 14, 1, 2, VarInt::MAX),
+    ] {
+        assert_eq!(
+            draft.try_build().err(),
+            Some(param::Error::OutOfRange {
+                id,
+                value,
+                minimum,
+                maximum
+            })
         );
     }
-    assert!(matches!(
-        param::Set::builder().cid_limit(1).try_build(),
-        Err(param::Error::OutOfRange {
-            id: 0x0e,
-            value: 1,
-            minimum: 2,
-            ..
-        })
-    ));
+}
+
+fn rejection<T>(result: Result<T, options::Invalid>) -> (Field, u64, u64, u64) {
+    let error = result.err().expect("invalid configuration");
+    (error.field, error.actual, error.minimum, error.maximum)
 }
 
 #[test]
-fn option_promotion() {
-    let mut draft: options::Config = Default::default();
-    draft.streams.receive_segments = 0;
-    assert!(matches!(
-        Options::try_from(draft),
-        Err(options::Invalid {
-            field: options::Field::ReceiveSegments,
-            actual: 0,
-            minimum: 1,
-            maximum: 65_536,
-        })
-    ));
-    let mut draft: options::Config = Default::default();
-    draft.streams.max_send_bytes = 0;
-    assert!(matches!(
-        Options::try_from(draft),
-        Err(options::Invalid {
-            field: options::Field::SendBytes,
-            actual: 0,
-            minimum: 1,
-            maximum,
-        }) if maximum == usize::MAX as u64
-    ));
-    let mut draft: options::Config = Default::default();
-    draft.path.max_pmtu = 1_199;
-    assert!(matches!(
-        Options::try_from(draft),
-        Err(options::Invalid {
-            field: options::Field::Pmtu,
-            actual: 1_199,
-            minimum: 1_200,
-            maximum: 65_527,
-        })
-    ));
+fn invalid_options() {
+    let max = usize::MAX as u64;
+    for case @ (field, value, ..) in [
+        (Field::Pmtu, 1199, 1200, 65_527),
+        (Field::Pmtu, u64::MAX, 1200, 65_527),
+        (Field::PendingDatagrams, 65_537, 0, 65_536),
+        (Field::IncomingDatagrams, 65_537, 0, 65_536),
+        (Field::StreamEvents, max, 1, 65_536),
+        (Field::ReceiveSegments, 0, 1, 65_536),
+        (Field::ReceiveSegments, 65_537, 1, 65_536),
+        (Field::SendBytes, 0, 1, max),
+        (Field::SendResident, 0, 1, max),
+        (Field::SendSegments, 65_537, 1, 65_536),
+        (Field::LocalBidi, 65_537, 0, 65_536),
+        (Field::LocalUni, 65_537, 0, 65_536),
+    ] {
+        let mut draft = options::Config::default();
+        match field {
+            Field::Pmtu => draft.path.max_pmtu = value,
+            Field::PendingDatagrams => draft.dgrams.pending = value as usize,
+            Field::IncomingDatagrams => draft.dgrams.incoming = value as usize,
+            Field::StreamEvents => draft.streams.events = value as usize,
+            Field::ReceiveSegments => draft.streams.receive_segments = value as usize,
+            Field::SendBytes => draft.streams.max_send_bytes = value as usize,
+            Field::SendResident => draft.streams.max_send_resident = value as usize,
+            Field::SendSegments => draft.streams.send_segments = value as usize,
+            Field::LocalBidi => draft.streams.local_bidi = value as usize,
+            Field::LocalUni => draft.streams.local_uni = value as usize,
+            _ => unreachable!("field"),
+        }
+        assert_eq!(rejection(Options::try_from(draft)), case);
+    }
 }
 
 #[test]
-fn datagram_capacity_proof() {
-    let mut draft: options::Config = Default::default();
-    draft.dgrams.pending = 65_537;
-    assert!(matches!(
-        Options::try_from(draft),
-        Err(options::Invalid {
-            field: options::Field::PendingDatagrams,
-            actual: 65_537,
-            minimum: 0,
-            maximum: 65_536,
-        })
-    ));
-    let mut draft: options::Config = Default::default();
-    draft.dgrams.incoming = 65_537;
-    assert!(matches!(
-        Options::try_from(draft),
-        Err(options::Invalid {
-            field: options::Field::IncomingDatagrams,
-            actual: 65_537,
-            minimum: 0,
-            maximum: 65_536,
-        })
-    ));
-}
+fn parameter_limits() {
+    let limit = 1 << 30;
+    for (draft, expected) in [
+        (
+            param::Set::builder().initial_data(limit + 1),
+            (Field::InitialData, limit + 1, 0, limit),
+        ),
+        (
+            param::Set::builder().cid_limit(9),
+            (Field::ConnectionIds, 9, 2, 8),
+        ),
+        (
+            param::Set::builder().bidi_count(65_537),
+            (Field::PeerBidi, 65_537, 0, 65_536),
+        ),
+        (
+            param::Set::builder().uni_count(65_537),
+            (Field::PeerUni, 65_537, 0, 65_536),
+        ),
+    ] {
+        let params = draft.try_build().expect("transport parameters");
+        assert_eq!(rejection(Options::try_from(params)), expected);
+    }
 
-#[test]
-fn stream_limit_proof() {
-    let mut draft: options::Config = Default::default();
-    draft.streams.receive_segments = 65_537;
-    assert!(matches!(
-        Options::try_from(draft),
-        Err(options::Invalid {
-            field: options::Field::ReceiveSegments,
-            actual: 65_537,
-            minimum: 1,
-            maximum: 65_536,
-        })
-    ));
-    let mut draft: options::Config = Default::default();
-    draft.streams.max_send_resident = 0;
-    assert!(matches!(
-        Options::try_from(draft),
-        Err(options::Invalid {
-            field: options::Field::SendResident,
-            actual: 0,
-            minimum: 1,
-            maximum,
-        }) if maximum == usize::MAX as u64
-    ));
-    let mut draft: options::Config = Default::default();
-    draft.streams.send_segments = 65_537;
-    assert!(matches!(
-        Options::try_from(draft),
-        Err(options::Invalid {
-            field: options::Field::SendSegments,
-            actual: 65_537,
-            minimum: 1,
-            maximum: 65_536,
-        })
-    ));
-}
-
-#[test]
-fn path_limit_proof() {
-    let params = (param::Set::builder()
-        .initial_data((1 << 30) + 1)
-        .try_build())
-    .expect("fixture transport parameters");
-    assert!(matches!(
-        Options::try_from(params),
-        Err(options::Invalid {
-            field: options::Field::InitialData,
-            actual: 1_073_741_825,
-            minimum: 0,
-            maximum: 1_073_741_824,
-        })
-    ));
-    let params =
-        (param::Set::builder().cid_limit(9).try_build()).expect("fixture transport parameters");
-    assert!(matches!(
-        Options::try_from(params),
-        Err(options::Invalid {
-            field: options::Field::ConnectionIds,
-            actual: 9,
-            minimum: 2,
-            maximum: 8,
-        })
-    ));
-}
-
-#[test]
-fn stream_count_proof() {
-    let params = (param::Set::builder().bidi_count(65_537).try_build())
-        .expect("fixture transport parameters");
-    assert!(matches!(
-        Options::try_from(params),
-        Err(options::Invalid {
-            field: options::Field::PeerBidi,
-            actual: 65_537,
-            minimum: 0,
-            maximum: 65_536,
-        })
-    ));
-    let params = (param::Set::builder().uni_count(65_537).try_build())
-        .expect("fixture transport parameters");
-    assert!(matches!(
-        Options::try_from(params),
-        Err(options::Invalid {
-            field: options::Field::PeerUni,
-            actual: 65_537,
-            minimum: 0,
-            maximum: 65_536,
-        })
-    ));
-    let params = (param::Set::builder()
+    let mut draft = options::Config::default();
+    draft.path.params = param::Set::builder()
         .bidi_count(65_536)
         .uni_count(65_536)
-        .try_build())
-    .expect("fixture transport parameters");
-    let mut draft: options::Config = Default::default();
-    draft.path.params = params;
+        .try_build()
+        .expect("maximum stream counts");
     draft.streams.local_bidi = 65_536;
     draft.streams.local_uni = 65_536;
     assert!(Options::try_from(draft).is_ok());
 }
 
 #[test]
-fn packet_journal() {
-    assert!(matches!(
-        Capacity::<capacity::Packet>::try_from(1),
-        Err(options::Invalid {
-            field: options::Field::PacketJournal,
-            actual: 1,
-            minimum: 2,
-            maximum: 65_535,
-        })
-    ));
-    assert!(Capacity::<capacity::Packet>::try_from(2).is_ok());
-    assert!(matches!(
-        Capacity::<capacity::Packet>::try_from(65_536),
-        Err(options::Invalid {
-            field: options::Field::PacketJournal,
-            actual: 65_536,
-            minimum: 2,
-            maximum: 65_535,
-        })
-    ));
-}
+fn journal_bounds() {
+    fn check<R: capacity::Role>(field: Field, min: usize) {
+        for value in [min - 1, 65_536] {
+            assert_eq!(
+                rejection(Capacity::<R>::try_from(value)),
+                (field, value as u64, min as u64, 65_535)
+            );
+        }
+        assert!(Capacity::<R>::try_from(min).is_ok());
+    }
 
-#[test]
-fn crypto_journal() {
-    assert!(matches!(
-        Capacity::<capacity::Crypto>::try_from(0),
-        Err(options::Invalid {
-            field: options::Field::CryptoJournal,
-            actual: 0,
-            minimum: 1,
-            maximum: 65_535,
-        })
-    ));
-    assert!(Capacity::<capacity::Crypto>::try_from(1).is_ok());
-    assert!(matches!(
-        Capacity::<capacity::Crypto>::try_from(65_536),
-        Err(options::Invalid {
-            field: options::Field::CryptoJournal,
-            actual: 65_536,
-            minimum: 1,
-            maximum: 65_535,
-        })
-    ));
-}
-
-#[test]
-fn control_journal() {
-    assert!(matches!(
-        Capacity::<capacity::Control>::try_from(31),
-        Err(options::Invalid {
-            field: options::Field::ControlJournal,
-            actual: 31,
-            minimum: 32,
-            maximum: 65_535,
-        })
-    ));
-    assert!(Capacity::<capacity::Control>::try_from(32).is_ok());
-    assert!(matches!(
-        Capacity::<capacity::Control>::try_from(65_536),
-        Err(options::Invalid {
-            field: options::Field::ControlJournal,
-            actual: 65_536,
-            minimum: 32,
-            maximum: 65_535,
-        })
-    ));
-}
-
-#[test]
-fn stream_journal() {
-    assert!(matches!(
-        Capacity::<capacity::Stream>::try_from(31),
-        Err(options::Invalid {
-            field: options::Field::StreamJournal,
-            actual: 31,
-            minimum: 32,
-            maximum: 65_535,
-        })
-    ));
-    assert!(Capacity::<capacity::Stream>::try_from(32).is_ok());
-    assert!(matches!(
-        Capacity::<capacity::Stream>::try_from(65_536),
-        Err(options::Invalid {
-            field: options::Field::StreamJournal,
-            actual: 65_536,
-            minimum: 32,
-            maximum: 65_535,
-        })
-    ));
+    check::<capacity::Packet>(Field::PacketJournal, 2);
+    check::<capacity::Crypto>(Field::CryptoJournal, 1);
+    check::<capacity::Control>(Field::ControlJournal, 32);
+    check::<capacity::Stream>(Field::StreamJournal, 32);
 }

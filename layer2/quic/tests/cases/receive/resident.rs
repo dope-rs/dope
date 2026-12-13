@@ -16,33 +16,41 @@ use dope_quic::{
     },
     proto::param,
     runtime::receive,
-    wire::stream::Id,
+    wire::{frame, stream::Id},
 };
 use std::time::Duration;
 
 #[test]
 fn shares_one_resident() {
     let code = Some(Code::from_u8(7));
-    for (prior, control, stopped) in [
-        (None, bytes::RESIDENT_CREDIT, None),
-        (None, bytes::RESIDENT_STOP, code),
-        (Some(bytes::RESIDENT_CREDIT), bytes::RESIDENT_CREDIT, None),
-        (Some(&[0x0a, 0, 0][..]), bytes::RESIDENT_STOP, code),
+    let data: &[u8] = &[0x0a, 0, 1, bytes::RESIDENT_DATA[0]];
+    let credit = bytes::RESIDENT_CREDIT;
+    let stop = bytes::RESIDENT_STOP;
+    let max = frame::TYPE_MAX_STREAM_DATA;
+    let mixed: &[u8] = &[max, 4, 2, 0x0a, 0, 0, max, 0, 2];
+    for (prior, frames, stopped, count) in [
+        (None, [data, credit], None, 1),
+        (None, [credit, data], None, 1),
+        (None, [data, stop], code, 1),
+        (None, [stop, data], code, 1),
+        (Some(credit), [data, credit], None, 1),
+        (Some(&[0x0a, 0, 0][..]), [data, stop], code, 1),
+        (None, [data, mixed], None, 2),
     ] {
         let params = param::Set::builder()
             .initial_data(4)
             .local_bidi(1)
             .remote_bidi(1)
-            .bidi_count(1)
+            .bidi_count(count)
             .try_build()
-            .expect("one peer stream");
+            .expect("peer streams");
         let mut draft: options::Config = Default::default();
         draft.path.params = params;
         draft.streams.local_bidi = 0;
         draft.streams.local_uni = 0;
         draft.streams.receive_segments = 1;
         relay::Events::try_run::<receive::Copied>(
-            Options::try_from(draft).expect("one resident slot"),
+            Options::try_from(draft).expect("exact resident capacity"),
             Duration::from_secs(5),
             |app, peer, socket, remote, handle, _, bound| {
                 let id = Id::new(0).expect("peer stream");
@@ -56,9 +64,9 @@ fn shares_one_resident() {
                     })
                     .expect("first half published");
                 }
-                let mut frames = Vec::from([0x0a, 0, 1, bytes::RESIDENT_DATA[0]]);
-                frames.extend_from_slice(control);
-                let packet = peer.packet(&frames).expect("stream and control packet");
+                let packet = peer
+                    .packet(&frames.concat())
+                    .expect("stream and control packet");
                 relay::send(socket, remote, None, &packet).expect("both stream halves");
                 wait_for(app, bound, WAIT, |Step(mut endpoint, step)| {
                     assert!(endpoint.handler().received.is_empty());
@@ -73,6 +81,10 @@ fn shares_one_resident() {
                         };
                         assert_eq!(conn.view().try_stopped(id), Ok(stopped));
                         assert_eq!(bytes, bytes::RESIDENT_DATA);
+                        if count == 2 {
+                            let other = Id::new(4).expect("send only");
+                            assert!(conn.registry().handle(other).is_some());
+                        }
                         true
                     })
                 })

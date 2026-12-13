@@ -17,25 +17,25 @@ use crate::{
 };
 use o3::base::cell::region::Identity;
 
-pub struct Receiver<'a, 'conn, 'd, B: Recv, const TRACKED: usize> {
+pub struct Receiver<'a, 'conn, 'd, B: Recv, const TRACKED: usize, Z = ()> {
     pub(super) streams: &'a mut Streams<'d, B>,
     pub(super) control: &'a mut control::State,
     pub(super) effects: &'a mut conn::Effects<TRACKED>,
     pub(super) closing: bool,
-    pub(super) brand: Identity<'conn>,
+    pub(super) brand: Identity<'conn, 0, Z>,
 }
 
-impl<'conn, B: Recv, const TRACKED: usize> Receiver<'_, 'conn, '_, B, TRACKED> {
-    pub fn hold(mut self, id: id::Identity<'conn, 1>) -> Option<Held<'conn, B>> {
+impl<'conn, B: Recv, const TRACKED: usize, Z> Receiver<'_, 'conn, '_, B, TRACKED, Z> {
+    pub fn hold(mut self, id: id::Identity<'conn, 1, Z>) -> Option<Held<'conn, B, Z>> {
         self.take(id.id()).0
     }
 
-    pub fn hold_eof(mut self, id: id::Identity<'conn, 1>) -> (Option<Held<'conn, B>>, bool) {
+    pub fn hold_eof(mut self, id: id::Identity<'conn, 1, Z>) -> (Option<Held<'conn, B, Z>>, bool) {
         let (held, eof) = self.take(id.id());
         (held, eof || self.streams.is_recv_done(id.id()))
     }
 
-    pub fn recv<D: Destination<B>>(self, id: id::Identity<'conn, 1>, dst: D) -> D::Output {
+    pub fn recv<D: Destination<B>>(self, id: id::Identity<'conn, 1, Z>, dst: D) -> D::Output {
         let id = id.id();
         let result = 'read: {
             if self.closing {
@@ -59,7 +59,7 @@ impl<'conn, B: Recv, const TRACKED: usize> Receiver<'_, 'conn, '_, B, TRACKED> {
         result
     }
 
-    fn take(&mut self, id: Id) -> (Option<Held<'conn, B>>, bool) {
+    fn take(&mut self, id: Id) -> (Option<Held<'conn, B, Z>>, bool) {
         let outcome = 'take: {
             if self.closing {
                 break 'take (None, false);
@@ -78,8 +78,8 @@ impl<'conn, B: Recv, const TRACKED: usize> Receiver<'_, 'conn, '_, B, TRACKED> {
 
     pub fn try_hold_eof(
         mut self,
-        handle: resident::Handle<'conn>,
-    ) -> Result<(Option<Held<'conn, B>>, bool), resident::Stale> {
+        handle: resident::Handle<'conn, Z>,
+    ) -> Result<(Option<Held<'conn, B, Z>>, bool), resident::Stale> {
         let outcome = 'take: {
             let Streams { state, events } = &mut *self.streams;
             let mut slots = state.receive.map.parts();
@@ -100,12 +100,12 @@ impl<'conn, B: Recv, const TRACKED: usize> Receiver<'_, 'conn, '_, B, TRACKED> {
     fn publish(
         &mut self,
         (held, eof): (Option<map::Held<B>>, bool),
-    ) -> (Option<Held<'conn, B>>, bool) {
+    ) -> (Option<Held<'conn, B, Z>>, bool) {
         self.effects.insert(conn::Effects::STREAMS);
         (held.map(|held| Held::new(held, self.brand)), eof)
     }
 
-    pub fn poll_event(&mut self) -> Option<event::Item<'conn>> {
+    pub fn poll_event(&mut self) -> Option<event::Item<'conn, Z>> {
         if self.closing {
             return None;
         }

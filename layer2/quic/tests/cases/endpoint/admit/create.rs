@@ -1,6 +1,7 @@
 use crate::common::peer::udp;
 use crate::common::{
     peer::{self, Initial},
+    protocol::INSTALL,
     recovery,
     retry::{BIND, Events},
     suite::mux::Reject,
@@ -16,7 +17,6 @@ use dope::core::{
 use dope_quic::{
     conn::life::options::Options,
     errors,
-    proto::cid::Rotation,
     runtime::{
         endpoint::{config::Config, server},
         receive,
@@ -30,12 +30,7 @@ use std::time::Duration;
 
 const ENDPOINT: Config = Config {
     max_conns: 2,
-    outgoing_capacity: 8,
-    outgoing_bytes_capacity: 16 << 10,
-    packet_buffer_slots: 8,
-    packet_buffer_bytes: 2048,
-    cid_rotation: Rotation::disabled(),
-    opening_lifetime: None,
+    ..INSTALL
 };
 
 #[test]

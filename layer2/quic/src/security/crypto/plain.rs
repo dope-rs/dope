@@ -1,9 +1,9 @@
 use crate::wire::packet::header;
 
-/// The adjacent header and body borrowed from one admitted packet.
-pub(crate) struct Plain<'packet> {
-    pub(super) head: &'packet [u8],
-    pub(super) body: &'packet mut [u8],
+use o3::buffer::bytes::scope;
+
+pub(crate) struct Plain<P> {
+    pub(super) packet: scope::Selection<P>,
     pub(super) packet_number: header::Number,
     pub(super) first: u8,
 }

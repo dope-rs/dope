@@ -10,8 +10,7 @@ use dope::core::{
 use dope::manifold::network::datagram::{RejectCause, send};
 use o3::{
     base::Either,
-    buffer,
-    depot::queue::ring,
+    buffer::{self, pool::borrowed::Frozen},
     mem::{quota, slot},
 };
 use std::{marker, net, pin};
@@ -23,12 +22,9 @@ use crate::{
         wire::ingress::events,
     },
     errors,
-    proto::{
-        cid,
-        datagram::{Sealed, Size},
-    },
+    proto::{cid, datagram::Size},
     runtime::{
-        endpoint::{self, Endpoint, Interest, Payload, Schedule, Transport, owner, udp},
+        endpoint::{self, Host, Interest, Schedule, Transport, owner, sealed::Pending, udp},
         mux::{
             auth,
             handler::{self, Observe, SocketEvent, writable, writable::Interest as _},
@@ -41,21 +37,17 @@ use crate::{
     wire::packet::cid::Id,
 };
 pub(in crate::runtime::endpoint) mod buffers;
+mod sealed;
+pub(in crate::runtime::endpoint) use sealed::Sealed;
 pub(in crate::runtime::endpoint) mod idle;
 pub(in crate::runtime::endpoint) mod run;
+pub(in crate::runtime::endpoint) mod spec;
 
-pub(super) struct Front<'a>(pub(super) ring::raw::Front<'a, Flight>);
-
-impl buffer::Residency for Front<'_> {
-    fn resident(&self) -> usize {
-        self.0.get().resident()
-    }
-}
-
-pub struct Native<'d, const ID: u8, H, B = Vec<u8>, Q = Sealed<'d>, U: udp::Protocol = udp::Off>
+pub struct Native<'d, const ID: u8, H, B = Vec<u8>, Q = Frozen<'d>, U: udp::Protocol = udp::Off>
 where
     B: stream::Recv,
     Q: buffer::Residency + buffer::raw::Source,
+    endpoint::Wire<Q, U>: 'd,
     H: handler::Handler<'d, ID, B, id::Driver<'d>>,
 {
     pub(super) udp: U,
@@ -98,7 +90,7 @@ where
         mux.open(now, peer, auth, config, dcid)
     }
 
-    pub(super) fn has_output(&self, pending: &endpoint::raw::Pending) -> bool {
+    pub(super) fn has_output(&self, pending: &Pending) -> bool {
         (self.pooled.is_some() || !pending.is_empty()) && self.flush.is_open()
     }
 
@@ -134,7 +126,7 @@ where
                     observer.observe(SocketEvent::Receive(this.state.domain(), error));
                 }
                 if matches!(error, ReceiveError::Submit(error)
-                    if error.cause() == SubmitCause::IdentityExhausted)
+                    if error.cause() != SubmitCause::Full)
                     && !mux.state.lifecycle.shutting_down
                 {
                     self.stop(mux);
@@ -165,7 +157,7 @@ where
             events::Sink<id::Handle<id::Driver<'d>, ID>, &'peer net::SocketAddr>,
     {
         let failed = matches!(&outcome, send::Outcome::Submit(error)
-            if error.cause() == SubmitCause::IdentityExhausted);
+            if error.cause() != SubmitCause::Full);
         let gso_fail = matches!(&outcome, send::Outcome::GsoFailed(_));
         let this = mux.as_mut().project();
         if let Some(observer) = H::observer(this.handler, handler::Interest::Socket) {
@@ -179,37 +171,28 @@ where
             ));
         }
         'reclaim: {
-            let mut packet = match send::Payload::take(done).into_inner() {
-                Payload::Owned(bytes) => bytes,
-                Payload::Retry(suffix) => suffix.into_storage(),
-                Payload::Udp(packet) => {
-                    packet.receipt.observe(outcome);
+            let packet = match send::Payload::take(done).into_inner() {
+                Either::Left(packet) => packet,
+                Either::Right(Either::Right(packet)) => {
+                    let (_bytes, receipt) = packet.into_parts();
+                    receipt.observe(outcome);
                     break 'reclaim;
                 }
-                Payload::Pooled(_) => break 'reclaim,
+                Either::Right(Either::Left(_)) => break 'reclaim,
             };
             let state = mux.as_mut().project().state;
-            if gso_fail {
-                for (position, epoch, path) in endpoint::raw::Gso::participants(&mut packet) {
-                    let Some(row) = state
-                        .table
-                        .registry
-                        .entries
-                        .get_mut((position.get() - 1) as usize)
-                    else {
-                        continue;
-                    };
-                    if !row.value.metadata().matches(epoch) {
-                        continue;
+            if gso_fail && let Either::Right(Either::Left(batch)) = &packet {
+                let entries = &mut state.table.registry.entries;
+                for (position, epoch, path) in batch.records() {
+                    if let Some((current, slot)) = entries.get_mut(position.into())
+                        && current == epoch
+                    {
+                        slot.reject_gso(path);
                     }
-                    let Some(slot) = row.value.get_mut() else {
-                        continue;
-                    };
-                    slot.reject_gso(path);
                 }
             }
             if !FINAL {
-                state.outgoing.cache.recycle(packet);
+                state.outgoing.cache.recycle(Flight::storage(packet));
             }
         }
         if failed && !mux.state.lifecycle.shutting_down {
@@ -219,7 +202,7 @@ where
 }
 
 impl<'d, const ID: u8, H, B, A, M, Q, U: udp::Protocol>
-    Endpoint<'d, ID, H, B, A, M, Native<'d, ID, H, B, Q, U>>
+    endpoint::Endpoint<'d, ID, endpoint::Bundle<H, A, M, Native<'d, ID, H, B, Q, U>>>
 where
     H: handler::Handler<'d, ID, B, id::Driver<'d>>,
     B: Storage<'d>,
@@ -234,14 +217,12 @@ where
             packet,
             state,
             server,
-            retry,
         } = socket;
         Self {
             input: datagram,
             mux: router::Router {
                 state,
                 server,
-                retry,
                 handler,
             },
             app,
@@ -265,25 +246,28 @@ where
     }
 }
 
-impl<'d, H, const ID: u8, B, A, M, Q, U: udp::Protocol>
-    Endpoint<'d, ID, H, B, A, M, Native<'d, ID, H, B, Q, U>>
+impl<'d, H, const ID: u8, B, Q, U: udp::Protocol> Native<'d, ID, H, B, Q, U>
 where
     H: handler::Handler<'d, ID, B, id::Driver<'d>>,
     B: Storage<'d>,
-    M: owner::Binding<'d, ID>,
     Q: buffer::Residency + buffer::raw::Source,
     for<'h, 'peer> pin::Pin<&'h mut H>:
         events::Sink<id::Handle<id::Driver<'d>, ID>, &'peer net::SocketAddr>,
 {
-    pub(in crate::runtime::endpoint) fn output(
-        mut self: pin::Pin<&mut Self>,
+    fn network<A, M: owner::Binding<'d, ID>>(
+        mut endpoint: pin::Pin<&mut Host<'d, ID, H, B, A, M, Q, U>>,
+        source: idle::Net,
+        now: clock::Moment<'d>,
         work: Work<'_, 'd>,
         quantum: &mut Quantum,
     ) -> quota::Admission<bool>
     where
-        Self: Schedule<'d>,
+        Host<'d, ID, H, B, A, M, Q, U>: Schedule<'d, ID>,
     {
-        let mut host = self.as_mut().project();
+        if source == idle::Net::Transport {
+            return endpoint.project().mux.transport(now, work);
+        }
+        let mut host = endpoint.as_mut().project();
         let mut socket = host.input.as_mut();
         if !host.transport.flush.is_open() {
             return quota::Admission::Empty;
@@ -312,14 +296,14 @@ where
             match source {
                 Either::Left((pending, interest)) => {
                     grant = credit.one();
-                    addr = pending.0.get().0;
-                    bytes = pending.as_ref().len();
+                    addr = pending.get().0;
+                    bytes = pending.get().1.as_ref().len();
                     shape = handler::Shape::Plain;
-                    owner = match socket.as_mut().queue_to(pending, addr) {
+                    owner = match socket.as_mut().sender_mut().queue_slot(pending) {
                         Ok(owner) => owner,
                         Err(rejected) => {
                             H::Writable::exchange(interest, writable::Receipt::Ready);
-                            break 'send rejected.cause();
+                            break 'send rejected;
                         }
                     };
                     if H::Writable::exchange(interest, writable::Receipt::Idle)
@@ -330,14 +314,14 @@ where
                     }
                 }
                 Either::Right(front) => {
-                    let flight = front.get();
-                    let count = flight.packet_count();
+                    let (flight, target) = front.get();
+                    let count = flight.packet_count().into();
                     let Some(reserved) = credit.try_reserve(count) else {
                         return quota::Admission::Item(true);
                     };
                     grant = reserved;
-                    addr = flight.addr();
-                    bytes = flight.byte_len();
+                    addr = target.addr;
+                    bytes = flight.as_ref().len();
                     shape = match flight.segment_size() {
                         None => handler::Shape::Plain,
                         Some(size) => handler::Shape::Segmented {
@@ -345,13 +329,9 @@ where
                             datagrams: count,
                         },
                     };
-                    owner = match socket
-                        .as_mut()
-                        .sender_mut()
-                        .payload::<_, endpoint::Wire<Q, U>>(Front(front), addr)
-                    {
+                    owner = match socket.as_mut().sender_mut().queue_front(front, addr) {
                         Ok(owner) => owner,
-                        Err(rejected) => break 'send rejected.cause(),
+                        Err(rejected) => break 'send rejected,
                     };
                     outgoing.pending.consume(count, bytes);
                 }
@@ -366,9 +346,7 @@ where
                 ));
             }
             drop(permit);
-            return quota::Admission::Item(
-                <Self as Schedule<'d>>::commit(self, grant).is_exhausted(),
-            );
+            return quota::Admission::Item(endpoint.commit(grant).is_exhausted());
         };
         host.transport.flush.block();
         match error {
@@ -381,41 +359,38 @@ where
         if let Some(observer) = H::observer(this.handler.as_mut(), handler::Interest::Socket) {
             observer.observe(SocketEvent::Rejected(this.state.domain(), error));
         }
-        let this = self.project();
-        this.transport.stop(this.mux);
+        host.transport.stop(host.mux);
         quota::Admission::Item(true)
     }
 
-    pub(super) fn retire(
-        self: pin::Pin<&mut Self>,
+    pub(super) fn retire<M>(
+        &mut self,
+        mut mux: pin::Pin<&mut router::Router<'d, H, ID, B, M>>,
+        mut input: pin::Pin<&mut endpoint::SocketState<'d, ID, Q, U>>,
         work: maint::Work<'_, 'd>,
         now: clock::Moment<'d>,
-    ) {
-        let mut this = self.project();
-        while let Some((owner, outcome, done)) = this.input.as_mut().sender_mut().retire(work) {
-            this.transport.settle::<false, _>(
-                this.mux.as_mut(),
-                send::Owner::Queued(owner),
-                outcome,
-                done,
-                now,
-            );
+    ) where
+        M: auth::Mode<'d, ID, Identity = id::Driver<'d>>,
+    {
+        while let Some((owner, outcome, done)) = input.as_mut().sender_mut().retire(work) {
+            self.settle::<false, _>(mux.as_mut(), send::Owner::Queued(owner), outcome, done, now);
         }
     }
 
-    pub(super) fn drive_native(
-        mut self: pin::Pin<&mut Self>,
+    pub(super) fn drive<A, M: owner::Binding<'d, ID>>(
+        mut endpoint: pin::Pin<&mut Host<'d, ID, H, B, A, M, Q, U>>,
         now: clock::Moment<'d>,
         work: Work<'_, 'd>,
         driver: &mut driver::Local<'d>,
     ) where
-        Self: Schedule<'d, Context = Quantum>,
+        Host<'d, ID, H, B, A, M, Q, U>: Schedule<'d, ID, Context = Quantum>,
     {
-        if self.as_ref().get_ref().mux.state.lifecycle.shutting_down {
-            self.drain(now, work);
+        let this = endpoint.as_mut().project();
+        if this.mux.state.lifecycle.shutting_down {
+            endpoint.drain(now, work);
             return;
         }
-        self.as_mut().project().transport.flush.open();
-        self.drive_work(now, work, driver, &mut Quantum::new());
+        this.transport.flush.open();
+        endpoint.drive_work(now, work, driver, &mut Quantum::new());
     }
 }

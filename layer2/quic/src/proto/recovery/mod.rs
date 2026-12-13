@@ -3,7 +3,7 @@ pub(crate) mod pacer;
 pub(crate) mod pmtud;
 pub(crate) mod reno;
 
-use o3::base::time::DurationExt as _;
+use o3::base::time::Amount;
 use std::{cmp::Ordering, ops::ControlFlow, time};
 
 use crate::conn::Timing;
@@ -28,7 +28,7 @@ impl Default for RttTracker {
             latest_rtt: None,
             min_rtt: None,
             smoothed_rtt: None,
-            rttvar: time::Duration::ZERO.average::<2>(INITIAL_RTT),
+            rttvar: Amount::<2>::average(time::Duration::ZERO, INITIAL_RTT),
         }
     }
 }
@@ -49,12 +49,12 @@ impl RttTracker {
         let (smoothed, variance, result) = match prior {
             None => (
                 adjusted,
-                time::Duration::ZERO.average::<2>(adjusted),
+                Amount::<2>::average(time::Duration::ZERO, adjusted),
                 ControlFlow::Break(()),
             ),
             Some(prev) => (
-                prev.average::<8>(adjusted),
-                self.rttvar.average::<4>(Self::difference(prev, adjusted).1),
+                Amount::<8>::average(prev, adjusted),
+                Amount::<4>::average(self.rttvar, Self::difference(prev, adjusted).1),
                 ControlFlow::Continue(()),
             ),
         };
@@ -96,6 +96,7 @@ impl RttTracker {
         let smoothed = self.smoothed_rtt.unwrap_or(INITIAL_RTT);
         let latest = self.latest_rtt.unwrap_or(smoothed);
         let max_rtt = if smoothed > latest { smoothed } else { latest };
-        Ok(Timing::try_add(max_rtt, time::Duration::ZERO.average::<8>(max_rtt))?.max(GRANULARITY))
+        let extra = Amount::<8>::average(time::Duration::ZERO, max_rtt);
+        Ok(Timing::try_add(max_rtt, extra)?.max(GRANULARITY))
     }
 }

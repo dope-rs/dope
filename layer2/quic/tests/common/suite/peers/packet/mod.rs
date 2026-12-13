@@ -201,7 +201,7 @@ impl Session {
             if first & 0x80 == 0 {
                 return Ok(Some(wire));
             }
-            let packet = long::raw::Sequence::first(&mut wire).map_err(Error::Header)?;
+            let packet = long::Sequence::first(&mut wire).map_err(Error::Header)?;
             let source = packet.scid();
             self.receive_long(packet, first, source, socket, remote, ticket)?;
         }
@@ -323,7 +323,7 @@ impl Session {
         key: &Key<kind::ZeroRtt, origin::Peer, op::Open>,
         expected: &[u8],
         taken: &mut usize,
-    ) -> Result<(), Error> {
+    ) -> Result<u64, Error> {
         let packet = match long::Parsed::parse(wire).map_err(Error::Header)? {
             long::Parsed::ZeroRtt(packet) => packet,
             long::Parsed::Initial(_) => return Err(Error::Epoch(Epoch::Initial)),
@@ -332,7 +332,8 @@ impl Session {
         let packet = packet
             .decrypt(key, self.received[2])
             .map_err(Error::Crypto)?;
-        self.received[2] = self.received[2].max(packet.number() + 1);
+        let number = packet.number();
+        self.received[2] = self.received[2].max(number + 1);
         let mut rest = packet.body();
         while let Some((&tag, tail)) = rest.split_first() {
             let mut cursor = Cursor::new(tail);
@@ -362,7 +363,7 @@ impl Session {
             }
             rest = cursor.rest();
         }
-        Ok(())
+        Ok(number)
     }
 
     pub fn read_crypto(&mut self, epoch: Epoch, cursor: &mut Cursor<'_>) -> Result<(), Error> {

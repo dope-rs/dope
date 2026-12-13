@@ -8,6 +8,7 @@ use dope::core::{driver::result::SubmitCause, io::datagram::ReceiveError};
 use crate::client;
 use crate::client::life;
 use crate::client::protocol;
+use crate::client::sealed::Store;
 use crate::conn::{
     id, scope,
     stream::{BoundEvent, Event},
@@ -27,13 +28,13 @@ use writable::Interest as _;
 pub struct Bridge<'d, const DOMAIN: u8, P: protocol::Protocol<'d>, B> {
     #[pin]
     protocol: P,
-    pub(super) table: client::raw::Store<'d, DOMAIN>,
+    pub(super) table: Store<'d, DOMAIN>,
     backoff: B,
     writable: <P::Writable as writable::Interest>::State,
 }
 
 impl<'d, const DOMAIN: u8, P: protocol::Protocol<'d>, B: client::Backoff> Bridge<'d, DOMAIN, P, B> {
-    pub(super) fn new(protocol: P, table: client::raw::Store<'d, DOMAIN>, backoff: B) -> Self {
+    pub(super) fn new(protocol: P, table: Store<'d, DOMAIN>, backoff: B) -> Self {
         Self {
             protocol,
             table,
@@ -55,7 +56,7 @@ impl<'d, const DOMAIN: u8, P: protocol::Protocol<'d>, B: client::Backoff> Bridge
         (this.protocol, this.table)
     }
 
-    pub(super) fn table_mut(self: pin::Pin<&mut Self>) -> &mut client::raw::Store<'d, DOMAIN> {
+    pub(super) fn table_mut(self: pin::Pin<&mut Self>) -> &mut Store<'d, DOMAIN> {
         self.project().table
     }
 
@@ -299,7 +300,7 @@ where
 
     fn close(
         self: pin::Pin<&mut Self>,
-        close: handler::Close<'_>,
+        close: handler::Close,
         (): (),
         handle: id::Handle<id::Driver<'d>, DOMAIN>,
     ) {
@@ -347,7 +348,7 @@ where
             handler::SocketEvent::Receive(_, error) => {
                 let this = self.project();
                 if let ReceiveError::Submit(error) = error
-                    && error.cause() == SubmitCause::IdentityExhausted
+                    && error.cause() != SubmitCause::Full
                 {
                     this.table.fail(protocol::Failure::Submit(error));
                 }
@@ -362,7 +363,7 @@ where
             handler::SocketEvent::Settled(endpoint, _, peer, outcome, payload, _) => {
                 let this = self.project();
                 if let send::Outcome::Submit(error) = outcome
-                    && error.cause() == SubmitCause::IdentityExhausted
+                    && error.cause() != SubmitCause::Full
                 {
                     this.table.fail(protocol::Failure::Submit(*error));
                 } else if P::SEND_ERRORS

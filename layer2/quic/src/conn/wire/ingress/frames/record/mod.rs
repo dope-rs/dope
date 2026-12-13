@@ -1,22 +1,24 @@
 use crate::errors::{self, detail};
 use crate::stream::Recv;
-use o3::buffer::{self, storage::NonEmpty};
+use o3::{
+    base::cell::region,
+    buffer::{self, storage::NonEmpty},
+    depot::array::init,
+};
 use std::{mem, ops};
 
 use crate::conn::{
     self,
     stream::{resident, state::Stop},
     wire::{
-        ingress::{
-            bodies::{Packet, sealed::project},
-            events, frames,
-        },
+        ingress::{bodies::Packet, events, frames},
         path::local,
     },
 };
 use crate::wire::ranges::plan;
 use crate::{
     proto::recovery::{numbers, pmtud},
+    runtime::mux::auth::Boundary,
     wire::{frame, packet::cid, stream, varint},
 };
 use frame::{ack::ranges, body, close, decode};
@@ -47,11 +49,14 @@ impl PayloadPlan {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub(in crate::conn) struct Reserve {
     /// Packet bytes and at most MAX existing one-datagram gaps become ready.
     pub(in crate::conn) bytes: u32,
     pub(in crate::conn) gaps: u16,
+    pub(in crate::conn) notice: Option<frame::Boundary>,
+    first: u8,
+    last: u8,
 }
 
 /// A row's kind, immutable identity, and kind-specific admission remain together.
@@ -105,17 +110,16 @@ struct Datagram {
     payload: Option<PayloadPlan>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 enum Status {
     Drop,
-    Stream,
+    Stream(Option<Reserve>),
     Transient,
 }
 
 pub(in crate::conn) struct StreamRecord {
     pub(in crate::conn) offset: varint::VarInt,
     wire: ops::Range<u16>,
-    pub(in crate::conn) reserve: Reserve,
     pub(in crate::conn) boundary: frame::Boundary,
     pub(in crate::conn) key: Option<resident::Key>,
     pub(in crate::conn) payload: PayloadPlan,
@@ -164,7 +168,7 @@ impl FrameRecord<'_> {
 
     pub(in crate::conn) fn stream(&self) -> Option<&StreamRecord> {
         match &self.kind {
-            Kind::Stream(stream) if stream.admission == Status::Stream => Some(stream),
+            Kind::Stream(stream) if matches!(stream.admission, Status::Stream(_)) => Some(stream),
             _ => None,
         }
     }
@@ -189,6 +193,7 @@ fn reject<I: Copy, F: Copy, E: events::Sink<I, F>>(
 }
 
 pub(in crate::conn::wire::ingress) fn ingest<
+    A: Boundary,
     P: buffer::raw::Source,
     const DOMAIN: u8,
     B: Recv,
@@ -211,15 +216,13 @@ where
 {
     use frames::Disposition;
 
-    let meta = packet.meta;
-    let (cid, bytes) = project(packet, route);
-
     if input.protocol.egress.lifecycle.state.is_closing() {
         if input.protocol.egress.lifecycle.received().is_continue() {
             input.mark(conn::Effects::TRANSMIT);
         }
         return Ok(());
     }
+    let meta = packet.meta;
     let epoch = meta.epoch();
     let local = input.peer.local;
     let Some(fresh) = epoch
@@ -228,6 +231,7 @@ where
     else {
         return Ok(());
     };
+    let (cid, bytes) = packet.project(route);
     let slots = input
         .receive
         .datagram_capacity
@@ -237,63 +241,83 @@ where
     let mut elicit = false;
     let work = &mut scratch.storage;
     let buffers = &mut work.buffers;
-    let result = work.records.with(bytes, |mut records| {
-        let body = records.body();
-        if let Some(error) = records.read(meta.kind(), local, slots, max, &mut elicit)? {
-            return reject(error, observer);
-        }
-        let now = meta.now;
-        if let Some(index) = records.close
-            && let Kind::ConnectionClose { code, reason } = &records.get(index).kind
-        {
-            let conn = &mut *input;
-            check::validate(
-                &conn.streams.state,
-                records.as_slice(),
-                epoch.bind(&conn.protocol.egress.recovery.spaces).next_pn,
-                cid.as_ref(),
-            )?;
-            let reason = body::resolve(body, reason.clone()).map_err(conn::Error::FrameBody)?;
-            use crate::conn::life::status::phase::Close;
-            use close::Code;
-            use o3::alloc::VecExt as _;
-
-            let mut buffer = mem::take(&mut conn.scratch.frames);
-            buffer.clear();
-            let reason = if buffer.capacity() < reason.len() {
-                drop(buffer);
-                match Vec::try_new(reason.len()) {
-                    Ok(mut owned) => {
-                        owned.extend_from_slice(reason);
-                        Ok(owned)
-                    }
-                    Err(error) => Err(error),
+    let storage = &mut work.records;
+    let result = region::Seed::scope(&mut *storage.frames, |keys, frames| {
+        region::Seed::scope(&mut storage.receives, |recv, receives| {
+            region::Seed::scope(&mut storage.sends, |send, sends| {
+                let mut records = Records {
+                    body: bytes,
+                    payloads: Default::default(),
+                    close: None,
+                    frames: &mut init::Prefix::new(frames, keys),
+                    receives: &mut init::Prefix::new(receives, recv),
+                    sends: &mut init::Prefix::new(sends, send),
+                };
+                if let Some(error) = records.read(meta.kind(), local, slots, max, &mut elicit)? {
+                    return reject(error, observer);
                 }
-            } else {
-                buffer.extend_from_slice(reason);
-                Ok(buffer)
-            };
-            conn.protocol.egress.lifecycle.pending_close = Some(match *code {
-                Code::Application(error) => Close::PeerApplication {
-                    error_code: error,
-                    reason,
-                },
-                Code::Transport {
-                    error_code: error,
-                    frame_type: kind,
-                } => Close::PeerTransport {
-                    error_code: error,
-                    frame_type: kind,
-                    reason,
-                },
-            });
-            if conn.drain().is_break() {
-                conn.mark(conn::Effects::LIFECYCLE);
-            }
-            conn.try_terminal(now)?;
-            return Ok(frames::Disposition::Drop);
-        }
-        apply::packet(input, &mut records, buffers, meta, cid, source, observer)
+                if let Some(index) = records.close
+                    && let Kind::ConnectionClose { code, reason } = &records.get(index).kind
+                {
+                    let conn = &mut *input;
+                    check::validate(
+                        &conn.streams.state,
+                        records.as_slice(),
+                        epoch.bind(&conn.protocol.egress.recovery.spaces).next_pn,
+                        cid.as_ref(),
+                    )?;
+                    let reason =
+                        body::resolve(bytes, reason.clone()).map_err(conn::Error::FrameBody)?;
+                    use crate::conn::life::status::phase::Close;
+                    use close::Code;
+                    use o3::alloc::Global;
+
+                    let mut buffer = mem::take(&mut conn.scratch.frames);
+                    buffer.clear();
+                    let reason = if buffer.capacity() < reason.len() {
+                        drop(buffer);
+                        match Global.try_vec(reason.len()) {
+                            Ok(mut owned) => {
+                                owned.extend_from_slice(reason);
+                                Ok(owned)
+                            }
+                            Err(error) => Err(error),
+                        }
+                    } else {
+                        buffer.extend_from_slice(reason);
+                        Ok(buffer)
+                    };
+                    conn.protocol.egress.lifecycle.pending_close = Some(match *code {
+                        Code::Application(error) => Close::PeerApplication {
+                            error_code: error,
+                            reason,
+                        },
+                        Code::Transport {
+                            error_code: error,
+                            frame_type: kind,
+                        } => Close::PeerTransport {
+                            error_code: error,
+                            frame_type: kind,
+                            reason,
+                        },
+                    });
+                    if conn.drain().is_break() {
+                        conn.mark(conn::Effects::LIFECYCLE);
+                    }
+                    conn.try_terminal(meta.now)?;
+                    return Ok(frames::Disposition::Drop);
+                }
+                apply::packet::<A, DOMAIN, B, TRACKED, S, J, F, E>(
+                    input,
+                    &mut records,
+                    buffers,
+                    meta,
+                    cid,
+                    source,
+                    observer,
+                )
+            })
+        })
     });
     let machine = &mut *input;
     let result = match result {

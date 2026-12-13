@@ -1,4 +1,4 @@
-use crate::common::runtime::Error;
+use crate::common::{runtime::Error, suite};
 use dope_quic::runtime::mux::handler::writable;
 use dope_quic::runtime::mux::{Disposition, handler::Change};
 pub mod client;
@@ -79,10 +79,7 @@ impl<'d, const ID: u8, C: Default> handler::Handler<'d, ID, RecvBuffer<'d>, id::
         handle: id::Handle<id::Driver<'d>, ID>,
         change: Change<clock::Moment<'d>>,
     ) -> Disposition {
-        if let Change::Established(_) = change {
-            *self.project().ready = Some(handle);
-        }
-        Disposition::Accept
+        suite::ready(self.project().ready, handle, change)
     }
 
     fn packet_error(self: Pin<&mut Self>, _: SocketAddr, error: errors::Receive, _: usize) {
@@ -98,10 +95,7 @@ impl<'d, const ID: u8, C> release::Sink<id::Handle<id::Driver<'d>, ID>>
 
 impl<I, P, const ID: u8, C> events::Certificate<I, P> for Pin<&mut Events<'_, ID, C>> {
     fn certificate(&mut self, _: I, _: P, error: &rustls::Error) {
-        self.as_mut()
-            .project()
-            .error
-            .get_or_insert_with(|| Error::Certificate(error.clone()));
+        Error::certificate(self.as_mut().project().error, error);
     }
 
     fn packets(&mut self) -> Option<&mut (impl events::Packet<P> + '_)> {
@@ -111,9 +105,6 @@ impl<I, P, const ID: u8, C> events::Certificate<I, P> for Pin<&mut Events<'_, ID
 
 impl<P, const ID: u8, C> events::Packet<P> for Pin<&mut Events<'_, ID, C>> {
     fn packet(&mut self, _: P, _: usize, detail: &Diagnostic) {
-        self.as_mut()
-            .project()
-            .error
-            .get_or_insert_with(|| Error::Diagnostic(detail.clone()));
+        Error::diagnostic(self.as_mut().project().error, detail);
     }
 }

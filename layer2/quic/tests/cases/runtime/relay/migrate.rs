@@ -1,5 +1,5 @@
 use crate::common::{
-    peer::{raw, udp},
+    peer::{early, raw, udp},
     protocol, recovery,
     retry::{BIND, ENDPOINT, Events},
     runtime::relay,
@@ -77,13 +77,12 @@ fn validates_ticket_change() {
                 .bind(bind, &pool, &mut events, core.driver(), seeds.0, d0)
                 .expect("relay endpoint");
             let remote = server.local_addr();
-            relay::send(
-                &socket,
-                remote,
-                Some(original),
-                &client.initial().expect("Initial"),
-            )
-            .expect("initial relay input");
+            let credit = {
+                let mut flight = early(&packet::CID, &[0x58; 8]);
+                flight.extend_from_slice(&client.initial().expect("Initial"));
+                relay::send(&socket, remote, Some(original), &flight).expect("initial relay input");
+                flight.len() as u64
+            };
             let bound: Bound<Span> = TIMEOUT.into();
             PROPAGATE
                 .run(core, server, TIMEOUT, |app| {
@@ -113,6 +112,17 @@ fn validates_ticket_change() {
                                     prefix == original.as_bytes() || prefix == changed.as_bytes()
                                 );
                                 let previous = prefix == original.as_bytes();
+                                if phase == 0 {
+                                    let handle = server.handler().created[0];
+                                    let (_, _, view) =
+                                        server.inspect(handle).expect("initial route");
+                                    let activity = &view.output().activity;
+                                    assert!(!activity.peer_address_validated);
+                                    assert_eq!(activity.amplification_received, credit);
+                                    let end = 6 + usize::from(inner[5]);
+                                    assert_eq!(&inner[6..end], &packet::CID);
+                                    phase = 1;
+                                }
                                 let Some(packet) = client
                                     .receive(inner, &socket, remote, Some(original))
                                     .expect("native framed output")
@@ -130,11 +140,11 @@ fn validates_ticket_change() {
                                     let frame = item.expect("native frame");
                                     match frame {
                                         Item::Challenge(nonce) => {
-                                            assert!(phase >= 2);
+                                            assert!(phase >= 3);
                                             nonces[usize::from(!previous)] = Some(nonce);
                                         }
                                         Item::Datagram(data) => {
-                                            assert_eq!(phase, 4);
+                                            assert_eq!(phase, 5);
                                             assert_eq!(prefix, changed.as_bytes());
                                             assert_eq!(data, b"migrated");
                                             seen = true;
@@ -157,14 +167,14 @@ fn validates_ticket_change() {
                                     }
                                 }
                             }
-                            if phase == 0 {
+                            if phase == 1 {
                                 let packet = match client.finish(None) {
                                     Err(packet::Error::NotDone) => break 'pending,
                                     result => result.expect("handshake finish"),
                                 };
                                 relay::send(&socket, remote, Some(original), &packet)
                                     .expect("handshake finish");
-                                phase = 1;
+                                phase = 2;
                             }
                             let Some(&handle) = server.handler().established.first() else {
                                 break 'pending;
@@ -176,7 +186,7 @@ fn validates_ticket_change() {
                                 .path()
                                 .ingress()
                                 .peer();
-                            if phase == 1 {
+                            if phase == 2 {
                                 assert_eq!(active, Some(Peer::relayed(physical, original)));
                                 let notice = protocol::notice_with_id(
                                     1,
@@ -194,8 +204,8 @@ fn validates_ticket_change() {
                                 assert_eq!(packet[0] & 0x80, 0);
                                 relay::send(&socket, remote, Some(changed), &packet)
                                     .expect("changed ticket input");
-                                phase = 2;
-                            } else if phase == 2 {
+                                phase = 3;
+                            } else if phase == 3 {
                                 assert_eq!(
                                     active,
                                     Some(Peer::relayed(physical, original)),
@@ -212,15 +222,15 @@ fn validates_ticket_change() {
                                         relay::send(&socket, remote, Some(ticket), &packet)
                                             .expect("response on its challenged route");
                                     }
-                                    phase = 3;
+                                    phase = 4;
                                 }
-                            } else if phase == 3 && active == Some(Peer::relayed(physical, changed))
+                            } else if phase == 4 && active == Some(Peer::relayed(physical, changed))
                             {
                                 server
                                     .connections(step.now())
                                     .try_datagram(handle, b"migrated".to_vec())
                                     .expect("application output");
-                                phase = 4;
+                                phase = 5;
                             }
                             if seen {
                                 assert_eq!(active, Some(Peer::relayed(physical, changed)));
@@ -238,12 +248,7 @@ fn validates_ticket_change() {
                 })
                 .expect("session retirement")
                 .expect("native application");
-            assert!(
-                events.socket_failures.is_none(),
-                "{:?}",
-                events.socket_failures
-            );
-            assert!(events.received.is_empty(), "{:?}", events.received);
+            events.assert_io();
         })
         .expect("QUIC driver and receive retirement");
 }

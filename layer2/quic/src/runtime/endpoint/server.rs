@@ -1,9 +1,8 @@
-use crate::proto::datagram;
 use crate::runtime::endpoint::owner;
 use std::net;
 
 use dope::core::driver;
-use o3::depot::capacity;
+use o3::{buffer::pool::borrowed::Frozen, depot::capacity};
 
 use crate::conn::id;
 use crate::conn::life::{accept, options};
@@ -75,38 +74,32 @@ impl<'g, const ID: u8, R: receive::Policy> Plan<'g, ID, R> {
             .map_err(endpoint::PlanError::Connection)?;
         Self::new(bind, source, opts, config)
     }
-
-    pub fn with_early(
-        bind: net::SocketAddr,
-        source: rustls::ServerConfig,
-        opts: options::Options,
-        cap: capacity::Limit<{ early::CAPACITY }>,
-        config: config::Config,
-    ) -> Result<Self, endpoint::PlanError> {
-        let mut plan = Self::new(bind, source, opts, config)?;
-        plan.early = Some(cap);
-        Ok(plan)
-    }
 }
 
 impl<'g, const ID: u8, R: receive::Policy, L: routing::LocalRoute, U: udp::Protocol>
     Plan<'g, ID, R, L, U>
 {
+    pub fn with_early(mut self, cap: capacity::Limit<{ early::CAPACITY }>) -> Self {
+        self.early = Some(cap);
+        self
+    }
+
     /// Enables segmentation before this server admits traffic; the default is off.
     pub fn enable_gso(mut self) -> Result<Self, manage::GsoError> {
         self.endpoint.capacity.gso = Some(manage::gso_limits()?);
         Ok(self)
     }
 
-    pub fn bind<'pool, 'd, H>(
+    pub fn bind<'pool: 'd, 'd, H>(
         self,
         events: H,
         driver: &mut driver::Local<'d>,
         seed: endpoint::Seed<'d, ID>,
         domains: &'d mut endpoint::Domains,
-    ) -> endpoint::Bound<'d, ID, H, R, endpoint::Idle, owner::Owned<L>, datagram::Sealed<'pool>, U>
+    ) -> endpoint::Bound<'d, ID, H, R, endpoint::Idle, owner::Owned<L>, Frozen<'pool>, U>
     where
         'g: 'd,
+        endpoint::Packet<U>: 'd,
         H: handler::Handler<'d, ID, R::Buffer<'d>, id::Driver<'d>>,
     {
         let socket = self.prepare(driver, seed, domains)?;
@@ -121,14 +114,15 @@ impl<'g, const ID: u8, R: receive::Policy, L: routing::LocalRoute, U: udp::Proto
         driver::Binding::new(driver.timer(), self.endpoint.capacity.owners())
     }
 
-    pub fn prepare<'pool, 'd, H>(
+    pub fn prepare<'pool: 'd, 'd, H>(
         self,
         driver: &mut driver::Local<'d>,
         seed: endpoint::Seed<'d, ID>,
         domains: &'d mut endpoint::Domains,
-    ) -> endpoint::Prepared<'d, ID, H, R, owner::Owned<L>, datagram::Sealed<'pool>, U>
+    ) -> endpoint::Prepared<'d, ID, H, R, owner::Owned<L>, Frozen<'pool>, U>
     where
         'g: 'd,
+        endpoint::Packet<U>: 'd,
         H: handler::Handler<'d, ID, R::Buffer<'d>, id::Driver<'d>>,
     {
         let auth = accept::Authority::from_parts(self.source, self.connection, self.early)

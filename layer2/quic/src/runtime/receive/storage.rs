@@ -21,7 +21,7 @@ pub trait Storage<'d>: Input<'d> {
         router: Pin<&mut Router<'d, H, ID, Self, M>>,
         from: net::SocketAddr,
         input: crate::Inbound<'_, 'd, ID>,
-        socket: &socket::raw::State<'d, KeyTag<ID>, impl buffer::raw::Source>,
+        socket: &socket::State<'d, KeyTag<ID>, impl buffer::raw::Source>,
         now: time::Instant,
     ) -> Result<(), errors::Receive>
     where
@@ -36,7 +36,7 @@ impl<'d> Storage<'d> for Vec<u8> {
         router: Pin<&mut Router<'d, H, ID, Self, M>>,
         from: net::SocketAddr,
         mut input: crate::Inbound<'_, 'd, ID>,
-        _: &socket::raw::State<'d, KeyTag<ID>, impl buffer::raw::Source>,
+        _: &socket::State<'d, KeyTag<ID>, impl buffer::raw::Source>,
         now: time::Instant,
     ) -> Result<(), errors::Receive>
     where
@@ -54,7 +54,7 @@ impl<'d, const ADAPTIVE: bool> Storage<'d> for stream::RecvBuffer<'d, ADAPTIVE> 
         router: Pin<&mut Router<'d, H, ID, Self, M>>,
         from: net::SocketAddr,
         input: crate::Inbound<'_, 'd, ID>,
-        socket: &socket::raw::State<'d, KeyTag<ID>, impl buffer::raw::Source>,
+        socket: &socket::State<'d, KeyTag<ID>, impl buffer::raw::Source>,
         now: time::Instant,
     ) -> Result<(), errors::Receive>
     where

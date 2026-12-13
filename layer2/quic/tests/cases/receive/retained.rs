@@ -52,10 +52,8 @@ const ENDPOINT: Config = Config {
 enum Pending {
     Queue,
     Queued,
-    Compact,
-    CompactRead,
-    Large,
-    LargeRead,
+    Datagram { large: bool },
+    DatagramRead { large: bool },
     Stream,
     StreamRead { data: stream::Id, gate: stream::Id },
 }
@@ -67,10 +65,10 @@ enum Pending {
 struct Receiver<'d> {
     #[pin]
     #[app(control)]
-    server: endpoint::Endpoint<'d, 0, Events<'d, 0, State<'d>>, RecvBuffer<'d>>,
+    server: crate::Host<'d, 0, Events<'d, 0, State<'d>>, RecvBuffer<'d>>,
     #[pin]
     #[app(control)]
-    client: endpoint::Endpoint<'d, 1, Events<'d, 1, ()>, RecvBuffer<'d>>,
+    client: crate::Host<'d, 1, Events<'d, 1, ()>, RecvBuffer<'d>>,
     #[dispatcher(state)]
     connect: Option<(SocketAddr, clients::Authority, param::Set)>,
     #[dispatcher(state)]
@@ -137,55 +135,40 @@ impl<'d> Receiver<'d> {
                         conn.packets().pop_datagram().is_none(),
                         "one admitted DATAGRAM"
                     );
-                    *pending = Some(Pending::Compact);
+                    *pending = Some(Pending::Datagram { large: false });
                 }
-                Pending::Compact => {
+                Pending::Datagram { large } => {
                     assert_live(sender.connections(now), client, |mut conn| {
-                        conn.packets()
-                            .try_datagram(b"compact".to_vec())
-                            .expect("compact payload");
+                        let payload = if large {
+                            vec![0xa5; 1000]
+                        } else {
+                            b"compact".to_vec()
+                        };
+                        conn.packets().try_datagram(payload).expect("payload");
                         conn.packets()
                             .try_datagram(b"owner lifetime barrier".to_vec())
                             .expect("next input");
                     });
-                    *pending = Some(Pending::CompactRead);
+                    *pending = Some(Pending::DatagramRead { large });
                 }
-                Pending::CompactRead => {
+                Pending::DatagramRead { large } => {
                     let (first, barrier) = match take_pair(&mut state.datagram, &mut conn) {
                         ControlFlow::Break(pair) => pair,
                         ControlFlow::Continue(flow) => {
-                            *pending = Some(Pending::CompactRead);
+                            *pending = Some(step);
                             return flow;
                         }
                     };
                     assert_eq!(barrier.as_ref(), b"owner lifetime barrier");
-                    assert_eq!(first.as_ref(), b"compact");
-                    assert_eq!(first.resident(), b"compact".len());
-                    *pending = Some(Pending::Large);
-                }
-                Pending::Large => {
-                    assert_live(sender.connections(now), client, |mut conn| {
-                        conn.packets()
-                            .try_datagram(vec![0xa5; 1000])
-                            .expect("large payload");
-                        conn.packets()
-                            .try_datagram(b"owner lifetime barrier".to_vec())
-                            .expect("next input");
+                    *pending = Some(if large {
+                        assert_eq!(first.as_ref(), &[0xa5; 1000]);
+                        assert!(first.resident() >= ENDPOINT.packet_buffer_bytes as usize);
+                        Pending::Stream
+                    } else {
+                        assert_eq!(first.as_ref(), b"compact");
+                        assert_eq!(first.resident(), b"compact".len());
+                        Pending::Datagram { large: true }
                     });
-                    *pending = Some(Pending::LargeRead);
-                }
-                Pending::LargeRead => {
-                    let (first, barrier) = match take_pair(&mut state.datagram, &mut conn) {
-                        ControlFlow::Break(pair) => pair,
-                        ControlFlow::Continue(flow) => {
-                            *pending = Some(Pending::LargeRead);
-                            return flow;
-                        }
-                    };
-                    assert_eq!(barrier.as_ref(), b"owner lifetime barrier");
-                    assert_eq!(first.as_ref(), &[0xa5; 1000]);
-                    assert!(first.resident() >= ENDPOINT.packet_buffer_bytes as usize);
-                    *pending = Some(Pending::Stream);
                 }
                 Pending::Stream => {
                     let (data, gate) = assert_live(sender.connections(now), client, |mut conn| {
@@ -338,7 +321,7 @@ fn retains_receive_owners() {
 struct Pooled<'d, 'tls> {
     #[pin]
     #[app(control)]
-    server: endpoint::Endpoint<
+    server: crate::Host<
         'd,
         0,
         Events<'d, 0, Option<RecvBuffer<'d>>>,
@@ -348,14 +331,8 @@ struct Pooled<'d, 'tls> {
     >,
     #[pin]
     #[app(control)]
-    client: endpoint::Endpoint<
-        'd,
-        1,
-        Events<'d, 1, ()>,
-        RecvBuffer<'d>,
-        endpoint::Idle,
-        owner::Pooled<'tls>,
-    >,
+    client:
+        crate::Host<'d, 1, Events<'d, 1, ()>, RecvBuffer<'d>, endpoint::Idle, owner::Pooled<'tls>>,
     #[dispatcher(state)]
     connect: Option<(SocketAddr, &'tls clients::Pool, param::Set)>,
     #[dispatcher(state)]

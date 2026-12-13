@@ -3,7 +3,7 @@ use std::{cell::Cell, net::UdpSocket, time::Duration};
 
 use crate::common::{
     peer, recovery,
-    retry::{BIND, ENDPOINT, Events, failure, timing},
+    retry::{BIND, ENDPOINT, Events, budget, failure, timing},
     suite::peers::tls,
 };
 use dope::core::{
@@ -56,10 +56,7 @@ fn retains_retry_failure() {
                         },
                         &mut events,
                         timing::Backoff(&retries),
-                        client::Config {
-                            event_budget: 1,
-                            retry_budget: 1,
-                        },
+                        budget(1),
                     )
                     .bind(plan, driver, seeds.1, d1)
                     .expect("bound client");

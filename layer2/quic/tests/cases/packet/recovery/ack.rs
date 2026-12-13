@@ -91,39 +91,12 @@ fn ack_survives_pressure() -> Result<(), peer::Setup> {
         now = start
             .checked_add(delay)
             .ok_or(peer::Setup::Deadline(start, delay))?;
-        let (packets, result) = Packets::new(&mut client).send(now);
-        result.expect("client settling output");
-        for mut packet in packets {
-            Packets::new(&mut server)
-                .recv(&mut work, packet.as_mut(), now)
-                .expect("server settling input");
-        }
-        let (packets, result) = Packets::new(&mut server).send(now);
-        result.expect("server settling output");
-        for mut packet in packets {
-            Packets::new(&mut client)
-                .recv(&mut work, packet.as_mut(), now)
-                .expect("client settling input");
-        }
+        Connections::exchange(&mut server, &mut client, &mut work, now)?;
     }
-    assert_eq!(
-        client
-            .view()
-            .output()
-            .recovery
-            .packet_journals
-            .count(Epoch::Application),
-        0
-    );
-    assert_eq!(
-        server
-            .view()
-            .output()
-            .recovery
-            .packet_journals
-            .count(Epoch::Application),
-        0
-    );
+    for endpoint in [&client, &server] {
+        let journals = &endpoint.view().output().recovery.packet_journals;
+        assert_eq!(journals.count(Epoch::Application), 0);
+    }
     now += Duration::from_secs(1);
 
     for byte in 0..128_u8 {
@@ -137,46 +110,39 @@ fn ack_survives_pressure() -> Result<(), peer::Setup> {
         let (packets, result) =
             Packets::new(&mut client).send_into(&mut bytes, &mut ranges, now, 64, 1_200);
         result.expect("congestion output");
+        let view = client.view();
+        let output = view.output();
         assert!(
-            client.view().output().recovery.packet_journals.flight()
-                <= client.view().output().cc.metrics().window(),
+            output.recovery.packet_journals.flight() <= output.cc.metrics().window(),
             "ordinary output must fit the congestion window",
         );
         if packets.len() == 0 {
             break;
         }
-        now = client.view().send_at(now + Duration::from_nanos(1));
+        now = view.send_at(now + Duration::from_nanos(1));
     }
-    let full = client.view().output().recovery.packet_journals.flight();
+    let output = client.view().output();
+    let full = output.recovery.packet_journals.flight();
+    let metrics = output.cc.metrics();
     assert!(
-        full > 0
-            && client.view().output().cc.metrics().window() - full
-                < client.view().output().cc.metrics().current_mtu(),
+        full > 0 && metrics.window() - full < metrics.current_mtu(),
         "closed congestion window: in_flight={full}, cwnd={}",
-        client.view().output().cc.metrics().window(),
+        metrics.window(),
     );
 
-    Packets::new(&mut server)
-        .try_datagram(vec![0x7a])
-        .expect("ACK stimulus");
+    for byte in [0x7a, 0x7b] {
+        Packets::new(&mut server)
+            .try_datagram(vec![byte])
+            .expect("ACK stimulus");
+    }
     let (packets, result) =
         Packets::new(&mut server).send_into(&mut bytes, &mut ranges, now, 1, 1_200);
     result.expect("ACK stimulus output");
     assert_eq!(packets.len(), 1);
-    assert_eq!(
-        server
-            .view()
-            .output()
-            .recovery
-            .packet_journals
-            .count(Epoch::Application),
-        1
-    );
-    for packet in packets {
-        Packets::new(&mut client)
-            .recv(&mut work, packet, now)
-            .expect("ACK stimulus input");
-    }
+    let journals = &server.view().output().recovery.packet_journals;
+    assert_eq!(journals.count(Epoch::Application), 1);
+    peer::deliver(Packets::new(&mut client), &mut work, packets, now)
+        .map_err(peer::Setup::ClientInput)?;
 
     let ack_at = now + Duration::from_millis(25);
     {
@@ -188,15 +154,6 @@ fn ack_survives_pressure() -> Result<(), peer::Setup> {
     assert_eq!(
         client.view().output().recovery.packet_journals.flight(),
         full
-    );
-    assert_eq!(
-        server
-            .view()
-            .output()
-            .recovery
-            .packet_journals
-            .count(Epoch::Application),
-        1
     );
 
     let measure = Tracker::begin();
@@ -211,19 +168,146 @@ fn ack_survives_pressure() -> Result<(), peer::Setup> {
         full,
         "ACK carries no pending eliciting work"
     );
+    peer::deliver(Packets::new(&mut server), &mut work, packets, ack_at)
+        .map_err(peer::Setup::ServerInput)?;
+    let journals = &server.view().output().recovery.packet_journals;
+    assert_eq!(journals.count(Epoch::Application), 0);
+
+    let probe_at = client.view().next_timer().expect("client PTO").max(ack_at);
+    let (packets, result) =
+        Packets::new(&mut server).send_into(&mut bytes, &mut ranges, probe_at, 1, 1_200);
+    result.expect("second stimulus");
+    assert_eq!(packets.len(), 1);
+    peer::deliver(Packets::new(&mut client), &mut work, packets, probe_at)
+        .map_err(peer::Setup::ClientInput)?;
+    client.try_loss(probe_at).expect("arm client probes");
+    let (packets, result) =
+        Packets::new(&mut client).send_into(&mut bytes, &mut ranges, probe_at, 3, 1_200);
+    result.expect("probes under pressure");
+    assert_eq!(packets.len(), 2);
+    let mut flight = full;
     for packet in packets {
+        flight += packet.len() as u64;
         Packets::new(&mut server)
-            .recv(&mut work, packet, ack_at)
-            .expect("ACK input");
+            .recv(&mut work, packet, probe_at)
+            .expect("probe with pending ACK");
     }
     assert_eq!(
-        server
-            .view()
-            .output()
-            .recovery
-            .packet_journals
-            .count(Epoch::Application),
-        0
+        client.view().output().recovery.packet_journals.flight(),
+        flight
     );
+    assert_eq!(server.view().output().recovery.packet_journals.flight(), 0);
+
+    let (packets, result) =
+        Packets::new(&mut server).send_into(&mut bytes, &mut ranges, probe_at, 1, 1_200);
+    result.expect("probe ACK");
+    assert_eq!(packets.len(), 1);
+    peer::deliver(Packets::new(&mut client), &mut work, packets, probe_at)
+        .map_err(peer::Setup::ClientInput)?;
+    assert_eq!(client.view().output().recovery.packet_journals.flight(), 0);
+    Ok(())
+}
+
+#[test]
+fn retains_probe_prefix() -> Result<(), peer::Setup> {
+    use crate::common::suite::peers::config::Parameters as _;
+    use dope_quic::conn::{
+        life::options::Options,
+        output::transmit::{Admission, Error},
+    };
+    use o3::alloc::Error::Exhausted;
+
+    let Connections(mut server, mut client, mut work) = Connections::try_new(
+        Options::try_datagram::<1200>()?,
+        Options::try_datagram::<1200>()?,
+        cid::Id::try_from([0x72; 8]).map_err(peer::Setup::Id)?,
+    )?;
+    let mut now = Instant::now() + Duration::from_secs(1);
+    let mut sender = Packets::new(&mut client);
+    for byte in [1, 2] {
+        sender
+            .try_datagram(vec![byte])
+            .map_err(peer::Setup::ClientDatagram)?;
+    }
+    let (empty, result) = Tracker::fail_after(0, || sender.send(now));
+    assert!(empty.is_empty());
+    assert_eq!(
+        result,
+        Err(Error::Admission(Admission::Packets {
+            error: Exhausted,
+            requested: 2,
+        }))
+    );
+    assert_eq!(client.view().output().datagrams.len(), 2);
+    let mut receiver = Packets::new(&mut server);
+    let packets = Admission::Packets {
+        error: Exhausted,
+        requested: 1,
+    };
+    let segments = Admission::Segments {
+        error: Exhausted,
+        requested: 1,
+    };
+    for (split, metadata) in [(false, packets), (true, segments)] {
+        let payload = Admission::Payload {
+            error: Exhausted,
+            requested: 1200,
+        };
+        for (budget, failure) in [(2, metadata), (3, payload)] {
+            if client.view().output().datagrams.is_empty() {
+                Packets::new(&mut client)
+                    .try_datagram(vec![3])
+                    .map_err(peer::Setup::ClientDatagram)?;
+            }
+            let (warm, result) = Packets::new(&mut client).send(now);
+            result.map_err(peer::Setup::ClientOutput)?;
+            for mut packet in warm {
+                receiver
+                    .recv(&mut work, packet.as_mut(), now)
+                    .map_err(peer::Setup::ServerInput)?;
+            }
+            now = client.view().next_timer().expect("probe timeout");
+            client.try_loss(now).expect("arm probes");
+            let mut sender = Packets::new(&mut client);
+            let (mut bytes, mut ranges) = (Vec::new(), Vec::new());
+            for expected in [Err(Error::Admission(failure)), Ok(())] {
+                let mut owned;
+                let (wire, result) = if split {
+                    let (mut output, result) = if expected.is_err() {
+                        let buffers = (&mut bytes, &mut ranges);
+                        Tracker::fail_after(budget, || {
+                            let (data, slots) = buffers;
+                            sender.send_into(data, slots, now, 2, 1200)
+                        })
+                    } else {
+                        sender.send_into(&mut bytes, &mut ranges, now, 2, 1200)
+                    };
+                    assert_eq!(output.len(), 1);
+                    (output.next().expect("probe"), result)
+                } else {
+                    let (output, result) = if expected.is_err() {
+                        Tracker::fail_after(budget, || sender.send(now))
+                    } else {
+                        sender.send(now)
+                    };
+                    assert_eq!(output.len(), 1);
+                    owned = output;
+                    (owned[0].as_mut(), result)
+                };
+                assert_eq!(result, expected);
+                receiver
+                    .recv(&mut work, wire, now)
+                    .map_err(peer::Setup::ServerInput)?;
+                if split {
+                    assert_eq!(bytes.len(), usize::from(ranges[0].end));
+                }
+            }
+            let (acks, result) = receiver.send(now);
+            result.map_err(peer::Setup::ServerOutput)?;
+            peer::deliver(Packets::new(&mut client), &mut work, acks, now)
+                .map_err(peer::Setup::ClientInput)?;
+            assert_eq!(client.view().output().recovery.packet_journals.flight(), 0);
+        }
+    }
     Ok(())
 }

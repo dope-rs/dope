@@ -1,5 +1,8 @@
 use crate::cases::stream::receive::resident;
-use crate::common::{recovery, runtime, suite::owners::Pair};
+use crate::common::{
+    recovery, runtime,
+    suite::owners::{Pair, readable},
+};
 use dope::core::executor::{drive::clock, session};
 use dope::runtime::shutdown;
 use dope_quic::{
@@ -19,47 +22,17 @@ pub(super) fn directions<'case: 'd, 'd>(
     bound: clock::Bound<clock::Span>,
     (request, reverse): (Id, Id),
 ) -> Result<Id, runtime::Error> {
-    let mut inbound = 0;
-    let mut outbound = 0;
+    let mut inbound = b"request".as_slice();
+    let mut outbound = b"frame-body".as_slice();
     Pair::until(app, client, bound, |mut conn, mut sender, _, _, _| {
-        while let Some(event) = conn.receiver().poll_event() {
-            match event {
-                event::Item::Writable => {}
-                event::Item::Readable { id } => {
-                    assert_eq!(id.id(), request);
-                    while let (Some(held), _) = conn.receiver().hold_eof(id) {
-                        let bytes = held.as_ref();
-                        let end = inbound + bytes.len();
-                        assert_eq!(b"request".get(inbound..end), Some(bytes));
-                        inbound = end;
-                        held.release(&mut conn);
-                    }
-                }
-                _ => panic!("request event"),
-            }
-        }
+        readable(&mut conn, request, &mut inbound);
         let received = conn
             .registry()
             .resolve_recv(request)
             .expect("request direction");
         let fin = conn.registry().is_recv_eof(received);
         let otherfin = {
-            while let Some(event) = sender.receiver().poll_event() {
-                match event {
-                    event::Item::Writable => {}
-                    event::Item::Readable { id } => {
-                        assert_eq!(id.id(), reverse);
-                        while let (Some(held), _) = sender.receiver().hold_eof(id) {
-                            let bytes = held.as_ref();
-                            let end = outbound + bytes.len();
-                            assert_eq!(b"frame-body".get(outbound..end), Some(bytes));
-                            outbound = end;
-                            held.release(&mut sender);
-                        }
-                    }
-                    _ => panic!("reverse event"),
-                }
-            }
+            readable(&mut sender, reverse, &mut outbound);
             let received = sender
                 .registry()
                 .resolve_recv(reverse)
@@ -69,8 +42,8 @@ pub(super) fn directions<'case: 'd, 'd>(
         if !fin || !otherfin {
             return ControlFlow::Continue(());
         }
-        assert_eq!(inbound, b"request".len());
-        assert_eq!(outbound, b"frame-body".len());
+        assert!(inbound.is_empty());
+        assert!(outbound.is_empty());
         let send = conn
             .registry()
             .resolve_send(request)
@@ -81,25 +54,10 @@ pub(super) fn directions<'case: 'd, 'd>(
         conn.sender().finish(send).expect("response FIN");
         ControlFlow::Break(())
     })?;
-    let mut read = 0;
+    let mut response = b"response".as_slice();
     let id = Pair::until(app, client, bound, |mut conn, mut sender, _, _, _| {
         let received = {
-            while let Some(event) = sender.receiver().poll_event() {
-                match event {
-                    event::Item::Writable => {}
-                    event::Item::Readable { id } => {
-                        assert_eq!(id.id(), request);
-                        while let (Some(held), _) = sender.receiver().hold_eof(id) {
-                            let bytes = held.as_ref();
-                            let end = read + bytes.len();
-                            assert_eq!(b"response".get(read..end), Some(bytes));
-                            read = end;
-                            held.release(&mut sender);
-                        }
-                    }
-                    _ => panic!("response event"),
-                }
-            }
+            readable(&mut sender, request, &mut response);
             let receive = sender
                 .registry()
                 .resolve_recv(request)
@@ -112,7 +70,7 @@ pub(super) fn directions<'case: 'd, 'd>(
         {
             return ControlFlow::Continue(());
         }
-        assert_eq!(read, b"response".len());
+        assert!(response.is_empty());
         let send = conn
             .registry()
             .resolve_send(request)
@@ -183,12 +141,12 @@ pub(super) fn directions<'case: 'd, 'd>(
         assert_eq!(conn.view().try_done(id), Ok(false));
         ControlFlow::Break((id, other))
     })?;
-    let mut read = Pair::until(app, client, bound, |mut conn, mut sender, _, _, _| {
+    let mut live = Pair::until(app, client, bound, |mut conn, mut sender, _, _, _| {
         if conn.view().try_done(id) != Ok(true) {
             return ControlFlow::Continue(());
         }
         let mut stopped = 0;
-        let mut read = 0;
+        let mut live = b"live".as_slice();
         while let Some(event) = conn.receiver().poll_event() {
             match event {
                 event::Item::Writable => {}
@@ -203,10 +161,7 @@ pub(super) fn directions<'case: 'd, 'd>(
                 event::Item::Readable { id: actual } => {
                     assert_eq!(actual.id(), other);
                     while let (Some(held), _) = conn.receiver().hold_eof(actual) {
-                        let bytes = held.as_ref();
-                        let end = read + bytes.len();
-                        assert_eq!(b"live".get(read..end), Some(bytes));
-                        read = end;
+                        live = live.strip_prefix(held.as_ref()).expect("live payload");
                         held.release(&mut conn);
                     }
                 }
@@ -235,28 +190,13 @@ pub(super) fn directions<'case: 'd, 'd>(
             .expect("independent receive direction");
         assert!(!conn.registry().is_recv_eof(recv));
         while sender.receiver().poll_event().is_some() {}
-        ControlFlow::Break(read)
+        ControlFlow::Break(live)
     })?;
     let id = other;
     let id = Pair::until(app, client, bound, |mut conn, mut sender, _, _, _| {
         resident::writable(&mut sender);
-        while let Some(event) = conn.receiver().poll_event() {
-            match event {
-                event::Item::Writable => {}
-                event::Item::Readable { id: actual } => {
-                    assert_eq!(actual.id(), id);
-                    while let (Some(held), _) = conn.receiver().hold_eof(actual) {
-                        let bytes = held.as_ref();
-                        let end = read + bytes.len();
-                        assert_eq!(b"live".get(read..end), Some(bytes));
-                        read = end;
-                        held.release(&mut conn);
-                    }
-                }
-                _ => panic!("unrelated stream event"),
-            }
-        }
-        if read != b"live".len() {
+        readable(&mut conn, id, &mut live);
+        if !live.is_empty() {
             return ControlFlow::Continue(());
         }
         assert_eq!(conn.view().try_open(id), Ok(true));

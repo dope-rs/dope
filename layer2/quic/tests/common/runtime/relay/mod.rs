@@ -1,6 +1,11 @@
 use crate::common::routes;
 use crate::common::suite::drive::WAIT;
-use crate::common::{peer::udp, recovery, runtime::Error, suite::peers::packet};
+use crate::common::{
+    peer::udp,
+    recovery,
+    runtime::Error,
+    suite::{self, peers::packet},
+};
 use dope::core::executor::session::PROPAGATE;
 use dope::core::{
     driver::route,
@@ -20,7 +25,7 @@ use dope_quic::security::relay::Ticket;
 use dope_quic::{
     conn::{id, scope::Access, wire::ingress::events},
     errors,
-    runtime::{endpoint, mux::handler, receive},
+    runtime::{mux::handler, receive},
     stream::{self, release},
 };
 use dope_test::harness::Executor;
@@ -135,10 +140,7 @@ impl<'d, B: stream::Recv> handler::Handler<'d, 0, B, id::Driver<'d>> for &mut Ev
         handle: id::Handle<id::Driver<'d>, 0>,
         change: Change<<id::Driver<'d> as id::Temporal>::Observation>,
     ) -> Disposition {
-        if let Change::Established(_at) = change {
-            self.get_mut().established.push(handle);
-        }
-        Disposition::Accept
+        suite::established(&mut self.get_mut().established, handle, change)
     }
 
     fn packet_error(self: Pin<&mut Self>, _: SocketAddr, error: errors::Receive, _: usize) {
@@ -149,11 +151,7 @@ impl<'d, B: stream::Recv> handler::Handler<'d, 0, B, id::Driver<'d>> for &mut Ev
         self: Pin<&mut Self>,
         interest: handler::Interest,
     ) -> Option<impl for<'event> Observe<SocketEvent<'event, id::Driver<'d>, 0>>> {
-        matches!(
-            interest,
-            handler::Interest::Transmit | handler::Interest::Socket | handler::Interest::Queued
-        )
-        .then_some(self)
+        suite::is_observed::<true>(interest).then_some(self)
     }
 }
 
@@ -207,21 +205,6 @@ impl<P> events::Packet<P> for Pin<&mut &mut Events<'_>> {
     }
 }
 
-unsafe impl<'d, B: stream::Recv> endpoint::raw::Control<'d, 0, B> for &mut Events<'d> {
-    type View<'step>
-        = Pin<&'step mut Events<'d>>
-    where
-        Self: 'step,
-        'd: 'step;
-
-    unsafe fn root<'step>(owner: Pin<&'step mut Self>) -> Self::View<'step>
-    where
-        'd: 'step,
-    {
-        Pin::new(&mut **owner.get_mut())
-    }
-}
-
 #[derive(Default)]
 pub struct Client {
     pub received: Option<errors::Receive>,
@@ -255,6 +238,45 @@ impl<I, P> events::Certificate<I, P> for Pin<&mut &mut Client> {
     }
 }
 
+pub(crate) fn try_ack<'d>(
+    app: &mut session::App<'_, '_, 'd, crate::Host<'d, 0, &mut Events<'d>>, recovery::Teardown<1>>,
+    peer: &mut packet::Session,
+    socket: &Socket<'_>,
+    remote: SocketAddr,
+    buffer: &mut [u8],
+    bound: Bound<Span>,
+    first: u64,
+) -> Result<(), Error> {
+    use packet::frames::{Frames, Item};
+
+    let last = peer.numbers[2] - 1;
+    let mut acked = false;
+    loop {
+        if let Some(packet) = packet::recv_open(peer, socket, remote, buffer)? {
+            for frame in Frames::new(packet.body()) {
+                if let Item::Ack {
+                    largest,
+                    first: count,
+                    ..
+                } = frame.map_err(packet::Error::Frame).map_err(Error::Peer)?
+                {
+                    acked |= largest == last && count >= last - first;
+                }
+            }
+        }
+        let mut turn = app.turn(bound)?;
+        if let Some((endpoint, _)) = turn.step() {
+            assert!(endpoint.handler().received.is_empty());
+            assert!(endpoint.handler().diagnostics.is_none());
+            if acked {
+                turn.finish()?;
+                return Ok(());
+            }
+        }
+        turn.wait(bound, WAIT)?;
+    }
+}
+
 impl Events<'_> {
     pub fn try_run<R: receive::Policy>(
         options: Options,
@@ -264,7 +286,7 @@ impl Events<'_> {
                 'app,
                 'env,
                 'd,
-                endpoint::Endpoint<'d, 0, &'events mut Events<'d>, R::Buffer<'d>>,
+                crate::Host<'d, 0, &'events mut Events<'d>, R::Buffer<'d>>,
                 recovery::Teardown<1>,
             >,
             &mut packet::Session,

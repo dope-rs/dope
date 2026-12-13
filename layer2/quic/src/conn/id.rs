@@ -4,7 +4,7 @@ use std::{cell, convert, hash, marker, mem, num, time};
 
 use dope::core::dope_sys::io::reactor::event::kind;
 use dope::{
-    core::driver::{self, schedule::clock, schedule::ready::task::owner},
+    core::driver::{self, schedule::clock, schedule::ready::node::owner},
     manifold::network::datagram::send::{self, owners},
 };
 use driver::route::{self, KeyTag};

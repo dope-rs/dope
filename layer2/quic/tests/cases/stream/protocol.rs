@@ -1,11 +1,12 @@
 use crate::assert_live;
 use crate::common::peer::udp;
-use crate::common::suite::mux::dispatch::Protocol;
-use crate::common::suite::peers::packet::receive_open;
+use crate::common::suite::drive::try_deadline;
+use crate::common::suite::mux::dispatch::ReplyEvents;
+use crate::common::suite::peers::{cid, packet::receive_open};
 use crate::common::{
     peer, recovery, retry,
     suite::peers::packet::{
-        self, Session, bytes,
+        self, bytes,
         frames::{Frames, Item},
     },
 };
@@ -36,7 +37,6 @@ use dope_test::harness::{
     peer::{Error, udp::Socket},
     scenario::TIMEOUT,
 };
-use dope_tls::config::keys;
 use o3::buffer::write::Sink as _;
 use std::{array, time::Duration};
 
@@ -66,16 +66,16 @@ fn classifies_packets() {
     let bounds = [
         (
             "ACK range count",
-            count,
-            conn::Error::Frame(Fault::AckCount {
+            count.as_slice(),
+            Err(Fault::AckCount {
                 actual: 257,
                 maximum: 256,
             }),
         ),
         (
             "ACK gap underflow",
-            vec![frame::TYPE_ACK, 10, 0, 2, 0, 0, 0, 7, 0],
-            conn::Error::Frame(Fault::AckGap {
+            &[frame::TYPE_ACK, 10, 0, 2, 0, 0, 0, 7, 0],
+            Err(Fault::AckGap {
                 previous_smallest: 8,
                 gap: 7,
             }),
@@ -83,15 +83,7 @@ fn classifies_packets() {
     ];
     let streams = bytes::STREAM_PROTOCOL_ERRORS
         .iter()
-        .map(|&(name, frames, code)| {
-            let expected = if code == 0x04 {
-                conn::Error::StreamLimit
-            } else {
-                assert_eq!(code, 0x05);
-                conn::Error::StreamState
-            };
-            (name, frames.to_vec(), expected)
-        });
+        .map(|&(name, frames, code)| (name, frames, Ok(code)));
     for (index, (name, frames, expected)) in streams.chain(bounds).enumerate() {
         let params = param::Set::builder()
             .initial_data(4096)
@@ -104,7 +96,7 @@ fn classifies_packets() {
         };
         let params = params.try_build().expect("original peer limits");
         let mut options: options::Config = Default::default();
-        options.path.params = params.clone();
+        options.path.params = params;
         options.streams.receive_segments = if index == 0 { 2 } else { 1 };
         options.streams.local_uni = 3;
         options.path.max_pmtu = 1200;
@@ -112,13 +104,11 @@ fn classifies_packets() {
             options.streams.events = 4;
         }
         let options = Options::try_from(options).expect("bounded stream receiver");
-        let (identity, key) = peer::raw(0x60).expect("original raw identity");
-        let config = keys::Identity::client(key).expect("original client TLS");
-        let mut peer = Session::try_new(config, &params).expect("original TLS peer");
+        let (tls, mut peer) = cid::server(0x60, &options).expect("original TLS peer");
         let initial = peer.initial().expect("original Initial");
         let plan = server::Plan::<0, receive::Adaptive>::new(
             retry::BIND,
-            identity.server().expect("server TLS"),
+            tls,
             options,
             Config {
                 packet_buffer_bytes: 1200,
@@ -132,19 +122,10 @@ fn classifies_packets() {
         recovery::Teardown::new([Id::fixed::<0>()]).try_drive(settings, |core, stop, [d0], seeds| {
             let mut peer = peer;
             let socket = socket;
-            let (server, timeout) = {
-                let driver = core.driver();
-                let timeout = driver
-                    .driver_ref()
-                    .clock()
-                    .now()
-                    .try_add(Duration::from_secs(2))
-                    .expect("case deadline");
-                let server = plan
-                    .bind(Protocol::default(), driver, seeds.0, d0)
-                    .expect("installed receiver");
-                (server, timeout)
-            };
+            let timeout = try_deadline(core.driver_ref(), Duration::from_secs(2)).expect("case deadline");
+            let server = plan
+                .bind(ReplyEvents::default(), core.driver(), seeds.0, d0)
+                .expect("installed receiver");
             let remote = server.local_addr();
             session::PROPAGATE.run(core, server, TIMEOUT, |app| {
                         let bound: Bound<Span> = TIMEOUT.into();
@@ -185,8 +166,8 @@ fn classifies_packets() {
                                     "stream protocol input: {}",
                                     name
                                 );
-                                if let conn::Error::Frame(expected) = &expected
-                                    && let Some((actual, rest)) = server.handler().received.split_first()
+                                if let Err(expected) = &expected
+                                    && let Some((actual, rest)) = server.handler().errors.split_first()
                                 {
                                     assert!(rest.is_empty(), "one native frame failure");
                                     assert!(
@@ -229,21 +210,17 @@ fn classifies_packets() {
                                                     .get();
                                                 let (last, prefix) = server
                                                     .handler()
-                                                    .received
+                                                    .errors
                                                     .split_last()
                                                     .expect("native packet error");
+                                                assert_eq!(Ok(code), expected, "{name}");
                                                 assert!(
                                                     matches!(
-                                                        (&expected, code, last),
-                                                        (
-                                                            conn::Error::StreamLimit,
-                                                            0x04,
-                                                            Receive::Packet(conn::Error::StreamLimit)
-                                                        ) | (
-                                                            conn::Error::StreamState,
-                                                            0x05,
-                                                            Receive::Packet(conn::Error::StreamState)
-                                                        )
+                                                        (code, last),
+                                                        (0x03, Receive::Packet(conn::Error::FlowControl))
+                                                        | (0x04, Receive::Packet(conn::Error::StreamLimit))
+                                                        | (0x05, Receive::Packet(conn::Error::StreamState))
+                                                        | (0x06, Receive::Packet(conn::Error::FinalSize))
                                                     ),
                                                     "{}",
                                                     name
@@ -306,7 +283,7 @@ fn classifies_packets() {
                                         udp::send(&socket, remote, &wire).expect("malformed Long send");
                                         break 'step;
                                     }
-                                    let errors = server.handler().received.len();
+                                    let errors = server.handler().errors.len();
                                     if errors < 4 {
                                         break 'step;
                                     }
@@ -377,7 +354,7 @@ fn classifies_packets() {
                                             None
                                         }
                                         Pending::Mixed => {
-                                            let mut frames = b"\x0b\x02\x0cmixed stream\x04\x06\x40\x51\x00".to_vec();
+                                            let mut frames = b"\x0b\x02\x0cmixed stream\x0a\x06\x01r\x04\x06\x40\x51\x01".to_vec();
                                             for value in 0..5 {
                                                 frames.extend([frame::TYPE_DATAGRAM_LEN, 16]);
                                                 frames.extend([value; 16]);
@@ -463,7 +440,7 @@ fn classifies_packets() {
                                     limit = None;
                                 }
                                 if let Some(frames) = frames.take() {
-                                    if !matches!(&expected, conn::Error::Frame(_)) {
+                                    if expected.is_ok() {
                                         server.connections(now).run(handle, |access| {
                                             access
                                                 .expect("established stream receiver").1
@@ -472,7 +449,7 @@ fn classifies_packets() {
                                         });
                                     }
                                     let wire = peer
-                                        .packet(&frames)
+                                        .packet(frames)
                                         .expect("authenticated original stream input");
                                     udp::send(&socket, remote, &wire).expect("stream input send");
                                 }
@@ -489,4 +466,91 @@ fn classifies_packets() {
         })
         .expect("QUIC driver and receive retirement");
     }
+}
+
+#[test]
+fn retries_refused_reset() {
+    use crate::common::{
+        runtime::relay,
+        suite::{
+            drive::{Step, wait_for},
+            peers::path::token_frame,
+        },
+    };
+    use dope_quic::conn::stream::event;
+
+    let config = peer::Config::new(8, 8, 0, 1);
+    relay::Events::try_run::<receive::Adaptive>(
+        config.try_build().expect("one bounded stream"),
+        Duration::from_secs(5),
+        |app, peer, socket, remote, handle, buffer, bound| {
+            let reset = [frame::TYPE_RESET_STREAM, 2, 1, 8];
+            let mut full = reset.to_vec();
+            for token in 1..=65 {
+                full.extend(token_frame(frame::TYPE_PATH_CHALLENGE, [token; 8]));
+            }
+            let refused = peer.numbers[2];
+            for (retry, body) in [(false, full.as_slice()), (true, reset.as_slice())] {
+                let wire = peer.packet(body).expect("protected RESET");
+                udp::send(socket, remote, &wire).expect("RESET send");
+                let expected = if retry { 0 } else { 64 };
+                let mut replies = 0;
+                let mut acked = false;
+                let mut credited = false;
+                wait_for(
+                    app,
+                    bound,
+                    Duration::from_millis(1),
+                    |Step(mut endpoint, step)| {
+                        endpoint.handler().assert_io();
+                        let Some(packet) =
+                            packet::recv_open(peer, socket, remote, buffer).expect("reply")
+                        else {
+                            return false;
+                        };
+                        let mut frames = Frames::new(packet.body());
+                        while let Some(item) = frames.next_event(peer).expect("reply frame") {
+                            match item {
+                                Item::Response(_) => replies += 1,
+                                Item::Ack { largest, first, .. } => {
+                                    assert_eq!((retry, largest, first), (true, refused + 1, 0));
+                                    acked = true;
+                                }
+                                Item::MaxData(limit) => {
+                                    assert_eq!((retry, limit), (true, 16));
+                                    credited = true;
+                                }
+                                Item::MaxStreamsUni(_) => {}
+                                other => panic!("unexpected RESET reply {other:?}"),
+                            }
+                        }
+                        if replies < expected || retry && !(acked && credited) {
+                            return false;
+                        }
+                        assert_eq!(replies, expected);
+                        assert_live(endpoint.connections(step.now()), handle, |mut conn| {
+                            let mut resets = 0;
+                            while let Some(event) = conn.receiver().poll_event() {
+                                match event {
+                                    event::Item::Writable => {}
+                                    event::Item::Reset {
+                                        id,
+                                        error_code: code,
+                                    } => {
+                                        assert_eq!((id.id().get(), code.get()), (2, 1));
+                                        resets += 1;
+                                    }
+                                    _ => panic!("unexpected stream event"),
+                                }
+                            }
+                            assert_eq!(resets, usize::from(retry));
+                        });
+                        true
+                    },
+                )
+                .expect("refusal then RESET retry");
+            }
+        },
+    )
+    .expect("RESET credit");
 }

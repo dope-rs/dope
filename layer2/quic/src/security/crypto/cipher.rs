@@ -1,9 +1,10 @@
 use crate::security::crypto::{Plain, error};
-use std::{marker, num::NonZero, ops};
+use std::marker;
 
 use o3::{
     base::{marker::ThreadBound, num::bounded},
-    buffer::bytes::scope,
+    buffer::{self, bytes::scope},
+    mem::Rejected,
 };
 use rustls::quic;
 
@@ -108,40 +109,36 @@ impl Cipher<op::Seal> {
 }
 
 impl Cipher<op::Open> {
-    pub(super) fn unmask<'packet>(
+    pub(super) fn unmask<P: buffer::raw::Mutable>(
         &self,
-        wire: &'packet mut [u8],
-        pn_at: NonZero<usize>,
+        mut packet: scope::Fixed<P, { header::SAMPLE_OFFSET }, { header::SAMPLE_LEN }>,
         next: u64,
-    ) -> Result<Plain<'packet>, error::Error> {
-        let actual = wire.len();
-        let required = pn_at.get() + header::SAMPLE_END;
-        let Some(mut packet) = scope::raw::Window::<
-            { header::SAMPLE_OFFSET },
-            { header::SAMPLE_LEN },
-        >::try_at(wire, pn_at) else {
-            return Err(error::Error::Sample { actual, required });
-        };
-        let (first, number, sample) = packet.parts();
-        self.header
-            .decrypt_in_place(sample, first, number)
-            .map_err(error::Error::HeaderDecrypt)?;
+    ) -> Result<Plain<P>, Rejected<P, error::Error>> {
+        let mut window = packet.window();
+        let (first, number, sample) = window.parts();
+        if let Err(error) = self.header.decrypt_in_place(sample, first, number) {
+            return Err(Rejected::new(
+                packet.into_inner(),
+                error::Error::HeaderDecrypt(error),
+            ));
+        }
         let first = *first;
         let width = widths::Width::from_first(first);
         let pn_len = width.get();
         let short =
             u64::from(u32::from_be_bytes(*number) >> ((header::SAMPLE_OFFSET - pn_len) * 8));
         let Some(number) = Number::decode(next, short, width) else {
-            return Err(error::Error::Number {
-                next,
-                truncated: short,
-                width: pn_len as u8,
-            });
+            return Err(Rejected::new(
+                packet.into_inner(),
+                error::Error::Number {
+                    next,
+                    truncated: short,
+                    width: pn_len as u8,
+                },
+            ));
         };
-        let (head, body) = packet.split(bounded::U64::<0, 3>::mask(u64::from(first)));
         Ok(Plain {
-            head,
-            body,
+            packet: packet.split(bounded::U64::<0, 3>::mask(u64::from(first))),
             packet_number: number,
             first,
         })
@@ -149,30 +146,36 @@ impl Cipher<op::Open> {
 }
 
 impl Packet<op::Open> {
-    pub(super) fn open(
+    pub(super) fn open<P: buffer::raw::Mutable>(
         &self,
-        plain: Plain<'_>,
+        plain: Plain<P>,
         reserved: u8,
-    ) -> Result<(Number, ops::Range<usize>, u8), error::Error> {
+    ) -> Result<(Number, scope::Selection<P>, u8), Rejected<P, error::Error>> {
         let Plain {
-            head,
-            body,
+            mut packet,
             packet_number: number,
             first,
         } = plain;
-        let head_end = head.len();
-        let bound = body.len();
-        let bytes = self
-            .packet
-            .decrypt_in_place(number.get(), head, body)
-            .map_err(error::Error::Decrypt)?;
-        if bytes.len() > bound {
-            return Err(error::Error::BodyDimensions {
-                actual: bytes.len(),
-                available: bound,
-            });
+        let (head, body) = packet.parts();
+        let actual = match self.packet.decrypt_in_place(number.get(), head, body) {
+            Ok(bytes) => bytes.len(),
+            Err(error) => {
+                return Err(Rejected::new(
+                    packet.into_inner(),
+                    error::Error::Decrypt(error),
+                ));
+            }
+        };
+        if let Err(room) = packet.try_trim(actual) {
+            return Err(Rejected::new(
+                packet.into_inner(),
+                error::Error::BodyDimensions {
+                    actual,
+                    available: room,
+                },
+            ));
         }
-        Ok((number, head_end..head_end + bytes.len(), first & reserved))
+        Ok((number, packet, first & reserved))
     }
 }
 

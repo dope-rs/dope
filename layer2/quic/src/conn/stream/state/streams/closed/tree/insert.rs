@@ -53,9 +53,9 @@ impl<'edit, 'owner, L> Insert<'edit, 'owner, L> {
         held: &mut storage::Reserved<'_>,
     ) -> Option<Applied> {
         if path.is_empty() {
-            let (index, node) = held.take::<L>()?;
-            node.keys[0] = interval;
-            node.set_len(1)?;
+            let (index, mut node) = held.take::<L>()?;
+            node.0.data.keys[0] = interval;
+            node.set_len(array::Index::at::<1>());
             *root = index.raw();
             return Some(Applied);
         }
@@ -118,7 +118,7 @@ impl<'edit, 'owner, L> Insert<'edit, 'owner, L> {
         interval: node::Interval,
         right: Option<Index<'owner, L>>,
     ) -> Option<Place<'owner, L>> {
-        let node = held.node_mut(index)?;
+        let mut node = held.node_mut(index)?;
         let len = node.len();
         if node.is_leaf() == right.is_some() {
             return None;
@@ -129,27 +129,29 @@ impl<'edit, 'owner, L> Insert<'edit, 'owner, L> {
         }
         let leaf = node.is_leaf();
         let mut keys = MaybeUninit::uninit();
-        let keys = gap.insert(&node.keys, interval, &mut keys);
+        let keys = gap.insert(&node.0.data.keys, interval, &mut keys);
         let mut children = MaybeUninit::uninit();
         let children = match right {
             Some(right) => gap.next::<{ closed::MAX_CHILDREN + 1 }>().insert(
-                &node.children,
+                &node.0.data.children,
                 right.raw(),
                 &mut children,
             ),
             None => children.write([RawIndex::NONE; closed::MAX_CHILDREN + 1]),
         };
 
-        node.keys[..closed::MIN_KEYS].copy_from_slice(&keys[..closed::MIN_KEYS]);
-        node.set_len(closed::MIN_KEYS)?;
+        node.0.data.keys[..closed::MIN_KEYS].copy_from_slice(&keys[..closed::MIN_KEYS]);
+        node.set_len(array::Index::at::<{ closed::MIN_KEYS }>());
         if !leaf {
-            node.children[..closed::MIN_DEGREE].copy_from_slice(&children[..closed::MIN_DEGREE]);
+            node.0.data.children[..closed::MIN_DEGREE]
+                .copy_from_slice(&children[..closed::MIN_DEGREE]);
         }
-        let (sibling, node) = held.take()?;
-        node.keys[..closed::MIN_DEGREE].copy_from_slice(&keys[closed::MIN_DEGREE..]);
-        node.set_len(closed::MIN_DEGREE)?;
+        let (sibling, mut node) = held.take()?;
+        node.0.data.keys[..closed::MIN_DEGREE].copy_from_slice(&keys[closed::MIN_DEGREE..]);
+        node.set_len(array::Index::at::<{ closed::MIN_DEGREE }>());
         if !leaf {
-            node.children[..=closed::MIN_DEGREE].copy_from_slice(&children[closed::MIN_DEGREE..]);
+            node.0.data.children[..=closed::MIN_DEGREE]
+                .copy_from_slice(&children[closed::MIN_DEGREE..]);
         }
         Some(Place::Split(Split {
             interval: keys[closed::MIN_KEYS],
@@ -163,11 +165,11 @@ impl<'edit, 'owner, L> Insert<'edit, 'owner, L> {
         split: Split<'owner, L>,
     ) -> Option<Applied> {
         let old: Index<'owner, L> = root.brand();
-        let (index, node) = held.take::<L>()?;
-        node.keys[0] = split.interval;
-        node.children[0] = old.raw();
-        node.children[1] = split.right.raw();
-        node.set_len(1)?;
+        let (index, mut node) = held.take::<L>()?;
+        node.0.data.keys[0] = split.interval;
+        node.0.data.children[0] = old.raw();
+        node.0.data.children[1] = split.right.raw();
+        node.set_len(array::Index::at::<1>());
         *root = index.raw();
         Some(Applied)
     }

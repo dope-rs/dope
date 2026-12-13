@@ -1,9 +1,12 @@
-use crate::{security, wire};
-use o3::{buffer, mem::Rejected};
+use crate::{proto::recovery::numbers, security, wire};
+use o3::{
+    buffer::{self, bytes::scope},
+    mem::Rejected,
+};
 use rustls::quic;
 use security::{
     crypto::{
-        KeyOperation, Plain, cipher,
+        KeyOperation, cipher,
         error::{Dimensions, Error},
         op,
     },
@@ -11,7 +14,7 @@ use security::{
 };
 use std::{marker, mem, num::NonZero, ops};
 use wire::packet::{
-    cid,
+    self,
     header::{self, Number},
     kind, long,
     short::Protected,
@@ -20,7 +23,7 @@ use wire::packet::{
 /// Packet protection branded by packet kind, sender origin, and operation.
 #[repr(transparent)]
 pub struct Key<K: kind::Kind, O: qkdf::KeyOrigin, U: KeyOperation> {
-    pub(in crate::security::crypto) cipher: cipher::Cipher<U>,
+    cipher: cipher::Cipher<U>,
     kind: marker::PhantomData<fn() -> K>,
     origin: marker::PhantomData<fn() -> O>,
 }
@@ -48,6 +51,29 @@ impl<K: kind::Kind, O: qkdf::KeyOrigin, U: KeyOperation> Key<K, O, U> {
 
     pub(crate) fn open_limit(&self) -> u64 {
         self.cipher.packet.open_limit()
+    }
+}
+
+impl<K: kind::Kind> Key<K, origin::Local, op::Seal> {
+    pub(crate) fn protect<O: scope::Output<{ packet::TAG_LEN }>>(
+        &self,
+        mut draft: scope::Draft<O, { header::SAMPLE_OFFSET }, { packet::TAG_LEN }>,
+        number: numbers::Sealing,
+    ) -> Result<
+        (
+            scope::Filled<O::Full, { header::SAMPLE_OFFSET }, { packet::TAG_LEN }>,
+            op::Protected<numbers::Sealing>,
+        ),
+        Error,
+    > {
+        let position = number.position();
+        let (header, body) = draft.split(position);
+        let tag = self.cipher.seal(number.protected(), header, body)?;
+        let mut packet = draft.tail(&tag);
+        let mut window = packet.window();
+        let (first, encoded, sample) = window.prefix(position);
+        self.cipher.mask(sample, first, encoded)?;
+        Ok((packet, op::Protected::new(number)))
     }
 }
 
@@ -86,21 +112,37 @@ impl<O: qkdf::KeyOrigin, U: KeyOperation> Generation<O, U> {
 }
 
 impl<K: kind::Long, O: qkdf::KeyOrigin> Key<K, O, op::Open> {
-    pub(crate) fn open_long(
+    pub(crate) fn open_long<P: buffer::raw::Mutable>(
         &self,
-        wire: &mut [u8],
+        wire: P,
         pn_at: NonZero<usize>,
         next: u64,
-    ) -> Result<(Number, ops::Range<usize>), Error> {
-        let plain = self.cipher.unmask(wire, pn_at, next)?;
-        let (number, body, bits) = self.cipher.packet.open(plain, 0x0c)?;
+    ) -> Result<(Number, scope::Selection<P>), Rejected<P, Error>> {
+        let packet = match scope::Fixed::try_at(wire, pn_at) {
+            Ok(packet) => packet,
+            Err(wire) => {
+                let actual = wire.as_ref().len();
+                return Err(Rejected::new(
+                    wire,
+                    Error::Sample {
+                        actual,
+                        required: pn_at.get() + header::SAMPLE_END,
+                    },
+                ));
+            }
+        };
+        let plain = self.cipher.unmask(packet, next)?;
+        let (number, packet, bits) = self.cipher.packet.open(plain, 0x0c)?;
         if bits != 0 {
-            return Err(Error::ReservedBits {
-                actual: bits,
-                mask: 0x0c,
-            });
+            return Err(Rejected::new(
+                packet.into_inner(),
+                Error::ReservedBits {
+                    actual: bits,
+                    mask: 0x0c,
+                },
+            ));
         }
-        Ok((number, body))
+        Ok((number, packet))
     }
 }
 
@@ -110,14 +152,8 @@ impl<O: qkdf::KeyOrigin> Key<kind::OneRtt, O, op::Open> {
         sealed: Protected<P>,
         next: u64,
     ) -> Result<Opened<P>, Rejected<P, Error>> {
-        let (mut packet, cid) = sealed.into_parts();
-        match self
-            .short_plain(&mut packet, cid, next)
-            .and_then(|plain| self.cipher.packet.open(plain, 0x18))
-        {
-            Ok(body) => Ok(Opened::new(packet, cid, body)),
-            Err(error) => Err(Rejected::new(packet, error)),
-        }
+        let plain = self.cipher.unmask(sealed.into_header(), next)?;
+        self.cipher.packet.open(plain, 0x18).map(Opened::new)
     }
 
     pub(crate) fn unprotect<'key, P: long::Buffer, C>(
@@ -126,25 +162,9 @@ impl<O: qkdf::KeyOrigin> Key<kind::OneRtt, O, op::Open> {
         next: u64,
         select: impl FnOnce(Number, bool) -> (C, &'key cipher::Packet<op::Open>),
     ) -> Result<(C, Opened<P>), Rejected<P, Error>> {
-        let (mut packet, cid) = sealed.into_parts();
-        let result = self.short_plain(&mut packet, cid, next).and_then(|plain| {
-            let (selected, key) = select(plain.packet_number, plain.first & 0x04 != 0);
-            key.open(plain, 0x18).map(|opened| (selected, opened))
-        });
-        match result {
-            Ok((selected, body)) => Ok((selected, Opened::new(packet, cid, body))),
-            Err(error) => Err(Rejected::new(packet, error)),
-        }
-    }
-
-    fn short_plain<'packet>(
-        &self,
-        packet: &'packet mut impl long::Buffer,
-        cid: cid::Len,
-        next: u64,
-    ) -> Result<Plain<'packet>, Error> {
-        let pn_at = NonZero::<usize>::MIN.saturating_add(usize::from(cid.get()));
-        self.cipher.unmask(packet.as_mut(), pn_at, next)
+        let plain = self.cipher.unmask(sealed.into_header(), next)?;
+        let (selected, key) = select(plain.packet_number, plain.first & 0x04 != 0);
+        Ok((selected, Opened::new(key.open(plain, 0x18)?)))
     }
 
     pub(crate) fn packet_key(&self) -> &cipher::Packet<op::Open> {
@@ -166,25 +186,17 @@ const _: () = {
 };
 
 pub struct Opened<P> {
-    packet: P,
+    packet: scope::Selection<P>,
     number: header::Number,
-    body: ops::Range<usize>,
     bits: u8,
-    cid: cid::Len,
 }
 
 impl<P> Opened<P> {
-    fn new(
-        packet: P,
-        cid: cid::Len,
-        (number, body, bits): (header::Number, ops::Range<usize>, u8),
-    ) -> Self {
+    fn new((number, packet, bits): (Number, scope::Selection<P>, u8)) -> Self {
         Self {
             packet,
             number,
-            body,
             bits,
-            cid,
         }
     }
 
@@ -192,12 +204,13 @@ impl<P> Opened<P> {
         self.number
     }
 
-    pub(crate) const fn cid_len(&self) -> cid::Len {
-        self.cid
+    pub fn into_parts(self) -> (header::Number, P, ops::Range<usize>) {
+        let (packet, body) = self.packet.into_parts();
+        (self.number, packet, body)
     }
 
-    pub fn into_parts(self) -> (header::Number, P, ops::Range<usize>) {
-        (self.number, self.packet, self.body)
+    pub(crate) fn into_bound(self) -> (Number, scope::Selection<P>) {
+        (self.number, self.packet)
     }
 
     pub(crate) const fn is_valid(&self) -> bool {
@@ -207,7 +220,6 @@ impl<P> Opened<P> {
 
 impl<P: buffer::raw::Source> Opened<P> {
     pub fn body(&self) -> &[u8] {
-        // SAFETY: authenticated decryption admitted this range of the retained source.
-        unsafe { self.packet.as_ref().get_unchecked(self.body.clone()) }
+        self.packet.as_slice()
     }
 }

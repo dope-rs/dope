@@ -1,5 +1,3 @@
-use o3::base::cell::region::{self, Identity};
-
 use std::{convert::Infallible, net::SocketAddr, num::NonZero, pin::Pin, time};
 
 use dope::{
@@ -13,18 +11,13 @@ use crate::{errors, stream};
 
 pub mod writable;
 
-#[repr(C)]
-pub struct Close<'scope> {
+pub struct Close {
     at: time::Instant,
-    _brand: Identity<'scope>,
 }
 
-impl<'scope> Close<'scope> {
-    pub(crate) fn new(at: time::Instant, seed: region::Seed<'scope>) -> Self {
-        Self {
-            at,
-            _brand: seed.token().proof(),
-        }
+impl Close {
+    pub(crate) const fn new(at: time::Instant) -> Self {
+        Self { at }
     }
 
     pub(crate) fn at(&self) -> time::Instant {
@@ -149,12 +142,7 @@ pub trait Handler<'d, const DOMAIN: u8, B: stream::Recv, I: id::Temporal = id::D
         mux::Disposition::Accept
     }
 
-    fn close(
-        self: Pin<&mut Self>,
-        _: Close<'_>,
-        state: Self::Connection,
-        _: id::Handle<I, DOMAIN>,
-    ) {
+    fn close(self: Pin<&mut Self>, _: Close, state: Self::Connection, _: id::Handle<I, DOMAIN>) {
         drop(state);
     }
 

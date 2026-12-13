@@ -6,13 +6,13 @@ use crate::{
 };
 use datagram::batch;
 use o3::{
+    alloc::array,
     buffer::pool::borrowed,
     depot::{
-        array::{self, init},
-        capacity,
+        array::{IntoIter, Vec},
         queue::pool,
     },
-    mem::{Rejected, Return as _},
+    mem::{Rejected, Return as _, credit, slot},
 };
 use std::{mem, ops};
 pub use writable::Writable;
@@ -50,10 +50,10 @@ impl<'pool, const N: usize, const SUFFIX: usize> Source<'pool, N, SUFFIX> {
 
     pub fn try_acquire(&self) -> Result<Writable<'pool, N, SUFFIX>, datagram::Full> {
         let mut packets = mem::MaybeUninit::uninit();
-        let mut guard = init::Guard::<_, N>::new(&mut packets);
+        let mut guard = array::raw::Fill::new(slot::Vacant::<[_; N]>::new(&mut packets));
         let packets = loop {
             let vacant = match guard.next() {
-                ops::ControlFlow::Break(packets) => break packets.into_array(),
+                ops::ControlFlow::Break(packets) => break packets.into_inner(),
                 ops::ControlFlow::Continue(vacant) => vacant,
             };
             let Some(lease) = self.source.acquire() else {
@@ -74,13 +74,13 @@ const _: () = assert!(
 /// A fixed flight of packets retaining its original pool borrow.
 #[must_use = "a QUIC datagram batch owns every packet not yet accepted"]
 pub struct Pending<'pool, const N: usize> {
-    packets: array::IntoIter<datagram::Packet<'pool>, N>,
+    packets: IntoIter<datagram::Packet<'pool>, N>,
 }
 
 impl<'pool, const N: usize> Pending<'pool, N> {
     pub(in crate::proto::datagram::batch) fn new(packets: [datagram::Packet<'pool>; N]) -> Self {
         Self {
-            packets: array::Vec::from(packets).into_iter(),
+            packets: Vec::from(packets).into_iter(),
         }
     }
 
@@ -92,7 +92,7 @@ impl<'pool, const N: usize> Pending<'pool, N> {
         self.len() == 0
     }
 
-    pub fn into_packets(self) -> impl Iterator<Item = datagram::Packet<'pool>> {
+    pub fn into_packets(self) -> IntoIter<datagram::Packet<'pool>, N> {
         self.packets
     }
 
@@ -155,8 +155,8 @@ impl<'pool, const N: usize> Pending<'pool, N> {
 
     pub fn try_append(
         &mut self,
-        lane: pool::raw::Lane<'_, datagram::Packet<'pool>>,
-    ) -> Result<(), capacity::Shortage> {
+        lane: pool::Lane<'_, datagram::Packet<'pool>>,
+    ) -> Result<(), credit::Error> {
         lane.try_extend(&mut self.packets)
     }
 }

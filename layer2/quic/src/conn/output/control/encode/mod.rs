@@ -1,10 +1,12 @@
 use crate::conn::stream::state::transmit::queue;
-use o3::buffer::write::{Sink, consume::Error};
+use o3::buffer::write::{self, Commit, Sink, SpareExt, consume::Error};
 use o3::depot::{arena::slab::key::Generation, array};
 use std::ops::ControlFlow;
 
 use crate::conn::output::{Count, delivery, transmit};
-use crate::conn::wire::path;
+use crate::conn::wire::path::{self, setup::NewToken};
+use crate::runtime::mux::router::routing::issuer;
+use crate::security::secrets::Address;
 use crate::wire::stream;
 use crate::wire::{frame, varint};
 
@@ -14,44 +16,51 @@ use control::{
     probe, revision,
 };
 
-pub(in crate::conn) mod raw;
+mod sent;
+
+pub(in crate::conn::output) use sent::Sent;
 
 /// The original selected control, successfully encoded in this packet.
 pub(in crate::conn) struct Written {
     handle: revision::Key,
     state: State,
-    sent: raw::Sent,
+    sent: Sent,
 }
 
 impl Written {
-    pub(in crate::conn::output) fn into_parts(self) -> (revision::Key, State, raw::Sent) {
+    pub(in crate::conn::output) fn into_parts(self) -> (revision::Key, State, Sent) {
         (self.handle, self.state, self.sent)
     }
 
     pub(in crate::conn::output) fn is_done(&self) -> bool {
-        matches!(self.sent, raw::Sent::Handshake)
+        matches!(self.sent, Sent::Handshake)
     }
 
     pub(in crate::conn::output) fn is_path(&self) -> bool {
-        matches!(self.sent, raw::Sent::Challenge(_) | raw::Sent::Response(_))
+        matches!(self.sent, Sent::Challenge(_) | Sent::Response(_))
     }
 
     /// This packet already reports the connection's flow-control limit.
     pub(in crate::conn) fn is_blocked(&self) -> bool {
-        matches!(self.sent, raw::Sent::DataBlocked)
+        matches!(self.sent, Sent::DataBlocked)
     }
 }
 
 const _: () = assert!(std::mem::size_of::<Written>() == 32);
 
+const TOKEN_HEAD: [u8; 2] = [frame::TYPE_NEW_TOKEN, Address::WIRE_LEN as u8];
+const TOKEN_FRAME: usize = TOKEN_HEAD.len() + Address::WIRE_LEN;
+const _: () = assert!(Address::WIRE_LEN < 64);
+
 enum Emission {
     OtherPath,
+    Issue,
     Unavailable,
-    Encoded(raw::Sent),
+    Encoded(Sent),
 }
 
 impl Emission {
-    fn from_write(write: Result<(), Error>, sent: raw::Sent) -> Self {
+    fn from_write(write: Result<(), Error>, sent: Sent) -> Self {
         match write {
             Ok(()) => Self::Encoded(sent),
             Err(_) => Self::Unavailable,
@@ -87,7 +96,7 @@ fn append<const ROUTED: bool, W: Sink<Error = Error>>(
     route: Option<path::Key>,
     out: &mut W,
 ) -> Emission {
-    let mut sent = raw::Sent::None;
+    let mut sent = Sent::None;
     let written = match record {
         delivery::Control::PathResponse(key) => {
             return path_frame::<ROUTED, true, _, _, _>(
@@ -107,19 +116,14 @@ fn append<const ROUTED: bool, W: Sink<Error = Error>>(
         }
         _ if ROUTED && route.is_some() => return Emission::OtherPath,
         delivery::Control::HandshakeDone => {
-            sent = raw::Sent::Handshake;
-            if let Some(token) = path.origin.issued() {
-                let Some(len) = varint::VarInt::from_usize(token.len()) else {
-                    return Emission::Unavailable;
-                };
-                out.write_slices([
-                    &[frame::TYPE_HANDSHAKE_DONE, frame::TYPE_NEW_TOKEN],
-                    len.pack().as_ref(),
-                    token,
-                ])
-            } else {
-                out.write_byte(frame::TYPE_HANDSHAKE_DONE)
-            }
+            sent = Sent::Handshake;
+            out.write_byte(frame::TYPE_HANDSHAKE_DONE)
+        }
+        delivery::Control::NewToken => {
+            let Some(token) = path.origin.issued() else {
+                return Emission::Issue;
+            };
+            out.write_slices([&TOKEN_HEAD, token])
         }
         delivery::Control::NewConnectionId(record) => {
             let Some((found, cid, token)) = path.local.identity(record.key()) else {
@@ -128,7 +132,7 @@ fn append<const ROUTED: bool, W: Sink<Error = Error>>(
             if record.sequence() != found || cid.is_empty() {
                 return Emission::Unavailable;
             }
-            sent = raw::Sent::Local(record.key().slot_index());
+            sent = Sent::Local(record.key().slot_index());
             out.write_slices([
                 &[frame::TYPE_NEW_CONNECTION_ID],
                 record.sequence().pack().as_ref(),
@@ -190,9 +194,9 @@ fn path_frame<const ROUTED: bool, const RESPONSE: bool, K, S, W: Sink<Error = Er
     };
     let position = probe::Position(index as u8);
     let (kind, sent) = if RESPONSE {
-        (frame::TYPE_PATH_RESPONSE, raw::Sent::Response(position))
+        (frame::TYPE_PATH_RESPONSE, Sent::Response(position))
     } else {
-        (frame::TYPE_PATH_CHALLENGE, raw::Sent::Challenge(position))
+        (frame::TYPE_PATH_CHALLENGE, Sent::Challenge(position))
     };
     Emission::from_write(out.write_slices([&[kind], &entry.data]), sent)
 }
@@ -203,7 +207,7 @@ pub(in crate::conn::output) fn fit<const MASK: u16, const ONLY: bool>(
     route: path::OutputRoute,
     limit: usize,
 ) -> Option<bool> {
-    for (_, slot) in raw::ready::<MASK, ONLY>(&pending.storage) {
+    for (_, slot) in storage::ready::<MASK, ONLY>(&pending.storage) {
         match append::<true, _>(
             &pending.probe,
             &slot.record,
@@ -213,6 +217,7 @@ pub(in crate::conn::output) fn fit<const MASK: u16, const ONLY: bool>(
         ) {
             Emission::OtherPath => continue,
             Emission::Encoded(_) => return Some(true),
+            Emission::Issue => return Some(limit >= TOKEN_FRAME),
             Emission::Unavailable => return Some(false),
         }
     }
@@ -222,49 +227,66 @@ pub(in crate::conn::output) fn fit<const MASK: u16, const ONLY: bool>(
 pub(in crate::conn::output) fn ready<
     const MASK: u16,
     const ONLY: bool,
-    W: raw::Transaction,
+    W: frame::Writer + SpareExt,
     const N: usize,
 >(
     pending: &control::State,
     controls: &mut array::Vec<Written, N>,
     records: Count,
-    path: &path::State,
+    (path, mint): (&mut path::State, &mut impl issuer::Mint),
     route: path::OutputRoute,
     out: &mut W,
     elicit: &mut bool,
-) -> ControlFlow<()> {
+) -> Result<ControlFlow<()>, transmit::Admission> {
     let mut priority = ControlFlow::Continue(());
-    let mut rows = raw::ready::<MASK, ONLY>(&pending.storage);
+    let mut rows = storage::ready::<MASK, ONLY>(&pending.storage);
     while controls.len() < usize::from(records.get())
         && let Some(vacant) = controls.vacancy()
         && let Some((handle, slot)) = rows.next()
     {
-        match append::<true, _>(&pending.probe, &slot.record, path, route.path(), out) {
+        let sent = match append::<true, _>(&pending.probe, &slot.record, path, route.path(), out) {
             Emission::OtherPath => continue,
-            Emission::Unavailable => return ControlFlow::Break(()),
-            Emission::Encoded(sent) => {
-                vacant.insert(Written {
-                    handle,
-                    state: State::Ready,
-                    sent,
-                });
-                priority = ControlFlow::Break(());
-                *elicit = true;
+            Emission::Unavailable => return Ok(ControlFlow::Break(())),
+            Emission::Encoded(sent) => sent,
+            Emission::Issue => {
+                let mut spare = out.spare();
+                let Ok(mut header) = write::raw::Header::try_new(&mut spare) else {
+                    return Ok(ControlFlow::Break(()));
+                };
+                let Ok(body) = header.spare().try_tail::<{ Address::WIRE_LEN }>(0) else {
+                    return Ok(ControlFlow::Break(()));
+                };
+                let Some(peer) = path.ingress().peer() else {
+                    unreachable!("peer")
+                };
+                let token = mint.try_issue(&peer)?;
+                Commit::commit(body.tail(&token));
+                header.commit(TOKEN_HEAD);
+                Commit::commit(spare);
+                *path.origin.token() = Some(NewToken::Issued(token));
+                Sent::None
             }
-        }
+        };
+        vacant.insert(Written {
+            handle,
+            state: State::Ready,
+            sent,
+        });
+        priority = ControlFlow::Break(());
+        *elicit = true;
     }
-    priority
+    Ok(priority)
 }
 
-pub(in crate::conn::output) fn probes<W: raw::Transaction, const N: usize>(
+pub(in crate::conn::output) fn probes<W: frame::Writer, const N: usize>(
     pending: &control::State,
     controls: &mut array::Vec<Written, N>,
     path: &path::State,
     out: &mut W,
     elicit: &mut bool,
 ) {
-    let round = pending.storage.flight.round;
-    let mut rows = raw::flight(&pending.storage);
+    let round = pending.storage.round;
+    let mut rows = storage::flight(&pending.storage);
     while let Some(vacant) = controls.vacancy()
         && let Some((handle, slot)) = rows.next()
     {
@@ -313,17 +335,17 @@ fn blocked_frame<W: Sink<Error = Error>>(
                 id.varint().pack().as_ref(),
                 value.as_ref(),
             ]),
-            raw::Sent::None,
+            Sent::None,
         ),
         None => (
             out.write_slices([&[frame::TYPE_DATA_BLOCKED], value.as_ref()]),
-            raw::Sent::DataBlocked,
+            Sent::DataBlocked,
         ),
     };
     Emission::from_write(written, sent)
 }
 
-pub(in crate::conn) fn blocked<K, W: raw::Transaction, const N: usize>(
+pub(in crate::conn) fn blocked<K, W: frame::Writer, const N: usize>(
     pending: &mut control::State,
     credit: &mut queue::Credit<K>,
     id: Option<stream::Id>,

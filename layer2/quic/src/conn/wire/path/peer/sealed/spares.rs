@@ -3,69 +3,49 @@ use crate::{
     conn::{self, output::control},
     wire::varint,
 };
-use o3::depot::{array::copy, capacity};
-use std::{iter, mem, num, slice};
+use o3::depot::{
+    array::{Index, copy},
+    capacity,
+};
+use std::{iter, mem, slice};
+
+const LIMIT: usize = conn::MAX_ACTIVE_CONNECTION_IDS - 1;
 
 pub(in crate::conn::wire::path) struct Spares {
-    values: copy::Vec<Cid, { conn::MAX_ACTIVE_CONNECTION_IDS - 1 }>,
-    selection: Selection<num::NonZero<u8>>,
+    values: copy::Selected<Cid, bool, LIMIT>,
 }
 
 impl Spares {
     pub(in crate::conn::wire::path::peer) fn new() -> Self {
         Self {
-            values: copy::Vec::new(),
-            selection: Selection::Idle,
+            values: copy::Selected::default(),
         }
     }
 
     pub(in crate::conn::wire::path::peer) fn iter(&self) -> slice::Iter<'_, Cid> {
-        self.values.iter()
+        self.values.as_slice().iter()
     }
 
     pub(in crate::conn::wire::path::peer) fn is_previous(&self) -> bool {
-        matches!(self.selection, Selection::Previous(_))
+        matches!(self.values.selected(), Some((true, _)))
     }
 
     pub(in crate::conn::wire::path) fn selected(&self) -> Selection<&Cid> {
-        // SAFETY: reserve/update issue slots from this prefix; every mutation
-        // preserves the selected slot or clears it before changing the prefix.
-        let get = |slot: num::NonZero<u8>| unsafe {
-            self.values.get_unchecked(usize::from(slot.get()) - 1)
-        };
-        match self.selection {
-            Selection::Idle => Selection::Idle,
-            Selection::Candidate(slot) => Selection::Candidate(get(slot)),
-            Selection::Previous(slot) => Selection::Previous(get(slot)),
+        match self.values.selected() {
+            Some((false, cid)) => Selection::Candidate(cid),
+            Some((true, cid)) => Selection::Previous(cid),
+            None => Selection::Idle,
         }
     }
 
     pub(in crate::conn::wire::path) fn reserve(&mut self, previous: bool) {
-        if !matches!(self.selection, Selection::Idle) {
-            return;
-        }
-        if let Some((index, _)) = self
-            .values
-            .iter()
-            .enumerate()
-            .min_by(|left, right| left.1.sequence.cmp(&right.1.sequence))
-        {
-            let slot = num::NonZero::<u8>::MIN.saturating_add(index as u8);
-            self.selection = if previous {
-                Selection::Previous(slot)
-            } else {
-                Selection::Candidate(slot)
-            };
-        }
+        self.values.reserve_min::<varint::VarInt>(previous);
     }
 
     pub(in crate::conn::wire::path::peer) fn mark_used(&mut self, dirty: &mut bool) {
-        let (Selection::Candidate(slot) | Selection::Previous(slot)) = self.selection else {
-            return;
-        };
-        // SAFETY: the retained selected slot admits this initialized value.
-        let selected = unsafe { self.values.get_unchecked_mut(usize::from(slot.get()) - 1) };
-        selected.mark_used(dirty);
+        if let Some((_, cid)) = self.values.selected_mut() {
+            cid.mark_used(dirty);
+        }
     }
 
     pub(in crate::conn::wire::path::peer) fn try_take<const ACTIVATE: bool>(
@@ -74,90 +54,64 @@ impl Spares {
         active: &mut Cid,
         retain: bool,
     ) -> Result<bool, capacity::Reason> {
-        if ACTIVATE
-            && retain
-            && let Selection::Candidate(slot) = self.selection
-        {
-            // SAFETY: selection names an initialized element until update remaps the prefix.
-            let selected = unsafe { self.values.get_unchecked_mut(usize::from(slot.get()) - 1) };
-            mem::swap(active, selected);
-            self.selection = Selection::Previous(slot);
+        let Some((previous, cid)) = self.values.selected_mut() else {
+            return Ok(false);
+        };
+        if ACTIVATE && retain && !*previous {
+            mem::swap(active, cid);
+            *previous = true;
             return Ok(true);
         }
-        let cid = match self.selected() {
-            Selection::Candidate(cid) if cid.used || ACTIVATE => *cid,
-            Selection::Previous(cid) if cid.used => *cid,
-            Selection::Idle | Selection::Candidate(_) | Selection::Previous(_) => {
-                self.selection = Selection::Idle;
-                return Ok(false);
-            }
-        };
-        state.probe.try_retire(
-            if ACTIVATE {
-                active.sequence
-            } else {
-                cid.sequence
-            },
-            iter::once((active.sequence, !ACTIVATE)).chain(
-                self.values
-                    .iter()
-                    .map(|other| (other.sequence, ACTIVATE || other.sequence != cid.sequence)),
-            ),
-        )?;
-        if ACTIVATE {
-            *active = cid;
+        if !cid.used && (*previous || !ACTIVATE) {
+            self.values.deselect();
+            return Ok(false);
         }
-        self.selection = Selection::Idle;
-        self.values.retain(|other| other.sequence != cid.sequence);
+        let retire = if ACTIVATE {
+            active.sequence
+        } else {
+            cid.sequence
+        };
+        state
+            .probe
+            .try_retire(retire, iter::once((retire, false)))?;
+        if ACTIVATE {
+            *active = *cid;
+        }
+        self.values.remove();
         Ok(true)
     }
 
     pub(in crate::conn::wire::path::peer) fn update(
         &mut self,
         prior: varint::VarInt,
-        next: Option<Cid>,
-        incoming: Option<Cid>,
+        next: Option<varint::VarInt>,
         dirty: &mut bool,
     ) {
-        let chosen = match &self.selection {
-            Selection::Idle => None,
-            Selection::Candidate(slot) | Selection::Previous(slot) => Some(slot),
-        };
-        let mut source = num::NonZero::<u8>::MIN;
-        let mut position = num::NonZero::<u8>::MIN;
-        let mut selected = None;
-        self.values.retain(|cid| {
-            let keep = cid.sequence >= prior
-                && !next.is_some_and(|active| active.sequence == cid.sequence);
-            if chosen.is_some_and(|slot| *slot == source) {
-                if keep {
-                    selected = Some(position);
-                } else {
-                    *dirty |= cid.used;
-                }
+        let mut sift = self.values.sift();
+        while let Some(row) = sift.row() {
+            let cid = row.get();
+            if cid.sequence >= prior && next != Some(cid.sequence) {
+                row.keep();
+            } else if row.is_selected() {
+                *dirty |= cid.used;
             }
-            if keep {
-                position = position.saturating_add(1);
-            }
-            source = source.saturating_add(1);
-            keep
-        });
-        self.selection = match self.selection {
-            Selection::Idle => Selection::Idle,
-            Selection::Candidate(_) => selected.map_or(Selection::Idle, Selection::Candidate),
-            Selection::Previous(_) => selected.map_or(Selection::Idle, Selection::Previous),
-        };
-        if let Some(cid) = incoming
-            && !next.is_some_and(|active| active.sequence == cid.sequence)
-        {
-            let Some(vacant) = self.values.vacancy() else {
-                unreachable!("cidlimit")
-            };
-            vacant.insert(cid);
         }
+    }
+
+    pub(in crate::conn::wire::path::peer) fn try_insert(
+        &mut self,
+        cid: Cid,
+        limit: u64,
+    ) -> Result<(), conn::Error> {
+        self.values
+            .vacancy()
+            .filter(|slot| slot.as_slice().len() as u64 + 2 <= limit)
+            .ok_or(conn::Error::ConnectionIdLimit)?
+            .insert(cid);
+        Ok(())
     }
 }
 
-const _: () = assert!(conn::MAX_ACTIVE_CONNECTION_IDS - 1 < u8::MAX as usize);
-const _: () = assert!(mem::size_of::<Selection<num::NonZero<u8>>>() == 2);
+const _: () = assert!(LIMIT < u8::MAX as usize);
+const _: () = assert!(mem::size_of::<Option<(Index<LIMIT>, bool)>>() == 2);
 const _: () = assert!(mem::size_of::<Spares>() == 352);

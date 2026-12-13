@@ -13,6 +13,7 @@ use crate::common::{
         path::{Link, token_frame},
     },
 };
+use dope::core::driver::schedule::clock::{Check, Deadline};
 use dope_quic::{
     conn::{Epoch, life::options::Options},
     proto::path::Peer,
@@ -24,9 +25,10 @@ use std::time::Duration;
 fn preserves_path_capacity() {
     let mut journal = Options::try_journal().expect("two packet slots");
     journal.security.reset(Some([0x51; 32]));
-    for (options, streamed) in [
-        (cid::path_options(4).expect("peer exchange"), true),
-        (journal, false),
+    for (options, streamed, rebind) in [
+        (cid::path_options(4).expect("peer exchange"), true, false),
+        (cid::path_options(4).expect("peer exchange"), true, true),
+        (journal, false, false),
     ] {
         Link::run(options, |app, mut peer, active, alt, mut numbers| {
             let mut buffer = [0; 2048];
@@ -43,28 +45,32 @@ fn preserves_path_capacity() {
             )
             .expect("peer exchange")
             .expect("settled Application packet");
-            let stream = once(app, (), WAIT, |Step(mut endpoint, step)| {
+            let (stream, mut at) = once(app, (), WAIT, |Step(mut endpoint, step)| {
                 assert!(!peer.deadline.is_due(step.now()), "admission deadline");
-                assert_live(endpoint.connections(step.now()), peer.handle, |mut conn| {
-                    if streamed {
-                        let stream = conn.sender().open_uni().expect("stream credit");
-                        conn.sender()
-                            .send(stream, &[b'p'; 32_768])
-                            .expect("stream payload");
-                        conn.sender().finish(stream).expect("stream FIN");
-                        Some(stream.id().get())
-                    } else {
-                        conn.packets()
-                            .try_datagram(vec![0x31; 1_150])
-                            .expect("active DATAGRAM");
-                        None
-                    }
-                })
+                let stream =
+                    assert_live(endpoint.connections(step.now()), peer.handle, |mut conn| {
+                        if streamed {
+                            let stream = conn.sender().open_uni().expect("stream credit");
+                            conn.sender()
+                                .send(stream, &[b'p'; 32_768])
+                                .expect("stream payload");
+                            conn.sender().finish(stream).expect("stream FIN");
+                            Some(stream.id().get())
+                        } else {
+                            conn.packets()
+                                .try_datagram(vec![0x31; 1_150])
+                                .expect("active DATAGRAM");
+                            None
+                        }
+                    });
+                (stream, Deadline::from(step.now()))
             })
             .expect("application admission");
 
+            let guard = Check::new(peer.deadline, "path deadline");
             let mut held = Vec::new();
             let (due, mtu) = loop {
+                guard.check().expect("active flight");
                 for _ in 0..32 {
                     let Some(packet) = peer.receive(active, &mut buffer).expect("path receive")
                     else {
@@ -108,10 +114,9 @@ fn preserves_path_capacity() {
                         }
                     }
                 }
-                let mut turn = app.turn(()).expect("active flight");
+                let mut turn = app.turn(at).expect("active flight");
                 if let Some((endpoint, step)) = turn.step() {
                     let now = step.now();
-                    assert!(!peer.deadline.is_due(now));
                     let (_, _, view) = endpoint.inspect(peer.handle).expect("live connection");
                     let out = view.output();
                     let flight = out.recovery.packet_journals.flight();
@@ -123,20 +128,30 @@ fn preserves_path_capacity() {
                     } else {
                         unacked == 1
                     };
-                    if blocked && held.len() == unacked {
-                        let due = view.next_timer().expect("active PTO");
-                        assert!(
-                            now.into_raw() < due && due < now.into_raw() + Duration::from_secs(30)
-                        );
-                        let _ = turn.finish().expect("finish active flight");
-                        break (due, mtu as usize);
+                    if held.len() == unacked {
+                        if blocked {
+                            let due = view.next_timer().expect("active PTO");
+                            assert!(
+                                now.into_raw() < due
+                                    && due < now.into_raw() + Duration::from_secs(30)
+                            );
+                            let _ = turn.finish().expect("finish active flight");
+                            break (now.deadline_at(due), mtu as usize);
+                        }
+                        let release = view.send_at(now.into_raw());
+                        assert!(view.next_timer().is_none_or(|due| release < due));
+                        at = now.deadline_at(release);
                     }
                 }
-                turn.wait((), Duration::from_millis(10))
-                    .expect("active flight wait");
+                turn.wait(at, Duration::ZERO).expect("active flight wait");
             };
             let mut request = vec![frame::TYPE_PADDING; mtu];
-            request[..9].copy_from_slice(&token_frame(frame::TYPE_PATH_CHALLENGE, *b"pto-path"));
+            if rebind {
+                request[0] = frame::TYPE_PING;
+            } else {
+                request[..9]
+                    .copy_from_slice(&token_frame(frame::TYPE_PATH_CHALLENGE, *b"pto-path"));
+            }
             let probe = peer.session.packet(&request).expect("protected challenge");
             assert!(probe.len() * 3 >= mtu);
             let notice = protocol::notice(65, 0).expect("spare CID");
@@ -146,6 +161,7 @@ fn preserves_path_capacity() {
                 udp::send(socket, peer.remote, &wire).expect("send datagram");
                 let mut acked = false;
                 loop {
+                    guard.check().expect("path admission");
                     for _ in 0..32 {
                         let Some(packet) = peer.receive(active, &mut buffer).expect("path receive")
                         else {
@@ -160,15 +176,14 @@ fn preserves_path_capacity() {
                         assert!(frames.all(|item| item.expect("native frame") == Item::Padding));
                         acked |= largest == number && (first != 0) == filled;
                     }
-                    let mut turn = app.turn(()).expect("path admission");
+                    let mut turn = app.turn(at).expect("path admission");
                     let settled = if let Some((endpoint, step)) = turn.step() {
                         let now = step.now();
-                        assert!(!peer.deadline.is_due(now), "path admission deadline");
-                        assert!(now.into_raw() < due, "path input precedes the existing PTO");
+                        assert!(!due.is_due(now), "path input precedes the existing PTO");
                         if acked {
                             let (_, _, view) =
                                 endpoint.inspect(peer.handle).expect("same connection");
-                            assert_eq!(view.next_timer(), Some(due));
+                            assert_eq!(view.next_timer(), Some(due.into_raw()));
                             let out = view.output();
                             if stream.is_some() {
                                 let flight = out.recovery.packet_journals.flight();
@@ -198,14 +213,27 @@ fn preserves_path_capacity() {
                         let _ = turn.finish().expect("finish admission");
                         break;
                     }
-                    turn.wait((), Duration::from_millis(10))
-                        .expect("path admission wait");
+                    turn.wait(at, Duration::ZERO).expect("path admission wait");
                 }
             }
 
             let mut probes = 0;
             let mut pto = None;
+            let mut routed = !rebind;
             loop {
+                guard.check().expect("active recovery");
+                if !routed
+                    && let Some(packet) = peer.receive(alt, &mut buffer).expect("path receive")
+                {
+                    assert!(packet.len >= 1200);
+                    let mut frames = Frames::new(packet.body);
+                    assert!(matches!(
+                        frames.read().expect("probe"),
+                        Some(Item::Challenge(_))
+                    ));
+                    assert!(frames.all(|item| item.expect("native frame") == Item::Padding));
+                    routed = true;
+                }
                 for _ in 0..32 {
                     let Some(packet) = peer.receive(active, &mut buffer).expect("path receive")
                     else {
@@ -239,12 +267,11 @@ fn preserves_path_capacity() {
                         }
                     }
                 }
-                let mut turn = app.turn(()).expect("active recovery");
+                let mut turn = app.turn(due).expect("active recovery");
                 if let Some((endpoint, step)) = turn.step() {
-                    assert!(!peer.deadline.is_due(step.now()));
                     assert!(endpoint.handler().errors.is_empty());
-                    if let Some(number) = pto.take() {
-                        assert!(step.now().into_raw() >= due, "premature PTO");
+                    if routed && let Some(number) = pto.take() {
+                        assert_eq!(step.now().into_raw(), due.into_raw(), "exact PTO");
                         if stream.is_some() {
                             let _ = turn.finish().expect("finish recovery");
                             break;
@@ -273,7 +300,7 @@ fn preserves_path_capacity() {
                     let _ = turn.finish().expect("finish resumed response");
                     break;
                 }
-                turn.wait((), Duration::from_millis(10)).expect("PTO wait");
+                turn.wait(due, Duration::ZERO).expect("PTO wait");
             }
             let endpoint = app.inspect();
             assert!(endpoint.handler().errors.is_empty());

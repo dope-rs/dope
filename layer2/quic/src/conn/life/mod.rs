@@ -1,6 +1,9 @@
 use std::net;
 
-use crate::{runtime::routing, wire::packet::cid};
+use crate::{
+    runtime::{mux::auth::Boundary, routing},
+    wire::packet::cid,
+};
 use tls::clients;
 
 pub mod accept;
@@ -44,8 +47,9 @@ impl Reconnect {
         &self.auth
     }
 
-    pub(crate) fn matches_path(&self, route: impl routing::PeerRoute) -> bool {
-        routing::matches_peer(route.shard(), self.route.as_ref_id())
+    pub(crate) fn matches_path<A: Boundary>(&self, route: impl routing::PeerRoute) -> bool {
+        self.auth
+            .matches_peer::<A, false>(route.shard(), &self.route)
     }
 
     pub(crate) fn into_parts(self) -> (Token, clients::Authority) {

@@ -11,8 +11,9 @@ use dope_quic::runtime::endpoint::config::Config;
 use settings::claim::Needs;
 use settings::errors::Claim;
 use std::cell::Cell;
+use std::io;
 use std::marker::PhantomPinned;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::pin::Pin;
 use std::ptr;
 use std::time::Duration;
@@ -38,11 +39,11 @@ use dope_quic::errors::{self, Connect};
 use dope_quic::proto::{cid, param};
 use dope_quic::runtime::mux::handler::{self, writable::Off};
 use dope_quic::runtime::{
-    endpoint::{Endpoint, client::Plan, server},
+    endpoint::{client::Plan, server},
     receive, routing,
 };
 use dope_quic::stream::release;
-use dope_quic::wire::stream::Id;
+use dope_quic::wire::{frame, stream::Id};
 use o3::buffer::hold::evidence;
 
 pub const ENDPOINT: Config = Config {
@@ -57,6 +58,44 @@ pub const ENDPOINT: Config = Config {
 pub const SERVER_ROUTE: u8 = 0;
 pub const CLIENT_ROUTE: u8 = 1;
 pub const BIND: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+
+pub(crate) fn initial(
+    dcid: &[u8],
+    scid: &[u8],
+    number: u64,
+    token: &[u8],
+) -> Result<Vec<u8>, peer::Wire> {
+    peer::Initial::new(dcid, scid, number)
+        .token(token)
+        .seal(&[frame::TYPE_PING])
+}
+
+#[derive(Debug)]
+pub enum InitialError {
+    Packet(peer::Wire),
+    Socket(io::Error),
+}
+
+pub(crate) fn send_initial(
+    socket: &UdpSocket,
+    server: SocketAddr,
+    dcid: &[u8],
+    scid: &[u8],
+    number: u64,
+    token: &[u8],
+) -> Result<usize, InitialError> {
+    let packet = initial(dcid, scid, number, token).map_err(InitialError::Packet)?;
+    socket
+        .send_to(&packet, server)
+        .map_err(InitialError::Socket)
+}
+
+pub(crate) const fn budget(n: usize) -> client::Config {
+    client::Config {
+        event_budget: n,
+        retry_budget: n,
+    }
+}
 
 pub(crate) fn endpoints<'g>() -> Result<
     (
@@ -311,28 +350,13 @@ impl<'d> protocol::Protocol<'d> for Events<'_> {
     }
 }
 
-impl<'d> client::raw::Control<'d> for Events<'_> {
-    type View<'step>
-        = Pin<&'step mut Self>
-    where
-        Self: 'step,
-        'd: 'step;
-
-    unsafe fn root<'step>(protocol: Pin<&'step mut Self>) -> Self::View<'step>
-    where
-        'd: 'step,
-    {
-        protocol
-    }
-}
-
 #[pin_project::pin_project]
 #[derive(dope::Application)]
 #[dispatcher(driver = 'd)]
 pub struct Causal<'d, 'state> {
     #[pin]
     #[app]
-    pub server: Endpoint<'d, SERVER_ROUTE, Close<'state>>,
+    pub server: crate::Host<'d, SERVER_ROUTE, Close<'state>>,
     #[pin]
     #[app(control)]
     pub client: Dialer<
@@ -352,7 +376,7 @@ pub struct Causal<'d, 'state> {
 pub struct Pooled<'d, 'tls> {
     #[pin]
     #[app]
-    pub server: Endpoint<'d, SERVER_ROUTE, Close<'tls, false>>,
+    pub server: crate::Host<'d, SERVER_ROUTE, Close<'tls, false>>,
     #[pin]
     #[app(control)]
     pub client: Dialer<'d, 'd, CLIENT_ROUTE, Events<'tls>, Immediate, &'tls clients::Pool>,

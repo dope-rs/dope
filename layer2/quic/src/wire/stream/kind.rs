@@ -11,6 +11,10 @@ pub enum Kind {
 impl Kind {
     pub const BITS: u32 = 2;
 
+    pub(crate) const fn number(bits: u64) -> u64 {
+        bits >> Self::BITS
+    }
+
     pub(crate) const fn from_bits(bits: u8) -> Self {
         match bits & ((1 << Self::BITS) - 1) {
             0 => Self::ClientBidi,

@@ -34,22 +34,21 @@ pub(in crate::conn) fn acknowledge<
         transmit,
         ..
     } = state;
-    let Some(pending) = log::raw::Pending::take(&mut transmit.deliveries, handle) else {
+    let Some(pending) = log::Selected::take(&mut transmit.deliveries, handle) else {
         return;
     };
     let Some(sender) = pending.acknowledge(&mut transmit.map, events, effects, evidence, identity)
     else {
         return;
     };
-    let id = sender.id();
-    let slot = sender.entry.handle().index();
+    let entry = sender.into_entry();
+    let id = entry.id();
+    let slot = entry.handle().index();
     let Some(side) = sides::State::<true>::new(registry).find(id, slot) else {
         return;
     };
     side.release();
-    sender
-        .entry
-        .retire(Recycle::new(ctrl, &mut transmit.deliveries));
+    entry.retire(Recycle::new(ctrl, &mut transmit.deliveries));
     state.retire_send(events, id, ctrl);
 }
 
@@ -77,7 +76,7 @@ pub(in crate::conn) fn retire_reset<'d, B: Recv, J: Copy, E: release::Sink<J>>(
     }
     side.release();
     sender
-        .entry
+        .into_entry()
         .retire(Recycle::new(ctrl, &mut transmit.deliveries));
     state.retire_send(events, id, ctrl);
     if let Some(observer) = evidence.receipts() {

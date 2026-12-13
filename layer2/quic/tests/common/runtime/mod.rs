@@ -95,6 +95,16 @@ pub enum Error {
     },
 }
 
+impl Error {
+    pub(crate) fn certificate(out: &mut Option<Self>, error: &rustls::Error) {
+        out.get_or_insert_with(|| Self::Certificate(error.clone()));
+    }
+
+    pub(crate) fn diagnostic(out: &mut Option<Self>, detail: &detail::Diagnostic) {
+        out.get_or_insert_with(|| Self::Diagnostic(detail.clone()));
+    }
+}
+
 impl From<Cause<'_, &Infallible>> for Error {
     fn from(cause: Cause<'_, &Infallible>) -> Self {
         match cause {

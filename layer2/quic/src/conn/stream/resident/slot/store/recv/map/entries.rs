@@ -1,13 +1,13 @@
 use crate::conn::output::control;
 use crate::conn::output::delivery;
 use crate::conn::stream::event::queue::{self, readable};
-use crate::conn::stream::resident::slot::store::recv;
 use crate::conn::stream::resident::slot::store::recv::map::{
-    self, Handle, Held, Node, Side, Tag, recycle, views,
+    Handle, Held, Lane, Node, Row, Side, recycle, views,
 };
+use crate::conn::stream::resident::slot::store::recv::{self, state};
 use crate::conn::stream::resident::{
     self,
-    slot::{self, plane, store},
+    slot::{plane, store},
 };
 use crate::conn::stream::state::resident::{events, sides, table::Table};
 use crate::errors::detail;
@@ -15,29 +15,30 @@ use crate::stream::Recv;
 use crate::wire::ranges::plan::{self, Plan};
 use crate::wire::{frame, stream, varint};
 use control::journal;
-use o3::depot;
+use o3::depot::queue::indexed::keyed;
 use std::num::NonZero;
-use views::Read;
 
 pub(in crate::conn) struct Resolved<'map, B: Recv> {
-    pub(super) entry: slot::Resolved<'map, Side, recv::Entry<B>, Option<readable::Handle>>,
-    pub(super) arena: &'map depot::raw::Arena<Node<B>, Tag>,
+    pub(super) entry: keyed::View<'map, Row<B>, Node<B>, Lane<B>>,
 }
 
 impl<B: Recv> Resolved<'_, B> {
     pub(in crate::conn) fn state(&self) -> &recv::State {
-        &self.entry.value().state
+        &self.entry.get().value.state
     }
 
     pub(in crate::conn) fn try_plan<'a>(
         &self,
-        shadow: &'a mut plan::Shadow,
+        shadow: Plan<'a>,
     ) -> Result<Plan<'a>, detail::Ranges> {
-        Read::new(&self.entry.value().buffer, self.arena).try_plan(shadow)
+        shadow.try_seed(
+            self.entry.get().value.buffer.next,
+            self.entry.gaps().map(|part| part.start..part.end()),
+        )
     }
 
     pub(in crate::conn) fn has_event(&self) -> bool {
-        self.entry.auxiliary().is_some()
+        self.entry.get().auxiliary.is_some()
     }
 }
 
@@ -50,7 +51,6 @@ pub(in crate::conn) enum Slot<'map, B: Recv> {
 pub(in crate::conn) struct Occupied<'map, B: Recv> {
     pub(in crate::conn::stream) entry:
         store::Occupied<'map, Side, recv::Entry<B>, Option<readable::Handle>, plane::HeadOnly>,
-    pub(in crate::conn::stream) arena: &'map depot::raw::Arena<Node<B>, Tag>,
 }
 
 impl<'map, B: Recv> Occupied<'map, B> {
@@ -62,11 +62,12 @@ impl<'map, B: Recv> Occupied<'map, B> {
         self.entry.id()
     }
 
-    pub(in crate::conn) fn borrow(&mut self) -> views::Write<'map, '_, B> {
-        views::Write {
-            entry: self.entry.get_mut(),
-            arena: self.arena,
-        }
+    pub(in crate::conn) fn borrow(&mut self) -> views::Write<'_, B> {
+        let index = self.entry.index();
+        let Some(row) = self.entry.owner.storage.nodes.write(index) else {
+            unreachable!("row")
+        };
+        views::Write { row }
     }
 
     pub(in crate::conn) fn hold(
@@ -75,7 +76,7 @@ impl<'map, B: Recv> Occupied<'map, B> {
         registry: &mut Table,
         events: &mut queue::Pending,
     ) -> ((Option<Held<B>>, bool), Option<stream::Id>) {
-        let held = self.borrow().read_buffer().map(|(buffer, bytes)| Held {
+        let held = state::read_buffer(self.borrow()).map(|(buffer, bytes)| Held {
             buffer,
             handle: Handle::from_storage(self.entry.handle()),
             bytes,
@@ -94,12 +95,18 @@ impl<'map, B: Recv> Occupied<'map, B> {
         offset: varint::VarInt,
         record: plan::Record,
         boundary: frame::Boundary,
-    ) {
-        self.entry.get_mut().state.observe(offset, record, boundary);
+    ) -> u64 {
+        let state = &mut self.entry.get_mut().state;
+        let prior = state.high();
+        state.observe(offset, record, boundary);
+        state.high() - prior
     }
 
-    pub(in crate::conn) fn reset(&mut self, end: u64) {
-        self.entry.get_mut().state.reset(end);
+    pub(in crate::conn) fn reset(&mut self, end: u64) -> u64 {
+        let state = &mut self.entry.get_mut().state;
+        let prior = state.high();
+        state.reset(end);
+        end - prior
     }
 
     pub(in crate::conn) fn stop(&mut self, ctrl: &mut control::State, code: crate::errors::Code) {
@@ -169,7 +176,7 @@ impl<'map, B: Recv> Occupied<'map, B> {
     /// final capability returns its credit.
     pub(in crate::conn) fn retain(mut self, ctrl: &mut control::State) {
         self.entry.get_mut().state.retire(ctrl);
-        map::raw::clear(&mut self.borrow());
+        self.borrow().clear();
         self.entry.set_active(false);
     }
 
@@ -230,7 +237,8 @@ impl<B: Recv> Reclaim<'_, B> {
         ctrl: &mut control::State,
         events: Option<&mut queue::Pending>,
     ) {
-        let Occupied { mut entry, arena } = self.slot;
+        let mut slot = self.slot;
+        let entry = &mut slot.entry;
         let id = entry.id();
         let Some(row) = registry.row(id) else {
             return;
@@ -249,7 +257,8 @@ impl<B: Recv> Reclaim<'_, B> {
             sides::release_recv::<CANCEL>(row, entry.handle().index(), cancel),
             sides::RecvRelease::Detached
         ) {
-            entry.retire(recycle::Recycle::new(ctrl, arena));
+            slot.borrow().clear();
+            slot.entry.retire(recycle::Recycle::new(ctrl));
         }
     }
 }

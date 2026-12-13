@@ -17,14 +17,6 @@ fn routed_capacity() {
 }
 
 #[test]
-fn partial_acquire() {
-    let arena = Arena::try_new(7, 1200).expect("arena");
-    let source = batch::Source::<8>::try_new(&arena, 64).expect("batch source");
-    assert!(source.try_acquire().is_err());
-    assert_eq!(arena.available(), 7);
-}
-
-#[test]
 fn validates_size() {
     let arena = Arena::try_new(1, 1200).expect("arena");
     std::assert_matches!(
@@ -79,20 +71,20 @@ fn warmed_no_alloc() {
 }
 
 #[test]
-fn zero_batch() {
+fn batch_limits() {
+    let arena = Arena::try_new(7, 1200).expect("arena");
+    let source = batch::Source::<8>::try_new(&arena, 64).expect("batch source");
+    assert!(source.try_acquire().is_err());
+    assert_eq!(arena.available(), 7);
+
     let arena = Arena::try_new(1, 1200).expect("arena");
     let source = batch::Source::<0>::try_new(&arena, 64).expect("batch source");
     let mut batch = source.try_acquire().expect("empty batch").finish();
     assert_eq!(batch.len(), 0);
-    let mut exposed = false;
     assert!(matches!(
-        batch.try_send(|_| {
-            exposed = true;
-            Ok(())
-        }),
+        batch.try_send(|_| unreachable!("empty")),
         Ok(batch::Advance::Empty)
     ));
-    assert!(!exposed, "zero-capacity batch exposed a packet");
     assert_eq!(arena.available(), 1);
 }
 
@@ -138,39 +130,23 @@ fn writes_fixed_payload() {
 fn failure_keeps_position() {
     use dope_quic::security::crypto::error::Error;
 
-    let arena = Arena::try_new(2, 1200);
-    let arena = (arena).expect("required fixture outcome");
-    let source = batch::Source::<2>::try_new(&arena, 64);
-    let source = (source).expect("required fixture outcome");
-    let packets = source.try_acquire();
-    let packets = (packets).expect("required fixture outcome");
-    let mut packets = packets.finish();
+    let arena = Arena::try_new(2, 1200).expect("arena");
+    let source = batch::Source::<2>::try_new(&arena, 64).expect("batch source");
+    let mut packets = source.try_acquire().expect("two packets").finish();
     let cause = Error::Sample {
         actual: 0,
         required: 16,
     };
     Tracker::no_alloc(|| {
-        assert!(
-            packets
-                .try_send(|packet| {
-                    drop(packet);
-                    Err(SendFailure::Crypto(cause.clone()))
-                })
-                .err()
-                .expect("crypto failure consumes its plaintext")
-                == batch::Error::Crypto { index: 0, cause }
+        let failure = packets.try_send(|_| Err(SendFailure::Crypto(cause.clone())));
+        assert_eq!(
+            failure.err(),
+            Some(batch::Error::Crypto { index: 0, cause })
         );
-        assert_eq!(packets.len(), 1);
-        assert_eq!(arena.available(), 1);
-        assert!(
-            packets
-                .try_send(|packet| Err(SendFailure::Full(packet)))
-                .err()
-                .expect("full returns the packet")
-                == batch::Error::Full(1)
-        );
-        assert_eq!(packets.len(), 1);
-        assert_eq!(arena.available(), 1);
+        assert_eq!((packets.len(), arena.available()), (1, 1));
+        let full = packets.try_send(|packet| Err(SendFailure::Full(packet)));
+        assert_eq!(full.err(), Some(batch::Error::Full(1)));
+        assert_eq!((packets.len(), arena.available()), (1, 1));
         assert!(matches!(
             packets.try_send(|_| Ok(())),
             Ok(batch::Advance::Drained)
@@ -188,35 +164,29 @@ fn retry_preserves_order() {
         payload.fill(index as u8);
     }
     let mut packets = writable.finish();
-    let ((first, second), activity) = Tracker::counts(|| {
-        let first = packets
-            .try_send(|packet| {
+    let ((), activity) = Tracker::counts(|| {
+        for (full, expected) in [
+            (true, batch::Error::Full(0)),
+            (false, batch::Error::Closed(0)),
+        ] {
+            let result = packets.try_send(|packet| {
                 assert_eq!(packet.payload(), [0; 8]);
-                Err(SendFailure::Full(packet))
-            })
-            .err()
-            .expect("first backpressure");
-        let second = packets
-            .try_send(|packet| {
-                assert_eq!(packet.payload(), [0; 8]);
-                Err(SendFailure::Closed(packet))
-            })
-            .err()
-            .expect("repeated rejection retains the first packet");
-        (first, second)
+                Err(if full {
+                    SendFailure::Full(packet)
+                } else {
+                    SendFailure::Closed(packet)
+                })
+            });
+            assert_eq!(result.err(), Some(expected));
+        }
     });
-    assert!(matches!(first, batch::Error::Full(0)));
-    assert!(matches!(second, batch::Error::Closed(0)));
     assert_eq!(activity, [0, 0]);
     assert_eq!(packets.len(), 3);
     assert_eq!(arena.available(), 0);
     let mut rest = packets.into_packets();
-    let first = rest.next().expect("restored first packet");
-    assert_eq!(first.payload(), [0; 8]);
-    drop(first);
-    let second = rest.next().expect("original second packet");
-    assert_eq!(second.payload(), [1; 8]);
-    drop(second);
+    for value in [0, 1] {
+        assert_eq!(rest.next().expect("pending packet").payload(), [value; 8]);
+    }
     assert_eq!(arena.available(), 2);
     drop(rest);
     assert_eq!(arena.available(), 3);

@@ -1,4 +1,4 @@
-use std::{marker, mem};
+use std::{marker, mem, num::NonZero};
 
 pub(crate) mod widths;
 
@@ -69,12 +69,15 @@ const _: () = assert!(widths::MAX_LEN as usize + super::TAG_LEN <= SAMPLE_END);
 
 pub(crate) struct Layout<K: kind::Kind> {
     packet_number: widths::Encoding,
-    pn_offset: usize,
+    pn_offset: NonZero<usize>,
     marker: marker::PhantomData<fn() -> K>,
 }
 
 impl<K: kind::Kind> Layout<K> {
-    pub(in crate::wire::packet) const fn new(number: widths::Encoding, offset: usize) -> Self {
+    pub(in crate::wire::packet) const fn new(
+        number: widths::Encoding,
+        offset: NonZero<usize>,
+    ) -> Self {
         Self {
             packet_number: number,
             pn_offset: offset,
@@ -82,15 +85,11 @@ impl<K: kind::Kind> Layout<K> {
         }
     }
 
-    pub(crate) const fn number(&self) -> Number {
-        self.packet_number.number()
-    }
-
     pub(crate) const fn encoding(&self) -> widths::Encoding {
         self.packet_number
     }
 
-    pub(crate) const fn pn_offset(&self) -> usize {
+    pub(crate) const fn pn_offset(&self) -> NonZero<usize> {
         self.pn_offset
     }
 }

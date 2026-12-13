@@ -2,6 +2,7 @@ use crate::common::peer::udp::recv;
 use crate::common::suite::peers::packet::receive_open;
 use crate::common::{
     peer::raw,
+    protocol::INSTALL,
     recovery,
     retry::{BIND, Events},
     suite::peers::{
@@ -23,9 +24,9 @@ use dope::core::{
 use dope_quic::{
     conn::life::options::Options,
     errors::{self, Code},
-    proto::{cid::Rotation, param},
+    proto::param,
     runtime::{
-        endpoint::{client, config::Config, owner},
+        endpoint::{client, owner},
         mux::manage::NoServer,
     },
     wire::{frame, packet::cid},
@@ -48,19 +49,10 @@ fn error_keeps_terminal() {
     let tls = signing.server().expect("server TLS");
     let mut server =
         Session::try_server(Arc::new(tls), local, original, encoded).expect("wire server");
-    let config = Config {
-        max_conns: 1,
-        outgoing_capacity: 8,
-        outgoing_bytes_capacity: 16 << 10,
-        packet_buffer_slots: 8,
-        packet_buffer_bytes: 2048,
-        cid_rotation: Rotation::disabled(),
-        opening_lifetime: None,
-    };
-    let plan = client::Plan::<0>::new(BIND, config).expect("client plan");
+    let plan = client::Plan::<0>::new(BIND, INSTALL).expect("client plan");
     let settings = Events::layout::<true>(
         32,
-        Len::try_from(config.packet_buffer_bytes).expect("receive capacity"),
+        Len::try_from(INSTALL.packet_buffer_bytes).expect("receive capacity"),
         plan.as_ref(),
     )
     .expect("native resources");

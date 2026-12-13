@@ -1,14 +1,9 @@
-use crate::conn::stream::resident::slot::store::recv::map::{
-    self, Map, Node, Side, Tag, recycle, views,
-};
+use crate::conn::stream::resident::slot::store::recv::map::{Side, sealed::publish, views};
 use crate::conn::{
     self,
     stream::{
         event::queue::{self, readable},
-        resident::slot::{
-            self, plane,
-            store::{self, recv},
-        },
+        resident::slot::{self, store::recv},
         state::{State, resident::scopes},
     },
     wire::ingress::frames::record::{self, sources},
@@ -16,17 +11,13 @@ use crate::conn::{
 use crate::{
     errors::detail,
     stream::{Recv, RecvBuffer},
-    wire::ranges::{
-        Mask,
-        plan::{self, sealed},
-    },
+    wire::ranges::{Mask, plan::Plan},
 };
 use o3::depot::map::Entry;
 use o3::{
-    alloc::{self, BoxArrayExt},
-    base::marker::ThreadBound,
-    depot::{self, array::init::Guard, capacity},
-    mem::slice::Ext as _,
+    alloc,
+    base::{cell::region, marker::ThreadBound},
+    depot::{array::init::Rows, capacity},
 };
 use std::{iter::once, mem};
 
@@ -34,6 +25,12 @@ pub(super) struct Bound<'table, 'body, B: Recv> {
     pub(super) index: slot::Index,
     pub(super) resident: Entry<scopes::Lease<'table>, scopes::Fresh<'table>>,
     pub(super) data: recv::Prepared<'body, B>,
+}
+
+pub(super) struct Pending<'a, 'id, 'body, B: Recv, V> {
+    pub(super) table: scopes::Scope<'a, 'id>,
+    pub(super) storage: &'a mut slot::Table<Side, recv::Entry<B>, Option<readable::Handle>>,
+    pub(super) values: Rows<'a, 'a, Bound<'id, 'body, B>, V>,
 }
 
 const WORDS: usize = {
@@ -62,13 +59,13 @@ impl Storage {
             assert!(conn::MAX_FRAMES_PER_PACKET != 0);
         }
         Ok(Self {
-            block: Box::try_uninit()?,
+            block: alloc::Global.try_fixed()?,
             _bound: ThreadBound::NEW,
         })
     }
 
-    pub(in crate::conn) fn shadow(&mut self) -> &mut plan::Shadow {
-        sealed::shadow(&mut self.block)
+    pub(in crate::conn) fn shadow(&mut self) -> Plan<'_> {
+        Plan::from(&mut *self.block)
     }
 
     pub(in crate::conn) fn receive<'wire, B: Recv, S: sources::Backing<B>>(
@@ -79,28 +76,22 @@ impl Storage {
         ranges: &Mask,
         events: &mut queue::Permit<'_>,
     ) -> Result<(), detail::Streams> {
+        let local = state.local();
         let map = &mut state.receive.map;
-        state.resident.scope(|mut table| {
+        region::Seed::scope(&mut state.resident, |seed, registry| {
+            let mut stray = None;
             let body = records.body();
-            let Map {
-                core,
-                ranges: arena,
-                ..
-            } = map;
-            let mut values = Guard::from_source(&mut self.block, records.source());
-            let mut slots = capacity::Count::EMPTY;
-            let mut order = records.order();
-            let mut prior = None;
+            let mut pending = Pending {
+                table: registry.scope(seed),
+                storage: &mut map.core.storage,
+                values: Rows::new(&mut self.block, records.source()),
+            };
+            let mut slots = 0;
             let result = 'prepare: {
-                while let Some(row) = values.next_source() {
-                    let id = records.receive_id(*row.source());
-                    if prior == Some(id) {
+                while let Some(row) = pending.values.row() {
+                    let Some((id, indices, reserve)) = records.group(*row.source()) else {
                         continue;
-                    }
-                    prior = Some(id);
-                    let (indices, rest) =
-                        order.split_while(|index| records.receive_id(*index) == id);
-                    order = rest;
+                    };
                     let mut frames = indices.iter().filter_map(|&index| {
                         let stream = records.get(index).stream()?;
                         let frame = *index.as_inner() as usize;
@@ -117,13 +108,13 @@ impl Storage {
                         }
                         None => continue,
                     };
-                    let binding = match table.claim(first.1.key, id) {
+                    let binding = match pending.table.claim(views::Claim(first.1.key, id)) {
                         Ok(binding) => binding,
                         Err(error) => break 'prepare Err(detail::Scope::Stale(error)),
                     };
-                    let (mut entry, claim) = match binding {
+                    let (mut entry, resident) = match binding {
                         scopes::Entry::Occupied { lease, slot } => {
-                            let Some(entry) = core.storage.bind_at(slot) else {
+                            let Some(entry) = pending.storage.bind_at(slot) else {
                                 break 'prepare Err(detail::Scope::Slot { id });
                             };
                             let actual = entry.id();
@@ -136,8 +127,8 @@ impl Storage {
                             (entry, Entry::Occupied(lease))
                         }
                         scopes::Entry::Vacant(vacant) => {
-                            let Some(entry) = slot::raw::insert(&mut core.storage, id, ()) else {
-                                vacant.release();
+                            let Some(entry) = pending.storage.insert(id, ()) else {
+                                stray = Some(vacant);
                                 break 'prepare Err(detail::Scope::Full { id });
                             };
                             (entry, Entry::Vacant(vacant))
@@ -146,30 +137,22 @@ impl Storage {
                             break 'prepare Err(detail::Scope::Slot { id });
                         }
                     };
-                    let reserve = first.1.reserve;
                     let data = match prepare(
-                        views::Write {
-                            entry: entry.get_mut(),
-                            arena,
-                        },
+                        entry.get_mut(),
                         once(Ok(first)).chain(frames),
                         backing,
                         ranges,
                         reserve,
+                        &mut slots,
                     ) {
                         Ok(data) => data,
                         Err(error) => {
-                            if let Entry::Vacant(vacant) = claim {
-                                entry.retire(&mut core.plane, recycle::Fresh::new(arena));
-                                vacant.release();
+                            if let Entry::Vacant(vacant) = resident {
+                                entry.vacate();
+                                stray = Some(vacant);
                             }
                             break 'prepare Err(detail::Scope::Prepare { id, error });
                         }
-                    };
-                    slots = capacity::Count::new(slots.raw() + data.slots().raw());
-                    let resident = match claim {
-                        Entry::Occupied(lease) => Entry::Occupied(lease),
-                        Entry::Vacant(vacant) => Entry::Vacant(vacant.bind(entry.handle())),
                     };
                     row.insert(Bound {
                         index: entry.node,
@@ -179,36 +162,18 @@ impl Storage {
                 }
                 Ok(())
             };
-            let values = values.finish();
             if let Err(error) = result {
-                cancel(core, arena, table, values);
+                pending.cancel(stray);
                 return Err(detail::Streams::Receiver(error));
             }
-            let mut reserve = match arena.try_reserve(slots) {
-                Ok(reserve) => reserve,
-                Err(error) => {
-                    cancel(core, arena, table, values);
-                    return Err(detail::Streams::Slots(error));
-                }
-            };
-            let mut table = table.commit();
-            for bound in values {
-                map::raw::publish(
-                    bound,
-                    &mut core.storage,
-                    arena,
-                    &mut reserve,
-                    &mut table,
-                    events,
-                );
-            }
-            Ok(())
+            let total = capacity::Count::new(slots as u32);
+            publish(pending, total, &mut state.peer_initiated, local, events)
         })
     }
 }
 
 fn prepare<'wire, 'frame, B: Recv, S: sources::Backing<B>>(
-    target: views::Write<'_, '_, B>,
+    target: &mut recv::Entry<B>,
     frames: impl Iterator<
         Item = Result<
             (usize, &'frame record::StreamRecord, sources::Payload<'wire>),
@@ -218,6 +183,7 @@ fn prepare<'wire, 'frame, B: Recv, S: sources::Backing<B>>(
     backing: &S,
     ranges: &Mask,
     reserve: record::Reserve,
+    slots: &mut usize,
 ) -> Result<recv::Prepared<'wire, B>, detail::Stream> {
     let mut input = views::Input::new();
     for frame in frames {
@@ -230,29 +196,23 @@ fn prepare<'wire, 'frame, B: Recv, S: sources::Backing<B>>(
             })?;
         input.try_push(ranges, record, data)?;
     }
-    Ok(input.try_finish(target, reserve)?)
+    Ok(input.try_finish(target, reserve, slots)?)
 }
 
-fn cancel<'table, B: Recv>(
-    core: &mut store::Pool<Side, recv::Entry<B>, Option<readable::Handle>, plane::HeadOnly>,
-    arena: &depot::raw::Arena<Node<B>, Tag>,
-    mut table: scopes::Scope<'_, 'table>,
-    values: Guard<'_, Bound<'table, '_, B>, { conn::MAX_FRAMES_PER_PACKET }>,
-) {
-    for bound in values.as_slice() {
-        if let Entry::Vacant(resident) = &bound.resident {
-            table.clear(resident);
+impl<'id, B: Recv, V> Pending<'_, 'id, '_, B, V> {
+    pub(super) fn cancel(self, stray: Option<scopes::Fresh<'id>>) {
+        let mut table = self.table.cancel();
+        if let Some(stray) = stray {
+            table.remove(stray);
         }
-    }
-    let mut table = table.cancel();
-    for bound in values {
-        if let Entry::Vacant(resident) = bound.resident {
-            table.remove(resident);
-            slot::Occupied::new(&mut core.storage, bound.index)
-                .retire(&mut core.plane, recycle::Fresh::new(arena));
+        for bound in self.values {
+            if let Entry::Vacant(resident) = bound.resident {
+                table.remove(resident);
+                slot::Occupied::new(self.storage, bound.index).vacate();
+            }
         }
     }
 }
 
 const _: () =
-    assert!(conn::MAX_FRAMES_PER_PACKET <= capacity::Count::MAX.get() / crate::wire::ranges::MAX);
+    assert!(conn::MAX_FRAMES_PER_PACKET <= capacity::Count::MAX.get() / u16::MAX as usize);

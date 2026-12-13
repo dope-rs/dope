@@ -1,28 +1,32 @@
-use std::{fs::File, io::Write, net::SocketAddr, pin::Pin, process::ExitCode};
+use std::{io::Write, net::SocketAddr, pin::Pin, process::ExitCode};
 
 use dope::core::{
     Errno,
-    dope_sys::{
-        io::reactor::{
-            complete::flags::Flow,
-            event::{Reclaimed, Report},
-        },
-        table::token::host,
+    dope_sys::io::reactor::{
+        complete::flags::Flow,
+        event::{Reclaimed, Report},
     },
-    driver::{retained::flight::Arena, schedule::clock},
+    driver::schedule::clock,
+    ring::{Engine, Spec},
 };
 use dope_quic::{
     conn::{id, scope::Access, wire::ingress::events},
     errors,
     runtime::{
-        endpoint::Endpoint,
+        endpoint::{self, owner},
         mux::{Disposition, handler, handler::writable::Off},
     },
     stream::{self, release},
 };
 use o3::buffer::hold::evidence;
 
-use crate::sealed::STDOUT;
+use crate::{Output, duplicate};
+
+type Port<'d, const ID: u8, B = Vec<u8>> = endpoint::Endpoint<
+    'd,
+    ID,
+    endpoint::Bundle<Peer, endpoint::Idle, owner::Owned, endpoint::Native<'d, ID, Peer, B>>,
+>;
 
 #[pin_project::pin_project]
 #[derive(dope::Application)]
@@ -30,10 +34,10 @@ use crate::sealed::STDOUT;
 pub(super) struct Peers<'d> {
     #[pin]
     #[app(control)]
-    pub(super) server: Endpoint<'d, 0, Peer, stream::RecvBuffer<'d, false>>,
+    pub(super) server: Port<'d, 0, stream::RecvBuffer<'d, false>>,
     #[pin]
     #[app(control)]
-    pub(super) client: Endpoint<'d, 1, Peer>,
+    pub(super) client: Port<'d, 1>,
 }
 
 #[derive(Default)]
@@ -76,10 +80,7 @@ impl<'d, const ID: u8, B: stream::Recv> handler::Handler<'d, ID, B> for Peer {
         _: clock::Moment<'d>,
     ) {
         let peer = self.get_mut();
-        match STDOUT
-            .try_clone_to_owned()
-            .and_then(|fd| File::from(fd).write_all(data.as_ref()))
-        {
+        match duplicate(Output::Stdout).and_then(|mut file| file.write_all(data.as_ref())) {
             Ok(()) => peer.received = true,
             Err(error) => peer.error = Some(super::fail(error)),
         }
@@ -103,7 +104,7 @@ impl<I, P> events::Certificate<I, P> for Pin<&mut Peer> {
 pub(super) struct Retirement(pub(super) Result<(), ExitCode>);
 
 impl Report for Retirement {
-    type Event = <Arena as host::raw::Drain>::Reported;
+    type Event = <Engine as Spec>::Reported;
 
     fn report(&mut self, event: Self::Event) {
         match event {

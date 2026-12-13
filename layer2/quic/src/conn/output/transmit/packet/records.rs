@@ -12,7 +12,6 @@ use o3::{
     base::Either,
     depot::{array, capacity::Reason},
 };
-use std::{marker::PhantomData, num::NonZero};
 
 pub(in crate::conn) struct Frames<'scratch, const C: usize, const S: usize> {
     pub(in crate::conn) controls: array::Vec<encode::Written, C>,
@@ -38,7 +37,15 @@ impl<'scratch, const C: usize, const S: usize> Frames<'scratch, C, S> {
         entry: Either<table::Vacant<'table, K>, &'table mut table::Table>,
         pn: header::Number,
         bytes: u64,
-    ) -> Result<(table::raw::Record<K>, (usize, u64)), Admission> {
+    ) -> Result<(table::Record<'table, K>, (usize, u64)), Admission> {
+        let vacant = || match entry {
+            Either::Left(entry) => Ok(entry),
+            Either::Right(table) => table.vacant::<K>(pn, 0),
+        };
+        if C == 0 && S == 0 {
+            let next = vacant().and_then(table::Vacant::try_packet);
+            return slot(next, pn, journals::Demand::ZERO).map(|record| (record, (0, 0)));
+        }
         let fresh = self.selected.as_chunks::<4>().0;
         let totals = journal::reserve(transmit, fresh, bytes).map_err(|error| match error {
             journal::ReserveError::Capacity { reason, records } => {
@@ -56,12 +63,8 @@ impl<'scratch, const C: usize, const S: usize> Frames<'scratch, C, S> {
             controls: Count::new(self.controls.extent()),
             streams: Count::streams(self.streams.extent(), fresh),
         };
-        let entry = match entry {
-            Either::Left(entry) => Ok(entry),
-            Either::Right(table) => table.vacant::<K>(pn, 0),
-        };
         let record = slot(
-            entry.and_then(|entry| entry.try_reserve(demand)),
+            vacant().and_then(|entry| entry.try_reserve(demand)),
             pn,
             demand,
         )?;
@@ -72,25 +75,21 @@ impl<'scratch, const C: usize, const S: usize> Frames<'scratch, C, S> {
 pub(super) fn packet<K: Space, P>(
     entry: table::Vacant<'_, K>,
     pn: header::Number,
-) -> Result<table::raw::Record<K>, Admission<P>> {
+) -> Result<table::Record<'_, K>, Admission<P>> {
     slot(entry.try_packet(), pn, journals::Demand::ZERO)
 }
 
 fn slot<K: Space, P>(
-    next: Result<NonZero<usize>, Reason>,
+    next: Result<table::Record<'_, K>, Reason>,
     pn: header::Number,
     demand: journals::Demand,
-) -> Result<table::raw::Record<K>, Admission<P>> {
-    let next = next.map_err(|reason| Admission::Packet {
+) -> Result<table::Record<'_, K>, Admission<P>> {
+    next.map_err(|reason| Admission::Packet {
         space: K::EPOCH,
         number: pn,
         controls: demand.controls,
         streams: demand.streams,
         reason,
-    })?;
-    Ok(table::raw::Record {
-        kind: PhantomData,
-        next,
     })
 }
 
@@ -98,8 +97,5 @@ pub(super) fn prepare(selected: Option<Selection<'_>>) -> Result<Option<Prepared
     selected
         .map(Selection::try_prepare)
         .transpose()
-        .map_err(|_slot| Admission::Crypto {
-            needed: 1,
-            reason: Reason::Full,
-        })
+        .map_err(|reason| Admission::Crypto { needed: 1, reason })
 }

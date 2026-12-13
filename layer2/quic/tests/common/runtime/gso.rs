@@ -1,6 +1,10 @@
 use crate::common::routes;
 use crate::common::suite::drive::{Step, WAIT};
-use crate::common::{PooledClient, recovery, retry, runtime::Error, suite::peers::tls};
+use crate::common::{
+    PooledClient, recovery, retry,
+    runtime::Error,
+    suite::{self, peers::tls},
+};
 use dope::core::{
     driver::{route, schedule::clock},
     executor::{
@@ -8,7 +12,7 @@ use dope::core::{
         session::{self, PROPAGATE},
     },
 };
-use dope::manifold::network::datagram::send;
+use dope::manifold::network::datagram::{GSO_LIMITS, send};
 use dope_quic::runtime::mux::handler::writable;
 use dope_quic::runtime::mux::handler::{Observe, SocketEvent};
 use dope_quic::runtime::mux::{Disposition, handler::Change};
@@ -22,10 +26,10 @@ use dope_quic::{
         wire::ingress::events,
     },
     errors,
-    proto::param,
+    proto::{datagram, param},
     runtime::{
-        endpoint::{self, Endpoint, client, server},
-        mux::{self, auth, handler, router::Set},
+        endpoint::{client, server},
+        mux::{self, auth, handler, manage::GsoError, router::Set},
         receive,
         routing::Plain,
     },
@@ -34,6 +38,11 @@ use dope_quic::{
 use dope_test::harness::{Executor, scenario::TIMEOUT};
 use o3::buffer::hold::evidence;
 use std::{net::SocketAddr, pin::Pin, time::Duration};
+
+pub const NATIVE: Result<(), GsoError> = match GSO_LIMITS {
+    Some(_) => Ok(()),
+    None => Err(GsoError::Unavailable),
+};
 
 pub const CID: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
 
@@ -57,7 +66,7 @@ pub struct Events<'d, const ID: u8> {
     pub established: Vec<id::Handle<id::Driver<'d>, ID>>,
     pub streams: Vec<(id::Handle<id::Driver<'d>, ID>, Event)>,
     pub datagrams: Vec<(id::Handle<id::Driver<'d>, ID>, Vec<u8>)>,
-    pub deferred: Option<Vec<(id::Handle<id::Driver<'d>, ID>, Option<Event>)>>,
+    pub defer_readable: bool,
     pub accepted: Vec<(SocketAddr, usize, handler::Shape)>,
     pub settled: Vec<(SocketAddr, usize, usize)>,
     pub transmitted: Vec<errors::Transmit<id::Driver<'d>, ID>>,
@@ -65,6 +74,11 @@ pub struct Events<'d, const ID: u8> {
 }
 
 impl<const ID: u8> Events<'_, ID> {
+    pub(crate) fn assert_io(&self) {
+        assert!(self.error.is_none(), "{:?}", self.error);
+        assert!(self.transmitted.is_empty(), "{:?}", self.transmitted);
+    }
+
     fn fail(&mut self, error: Error) {
         if let Some(prior) = &self.error
             && prior.rank() <= error.rank()
@@ -120,10 +134,7 @@ impl<'d, const ID: u8> handler::Handler<'d, ID, Vec<u8>, id::Driver<'d>> for &mu
         handle: id::Handle<id::Driver<'d>, ID>,
         change: Change<clock::Moment<'d>>,
     ) -> Disposition {
-        if let Change::Established(_) = change {
-            self.get_mut().established.push(handle);
-        }
-        Disposition::Accept
+        suite::established(&mut self.get_mut().established, handle, change)
     }
 
     fn datagram<'scope>(
@@ -134,11 +145,7 @@ impl<'d, const ID: u8> handler::Handler<'d, ID, Vec<u8>, id::Driver<'d>> for &mu
         data: Vec<u8>,
         _: clock::Moment<'d>,
     ) {
-        let this = self.get_mut();
-        this.datagrams.push((handle, data));
-        if let Some(events) = &mut this.deferred {
-            events.push((handle, None));
-        }
+        self.get_mut().datagrams.push((handle, data));
     }
 
     fn stream<'scope, const READY: bool>(
@@ -152,11 +159,8 @@ impl<'d, const ID: u8> handler::Handler<'d, ID, Vec<u8>, id::Driver<'d>> for &mu
         let event = event.event();
         let this = self.get_mut();
         this.streams.push((handle, event));
-        if let Some(events) = &mut this.deferred {
-            events.push((handle, Some(event)));
-            if matches!(event, Event::Readable { .. }) {
-                return mux::Disposition::Defer;
-            }
+        if this.defer_readable && matches!(event, Event::Readable { .. }) {
+            return mux::Disposition::Defer;
         }
         mux::Disposition::Accept
     }
@@ -169,11 +173,7 @@ impl<'d, const ID: u8> handler::Handler<'d, ID, Vec<u8>, id::Driver<'d>> for &mu
         self: Pin<&mut Self>,
         interest: handler::Interest,
     ) -> Option<impl for<'event> Observe<SocketEvent<'event, id::Driver<'d>, ID>>> {
-        matches!(
-            interest,
-            handler::Interest::Transmit | handler::Interest::Socket | handler::Interest::Queued
-        )
-        .then_some(self)
+        suite::is_observed::<true>(interest).then_some(self)
     }
 }
 
@@ -219,28 +219,13 @@ impl<I, P, const ID: u8> events::Certificate<I, P> for Pin<&mut &mut Events<'_, 
     }
 }
 
-unsafe impl<'d, const ID: u8> endpoint::raw::Control<'d, ID, Vec<u8>> for &mut Events<'d, ID> {
-    type View<'step>
-        = Pin<&'step mut Events<'d, ID>>
-    where
-        Self: 'step,
-        'd: 'step;
-
-    unsafe fn root<'step>(owner: Pin<&'step mut Self>) -> Self::View<'step>
-    where
-        'd: 'step,
-    {
-        Pin::new(&mut **owner.get_mut())
-    }
-}
-
 #[pin_project::pin_project]
 #[derive(dope::Application)]
 #[dispatcher(driver = 'd)]
 pub struct Pair<'events, 'd, 'pool> {
     #[pin]
     #[app(control)]
-    pub server: Endpoint<'d, 0, &'events mut Events<'d, 0>>,
+    pub server: crate::Host<'d, 0, &'events mut Events<'d, 0>>,
     #[pin]
     #[app(control)]
     pub client: PooledClient<'d, 'pool, &'events mut Events<'d, 1>>,
@@ -248,6 +233,12 @@ pub struct Pair<'events, 'd, 'pool> {
 
 type Connections<'a, 'd, const ID: u8> =
     Set<'a, 'd, auth::Owned<Plain, id::Driver<'d>>, (), ID, Vec<u8>>;
+
+pub(crate) fn try_packet(arena: &datagram::Arena) -> Result<datagram::Packet<'_>, datagram::Error> {
+    let mut packet = arena.try_acquire(1150)?;
+    packet.payload_mut().fill(7);
+    Ok(packet)
+}
 
 impl<'d> Step<'_, 'd, Pair<'_, 'd, '_>> {
     pub(crate) fn server(&mut self) -> Connections<'_, 'd, 0> {

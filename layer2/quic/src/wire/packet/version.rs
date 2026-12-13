@@ -1,12 +1,5 @@
-use crate::wire::packet::{self, cid, decode};
-use o3::{
-    alloc,
-    buffer::{
-        storage,
-        write::{Append, Sink as _},
-    },
-    mem::Rejected,
-};
+use crate::wire::packet::{cid, decode, long};
+use o3::buffer::write::Sink;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -44,23 +37,13 @@ impl<'wire> Unsupported<'wire> {
         9 + self.dcid.len() + self.scid.len()
     }
 
-    /// Encodes a response with request CIDs swapped.
-    pub(crate) fn encode(
-        &self,
-        storage: Vec<u8>,
-        first: u8,
-    ) -> Result<storage::NonEmpty<Vec<u8>>, (Vec<u8>, alloc::Error)> {
-        let mut packet = storage::NonEmpty::try_push(storage, first | super::FORM_LONG)
-            .map_err(Rejected::into_parts)?;
-        if let Err(error) = Append::from(&mut packet).write_slices([
-            &0_u32.to_be_bytes(),
+    pub(crate) fn header<S: Sink>(&self, out: &mut S, prefix: &[u8]) -> Result<(), S::Error> {
+        out.write_slices([
+            prefix,
+            &[super::FORM_LONG | super::FIXED_BIT, 0, 0, 0, 0],
             self.scid,
             self.dcid,
-            &super::QUIC_V1.to_be_bytes(),
-        ]) {
-            return Err((packet.into_storage(), error));
-        }
-        Ok(packet)
+        ])
     }
 }
 
@@ -92,7 +75,7 @@ impl<'wire> Negotiation<'wire> {
         if actual != 0 {
             return Err(Error::Version { actual });
         }
-        let ids = packet::raw::Ids::decode(wire).map_err(Error::Packet)?;
+        let ids = long::Ids::decode(wire).map_err(Error::Packet)?;
         let versions = ids.tail();
         if versions.is_empty() || !versions.len().is_multiple_of(4) {
             return Err(Error::List {

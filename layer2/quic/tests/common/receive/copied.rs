@@ -1,3 +1,4 @@
+use crate::common::suite;
 use crate::common::{PooledClient, runtime::gso};
 use dope::{
     core::{driver::schedule::clock, io::datagram::ReceiveError},
@@ -9,10 +10,7 @@ use dope_quic::runtime::mux::{Disposition, handler::Change};
 use dope_quic::{
     conn::{id, scope::Access, wire::ingress::events},
     errors,
-    runtime::{
-        endpoint::Endpoint,
-        mux::handler::{self, writable},
-    },
+    runtime::mux::handler::{self, writable},
     stream::{RecvBuffer, release, send::admit},
 };
 use o3::buffer::hold::{self, evidence};
@@ -63,10 +61,7 @@ impl<'d> handler::Handler<'d, 0, RecvBuffer<'d>, id::Driver<'d>> for &mut Captur
         handle: id::Handle<id::Driver<'d>, 0>,
         change: Change<clock::Moment<'d>>,
     ) -> Disposition {
-        if let Change::Established(_) = change {
-            self.get_mut().ready = Some(handle);
-        }
-        Disposition::Accept
+        suite::ready(&mut self.get_mut().ready, handle, change)
     }
 
     fn packet_error(self: Pin<&mut Self>, _: SocketAddr, error: errors::Receive, _: usize) {
@@ -77,11 +72,7 @@ impl<'d> handler::Handler<'d, 0, RecvBuffer<'d>, id::Driver<'d>> for &mut Captur
         self: Pin<&mut Self>,
         interest: handler::Interest,
     ) -> Option<impl for<'event> Observe<SocketEvent<'event, id::Driver<'d>, 0>>> {
-        matches!(
-            interest,
-            handler::Interest::Transmit | handler::Interest::Socket
-        )
-        .then_some(self)
+        suite::is_observed::<false>(interest).then_some(self)
     }
 }
 
@@ -133,7 +124,7 @@ impl<I, P> events::Certificate<I, P> for Pin<&mut &mut Capture<'_>> {
 pub struct App<'events, 'd, 'pool> {
     #[pin]
     #[app(control)]
-    pub server: Endpoint<'d, 0, &'events mut Capture<'d>, RecvBuffer<'d>>,
+    pub server: crate::Host<'d, 0, &'events mut Capture<'d>, RecvBuffer<'d>>,
     #[pin]
     #[app(control)]
     pub client: PooledClient<'d, 'pool, &'events mut gso::Events<'d, 1>>,

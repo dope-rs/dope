@@ -4,7 +4,7 @@ use crate::common::routes;
 use crate::common::suite::drive::{Step, WAIT, once};
 use dope::core::executor::Build as _;
 
-use crate::common::retry;
+use crate::common::{retry, runtime::gso};
 
 use crate::common::{
     peer, recovery,
@@ -16,7 +16,7 @@ use crate::common::{
 };
 use dope::{
     core::{
-        driver::{route::Id, storage},
+        driver::route::Id,
         executor::{
             drive::clock::{Bound, Span},
             session,
@@ -99,22 +99,19 @@ fn frames_pooled_segments() {
         .issue(0, "10.0.0.1:5010".parse().expect("original peer"));
     let auth = tls::client(public).expect("client authority");
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-    let storage = storage::Value::new((
-        Arena::try_new(1, 1200).expect("inner slot"),
-        Arena::try_new(1, 1231).expect("outer slot"),
-    ));
+    let small = Arena::try_new(1, 1200).expect("inner slot");
+    let arena = Arena::try_new(1, 1231).expect("outer slot");
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()]);
     source
         .try_build(settings, &mut Default::default())
         .map_err(|e| format!("{:?}", e.kind()))
         .expect("native driver creation")
         .run(
-            storage,
             (),
-            |(), storage, core, [d0, d1]: &mut [_; 2], seed| {
+            (&small, &arena),
+            |(small, arena), _, core, [d0, d1]: &mut [_; 2], seed| {
                 let seeds = routes(seed);
                 let mut events = relay::Events::default();
-                let (small, arena) = storage.pinned().get_ref();
                 let (server, client, bound) = {
                     let driver = core.driver();
                     let bound: Bound<Span> = Duration::from_secs(2).into();
@@ -181,7 +178,7 @@ fn frames_pooled_segments() {
                                 break 'pending;
                             };
                             if stream.is_none() {
-                                ends.server.enable_gso().expect("native segmentation");
+                                assert_eq!(ends.server.enable_gso(), gso::NATIVE);
                                 stream = Some(assert_live(
                                     ends.server.connections(now),
                                     handle,
@@ -340,28 +337,27 @@ fn frames_pooled_segments() {
                                     cap.is_some_and(|n| n > REPLY),
                                     "reply must carry its pending ACK"
                                 );
-                                assert!(
+                                assert_eq!(
                                     events
                                         .accepted
                                         .iter()
                                         .any(|(_, shape)| matches!(shape, Shape::Segmented { .. })),
-                                    "stream must use GSO"
+                                    gso::NATIVE.is_ok()
                                 );
-                                for (_, shape) in &events.accepted {
+                                for (bytes, shape) in &events.accepted {
                                     if let Shape::Segmented {
                                         segment_size: size, ..
                                     } = shape
                                     {
                                         assert!(usize::from(size.get()) <= 1200 + Ticket::LEN);
+                                    } else {
+                                        assert!(
+                                            *bytes > Ticket::LEN && *bytes <= 1200 + Ticket::LEN
+                                        );
                                     }
                                 }
-                                assert!(events.received.is_empty(), "{:?}", events.received);
+                                events.assert_io();
                                 assert_eq!(events.certificates, 0);
-                                assert!(
-                                    events.socket_failures.is_none(),
-                                    "{:?}",
-                                    events.socket_failures
-                                );
                                 assert_eq!(
                                     ends.server.connections(now).run(handle, |access| access
                                         .expect("peer route")
@@ -383,12 +379,7 @@ fn frames_pooled_segments() {
                 });
                 run.expect("session retirement")
                     .expect("native application");
-                assert!(
-                    events.socket_failures.is_none(),
-                    "{:?}",
-                    events.socket_failures
-                );
-                assert!(events.received.is_empty(), "{:?}", events.received);
+                events.assert_io();
                 drop(socket);
                 assert_eq!(arena.available(), 1);
             },

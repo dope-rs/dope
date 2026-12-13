@@ -1,4 +1,4 @@
-use crate::common::peer::{self, Config, Connections};
+use crate::common::peer::{self, Config, Connections, deliver};
 use dope_quic::conn::{Epoch, life::options::capacity::Capacity};
 use dope_quic::{
     conn::stream::{SendOutcome, event::Item},
@@ -48,12 +48,7 @@ fn pending_share_packets() -> Result<(), peer::Setup> {
                         .packets()
                         .send_into(&mut bytes, &mut ranges, sent_at, 1, 1_200);
                 result.expect("one packet output");
-                for packet in packets {
-                    server
-                        .packets()
-                        .recv(&mut work, packet, sent_at)
-                        .expect("stream input");
-                }
+                deliver(server.packets(), &mut work, packets, sent_at).expect("stream input");
                 now = sent_at + Duration::from_millis(1);
                 let (packets, result) =
                     client
@@ -72,17 +67,13 @@ fn pending_share_packets() -> Result<(), peer::Setup> {
 }
 
 #[test]
-fn packed_ack() -> Result<(), peer::Setup> {
-    packed::<false>()
-}
-
-#[test]
-fn packed_loss() -> Result<(), peer::Setup> {
+fn packed_delivery() -> Result<(), peer::Setup> {
+    packed::<false>()?;
     packed::<true>()
 }
 
 fn packed<const LOST: bool>() -> Result<(), peer::Setup> {
-    use dope::core::driver::{life::domain, settings, storage::Roots};
+    use dope::core::driver::{life::domain, settings};
     use dope_test::{alloc::Tracker, reclaim::Events};
     use o3::buffer::storage::provided;
     use std::num::NonZeroU32;
@@ -104,15 +95,19 @@ fn packed<const LOST: bool>() -> Result<(), peer::Setup> {
         .scope(
             &mut arena,
             (),
-            |(), Roots(root), _, domain: &mut resident::Domain, seed| {
+            |(), provided::Roots(root), _, domain: &mut resident::Domain, seed| {
                 let budget = domain.try_budget(capacity, seed).expect("resident domain");
                 let mut config = Config::new(64, 4_096, 0, 17);
                 config.local = Some([0, 17]);
                 let params = config.try_build()?;
                 let delay = Duration::from_millis(u64::from(params.params().timing().ack_ms()));
+                let mut sender = config.try_build()?;
+                if LOST {
+                    sender.journals.stream = Capacity::constant::<33>();
+                }
                 let Connections(mut server, mut client, mut work) = Connections::try_new(
                     params,
-                    config.try_build()?,
+                    sender,
                     cid::Id::try_from([0x71; 8]).map_err(peer::Setup::Id)?,
                 )?;
                 client.access(|mut client| {
@@ -188,6 +183,15 @@ fn packed<const LOST: bool>() -> Result<(), peer::Setup> {
                         if LOST {
                             assert_eq!((admitted.wire_bytes, admitted.segments), (17, 17));
                             assert!(admitted.resident_bytes >= 17);
+                            now = client.view().next_timer().expect("stream PTO");
+                            client.try_loss(now).expect("arm probes");
+                            let (probes, result) =
+                                client
+                                    .packets()
+                                    .send_into(&mut bytes, &mut ranges, now, 2, 1_200);
+                            result.expect("last 16 carrier slots");
+                            assert_eq!(probes.len(), 1);
+                            drop(probes);
                             for marker in 0..3 {
                                 client
                                     .packets()
@@ -218,12 +222,7 @@ fn packed<const LOST: bool>() -> Result<(), peer::Setup> {
                             let (packets, result) = server.packets().send(now);
                             result.expect("gap ACK output");
                             assert!(!packets.is_empty());
-                            for mut packet in packets {
-                                client
-                                    .packets()
-                                    .recv(&mut work, packet.as_mut(), now)
-                                    .expect("gap ACK");
-                            }
+                            deliver(client.packets(), &mut work, packets, now).expect("gap ACK");
                             let journals = &client.view().output().recovery.packet_journals;
                             assert_eq!(journals.count(Epoch::Application), 0);
                             assert!(
@@ -233,7 +232,7 @@ fn packed<const LOST: bool>() -> Result<(), peer::Setup> {
                             );
                             assert!(root.pop_returned().is_none());
                             assert_eq!(budget.resident(), capacity);
-                            for expected in [16, 17] {
+                            for expected in [0, 16, 17] {
                                 now = client.view().send_at(now + Duration::from_millis(1));
                                 let (mut packets, result) = client.packets().send_into(
                                     &mut bytes,
@@ -270,12 +269,7 @@ fn packed<const LOST: bool>() -> Result<(), peer::Setup> {
                             .send_at(now + delay + Duration::from_millis(1));
                         let (packets, result) = server.packets().send(ack_at);
                         result.expect("ACK output");
-                        for mut packet in packets {
-                            client
-                                .packets()
-                                .recv(&mut work, packet.as_mut(), ack_at)
-                                .expect("ACK input");
-                        }
+                        deliver(client.packets(), &mut work, packets, ack_at).expect("ACK input");
                         for id in streams {
                             assert_eq!(client.view().try_buffered(id).expect("released byte"), 0);
                             assert!(client.view().try_done(id).expect("acknowledged FIN"));
@@ -337,29 +331,36 @@ fn retained_prefix_ack() -> Result<(), peer::Setup> {
             let sent_at = Instant::now() + Duration::from_secs(1);
             let mut bytes = Vec::new();
             let mut ranges = Vec::new();
-            let (mut packets, result) =
+            let (mut prefix, result) =
                 client
                     .packets()
-                    .send_into(&mut bytes, &mut ranges, sent_at, 2, 1_200);
-            result.expect("retained stream output");
-            assert_eq!(packets.len(), 2);
-            let prefix = packets.next().expect("prefix packet");
-            for packet in packets {
-                server
-                    .packets()
-                    .recv(&mut work, packet, sent_at)
-                    .expect("suffix input");
-            }
+                    .send_into(&mut bytes, &mut ranges, sent_at, 1, 1_200);
+            result.expect("retained prefix");
+            let prefix = prefix.next().expect("prefix packet");
+            let mut tail = Vec::new();
+            let mut spans = Vec::new();
+            let sent_at = client.view().send_at(sent_at);
+            let (empty, result) = client
+                .packets()
+                .send_into(&mut tail, &mut spans, sent_at, 1, 1);
+            result.expect("no room for suffix");
+            assert_eq!(empty.len(), 0);
+            drop(empty);
+            let (packets, result) = client
+                .packets()
+                .send_into(&mut tail, &mut spans, sent_at, 1, 1_200);
+            result.expect("retained suffix");
+            assert_eq!(packets.len(), 1);
+            deliver(server.packets(), &mut work, packets, sent_at).expect("suffix input");
 
             let ack_at = server.view().send_at(sent_at + Duration::from_millis(1));
             let (packets, result) = server.packets().send(ack_at);
             result.expect("suffix acknowledgement output");
-            for mut packet in packets {
-                client
-                    .packets()
-                    .recv(&mut work, packet.as_mut(), ack_at)
-                    .expect("suffix acknowledgement input");
-            }
+            assert!(!packets.is_empty());
+            deliver(client.packets(), &mut work, packets, ack_at)
+                .expect("suffix acknowledgement input");
+            assert_eq!(client.view().try_buffered(stream.id()), Ok(1_400));
+            assert_eq!(client.view().try_done(stream.id()), Ok(false));
             server
                 .packets()
                 .recv(&mut work, prefix, ack_at)
@@ -378,12 +379,10 @@ fn retained_prefix_ack() -> Result<(), peer::Setup> {
             let (packets, result) = server.packets().send(ack_at);
             result.expect("prefix acknowledgement output");
             assert!(!packets.is_empty());
-            for mut packet in packets {
-                client
-                    .packets()
-                    .recv(&mut work, packet.as_mut(), ack_at)
-                    .expect("prefix acknowledgement input");
-            }
+            deliver(client.packets(), &mut work, packets, ack_at)
+                .expect("prefix acknowledgement input");
+            assert_eq!(client.view().try_done(stream.id()), Ok(true));
+            assert!(*client.view().send().charge() == Default::default());
             assert!(
                 client.view().output().lifecycle.state.is_ready()
                     && server.view().output().lifecycle.state.is_ready()
@@ -419,11 +418,7 @@ fn late_control_keeps_slot() -> Result<(), peer::Setup> {
             let (packets, result) = client.packets().send_into(&mut bytes, &mut ranges, sent_at, 4, 1_200);
             result.expect("initial stream output");
             assert_ne!(packets.len(), 0);
-            for packet in packets {
-                server
-                    .packets().recv(&mut work, packet, sent_at)
-                    .expect("initial stream input");
-            }
+            deliver(server.packets(), &mut work, packets, sent_at).expect("initial stream input");
 
             let mut received = Vec::with_capacity(128);
             assert_eq!(server.receiver().recv(old_recv, &mut received), Ok(64));
@@ -433,11 +428,8 @@ fn late_control_keeps_slot() -> Result<(), peer::Setup> {
             let (packets, result) = server.packets().send_into(&mut bytes, &mut ranges, ctrl_at, 1, 1_200);
             result.expect("old receive credit output");
             assert_ne!(packets.len(), 0);
-            for packet in packets {
-                client
-                    .packets().recv(&mut work, packet, ctrl_at)
-                    .expect("old receive credit input");
-            }
+            deliver(client.packets(), &mut work, packets, ctrl_at)
+                .expect("old receive credit input");
 
             let old_at = client.view().send_at(ctrl_at + delay);
             let mut held = Vec::new();
@@ -460,21 +452,14 @@ fn late_control_keeps_slot() -> Result<(), peer::Setup> {
             let loss_at =
                 server.view().next_timer().expect("control PTO") + Duration::from_millis(1);
             assert_eq!(server.try_loss(loss_at), Ok(()));
-            for packet in reset {
-                server
-                    .packets().recv(&mut work, packet, loss_at)
-                    .expect("reset input");
-            }
+            deliver(server.packets(), &mut work, reset, loss_at).expect("reset input");
 
             let free_at = server.view().send_at(loss_at + Duration::from_millis(1));
             let (packets, result) = server.packets().send_into(&mut bytes, &mut ranges, free_at, 2, 1_200);
             result.expect("reset acknowledgement and probe");
             assert_ne!(packets.len(), 0);
-            for packet in packets {
-                client
-                    .packets().recv(&mut work, packet, free_at)
-                    .expect("reset acknowledgement input");
-            }
+            deliver(client.packets(), &mut work, packets, free_at)
+                .expect("reset acknowledgement input");
             assert!(matches!(server.receiver().poll_event(), Some(Item::Readable { id }) if id == held_rx));
             assert!(matches!(
                 server.receiver().poll_event(),
@@ -485,11 +470,8 @@ fn late_control_keeps_slot() -> Result<(), peer::Setup> {
             let limit_at = server.view().send_at(free_at + Duration::from_millis(1));
             let (packets, result) = server.packets().send_into(&mut bytes, &mut ranges, limit_at, 2, 1_200);
             result.expect("replenished stream limit output");
-            for packet in packets {
-                client
-                    .packets().recv(&mut work, packet, limit_at)
-                    .expect("replenished stream limit input");
-            }
+            deliver(client.packets(), &mut work, packets, limit_at)
+                .expect("replenished stream limit input");
 
             let next = client.sender().open_uni().expect("replacement stream");
             let new_recv = server.registry().resolve_recv(next.id()).expect("replacement receive");
@@ -498,31 +480,22 @@ fn late_control_keeps_slot() -> Result<(), peer::Setup> {
             let (packets, result) = client.packets().send_into(&mut bytes, &mut ranges, new_at, 1, 1_200);
             result.expect("replacement stream output");
             assert_ne!(packets.len(), 0);
-            for packet in packets {
-                server
-                    .packets().recv(&mut work, packet, new_at)
-                    .expect("replacement stream input");
-            }
+            deliver(server.packets(), &mut work, packets, new_at)
+                .expect("replacement stream input");
             received.clear();
             assert_eq!(server.receiver().recv(new_recv, &mut received), Ok(64));
             assert_eq!(received, [0x53; 64]);
 
             let late_at = new_at + Duration::from_millis(1);
-            for packet in late_ack {
-                server
-                    .packets().recv(&mut work, packet, late_at)
-                    .expect("late old credit acknowledgement");
-            }
+            deliver(server.packets(), &mut work, late_ack, late_at)
+                .expect("late old credit acknowledgement");
 
             let grant_at = server.view().send_at(late_at + Duration::from_millis(1));
             let (packets, result) = server.packets().send_into(&mut bytes, &mut ranges, grant_at, 1, 1_200);
             result.expect("replacement credit output");
             assert_ne!(packets.len(), 0);
-            for packet in packets {
-                client
-                    .packets().recv(&mut work, packet, grant_at)
-                    .expect("replacement credit input");
-            }
+            deliver(client.packets(), &mut work, packets, grant_at)
+                .expect("replacement credit input");
 
             client
                 .sender().send(next, &[0x53; 64])
@@ -533,18 +506,10 @@ fn late_control_keeps_slot() -> Result<(), peer::Setup> {
                 let now = grant_at + Duration::from_millis(turn * 10);
                 let (packets, result) = client.packets().send(now);
                 result.expect("client output");
-                for mut packet in packets {
-                    server
-                        .packets().recv(&mut work, packet.as_mut(), now)
-                        .expect("server input");
-                }
+                deliver(server.packets(), &mut work, packets, now).expect("server input");
                 let (packets, result) = server.packets().send(now);
                 result.expect("server output");
-                for mut packet in packets {
-                    client
-                        .packets().recv(&mut work, packet.as_mut(), now)
-                        .expect("client input");
-                }
+                deliver(client.packets(), &mut work, packets, now).expect("client input");
             }
 
             assert_eq!(server.receiver().recv(new_recv, &mut received), Ok(64));
@@ -645,12 +610,8 @@ fn reclaim_admitted_head() -> Result<(), peer::Setup> {
                             }
                         }
                     } else {
-                        for packet in packets {
-                            server
-                                .packets()
-                                .recv(&mut work, packet, now)
-                                .map_err(peer::Setup::ServerInput)?;
-                        }
+                        deliver(server.packets(), &mut work, packets, now)
+                            .map_err(peer::Setup::ServerInput)?;
                     }
                     if ordinal == 31 {
                         break;
@@ -662,12 +623,8 @@ fn reclaim_admitted_head() -> Result<(), peer::Setup> {
                             .send_into(&mut bytes, &mut ranges, now, 1, 1_200);
                     result.map_err(peer::Setup::ServerOutput)?;
                     assert_ne!(packets.len(), 0, "groups={groups}, ordinal={ordinal}");
-                    for packet in packets {
-                        client
-                            .packets()
-                            .recv(&mut work, packet, now)
-                            .map_err(peer::Setup::ClientInput)?;
-                    }
+                    deliver(client.packets(), &mut work, packets, now)
+                        .map_err(peer::Setup::ClientInput)?;
                     if groups == 32 {
                         client
                             .sender()
@@ -684,12 +641,8 @@ fn reclaim_admitted_head() -> Result<(), peer::Setup> {
                             1,
                             "groups={groups}, ordinal={ordinal}, reset"
                         );
-                        for packet in packets {
-                            server
-                                .packets()
-                                .recv(&mut work, packet, now)
-                                .map_err(peer::Setup::ServerInput)?;
-                        }
+                        deliver(server.packets(), &mut work, packets, now)
+                            .map_err(peer::Setup::ServerInput)?;
                         now = server.view().send_at(now + delay);
                         let (packets, result) =
                             server
@@ -701,21 +654,13 @@ fn reclaim_admitted_head() -> Result<(), peer::Setup> {
                             0,
                             "groups={groups}, ordinal={ordinal}, reset"
                         );
-                        for packet in packets {
-                            client
-                                .packets()
-                                .recv(&mut work, packet, now)
-                                .map_err(peer::Setup::ClientInput)?;
-                        }
+                        deliver(client.packets(), &mut work, packets, now)
+                            .map_err(peer::Setup::ClientInput)?;
                     }
                 }
                 if groups == 1 {
-                    for mut packet in prefixes {
-                        server
-                            .packets()
-                            .recv(&mut work, &mut packet, now)
-                            .map_err(peer::Setup::ServerInput)?;
-                    }
+                    deliver(server.packets(), &mut work, prefixes, now)
+                        .map_err(peer::Setup::ServerInput)?;
                 }
                 let old = owners[groups - 1];
                 let recv = server
@@ -735,10 +680,25 @@ fn reclaim_admitted_head() -> Result<(), peer::Setup> {
                     .send_into(&mut held, &mut spans, now, 1, 1_200);
                 result.map_err(peer::Setup::ServerOutput)?;
                 assert_ne!(late.len(), 0, "groups={groups}");
-                client
-                    .sender()
-                    .reset(old, Code::from_u8(7), &mut ())
-                    .map_err(peer::Setup::Stream)?;
+                let code = Code::from_u8(7);
+                if groups == 1 {
+                    client
+                        .sender()
+                        .reset(old, code, &mut ())
+                        .map_err(peer::Setup::Stream)?;
+                } else {
+                    server
+                        .sender()
+                        .stop(recv, code)
+                        .map_err(peer::Setup::Stream)?;
+                    now = server.view().send_at(now + Duration::from_millis(1));
+                    let (packets, result) = server.packets().send(now);
+                    result.map_err(peer::Setup::ServerOutput)?;
+                    deliver(client.packets(), &mut work, packets, now)
+                        .map_err(peer::Setup::ClientInput)?;
+                    assert_eq!(client.view().try_stopped(old.id()), Ok(Some(code)));
+                }
+                assert!(*client.view().send().charge() == Default::default());
                 let fresh = client.sender().open_uni().map_err(peer::Setup::Stream)?;
                 client
                     .sender()
@@ -750,12 +710,8 @@ fn reclaim_admitted_head() -> Result<(), peer::Setup> {
                         .packets()
                         .send_into(&mut bytes, &mut ranges, now, 1, 1_200);
                 result.map_err(peer::Setup::ClientOutput)?;
-                for packet in packets {
-                    server
-                        .packets()
-                        .recv(&mut work, packet, now)
-                        .map_err(peer::Setup::ServerInput)?;
-                }
+                deliver(server.packets(), &mut work, packets, now)
+                    .map_err(peer::Setup::ServerInput)?;
                 let recv = server
                     .registry()
                     .resolve_recv(fresh.id())
@@ -767,12 +723,8 @@ fn reclaim_admitted_head() -> Result<(), peer::Setup> {
                     "groups={groups}"
                 );
                 assert_eq!(received, b"new");
-                for packet in late {
-                    client
-                        .packets()
-                        .recv(&mut work, packet, now)
-                        .map_err(peer::Setup::ClientInput)?;
-                }
+                deliver(client.packets(), &mut work, late, now)
+                    .map_err(peer::Setup::ClientInput)?;
                 assert_eq!(
                     client.view().send().charge().wire_bytes,
                     3,
@@ -781,12 +733,8 @@ fn reclaim_admitted_head() -> Result<(), peer::Setup> {
                 now = server.view().send_at(now + delay);
                 let (packets, result) = server.packets().send(now);
                 result.map_err(peer::Setup::ServerOutput)?;
-                for mut packet in packets {
-                    client
-                        .packets()
-                        .recv(&mut work, packet.as_mut(), now)
-                        .map_err(peer::Setup::ClientInput)?;
-                }
+                deliver(client.packets(), &mut work, packets, now)
+                    .map_err(peer::Setup::ClientInput)?;
                 assert_eq!(
                     client.view().send().charge().wire_bytes,
                     0,

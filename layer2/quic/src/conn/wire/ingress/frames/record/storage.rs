@@ -1,6 +1,5 @@
 use o3::{
     alloc,
-    base::cell::region,
     depot::{array::init, capacity},
 };
 use std::{iter, mem};
@@ -10,7 +9,7 @@ use crate::conn::stream::{
     resident::{self, slot::store::recv::map},
     state::{Access, State, streams},
 };
-use crate::conn::wire::ingress::frames::record::{FrameRecord, Impact, Kind, Records, Status};
+use crate::conn::wire::ingress::frames::record::{FrameRecord, Impact, Kind, Status};
 use crate::errors::detail::{self, Final, Receive};
 use crate::stream::Recv;
 use crate::wire::stream;
@@ -24,52 +23,32 @@ use crate::wire::{
 
 /// These backing arrays contain no live packet values outside their scopes.
 pub(in crate::conn) struct Storage {
-    frames: Box<
+    pub(super) frames: Box<
         [mem::MaybeUninit<[usize; mem::size_of::<FrameRecord<'_>>() / mem::size_of::<usize>()]>;
             conn::MAX_FRAMES_PER_PACKET],
     >,
-    receives: [mem::MaybeUninit<u8>; conn::MAX_FRAMES_PER_PACKET],
-    sends: [mem::MaybeUninit<u8>; conn::MAX_FRAMES_PER_PACKET],
+    pub(super) receives: [mem::MaybeUninit<u8>; conn::MAX_FRAMES_PER_PACKET],
+    pub(super) sends: [mem::MaybeUninit<u8>; conn::MAX_FRAMES_PER_PACKET],
 }
 
 impl Storage {
     pub(in crate::conn) fn try_new() -> Result<Self, alloc::Error> {
-        use o3::alloc::BoxArrayExt as _;
         Ok(Self {
-            frames: Box::try_uninit()?,
+            frames: alloc::Global.try_fixed()?,
             receives: [const { mem::MaybeUninit::uninit() }; conn::MAX_FRAMES_PER_PACKET],
             sends: [const { mem::MaybeUninit::uninit() }; conn::MAX_FRAMES_PER_PACKET],
         })
     }
+}
 
-    pub(super) fn with<'wire, R>(
-        &mut self,
-        body: &'wire [u8],
-        run: impl for<'slots, 'recv, 'send> FnOnce(
-            Records<'_, '_, 'slots, 'wire, '_, 'recv, '_, 'send>,
-        ) -> R,
-    ) -> R {
-        region::Seed::scope(&mut *self.frames, |slots, frames| {
-            region::Seed::scope(&mut self.receives, |recv, receives| {
-                region::Seed::scope(&mut self.sends, |send, sends| {
-                    run(Records {
-                        body,
-                        payloads: Default::default(),
-                        close: None,
-                        frames: &mut init::Prefix::new(slots, frames),
-                        receives: &mut init::Prefix::new(recv, receives),
-                        sends: &mut init::Prefix::new(send, sends),
-                    })
-                })
-            })
-        })
-    }
+struct Span<'a, 'slots> {
+    indices: &'a [capacity::Key<'slots, u8>],
+    terminal: usize,
 }
 
 pub(in crate::conn) struct Group<'a, 'f, 'slots, 'wire> {
     pub(super) id: stream::Id,
-    pub(super) from_terminal: &'a [capacity::Key<'slots, u8>],
-    indices: &'a [capacity::Key<'slots, u8>],
+    span: Span<'a, 'slots>,
     frames: &'a mut init::Prefix<'f, 'slots, FrameRecord<'wire>, { conn::MAX_FRAMES_PER_PACKET }>,
 }
 
@@ -98,47 +77,38 @@ impl<'a, 'f, 'slots, 'wire> Group<'a, 'f, 'slots, 'wire> {
         *order = rest;
         Some(Self {
             id,
-            from_terminal: &indices[first.unwrap_or(len)..],
-            indices,
+            span: Span {
+                indices,
+                terminal: first.unwrap_or(len),
+            },
             frames,
         })
     }
 
-    pub(super) fn admit_stops(&mut self, key: Option<resident::Key>) {
-        for index in self.from_terminal {
+    pub(super) fn has_terminal(&self) -> bool {
+        self.span.terminal < self.span.indices.len()
+    }
+
+    pub(super) fn admit_stops(self, key: Option<resident::Key>) {
+        for index in &self.span.indices[self.span.terminal..] {
             if let Kind::Stop(record) = &mut self.frames.get_mut(*index).kind {
                 record.action.key = key;
                 record.admitted = true;
             }
         }
     }
-    pub(super) fn has_recv(&self, receives: &mut &[capacity::Key<'slots, u8>]) -> bool {
-        while let Some((index, rest)) = receives.split_first() {
-            let frame = self.frames.get(*index);
-            if frame.id.get() >= self.id.get() {
-                return frame.id == self.id
-                    && matches!(&frame.kind, Kind::Stream(stream) if stream.admission != Status::Drop);
-            }
-            *receives = rest;
-        }
-        false
-    }
 
-    fn next(&mut self) -> Option<&mut Kind<'wire>> {
-        let (&index, rest) = self.indices.split_first()?;
-        self.indices = rest;
-        Some(&mut self.frames.get_mut(index).kind)
-    }
-
-    pub(super) fn plan<B: Recv>(
-        mut self,
+    pub(super) fn try_plan<const OBSERVE: bool, B: Recv>(
+        self,
+        end: usize,
         state: &State<'_, B>,
-        shadow: &mut plan::Shadow,
+        shadow: Plan<'_>,
         mask: &mut Mask,
     ) -> Result<Impact, Receive> {
         let id = self.id;
-        let first = self.indices.first().copied();
-        let will = !self.from_terminal.is_empty();
+        let indices = self.span.indices;
+        let start = end - indices.len();
+        let last = end - 1;
         let stream = streams::Relative::new(id, state.local());
         if stream.is_local() {
             if !state.can_access(id, Access::Receive) {
@@ -162,25 +132,37 @@ impl<'a, 'f, 'slots, 'wire> Group<'a, 'f, 'slots, 'wire> {
         let recv = &state.receive;
         let resident = state.resident.lookup(id);
         let found = resident.and_then(|row| recv.map.current(row.1.slot::<false>()?));
-        if found.as_ref().is_some_and(|slot| slot.state().is_reset()) {
-            return Ok(Impact::default());
-        }
-
-        let base = state.receive.initial_stream_data.credit(stream);
-        let vacant = found.is_none();
-        let seen = found.as_ref().map_or(0, |slot| slot.state().delivered_to());
-        let (limit, mut high, mut size, queued, mut plan) = match found {
-            Some(slot) => (
-                slot.state().credit.limit(base),
-                slot.state().high(),
-                slot.state().final_size(),
-                slot.has_event(),
-                (!will)
-                    .then(|| slot.try_plan(shadow))
-                    .transpose()
-                    .map_err(Receive::Range)?,
+        let (limit, mut high, mut size, queued, vacant, seen, mut plan) = match found {
+            Some(slot) => {
+                let current = slot.state();
+                if current.is_reset() {
+                    return Ok(Impact::default());
+                }
+                let (seen, plan) = if OBSERVE {
+                    (current.delivered_to(), None)
+                } else {
+                    (0, Some(slot.try_plan(shadow).map_err(Receive::Range)?))
+                };
+                let base = recv.initial_stream_data.credit(stream);
+                (
+                    current.credit.limit(base),
+                    current.high(),
+                    current.final_size(),
+                    slot.has_event(),
+                    false,
+                    seen,
+                    plan,
+                )
+            }
+            None => (
+                recv.initial_stream_data.credit(stream),
+                0,
+                None,
+                false,
+                true,
+                0,
+                if OBSERVE { None } else { Some(shadow) },
             ),
-            None => (base, 0, None, false, (!will).then(|| Plan::empty(shadow))),
         };
         let key = resident.map(|row| row.0);
         let prior = high;
@@ -189,9 +171,9 @@ impl<'a, 'f, 'slots, 'wire> Group<'a, 'f, 'slots, 'wire> {
         let mut peak = old_gaps;
         let mut bytes = 0usize;
         let mut streamed = false;
-        let mut readable = false;
-        while let Some(entry) = self.next() {
-            match entry {
+        let mut notice = None;
+        for &index in indices {
+            match &mut self.frames.get_mut(index).kind {
                 Kind::Stream(rec) => {
                     let offset = rec.offset;
                     let wire = rec.data();
@@ -219,7 +201,7 @@ impl<'a, 'f, 'slots, 'wire> Group<'a, 'f, 'slots, 'wire> {
                         let record = plan
                             .try_insert(offset, wire.start, payload, mask)
                             .map_err(Receive::Range)?;
-                        if !<B::Ready as map::raw::Queue<B>>::SEGMENTED {
+                        if !<B::Ready as map::Queue<B>>::SEGMENTED {
                             peak = peak.max(plan.len());
                         }
                         let used = record.bytes();
@@ -227,16 +209,18 @@ impl<'a, 'f, 'slots, 'wire> Group<'a, 'f, 'slots, 'wire> {
                             current: bytes,
                             additional: used,
                         })?;
-                        (record, Status::Stream)
+                        (record, Status::Stream(None))
                     } else {
                         (payload, Status::Transient)
                     };
                     high = high.max(end);
                     if matches!(boundary, frame::Boundary::End) {
                         size = Some(end);
+                        notice = Some(boundary);
+                    } else if len != 0 {
+                        notice.get_or_insert(boundary);
                     }
                     streamed = true;
-                    readable |= len != 0 || matches!(boundary, frame::Boundary::End);
                     rec.key = key;
                     rec.payload.record = admitted;
                     rec.admission = status;
@@ -255,7 +239,6 @@ impl<'a, 'f, 'slots, 'wire> Group<'a, 'f, 'slots, 'wire> {
                         });
                     }
                     high = reset;
-                    readable = true;
                     rec.key = key;
                     rec.free = Some(reset - seen);
                     break;
@@ -263,20 +246,23 @@ impl<'a, 'f, 'slots, 'wire> Group<'a, 'f, 'slots, 'wire> {
                 _ => return Ok(Impact::default()),
             }
         }
-        if let (Some(plan), Some(index)) = (plan, first)
+        if let (Some(plan), Some(&index)) = (plan, indices.first())
             && let Kind::Stream(row) = &mut self.frames.get_mut(index).kind
         {
-            row.reserve = super::Reserve {
+            row.admission = Status::Stream(Some(super::Reserve {
                 bytes: (plan.next() - old_next) as u32,
                 gaps: (peak - old_gaps) as u16,
-            };
+                notice,
+                first: start as u8,
+                last: last as u8,
+            }));
         }
         Ok(Impact {
             accepted_bytes: bytes,
             flow_control_bytes: high - prior,
             stream: streamed && vacant,
             resident: streamed && resident.is_none(),
-            event: readable && !queued,
+            event: (OBSERVE || notice.is_some()) && !queued,
         })
     }
 }

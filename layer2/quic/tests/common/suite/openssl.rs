@@ -1,3 +1,4 @@
+use crate::common::suite;
 use dope::core::{driver::schedule::clock, io::datagram::ReceiveError};
 use dope::manifold::network::datagram::{RejectCause, send};
 use dope_quic::runtime::mux::handler::{Observe, SocketEvent};
@@ -61,10 +62,7 @@ impl<'d> handler::Handler<'d, 0, Vec<u8>, id::Driver<'d>> for &mut Events<'d> {
         handle: id::Handle<id::Driver<'d>, 0>,
         change: Change<clock::Moment<'d>>,
     ) -> Disposition {
-        if let Change::Established(_) = change {
-            self.get_mut().established.push(handle);
-        }
-        Disposition::Accept
+        suite::established(&mut self.get_mut().established, handle, change)
     }
 
     fn packet_error(self: Pin<&mut Self>, _: SocketAddr, error: errors::Receive, _: usize) {
@@ -75,11 +73,7 @@ impl<'d> handler::Handler<'d, 0, Vec<u8>, id::Driver<'d>> for &mut Events<'d> {
         self: Pin<&mut Self>,
         interest: handler::Interest,
     ) -> Option<impl for<'event> Observe<SocketEvent<'event, id::Driver<'d>, 0>>> {
-        matches!(
-            interest,
-            handler::Interest::Transmit | handler::Interest::Socket
-        )
-        .then_some(self)
+        suite::is_observed::<false>(interest).then_some(self)
     }
 }
 

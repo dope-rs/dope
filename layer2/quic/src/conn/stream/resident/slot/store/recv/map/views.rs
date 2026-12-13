@@ -1,33 +1,28 @@
-use crate::conn::wire::ingress::frames::record;
+use crate::conn::{stream::resident, wire::ingress::frames::record};
 use crate::{
-    conn::stream::resident::slot::store::recv::{self, map},
-    errors::detail,
+    conn::stream::resident::slot::store::recv::{self, map, state},
     stream,
     wire::{
-        frame,
-        ranges::{
-            self, Mask,
-            plan::{self, Plan},
-        },
+        ranges::{self, Mask, plan},
+        stream::Id,
     },
 };
 use o3::buffer::bytes::Source;
-use o3::depot;
-use o3::depot::capacity;
+use o3::depot::queue::indexed::keyed;
 use std::mem;
 
 pub trait Destination<B: stream::Recv> {
     type Output;
     const EMPTY: Self::Output;
-    fn transfer(self, buffer: Write<'_, '_, B>) -> (Self::Output, u64);
+    fn transfer(self, buffer: Write<'_, B>) -> (Self::Output, u64);
 }
 
 impl<B: stream::Recv> Destination<B> for &mut Vec<u8> {
     type Output = Result<usize, stream::Capacity>;
     const EMPTY: Self::Output = Ok(0);
 
-    fn transfer(self, mut buffer: Write<'_, '_, B>) -> (Self::Output, u64) {
-        let value = buffer.read(self);
+    fn transfer(self, buffer: Write<'_, B>) -> (Self::Output, u64) {
+        let value = state::read(buffer, self);
         let free = value.as_ref().copied().unwrap_or(0) as u64;
         (value, free)
     }
@@ -37,43 +32,48 @@ impl<B: stream::Recv> Destination<B> for () {
     type Output = Option<B>;
     const EMPTY: Self::Output = None;
 
-    fn transfer(self, mut buffer: Write<'_, '_, B>) -> (Self::Output, u64) {
-        match buffer.read_buffer() {
+    fn transfer(self, buffer: Write<'_, B>) -> (Self::Output, u64) {
+        match state::read_buffer(buffer) {
             Some((buffer, count)) => (Some(buffer), count as u64),
             None => (None, 0),
         }
     }
 }
 
-pub struct Write<'a, 'b, B: stream::Recv> {
-    pub(in crate::conn::stream::resident::slot::store::recv::map) entry: &'b mut recv::Entry<B>,
-    pub(in crate::conn::stream::resident::slot::store::recv::map) arena:
-        &'a depot::raw::Arena<map::Node<B>, map::Tag>,
+pub struct Write<'a, B: stream::Recv> {
+    pub(super) row: keyed::Write<'a, map::Row<B>, map::Node<B>, map::Lane<B>>,
 }
 
-impl<B: stream::Recv> Write<'_, '_, B> {
-    pub(in crate::conn) fn read(&mut self, dst: &mut Vec<u8>) -> Result<usize, stream::Capacity> {
-        let count = <B::Ready as map::raw::Queue<B>>::read_into(self, dst)?;
-        self.entry.state.deliver(count);
-        Ok(count)
+impl<B: stream::Recv> Write<'_, B> {
+    pub(in crate::conn::stream::resident::slot::store::recv) fn entry(
+        &mut self,
+    ) -> &mut recv::Entry<B> {
+        &mut self.row.get_mut().value
     }
 
-    pub(in crate::conn) fn read_buffer(&mut self) -> Option<(B, usize)> {
-        let bytes = <B::Ready as map::raw::Queue<B>>::pop_front(self)?;
-        let count = bytes.as_ref().len();
-        self.entry.state.deliver(count);
-        Some((bytes, count))
+    pub(super) fn clear(&mut self) {
+        self.row.clear();
+        if let Some(ready) =
+            <B::Ready as map::Queue<B>>::contiguous(&mut self.entry().buffer.assembled)
+        {
+            ready.clear();
+        }
     }
 }
 
-const _: () =
-    assert!(mem::size_of::<Write<'static, 'static, Vec<u8>>>() == 2 * mem::size_of::<usize>());
+const _: () = assert!(mem::size_of::<Write<'static, Vec<u8>>>() == 2 * mem::size_of::<usize>());
+
+pub(in crate::conn) struct Claim(pub(super) Option<resident::Key>, pub(super) Id);
+
+impl Claim {
+    pub(in crate::conn) fn into_parts(self) -> (Option<resident::Key>, Id) {
+        (self.0, self.1)
+    }
+}
 
 pub(in crate::conn) struct Input<'body, B: stream::Recv> {
     ranges: plan::Prepared<'body, B>,
     end: u64,
-    final_size: Option<u64>,
-    readable: bool,
 }
 
 impl<'body, B: stream::Recv> Input<'body, B> {
@@ -81,8 +81,6 @@ impl<'body, B: stream::Recv> Input<'body, B> {
         Self {
             ranges: plan::Prepared::Empty,
             end: 0,
-            final_size: None,
-            readable: false,
         }
     }
 
@@ -90,71 +88,36 @@ impl<'body, B: stream::Recv> Input<'body, B> {
         &mut self,
         mask: &Mask,
         row: &record::StreamRecord,
-        data: Source<'body, B>,
+        data: Source<'body, stream::Projection<B>>,
     ) -> Result<(), ranges::Error> {
         let record = row.payload.record;
-        let end = record.end(row.offset);
-        self.readable |= record.len() != 0 || matches!(row.boundary, frame::Boundary::End);
-        record.prepare(mask, row.offset, row.data().start, data, &mut self.ranges)?;
+        let end = record.prepare(mask, row.offset, row.data().start, data, &mut self.ranges)?;
         self.end = self.end.max(end);
-        if matches!(row.boundary, frame::Boundary::End) {
-            self.final_size = Some(end);
-        }
         Ok(())
     }
 
     pub(in crate::conn) fn try_finish(
         self,
-        target: Write<'_, '_, B>,
+        target: &mut recv::Entry<B>,
         reserve: record::Reserve,
+        slots: &mut usize,
     ) -> Result<recv::Prepared<'body, B>, ranges::Error> {
-        let slots = capacity::Count::try_from(if <B::Ready as map::raw::Queue<B>>::SEGMENTED {
+        <B::Ready as map::Queue<B>>::try_reserve(
+            &mut target.buffer.assembled,
+            reserve.bytes as usize,
+        )?;
+        *slots += if <B::Ready as map::Queue<B>>::SEGMENTED {
             self.ranges.slots()
         } else {
             usize::from(reserve.gaps)
-        })
-        .map_err(stream::Capacity::Count)?;
-        <B::Ready as map::raw::Queue<B>>::try_reserve(
-            &mut target.entry.buffer.assembled,
-            reserve.bytes as usize,
-        )?;
+        };
         Ok(recv::Prepared {
             ranges: self.ranges,
             end: self.end,
-            final_size: self.final_size,
-            slots,
-            readable: self.readable,
+            notice: reserve.notice,
         })
     }
 }
-
-pub(in crate::conn::stream::resident::slot::store::recv::map) struct Read<'a, B: stream::Recv> {
-    pub(super) buffer: &'a recv::Buffer<B>,
-    pub(super) arena: &'a depot::raw::Arena<map::Node<B>, map::Tag>,
-}
-
-impl<'a, B: stream::Recv> Read<'a, B> {
-    pub(in crate::conn::stream::resident::slot::store::recv::map) fn new(
-        buffer: &'a recv::Buffer<B>,
-        arena: &'a depot::raw::Arena<map::Node<B>, map::Tag>,
-    ) -> Self {
-        Self { buffer, arena }
-    }
-
-    pub(in crate::conn::stream::resident::slot::store::recv::map) fn try_plan<'b>(
-        &self,
-        shadow: &'b mut plan::Shadow,
-    ) -> Result<Plan<'b>, detail::Ranges> {
-        Plan::try_new(
-            shadow,
-            self.buffer.next,
-            self.buffer.ranges,
-            map::raw::ranges(self),
-        )
-    }
-}
-
-const _: () = assert!(mem::size_of::<Read<'static, Vec<u8>>>() == 2 * mem::size_of::<usize>());
 
 const _: () =
     assert!(ranges::MAX + crate::conn::MAX_FRAMES_PER_PACKET <= usize::MAX / u16::MAX as usize);

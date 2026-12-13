@@ -18,13 +18,10 @@ use dope::{
 };
 use dope_quic::{
     conn::{id, life::options::Options},
-    runtime::{
-        endpoint::{Endpoint, server},
-        receive,
-    },
+    runtime::{endpoint::server, receive},
 };
 use dope_test::harness::{
-    peer::{Error::Syscall, udp::Socket},
+    peer::{self, Error::Syscall, udp::Socket},
     scenario::TIMEOUT,
 };
 use std::{io, net::SocketAddr, time::Duration};
@@ -70,7 +67,7 @@ impl<'d> Link<'d> {
             '_,
             '_,
             'd,
-            Endpoint<'d, 0, ReplyEvents<'d>>,
+            crate::Host<'d, 0, ReplyEvents<'d>>,
             Teardown<1>,
             shutdown::Source,
         >,
@@ -95,7 +92,7 @@ impl<'d> Link<'d> {
                 'a,
                 'env,
                 'run,
-                Endpoint<'run, 0, ReplyEvents<'run>>,
+                crate::Host<'run, 0, ReplyEvents<'run>>,
                 Teardown<1>,
                 shutdown::Source,
             >,
@@ -111,16 +108,7 @@ impl<'d> Link<'d> {
             .map_err(Error::Plan)?;
         let settings = Events::settings(32, plan.as_ref()).map_err(Error::Claim)?;
         let active = Socket::bind(BIND).map_err(Error::Socket)?;
-        let alt = match Socket::bind(SocketAddr::from(([127, 0, 0, 2], 0))) {
-            Err(Syscall(error))
-                if io::Error::from_raw_os_error(error.code().get()).kind()
-                    == io::ErrorKind::AddrNotAvailable =>
-            {
-                Socket::bind(BIND)
-            }
-            bound => bound,
-        }
-        .map_err(Error::Socket)?;
+        let alt = bind_alt().map_err(Error::Socket)?;
         active.nonblock(true);
         alt.nonblock(true);
         let (source, stop) = shutdown::Pair::new().map_err(Error::Shutdown)?.split();
@@ -179,4 +167,16 @@ pub(crate) fn token_frame(tag: u8, token: [u8; 8]) -> [u8; 9] {
     let mut bytes = [tag; 9];
     bytes[1..].copy_from_slice(&token);
     bytes
+}
+
+pub(crate) fn bind_alt<'a>() -> Result<Socket<'a>, peer::Error> {
+    match Socket::bind(SocketAddr::from(([127, 0, 0, 2], 0))) {
+        Err(Syscall(error))
+            if io::Error::from_raw_os_error(error.code().get()).kind()
+                == io::ErrorKind::AddrNotAvailable =>
+        {
+            Socket::bind(SocketAddr::from(([127, 0, 0, 9], 0)))
+        }
+        bound => bound,
+    }
 }

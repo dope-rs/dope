@@ -15,7 +15,7 @@ use crate::common::{
 };
 use dope::{
     core::{
-        driver::{route::Id, storage},
+        driver::route::Id,
         executor::{
             drive::clock::{Bound, Span},
             session,
@@ -105,11 +105,15 @@ fn slot_returns() {
         .map_err(|e| format!("{:?}", e.kind()))
         .expect("native driver creation")
         .run(
-            storage::Value::new((arena, large)),
             (),
-            |(), loan, core, [d0, d1]: &mut [_; 2], seed| -> Result<usize, runtime::Error> {
+            (&arena, &large),
+            |(arena, large),
+             _,
+             core,
+             [d0, d1]: &mut [_; 2],
+             seed|
+             -> Result<usize, runtime::Error> {
                 let seeds = routes(seed);
-                let (arena, large) = loan.pinned().get_ref();
                 let mut packet = large
                     .try_acquire(PAYLOAD.len())
                     .expect("oversized resident owner");

@@ -1,4 +1,4 @@
-use crate::runtime::routing::{LocalRoute, PeerRoute};
+use crate::runtime::routing::{Encode as _, LocalRoute};
 use crate::wire::packet;
 
 pub(in crate::runtime::mux) struct Header<'wire> {
@@ -28,7 +28,7 @@ impl<'wire> Header<'wire> {
             let dcid_len = usize::from(*self.wire.get(5)?);
             self.wire.get(6..6usize.checked_add(dcid_len)?)
         } else {
-            self.wire.get(1..=L::Format::CONNECTION_ID_LEN)
+            self.wire.get(1..=L::Bound::LEN)
         }
     }
 }

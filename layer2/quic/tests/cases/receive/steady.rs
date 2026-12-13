@@ -43,6 +43,7 @@ fn reuses_receive_slots() -> Result<(), runtime::Error> {
         Duration::from_secs(30),
         |app, server, client, bound| {
             let mut received = Vec::with_capacity(129);
+            received.push(0);
             for round in 0..3 {
                 let mut ids = Vec::new();
                 wait_for(app, bound, WAIT, |mut turn| {
@@ -65,8 +66,6 @@ fn reuses_receive_slots() -> Result<(), runtime::Error> {
                 .expect("stream admission");
                 let victim = ids[0];
                 let anchor = ids[1];
-                received.clear();
-                received.push(0);
                 wait_for(app, bound, WAIT, |mut turn| {
                     assert_live(turn.server(), server, |mut conn| {
                         let recv = conn
@@ -135,8 +134,7 @@ fn reuses_receive_slots() -> Result<(), runtime::Error> {
                     })
                 })
                 .expect("replacement stream");
-                received.clear();
-                received.push(0);
+                received.truncate(1);
                 wait_for(app, bound, WAIT, |mut turn| {
                     assert_live(turn.server(), server, |mut conn| {
                         let recv = conn
@@ -176,50 +174,20 @@ fn reuses_receive_slots() -> Result<(), runtime::Error> {
                         && view.try_done(anchor).expect("anchor direction")
                     {
                         assert_live(peers.server.connections(step.now()), server, |mut conn| {
-                            let recv = conn
-                                .registry()
-                                .resolve_recv(next)
-                                .expect("replacement direction");
-                            let count = read_into(&mut conn, recv, &mut received, round == 2);
-                            assert_eq!(count, 64);
-                            assert_eq!(received.len(), 129);
-                            assert_eq!(received[0], 0);
-                            assert_eq!(received[1..], [0x75; 128]);
-                            assert!(conn.registry().is_recv_eof(recv));
-                            received.clear();
-                            received.push(0);
-                            let recv = conn
-                                .registry()
-                                .resolve_recv(anchor)
-                                .expect("anchor direction");
-                            let count = read_into(&mut conn, recv, &mut received, round == 2);
-                            assert_eq!(count, 64);
-                            assert_eq!(received[0], 0);
-                            assert_eq!(received[1..], [0x72; 64]);
-                            assert!(conn.registry().is_recv_eof(recv));
+                            for (id, expected) in [(next, &[0x75; 128][..]), (anchor, &[0x72; 64])]
+                            {
+                                let recv = conn.registry().resolve_recv(id).expect("receiver");
+                                let count = read_into(&mut conn, recv, &mut received, round == 2);
+                                assert_eq!(count, 64);
+                                assert_eq!(received[0], 0);
+                                assert_eq!(&received[1..], expected);
+                                assert!(conn.registry().is_recv_eof(recv));
+                                received.truncate(1);
+                            }
                         });
-                        assert!(
-                            peers
-                                .client
-                                .inspect(client)
-                                .expect("client")
-                                .2
-                                .output()
-                                .lifecycle
-                                .state
-                                .is_ready()
-                        );
-                        assert!(
-                            peers
-                                .server
-                                .inspect(server)
-                                .expect("server")
-                                .2
-                                .output()
-                                .lifecycle
-                                .state
-                                .is_ready()
-                        );
+                        assert!(view.output().lifecycle.state.is_ready());
+                        let (_, _, view) = peers.server.inspect(server).expect("server");
+                        assert!(view.output().lifecycle.state.is_ready());
                         return true;
                     }
                     false

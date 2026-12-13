@@ -4,7 +4,6 @@ use o3::base::cell::region;
 use std::{collections, ops::ControlFlow, time};
 
 pub(super) mod packets;
-pub(in crate::conn) mod storage;
 
 use crate::proto::path::Peer;
 use crate::{conn, stream};
@@ -150,7 +149,7 @@ impl<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize> Machine<'d, DO
             if !lost && let Some(epoch) = egress.recovery.timer.pto_epoch {
                 egress.recovery.probe.epoch = Some(epoch);
                 egress.recovery.probe.allowance.arm();
-                tls.crypto.arm_probes(epoch);
+                tls.crypto.deliveries.arm_probes(epoch);
                 if epoch == Epoch::Application {
                     control.storage.arm();
                     streams.transmit.deliveries.arm_probes();

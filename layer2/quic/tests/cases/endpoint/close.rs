@@ -133,134 +133,98 @@ fn releases_queued_payloads() {
                             .packet(b"\x0a\x02\x04held\x0b\x0a\x01c")
                             .expect("original seed");
                         udp::send(&socket, remote, &seed).expect("seed send");
-                        loop {
-                            let mut turn = app.turn(bound)?;
-                            if let Some((endpoint, _)) = turn.step()
-                                && endpoint.handler().0.is_err()
-                            {
-                                break 'input;
-                            }
-                            let mut acked = None;
-                            if let Some(opened) = recv_open(&mut peer, &socket, remote, &mut buffer)
-                                .expect("authenticated seed ACK")
-                            {
-                                let body = opened.body();
-                                if matches!(
-                                    body.first(),
-                                    Some(&frame::TYPE_ACK | &frame::TYPE_ACK_ECN)
-                                ) && let Some(Item::Ack { largest, first, .. }) =
-                                    Frames::new(body).read().expect("ACK range bounds")
-                                {
-                                    acked = Some((largest, first));
+                        for through in [0, 3] {
+                            if through == 3 {
+                                let heads: [&[u8]; 3] = [
+                                    &[0x0e, 2, 4, 0x44, 0],
+                                    &[0x0e, 2, 0x48, 4, 0x44, 0],
+                                    &[0x30],
+                                ];
+                                for head in heads {
+                                    let mut frames = head.to_vec();
+                                    frames.resize(head.len() + 1024, 0x53);
+                                    let wire = peer.packet(&frames).expect("queued packet");
+                                    udp::send(&socket, remote, &wire).expect("queued send");
                                 }
                             }
-                            if acked == Some((0, 0)) {
-                                let _ = turn.finish()?;
-                                break;
-                            }
-                            turn.wait(bound, Duration::from_millis(10))?;
-                        }
-                        loop {
-                            let mut turn = app.turn(bound)?;
-                            if let Some((mut endpoint, step)) = turn.step() {
-                                if endpoint.handler().0.is_err() {
+                            loop {
+                                let mut turn = app.turn(bound)?;
+                                if let Some((endpoint, _)) = turn.step()
+                                    && endpoint.handler().0.is_err()
+                                {
                                     break 'input;
                                 }
-                                assert_live(
-                                    endpoint.connections(step.now()),
-                                    handle,
-                                    |mut conn| {
-                                        let stream = conn
-                                            .registry()
-                                            .resolve_recv(stream::Id::new(2).expect("open stream"))
-                                            .expect("receive direction");
-                                        let held =
-                                            conn.receiver().hold(stream).expect("original prefix");
-                                        assert_eq!(held.release(&mut conn).as_ref(), b"held");
-                                        let stream = conn
-                                            .registry()
-                                            .resolve_recv(
-                                                stream::Id::new(10).expect("completed stream"),
-                                            )
-                                            .expect("completed receive direction");
-                                        let mut cached = Vec::with_capacity(1024);
-                                        assert_eq!(
-                                            conn.receiver().recv(stream, &mut cached),
-                                            Ok(1)
-                                        );
-                                        assert_eq!(cached, b"c");
-                                    },
-                                );
-                                turn.finish()?;
-                                break;
-                            }
-                            turn.wait(bound, WAIT)?;
-                        }
-                        let mut frames = vec![0x0e, 2, 4, 0x44, 0];
-                        frames.resize(5 + 1024, 0x53);
-                        let ready = peer.packet(&frames).expect("original ready input");
-                        udp::send(&socket, remote, &ready).expect("ready send");
-                        let mut frames = vec![0x0e, 2, 0x48, 4, 0x44, 0];
-                        frames.resize(6 + 1024, 0x53);
-                        let gap = peer.packet(&frames).expect("original gap input");
-                        udp::send(&socket, remote, &gap).expect("gap send");
-                        let mut frames = vec![0x30];
-                        frames.resize(1 + 1024, 0x53);
-                        let datagram = peer.packet(&frames).expect("original DATAGRAM input");
-                        udp::send(&socket, remote, &datagram).expect("DATAGRAM send");
-                        loop {
-                            let mut turn = app.turn(bound)?;
-                            if let Some((endpoint, _)) = turn.step()
-                                && endpoint.handler().0.is_err()
-                            {
-                                break 'input;
-                            }
-                            let mut acked = None;
-                            if let Some(opened) = recv_open(&mut peer, &socket, remote, &mut buffer)
-                                .expect("authenticated queued ACK")
-                            {
-                                let body = opened.body();
-                                if matches!(
-                                    body.first(),
-                                    Some(&frame::TYPE_ACK | &frame::TYPE_ACK_ECN)
-                                ) && let Some(Item::Ack { largest, first, .. }) =
-                                    Frames::new(body).read().expect("ACK range bounds")
+                                if let Some(opened) =
+                                    recv_open(&mut peer, &socket, remote, &mut buffer)
+                                        .expect("authenticated ACK")
                                 {
-                                    acked = Some((largest, first));
+                                    let body = opened.body();
+                                    if matches!(
+                                        body.first(),
+                                        Some(&frame::TYPE_ACK | &frame::TYPE_ACK_ECN)
+                                    ) && let Some(Item::Ack { largest, first, .. }) =
+                                        Frames::new(body).read().expect("ACK range bounds")
+                                        && (largest, first) == (through, through)
+                                    {
+                                        let _ = turn.finish()?;
+                                        break;
+                                    }
                                 }
+                                turn.wait(bound, Duration::from_millis(10))?;
                             }
-                            if acked == Some((3, 3)) {
-                                let _ = turn.finish()?;
-                                break;
-                            }
-                            turn.wait(bound, Duration::from_millis(10))?;
-                        }
-                        loop {
-                            let mut turn = app.turn(bound)?;
-                            if let Some((mut endpoint, step)) = turn.step() {
-                                if endpoint.handler().0.is_err() {
-                                    break 'input;
+                            loop {
+                                let mut turn = app.turn(bound)?;
+                                if let Some((mut endpoint, step)) = turn.step() {
+                                    if endpoint.handler().0.is_err() {
+                                        break 'input;
+                                    }
+                                    assert_live(
+                                        endpoint.connections(step.now()),
+                                        handle,
+                                        |mut conn| {
+                                            if through == 3 {
+                                                conn.packets()
+                                                    .try_datagram(vec![0x53; 1024])
+                                                    .expect("original outbound queue");
+                                                assert_eq!(conn.view().output().datagrams.len(), 1);
+                                                conn.close(Code::ZERO, Vec::new());
+                                                assert_eq!(conn.view().output().datagrams.len(), 0);
+                                                assert_eq!(
+                                                    conn.view().output().lifecycle.state,
+                                                    State::Closing
+                                                );
+                                                return;
+                                            }
+                                            let stream = conn
+                                                .registry()
+                                                .resolve_recv(
+                                                    stream::Id::new(2).expect("open stream"),
+                                                )
+                                                .expect("receive direction");
+                                            let held = conn
+                                                .receiver()
+                                                .hold(stream)
+                                                .expect("original prefix");
+                                            assert_eq!(held.release(&mut conn).as_ref(), b"held");
+                                            let stream = conn
+                                                .registry()
+                                                .resolve_recv(
+                                                    stream::Id::new(10).expect("completed stream"),
+                                                )
+                                                .expect("completed receive direction");
+                                            let mut cached = Vec::with_capacity(1024);
+                                            assert_eq!(
+                                                conn.receiver().recv(stream, &mut cached),
+                                                Ok(1)
+                                            );
+                                            assert_eq!(cached, b"c");
+                                        },
+                                    );
+                                    turn.finish()?;
+                                    break;
                                 }
-                                assert_live(
-                                    endpoint.connections(step.now()),
-                                    handle,
-                                    |mut conn| {
-                                        conn.packets()
-                                            .try_datagram(vec![0x53; 1024])
-                                            .expect("original outbound queue");
-                                        assert_eq!(conn.view().output().datagrams.len(), 1);
-                                        conn.close(Code::ZERO, Vec::new());
-                                        assert_eq!(conn.view().output().datagrams.len(), 0);
-                                        assert_eq!(
-                                            conn.view().output().lifecycle.state,
-                                            State::Closing
-                                        );
-                                    },
-                                );
-                                turn.finish()?;
-                                break;
+                                turn.wait(bound, WAIT)?;
                             }
-                            turn.wait(bound, WAIT)?;
                         }
                     }
                     Ok::<(), drive::Error>(())

@@ -1,27 +1,121 @@
 use crate::conn::{
-    Epoch, Timing,
-    output::{Egress, Probe},
+    self, Epoch, State, Timing,
+    output::{Activity, Egress, Lifecycle, Probe, Timer, journals::table},
     wire::tls::ciphers,
 };
-use crate::proto::recovery::RttTracker;
+use crate::proto::recovery::{RttTracker, numbers};
 use crate::wire::stream::Initiator;
 use std::time;
 
+pub(in crate::conn::output) struct Input<'a> {
+    pub life: &'a Lifecycle,
+    pub activity: &'a Activity,
+    pub spaces: &'a [numbers::PnSpace; 3],
+    pub rtt: &'a RttTracker,
+    pub probe: &'a Probe,
+    pub delay: &'a time::Duration,
+    pub previous: &'a Timer,
+    pub journals: table::View<'a>,
+}
+
+pub(in crate::conn::output) fn input(egress: &Egress) -> Input<'_> {
+    let recovery = &egress.recovery;
+    Input {
+        life: &egress.lifecycle,
+        activity: &egress.activity,
+        spaces: &recovery.spaces,
+        rtt: &recovery.rtt,
+        probe: &recovery.probe,
+        delay: &recovery.peer_max_ack_delay,
+        previous: &recovery.timer,
+        journals: recovery.packet_journals.table(),
+    }
+}
+
+pub(in crate::conn::output) fn is_validated(
+    life: &Lifecycle,
+    spaces: &[numbers::PnSpace; 3],
+    local: Initiator,
+) -> bool {
+    matches!(local, Initiator::Server)
+        || life.handshake_confirmed
+        || Epoch::Handshake.bind(spaces).largest_acked.is_some()
+}
+
+pub(in crate::conn::output) fn try_idle<const TRACKED: usize>(
+    life: &Lifecycle,
+    rtt: &RttTracker,
+    delay: time::Duration,
+    peer: &conn::PeerState<TRACKED>,
+    last: Option<time::Instant>,
+    admitted: Option<(time::Duration, time::Duration)>,
+) -> Result<Option<time::Instant>, Timing> {
+    let Some(last) = last else {
+        return Ok(None);
+    };
+    let peer_ms = peer
+        .transport_params
+        .as_ref()
+        .map(|params| params.timing().idle_ms())
+        .unwrap_or(0);
+    let millis = match (peer.local_max_idle_ms, peer_ms) {
+        (0, 0) => return Ok(None),
+        (0, peer) => peer,
+        (local, 0) => local,
+        (local, peer) => local.min(peer),
+    };
+    let ack = if life.state == State::Established {
+        delay
+    } else {
+        time::Duration::ZERO
+    };
+    let floor = Timing::try_mul(try_pto(rtt, ack, admitted)?, 3)?;
+    Timing::try_deadline(last, time::Duration::from_millis(millis).max(floor)).map(Some)
+}
+
+pub(in crate::conn::output) fn try_prepare<const TRACKED: usize>(
+    input: &Input<'_>,
+    keys: &ciphers::State,
+    peer: &conn::PeerState<TRACKED>,
+    now: time::Instant,
+    datagram: Option<time::Instant>,
+    changed: bool,
+    admitted: Option<(time::Duration, time::Duration)>,
+) -> Result<Timer, Timing> {
+    let (loss, epoch) = try_loss(input, keys, peer.local, now, datagram, admitted)?;
+    let idle = if changed {
+        try_idle(
+            input.life,
+            input.rtt,
+            *input.delay,
+            peer,
+            datagram.or(input.activity.last_activity),
+            admitted,
+        )?
+    } else {
+        input.previous.idle
+    };
+    Ok(Timer {
+        loss,
+        pto_epoch: epoch,
+        idle,
+    })
+}
+
 pub(in crate::conn::output) fn try_loss(
-    egress: &Egress,
+    input: &Input<'_>,
     keys: &ciphers::State,
     local: Initiator,
     now: time::Instant,
     datagram: Option<time::Instant>,
     admitted: Option<(time::Duration, time::Duration)>,
 ) -> Result<(Option<time::Instant>, Option<Epoch>), Timing> {
-    let life = &egress.lifecycle;
-    let recovery = &egress.recovery;
-    let spaces = &recovery.spaces;
-    let rtt = &recovery.rtt;
-    let probe = &recovery.probe;
-    let delay = &recovery.peer_max_ack_delay;
-    let journals = &recovery.packet_journals;
+    let life = input.life;
+    let spaces = input.spaces;
+    let rtt = input.rtt;
+    let probe = input.probe;
+    let delay = input.delay;
+    let journals = &input.journals;
     let mut rack: Option<time::Instant> = None;
     for (epoch, space) in Epoch::ALL.into_iter().zip(spaces) {
         let Some(largest) = space.largest_acked else {
@@ -66,7 +160,7 @@ pub(in crate::conn::output) fn try_loss(
             }
         }
     }
-    if pto.is_none() && life.sent_initial && !egress.is_validated(local) {
+    if pto.is_none() && life.sent_initial && !is_validated(life, spaces, local) {
         let epoch = if keys.long.handshake().is_some() {
             Epoch::Handshake
         } else if keys.long.initial().is_some() {

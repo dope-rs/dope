@@ -1,6 +1,9 @@
 use dope_quic::{
     conn::{id, scope::Access},
-    runtime::mux::{auth, router::Set},
+    runtime::{
+        endpoint::{self, owner, udp},
+        mux::{auth, router::Set},
+    },
     stream::Recv,
 };
 
@@ -11,6 +14,7 @@ use common::runtime::Error;
 use dope::core::executor::session;
 use dope_test::alloc::Tracker;
 use dope_test::harness::Executor;
+use o3::buffer::pool::borrowed::Frozen;
 use std::fmt::Debug;
 
 #[global_allocator]
@@ -25,6 +29,17 @@ fn assert_live<'d, A: auth::Mode<'d, ID>, C, const ID: u8, B: Recv, T>(
     set.run(handle, |found| found.map(|(_, conn)| action(conn)))
         .expect("live QUIC connection")
 }
+
+type Host<
+    'd,
+    const ID: u8,
+    H,
+    B = Vec<u8>,
+    A = endpoint::Idle,
+    M = owner::Owned,
+    Q = Frozen<'d>,
+    U = udp::Off,
+> = endpoint::Endpoint<'d, ID, endpoint::Bundle<H, A, M, endpoint::Native<'d, ID, H, B, Q, U>>>;
 
 type EndpointSession<T> = Result<Result<T, session::Error<T>>, Error>;
 
@@ -218,9 +233,10 @@ fn probes_while_streaming() {
                                                     RejectCause::QueueFull
                                                 );
                                                 let (packet, _) = rejected.into_parts();
-                                                assert_eq!(packet.buffer.as_ptr(), address);
-                                                assert_eq!(packet.receipt.key, key);
-                                                drop(packet.receipt.slot);
+                                                let (buffer, receipt) = packet.into_parts();
+                                                assert_eq!(buffer.as_ptr(), address);
+                                                assert_eq!(receipt.key, key);
+                                                drop(receipt.slot);
                                                 break;
                                             }
                                         }

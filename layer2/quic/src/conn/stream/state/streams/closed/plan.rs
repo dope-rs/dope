@@ -1,9 +1,6 @@
 use o3::depot::capacity;
 
-use crate::conn::{
-    self,
-    stream::{Count, state::streams::closed},
-};
+use crate::conn::{self, stream::state::streams::closed};
 
 /// A validated one-allocation plan for every closed stream-half lane.
 #[derive(Clone, Copy)]
@@ -11,7 +8,7 @@ use crate::conn::{
 pub(in crate::conn) struct Plan(u16);
 
 impl Plan {
-    pub(in crate::conn) const fn new(limits: [Count; closed::LANES]) -> Self {
+    pub(in crate::conn) const fn new(limits: [conn::StreamCount; closed::LANES]) -> Self {
         const {
             assert!(conn::MAX_STREAMS <= closed::MAX_INTERVALS as u64);
             assert!(
@@ -22,7 +19,7 @@ impl Plan {
         let mut nodes = 0_usize;
         let mut index = 0;
         while index < limits.len() {
-            let limit = limits[index].get();
+            let limit = limits[index].into_usize();
             nodes += (limit != 0) as usize + limit.saturating_sub(1) / closed::MIN_KEYS;
             index += 1;
         }

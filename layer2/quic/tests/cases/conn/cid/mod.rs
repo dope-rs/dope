@@ -11,6 +11,7 @@ use crate::common::{
                 bytes,
                 frames::{Frames, Item},
             },
+            path::bind_alt,
         },
     },
 };
@@ -32,6 +33,117 @@ mod initial;
 mod path;
 mod registry;
 mod saved;
+
+#[test]
+fn hash_rotation() {
+    use crate::common::{
+        routes,
+        suite::drive::{Step, WAIT, once, until},
+    };
+    use dope::{
+        core::driver::schedule::clock::{Check, Deadline},
+        runtime::shutdown,
+    };
+    use dope_quic::{proto::cid::Rotation, runtime::routing};
+    use dope_test::harness::Executor;
+    use o3::mem::raw::Storage;
+    use std::num::NonZero;
+
+    let group =
+        routing::Group::bind(BIND, routing::Count::MIN, routing::Direct).expect("hash group");
+    let mut sockets = Storage::new(());
+    let binding = group
+        .bindings(sockets.clear())
+        .next()
+        .expect("group socket");
+    let options = path_options(2).expect("active CID pair");
+    let (server, mut peer) = server(0x63, &options).expect("native peer");
+    let initial = peer.initial().expect("Initial");
+    let config = Config {
+        cid_rotation: Rotation::try_periodic(TIMEOUT, NonZero::<u16>::MIN)
+            .expect("rotation period"),
+        ..ENDPOINT
+    };
+    let plan = Plan::<0, receive::Copied>::new(binding, server, options, config).expect("server");
+    let settings = Events::settings(32, plan.as_ref()).expect("endpoint claims");
+    let active = Socket::bind(BIND).expect("peer");
+    active.nonblock(true);
+    let (source, stop) = shutdown::Pair::new().expect("shutdown").split();
+    let mut teardown = Teardown::new([Id::fixed::<0>()]);
+    Executor(source, settings)
+        .try_run(&mut teardown, |core, domains, seed| {
+            let endpoint = plan
+                .bind(
+                    ReplyEvents::default(),
+                    core.driver(),
+                    routes(seed).0,
+                    domains,
+                )
+                .expect("group endpoint");
+            let remote = endpoint.local_addr();
+            let now = core.driver_ref().clock().now();
+            let due = now.try_add(TIMEOUT).expect("rotation deadline");
+            session::PROPAGATE
+                .run(core, endpoint, (Deadline::from(now), TIMEOUT), |app| {
+                    handshake(app, &mut peer, &active, remote, &initial, due)
+                        .expect("peer handshake");
+                    let start = once(app, (), WAIT, |Step(_, step)| Deadline::from(step.now()))
+                        .expect("establishment turn");
+                    let limit = Check::new(due, "rotation deadline");
+                    let mut ids = [[0; routing::ENTROPY_LEN]; 3];
+                    ids[0] = peer
+                        .target
+                        .as_slice()
+                        .try_into()
+                        .expect("Initial CID width");
+                    let mut buffer = [0; 2048];
+                    for (idx, at) in [start, due].into_iter().enumerate() {
+                        let id = until(app, at, Duration::ZERO, |Step(end, _)| {
+                            limit.check().expect("CID flight");
+                            let packet =
+                                udp::recv(&active, remote, &mut buffer).expect("datagram")?;
+                            let wire = peer
+                                .receive(packet, &active, remote, None)
+                                .expect("peer input")?;
+                            let opened = peer.open(wire).expect("authenticated output");
+                            let mut next = None;
+                            for item in Frames::new(opened.body()) {
+                                if let Item::NewCid {
+                                    sequence,
+                                    prior,
+                                    id,
+                                    ..
+                                } = item.expect("frame")
+                                    && sequence == idx as u64 + 1
+                                {
+                                    assert_eq!(prior, idx as u64);
+                                    let handle = end.handler().ready.expect("established handle");
+                                    let (_, _, view) = end.inspect(handle).expect("live owner");
+                                    assert!(
+                                        view.path()
+                                            .local
+                                            .cids()
+                                            .any(|(n, bytes)| n.get() == sequence && bytes == id)
+                                    );
+                                    next = Some(id.try_into().expect("advertised CID width"));
+                                }
+                            }
+                            let ack = bytes::ack(opened.number().get()).expect("ACK number");
+                            udp::send(&active, remote, &peer.packet(&ack).expect("ACK"))
+                                .expect("send ACK");
+                            next
+                        })
+                        .expect("CID publication");
+                        assert!(!ids[..=idx].contains(&id));
+                        ids[idx + 1] = id;
+                    }
+                })
+                .expect("session retirement");
+            stop.fire().expect("shutdown");
+        })
+        .expect("driver retirement");
+    teardown.verify().expect("receive retirement");
+}
 
 #[test]
 fn ack_recycles_cids() {
@@ -146,7 +258,7 @@ fn challenge_owns_cid() {
     let settings = Events::settings(32, plan.as_ref()).expect("endpoint claims");
     let active = Socket::bind(BIND).expect("peer");
     let probe = Socket::bind(BIND).expect("candidate");
-    let third = Socket::bind(([127, 0, 0, 9], 0).into()).expect("third IP");
+    let third = bind_alt().expect("third socket");
     for socket in [&active, &probe, &third] {
         socket.nonblock(true);
     }

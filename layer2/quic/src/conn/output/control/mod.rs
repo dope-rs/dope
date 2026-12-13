@@ -126,10 +126,6 @@ impl Lane {
     const RESPONSE: Self = Self(Index::at::<9>());
     const CHALLENGE: Self = Self(Index::at::<10>());
 
-    fn bind<T>(self, values: &[T; LANE_COUNT]) -> &T {
-        self.0.get(values)
-    }
-
     fn bind_mut<T>(self, values: &mut [T; LANE_COUNT]) -> &mut T {
         self.0.get_mut(values)
     }
@@ -144,12 +140,12 @@ impl Lane {
     }
 }
 
-fn kind(record: delivery::Control) -> Option<Lane> {
+fn kind(record: &delivery::Control) -> Option<Lane> {
     Some(match record {
         delivery::Control::HandshakeDone => Lane::DONE,
         delivery::Control::NewConnectionId(_) => Lane::NEW_CID,
         delivery::Control::RetireConnectionId(_) => Lane::RETIRE_CID,
-        delivery::Control::StopSending(_, _) => Lane::STOP,
+        delivery::Control::NewToken | delivery::Control::StopSending(_, _) => Lane::STOP,
         delivery::Control::ResetStream(_, _, _) => Lane::RESET,
         delivery::Control::MaxData(_) => Lane::MAX_DATA,
         delivery::Control::MaxStreamData(..) => Lane::MAX_STREAM_DATA,

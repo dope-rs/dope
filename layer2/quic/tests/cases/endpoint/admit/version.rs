@@ -3,6 +3,7 @@ use crate::common::suite::drive::{Step, WAIT, once};
 use crate::common::suite::peers::packet::receive_open;
 use crate::common::{
     peer::{Initial, raw, sealer},
+    protocol::DISPATCH,
     recovery,
     retry::{BIND, Events},
     runtime::relay,
@@ -26,7 +27,7 @@ use dope_quic::{
     config::keys,
     conn::{self, life::options::Options},
     errors,
-    proto::{cid::Rotation, param},
+    proto::param,
     runtime::{
         endpoint::{client, config::Config, owner, server},
         receive,
@@ -41,16 +42,6 @@ use dope_test::harness::{
     scenario::TIMEOUT,
 };
 use std::{sync::Arc, time::Duration};
-
-const ENDPOINT: Config = Config {
-    max_conns: 1,
-    outgoing_capacity: 16,
-    outgoing_bytes_capacity: 64 << 10,
-    packet_buffer_slots: 16,
-    packet_buffer_bytes: 2048,
-    cid_rotation: Rotation::disabled(),
-    opening_lifetime: None,
-};
 
 #[test]
 fn server_negotiates() {
@@ -71,13 +62,13 @@ fn server_negotiates() {
             Options::try_from(params.clone()).expect("admission options"),
             Config {
                 max_conns: 4,
-                ..ENDPOINT
+                ..DISPATCH
             },
         )
         .expect("server plan");
         let settings = Events::layout::<true>(
             32,
-            Len::fixed::<{ ENDPOINT.packet_buffer_bytes }>(),
+            Len::fixed::<{ DISPATCH.packet_buffer_bytes }>(),
             plan.as_ref(),
         )
         .expect("native resources");
@@ -260,10 +251,10 @@ fn negotiates_retry() {
         let (identity, key) = raw(if accept { 0x75 } else { 0x74 }).expect("server identity");
         let auth = tls::client(key).expect("client authority");
         let server = Arc::new(identity.server().expect("server TLS"));
-        let plan = client::Plan::<0>::new(BIND, ENDPOINT).expect("client plan");
+        let plan = client::Plan::<0>::new(BIND, DISPATCH).expect("client plan");
         let settings = Events::layout::<true>(
             32,
-            Len::fixed::<{ ENDPOINT.packet_buffer_bytes }>(),
+            Len::fixed::<{ DISPATCH.packet_buffer_bytes }>(),
             plan.as_ref(),
         )
         .expect("native resources");

@@ -1,10 +1,9 @@
 use crate::{
-    conn::{self, id, life::status::phase::Close, scope, wire::path::local::routes},
+    conn::{self, id, life::status::phase::Close, scope},
     errors,
     runtime::mux::{self, auth, router::State},
     stream,
 };
-use o3::{base::cell::region, depot};
 use std::time;
 
 pub struct Set<'a, 'd, A: auth::Mode<'d, DOMAIN>, C, const DOMAIN: u8, B: stream::Recv> {
@@ -27,15 +26,6 @@ where
             .is_some()
     }
 
-    fn application<'view>(
-        slot: &'view mut routes::Slot<'d, C, DOMAIN, B, A::Session>,
-        seed: region::Seed<'view>,
-    ) -> (&'view mut C, scope::Access<'view, 'd, DOMAIN, B>) {
-        // SAFETY: admission rejected closing rows; only closing or retirement takes the application.
-        let app = unsafe { &mut *slot.connection.as_mut_slice().as_mut_ptr() };
-        (app, scope::Access::new(&mut slot.conn, seed))
-    }
-
     pub fn run<R>(
         self,
         handle: id::Handle<A::Identity, DOMAIN>,
@@ -47,7 +37,10 @@ where
             Ok(row) => row,
             Err(error) => return op(Err(error)),
         };
-        let result = region::Seed::scope(slot, |seed, slot| op(Ok(Self::application(slot, seed))));
+        let Some(app) = slot.connection.as_mut() else {
+            return op(Err(errors::Access::Closed));
+        };
+        let result = slot.conn.scoped(app, |conn, app| op(Ok((app, conn))));
         self.root
             .table
             .settle(&mut self.root.binding, index, self.now, None);
@@ -93,7 +86,7 @@ where
         Ok(())
     }
 
-    pub fn next<R>(
+    pub fn run_next<R>(
         self,
         op: impl for<'view> FnOnce(
             id::Handle<A::Identity, DOMAIN>,
@@ -101,53 +94,28 @@ where
             scope::Access<'view, 'd, DOMAIN, B>,
         ) -> R,
     ) -> Option<R> {
-        let index = self.root.table.registry.entries.state()[mux::APPLICATION_QUEUE].first()?;
-        let handle = {
-            let storage =
-                &unsafe { self.root.table.registry.entries.get_unchecked(index.get()) }.value;
-            let slot = unsafe { storage.project() };
-            if slot.conn.view().output().lifecycle.state.is_closing() {
-                return None;
-            }
-            self.root
-                .binding
-                .domain
-                .handle(index.position(), storage.metadata().get())
-        };
-        // SAFETY: Brand admission preserves the exclusive application-head selection.
-        unsafe {
-            depot::raw::Hooks::<{ mux::APPLICATION_QUEUE }>::chain_pop(
-                &self.root.table.registry,
-                &self.root.table.registry.entries.state()[mux::APPLICATION_QUEUE],
-                index,
-            )
-            .idle();
+        let entries = &mut self.root.table.registry.entries;
+        let head = entries.head::<{ mux::APPLICATION_QUEUE }>()?;
+        if head.get().conn.view().output().lifecycle.state.is_closing() {
+            return None;
         }
-        self.root
-            .table
-            .registry
-            .sync_queue::<{ mux::STREAM_QUEUE }>(index, Some(false));
-        self.root
-            .table
-            .registry
-            .sync_queue::<{ mux::DATAGRAM_QUEUE }>(index, Some(false));
-        // SAFETY: detaching input hooks retains the same live application row.
-        let slot = unsafe {
-            self.root
-                .table
-                .registry
-                .entries
-                .get_unchecked_mut(index.get())
-                .value
-                .project_mut()
-        };
-        let result = region::Seed::scope(slot, |seed, slot| {
-            let (app, conn) = Self::application(slot, seed);
-            op(handle, app, conn)
-        });
+        let mut row = head.pop_resident();
+        row.sync::<{ mux::STREAM_QUEUE }>(false);
+        row.sync::<{ mux::DATAGRAM_QUEUE }>(false);
+        let index = row.index();
+        let handle = self
+            .root
+            .binding
+            .domain
+            .handle(index.position(), row.epoch());
+        let slot = row.get_mut();
+        let result = slot
+            .connection
+            .as_mut()
+            .map(|app| slot.conn.scoped(app, |conn, app| op(handle, app, conn)));
         self.root
             .table
             .settle(&mut self.root.binding, index, self.now, None);
-        Some(result)
+        result
     }
 }

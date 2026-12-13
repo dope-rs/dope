@@ -1,14 +1,11 @@
 use crate::{
-    client::{self, protocol},
+    client::{self, protocol, sealed::Endpoint},
     conn::id,
     errors,
     runtime::mux,
 };
-use o3::{
-    alloc,
-    depot::{capacity, heap, queue::links},
-};
-use std::{ptr::NonNull, time};
+use o3::depot::heap::keyed;
+use std::time;
 
 pub(in crate::client) enum Admission {
     Open,
@@ -16,19 +13,10 @@ pub(in crate::client) enum Admission {
     Failed(protocol::Failure),
 }
 
-type Rows<T> = alloc::raw::Block<
-    heap::raw::Capacity<
-        (links::Index, time::Instant),
-        u32,
-        T,
-        capacity::Limit<{ mux::MAX_CONNECTIONS }>,
-    >,
-    u32,
-    NonNull<T>,
->;
+type Rows<T> = keyed::Queues<time::Instant, T, { mux::MAX_CONNECTIONS }>;
 
 pub struct Table<'d, const DOMAIN: u8> {
-    pub(in crate::client) rows: Rows<client::raw::Endpoint<'d, DOMAIN>>,
+    pub(in crate::client) rows: Rows<Endpoint<'d, DOMAIN>>,
     pub(in crate::client) admission: Admission,
 }
 
@@ -37,13 +25,13 @@ impl<'d, const DOMAIN: u8> Table<'d, DOMAIN> {
         &self,
         slot: client::SlotId,
     ) -> Option<id::Handle<id::Driver<'d>, DOMAIN>> {
-        self.rows.values().get(slot.index() as usize)?.handle()
+        self.rows.get(slot.index() as usize)?.handle()
     }
 
     pub(in crate::client) fn handles(
         &self,
     ) -> impl Iterator<Item = id::Handle<id::Driver<'d>, DOMAIN>> + '_ {
-        self.rows.values().iter().filter_map(|row| row.handle())
+        self.rows.values().filter_map(Endpoint::handle)
     }
 
     pub fn resolve(
@@ -56,7 +44,6 @@ impl<'d, const DOMAIN: u8> Table<'d, DOMAIN> {
         }
         let row = self
             .rows
-            .values()
             .get(attempt.slot.index() as usize)
             .ok_or(errors::Access::Closed)?;
         let handle = row.handle().ok_or(errors::Access::Closed)?;

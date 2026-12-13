@@ -7,9 +7,6 @@ pub(in crate::conn::stream::state::streams::closed) fn contains<'owner, L>(
     mut index: Index<'owner, L>,
     number: Number,
 ) -> bool {
-    if index.raw().is_none() {
-        return false;
-    }
     let start = number.get();
     let mut end = 0;
     for _ in 0..closed::MAX_LEVELS {

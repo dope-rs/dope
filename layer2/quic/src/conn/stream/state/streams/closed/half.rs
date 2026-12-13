@@ -58,7 +58,7 @@ impl Half {
     }
 
     pub(super) const fn number(self) -> Number {
-        Number(self.0 >> stream::Kind::BITS)
+        Number(stream::Kind::number(self.0))
     }
 
     pub(super) const fn kind(self) -> Kind {

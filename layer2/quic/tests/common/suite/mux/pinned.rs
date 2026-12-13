@@ -105,7 +105,7 @@ impl<'d, const ID: u8> handler::Handler<'d, ID, Vec<u8>, id::Driver<'d>> for Cap
 
     fn close(
         self: Pin<&mut Self>,
-        _: handler::Close<'_>,
+        _: handler::Close,
         app: Cell<u8>,
         _: id::Handle<id::Driver<'d>, ID>,
     ) {

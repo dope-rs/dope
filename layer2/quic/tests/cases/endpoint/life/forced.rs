@@ -1,25 +1,25 @@
-use std::time::Duration;
-
 use crate::common::{
     peer,
-    retry::{BIND, ENDPOINT, Events, traces::Immediate},
-    runtime::forced::{App, Client, Observed, PAYLOAD, Server},
-    suite::peers::tls,
-};
-use dope::{
-    core::{
-        Errno,
-        dope_sys::io::reactor::{complete::flags::Flow, event::Reclaimed},
-        executor::{
-            drive,
-            session::{self, PROPAGATE},
-        },
+    retry::{BIND, ENDPOINT, Events},
+    routes,
+    runtime::forced::{App, Observed, PAYLOAD},
+    suite::{
+        drive::{Step, once},
+        peers::tls,
     },
-    runtime::shutdown,
+};
+use dope::core::{
+    Errno,
+    dope_sys::io::reactor::{complete::flags::Flow, event::Reclaimed},
+    executor::{
+        drive::{
+            self,
+            clock::{Bound, Span},
+        },
+        session::{self, PROPAGATE},
+    },
 };
 use dope_quic::{
-    client::{Config, EndpointSpec, build},
-    conn::life::options::Options,
     proto::param,
     runtime::{
         endpoint::{client, server},
@@ -27,8 +27,11 @@ use dope_quic::{
     },
     stream::release::Cause,
 };
-use dope_test::harness::Executor;
-use dope_test::{harness::scenario::TIMEOUT, reclaim};
+use dope_test::{
+    harness::{Executor, scenario::TIMEOUT},
+    reclaim,
+};
+use std::time::Duration;
 
 #[test]
 fn forced_finish_reclaims() {
@@ -49,60 +52,61 @@ fn forced_finish_reclaims() {
     )
     .expect("server plan");
     let client = client::Plan::<1>::new(BIND, ENDPOINT).expect("client plan");
-    let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-    let observed = Observed::default();
-    observed.stop.set(Some(stop));
+    let auth = tls::client(public).expect("client authority");
     let settings = Events::settings(64, (server.as_ref(), client.as_ref())).expect("driver claims");
     let mut teardown = reclaim::Events::default();
-    let timeout = Executor(source, settings)
+    Executor((), settings)
         .try_run(&mut teardown, |core, [d0, d1]: &mut [_; 2], seed| {
-            use crate::common::routes;
             let seeds = routes(seed);
-            let (server, client) = {
-                let driver = core.driver();
-                let server = server
-                    .bind(Server(&observed), driver, seeds.0, d0)
-                    .expect("server");
-                let client = build::Builder::flat(
-                    vec![EndpointSpec {
-                        addr: server.local_addr(),
-                        authority: tls::client(public).expect("client authority"),
-                    }],
-                    Options::try_from(params).expect("client options"),
-                    Client(&observed),
-                    Immediate::default(),
-                    Config {
-                        event_budget: 1,
-                        retry_budget: 1,
-                    },
-                )
-                .bind(client, driver, seeds.1, d1)
-                .expect("client");
-                (server, client)
-            };
+            let mut srv = Observed::default();
+            let mut cli = Observed::default();
+            let driver = core.driver();
+            let server = server.bind(&mut srv, driver, seeds.0, d0).expect("server");
+            let client = client.bind(&mut cli, driver, seeds.1, d1).expect("client");
+            let remote = server.local_addr();
+            let bound: Bound<Span> = TIMEOUT.into();
             let outcome = PROPAGATE.run(core, App { server, client }, Duration::ZERO, |app| {
-                app.run(TIMEOUT).map(|_| ())
+                once(app, bound, Duration::ZERO, |Step(mut peers, step)| {
+                    peers
+                        .client
+                        .connect(step.now(), remote, &auth, params, vec![0x37; 8])
+                        .expect("connect");
+                })?;
+                loop {
+                    app.turn(bound)?.wait(bound, Duration::ZERO)?;
+                    let peers = app.inspect();
+                    let server = peers.server.handler();
+                    let client = peers.client.handler();
+                    if server.is_drained() && client.is_drained() {
+                        assert!(server.sent && client.sent, "both native send paths ran");
+                        break Ok::<(), drive::Error>(());
+                    }
+                }
             });
-            matches!(
-                outcome,
-                Err(session::Error::Quiesce {
-                    output: Ok(()),
-                    drive: drive::Error::QuiescenceTimeout,
-                    disarm: None,
-                })
-            )
+            assert!(srv.unexpected.is_none(), "{:?}", srv.unexpected);
+            assert!(cli.unexpected.is_none(), "{:?}", cli.unexpected);
+            assert!(
+                matches!(
+                    outcome,
+                    Err(session::Error::Quiesce {
+                        output: Ok(()),
+                        drive: drive::Error::QuiescenceTimeout,
+                        disarm: None,
+                    })
+                ),
+                "forced quiescence must preserve the application result"
+            );
+            assert!(srv.closed && cli.closed);
+            let (_, charge, cause) = srv.released.expect("one retained payload");
+            assert!(matches!(cause, Cause::Closed));
+            assert_eq!(charge.logical, PAYLOAD.len());
+            assert_eq!(charge.owners, 1);
         })
         .expect("driver retirement");
     let mut receives = [None; 2];
-    let mut shutdown = false;
     for event in teardown.0 {
         let Reclaimed::Recv { echo, result, flow } = event else {
-            assert!(
-                matches!(event, Reclaimed::Shutdown) && !shutdown,
-                "unexpected native retirement: {event:?}"
-            );
-            shutdown = true;
-            continue;
+            panic!("unexpected native retirement: {event:?}");
         };
         let slot = receives
             .iter_mut()
@@ -122,17 +126,4 @@ fn forced_finish_reclaims() {
             .all(|entry| matches!(entry, Some((_, true)))),
         "both native receives reached their final completion"
     );
-    let failure = observed.unexpected.get();
-    assert!(failure.is_none(), "{failure:?}");
-    assert!(
-        timeout,
-        "forced quiescence must preserve the application result"
-    );
-    assert_eq!(observed.ready.get(), 2);
-    assert!(observed.server_closed.get());
-    assert!(observed.client_closed.get());
-    let (_, charge, cause) = observed.released.get().expect("one retained payload");
-    assert!(matches!(cause, Cause::Closed));
-    assert_eq!(charge.logical_bytes, PAYLOAD.len());
-    assert_eq!(charge.owners, 1);
 }

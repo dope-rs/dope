@@ -26,8 +26,7 @@ pub(super) fn read<'wire>(
             .checked_sub(range)
             .ok_or(Fault::AckRange { largest, range })?;
     }
-    // SAFETY: both decoders return suffixes of this immutable input.
-    let pairs = unsafe { input.get_unchecked(..input.len() - rest.len()) };
+    let pairs = &input[..input.len() - rest.len()];
     *source = rest;
     Ok(pairs)
 }
@@ -39,17 +38,19 @@ pub(super) fn spans<'wire>(ranges: &Validated<'wire>) -> impl Iterator<Item = Sp
         if rest.is_empty() {
             return None;
         }
-        // SAFETY: read retained the exact prefix of complete pairs. Each
-        // advance consumes both integers from that same immutable loan.
-        let (gap, range) = unsafe {
-            let gap = varint::raw::replay(rest);
-            (gap.value().get(), varint::raw::replay(gap.rest()))
-        };
-        rest = range.rest();
+        let gap = replay(&mut rest);
+        let range = replay(&mut rest);
         let largest = smallest - (gap + 2);
-        smallest = largest - range.value().get();
+        smallest = largest - range;
         Some(Span { smallest, largest })
     })
+}
+
+fn replay(rest: &mut &[u8]) -> u64 {
+    let Ok(value) = varint::VarInt::take(rest) else {
+        unreachable!("ack")
+    };
+    value.get()
 }
 
 fn number(rest: &mut &[u8], len: usize, offset: usize) -> Result<u64, Fault> {

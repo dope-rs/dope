@@ -1,18 +1,16 @@
 use crate::conn::stream::resident::slot::store::recv::{
     self,
-    map::{self, Occupied, Side, Slot},
+    map::{Occupied, Side, Slot},
 };
 use crate::conn::stream::resident::slot::{self, plane, store};
 use crate::conn::stream::state::resident::{sides, table::Table};
 use crate::conn::stream::{event::queue::readable, resident};
 use crate::{stream::Recv, wire::stream::Id};
-use o3::depot;
 use sides::Claim;
 
 pub(in crate::conn) struct Slots<'map, B: Recv> {
     pub(super) core:
         &'map mut store::Pool<Side, recv::Entry<B>, Option<readable::Handle>, plane::HeadOnly>,
-    pub(super) arena: &'map depot::raw::Arena<map::Node<B>, map::Tag>,
 }
 
 impl<B: Recv> Slots<'_, B> {
@@ -40,7 +38,11 @@ impl<B: Recv> Slots<'_, B> {
         key: Option<resident::Key>,
         registry: &Table,
     ) -> Slot<'_, B> {
-        let Some(slot) = registry.recv_exact(id, key) else {
+        let slot = match key {
+            Some(_) => registry.recv_exact(id, key),
+            None => registry.find::<false>(id).map(|row| row.1),
+        };
+        let Some(slot) = slot else {
             return Slot::Vacant;
         };
         self.at(slot).map_or(Slot::Unavailable, Slot::Occupied)
@@ -55,10 +57,7 @@ impl<B: Recv> Slots<'_, B> {
         if let Some(slot) = table.recv_exact(id, key) {
             return self.at(slot);
         }
-        let sides::Entry::Vacant(side) = table.claim(id) else {
-            return None;
-        };
-        self.occupy(id, side)
+        self.bind(id, table.claim(id))
     }
 
     pub(in crate::conn) fn bind(
@@ -76,7 +75,6 @@ impl<B: Recv> Slots<'_, B> {
     fn at(&mut self, slot: u32) -> Option<Occupied<'_, B>> {
         Some(Occupied {
             entry: self.core.bind_at(slot)?,
-            arena: self.arena,
         })
     }
 
@@ -86,9 +84,6 @@ impl<B: Recv> Slots<'_, B> {
             return None;
         };
         side.bind(entry.handle());
-        Some(Occupied {
-            entry,
-            arena: self.arena,
-        })
+        Some(Occupied { entry })
     }
 }

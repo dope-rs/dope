@@ -4,7 +4,7 @@ use crate::common::{
     peer,
     receive::client::{DatagramApp, Pull, Server, is_datagram_idle},
     recovery,
-    retry::{BIND, ENDPOINT, Events, traces::Immediate},
+    retry::{BIND, ENDPOINT, Events, budget, traces::Immediate},
     suite::peers::tls,
 };
 use dope::core::{
@@ -79,10 +79,7 @@ fn retains_datagram_sources() {
                     Options::try_from(params).expect("client options"),
                     &mut protocol,
                     retry.clone(),
-                    client::Config {
-                        event_budget: 8,
-                        retry_budget: 8,
-                    },
+                    budget(8),
                 )
                 .bind(dial, driver, seeds.1, d1)
                 .expect("client");
@@ -179,16 +176,12 @@ fn retains_datagram_sources() {
                                         .1
                                         .close(errors::Code::ZERO, Vec::new());
                                 });
-                                let result = match life.resolve(state.domain().identity(), attempt)
-                                {
-                                    Ok(handle) => {
-                                        Set::new(state, now.into_raw()).run(handle, |conn| {
-                                            let _ = conn?;
-                                            Ok(())
-                                        })
-                                    }
-                                    Err(error) => Err(error),
-                                };
+                                let result = life
+                                    .resolve(state.domain().identity(), attempt)
+                                    .and_then(|handle| {
+                                        Set::new(state, now.into_raw())
+                                            .run(handle, |conn| conn.map(|_| ()))
+                                    });
                                 assert_eq!(result, Err(errors::Access::Closed));
                                 closed = Some(attempt);
                             }

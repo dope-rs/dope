@@ -9,7 +9,6 @@ use dope_quic::{
         stream::{Error, event},
     },
     errors::{self, Code},
-    runtime::mux::router,
     wire::stream::Id,
 };
 use std::{ops::ControlFlow, time::Duration};
@@ -80,10 +79,10 @@ pub(super) fn close<'case: 'd, 'd>(
         };
         let now = step.now();
         let result = {
-            let (_, root) = peers.client.split();
+            let clients = peers.client.connections(now);
             peers.server.connections(now).run(other, |server| {
                 let (terminal, mut conn) = server.expect("server retained state");
-                router::Set::new(root, now.into_raw()).run(client, |client| {
+                clients.run(client, |client| {
                     let (_, mut sender) = client.expect("client connection");
                     resident::writable(&mut sender);
                     let stream = conn

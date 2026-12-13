@@ -43,6 +43,7 @@ use dope_test::{
 use dope_tls::config::keys::Identity;
 use o3::depot::capacity;
 use rustls::{
+    HandshakeKind,
     client::{ClientSessionMemoryCache, ClientSessionStore as _, Resumption},
     pki_types::ServerName,
     quic,
@@ -58,6 +59,7 @@ enum Mode {
     Replay,
     Disabled,
     Foreign,
+    Rotated,
     Lost,
 }
 
@@ -166,7 +168,7 @@ fn application_ack(
 
 #[test]
 fn early_replay_and_tickets() {
-    use Mode::{Close, Disabled, Foreign, Fresh, Limits, Lost, Replay};
+    use Mode::{Close, Disabled, Foreign, Fresh, Limits, Lost, Replay, Rotated};
 
     let warm = Authority::params().expect("original warm client parameters");
 
@@ -179,6 +181,7 @@ fn early_replay_and_tickets() {
         (Replay, [0x63; 8], [0xa2; 8], b"first-use"),
         (Disabled, [0x64; 8], peers::CID, b"rejected"),
         (Foreign, [0x61; 8], [0xb2; 8], b"foreign-authority"),
+        (Rotated, [0x66; 8], [0xb3; 8], b"old-ticket"),
         (Lost, [0x71; 8], [0x71; 8], b""),
         (
             Fresh,
@@ -197,7 +200,7 @@ fn early_replay_and_tickets() {
         let cache = matches!(mode, Lost).then_some(&tickets);
         let counts: &[usize] = match mode {
             Replay => &[expected.len(), 0],
-            Disabled | Foreign | Lost | Close => &[0],
+            Disabled | Foreign | Rotated | Lost | Close => &[0],
             _ => &[expected.len()],
         };
         let original = cid::Id::try_from(original).expect("original destination CID");
@@ -230,6 +233,7 @@ fn early_replay_and_tickets() {
             params.try_build().expect("advertised receive credit")
         });
         let defaults;
+        let mut update = None;
         let (client, auth) = if let Some(cache) = cache {
             let (signing, pin) = raw(0x39).expect("original ticket identity");
             let mut server = signing.server().expect("ticket server configuration");
@@ -241,13 +245,18 @@ fn early_replay_and_tickets() {
                 accept::Authority::new(server, Options::default())
                     .expect("original default ticket authority"),
             )
-        } else if let Some(limited) = limited.as_ref() {
+        } else if limited.is_some() || matches!(mode, Rotated) {
             let (client, server, _) = protocol::configs::<0x65, 8>().expect("TLS configuration");
-            let mut options: options::Config = Default::default();
-            options.path.params = limited.clone();
-            options.streams.local_bidi = 3;
-            options.streams.local_uni = 3;
-            let options = Options::try_from(options).expect("three local slots per direction");
+            let options = if let Some(limited) = limited.as_ref() {
+                let mut options: options::Config = Default::default();
+                options.path.params = limited.clone();
+                options.streams.local_bidi = 3;
+                options.streams.local_uni = 3;
+                Options::try_from(options).expect("three local slots per direction")
+            } else {
+                update = Some(server.clone());
+                Authority::options().expect("unchanged transport parameters")
+            };
             let auth = accept::Authority::with_early(
                 server,
                 options,
@@ -282,6 +291,11 @@ fn early_replay_and_tickets() {
         } else {
             &[false, true][..]
         } {
+            if resumed && let Some(config) = update.take() {
+                pool.authority()
+                    .reconfigure(config)
+                    .expect("new session domain");
+            }
             let (original, local) = if resumed || close {
                 (original, local)
             } else {
@@ -332,7 +346,7 @@ fn early_replay_and_tickets() {
                 .expect("actual native receive capacity");
                 let socket = Socket::bind(BIND).expect("client socket");
                 socket.nonblock(true);
-                let read = !resumed || limit.is_some() || counts == [0];
+                let read = !resumed || earlylen != 0 || counts == [0];
                 let mut input = if read {
                     vec![0; ENDPOINT.packet_buffer_bytes as usize]
                 } else {
@@ -390,7 +404,18 @@ fn early_replay_and_tickets() {
                                             match peer.finish(None) {
                                                 Err(packet::Error::NotDone) => {}
                                                 result => {
-                                                    tlsdone = Some(result.expect("client Finished"))
+                                                    tlsdone = Some(result.expect("client Finished"));
+                                                    if resumed {
+                                                        let kind = match mode {
+                                                            Foreign | Rotated => HandshakeKind::Full,
+                                                            _ => HandshakeKind::Resumed,
+                                                        };
+                                                        assert_eq!(peer.tls.handshake_kind(), Some(kind));
+                                                        assert!(matches!(
+                                                            &peer.tls, quic::Connection::Client(client)
+                                                            if client.is_early_data_accepted() == (earlylen != 0)
+                                                        ));
+                                                    }
                                                 }
                                             }
                                         }
@@ -431,6 +456,7 @@ fn early_replay_and_tickets() {
                                             if resumed
                                                 && limit.is_none()
                                                 && counts != [0]
+                                                && (!read || tlsdone.is_some())
                                                 && received.len() == earlylen
                                             {
                                                 assert_eq!(received, &expected[..earlylen]);

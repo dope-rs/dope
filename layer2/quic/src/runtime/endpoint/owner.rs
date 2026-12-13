@@ -1,5 +1,6 @@
 use crate::runtime::endpoint::{SocketState, udp};
 
+use o3::buffer;
 use std::{marker, mem};
 
 use crate::conn::{id, life::tls::clients};
@@ -39,7 +40,7 @@ impl<'d, const ID: u8> Binding<'d, ID> for clients::Authority {
 }
 
 impl<'d, 'tls, const ID: u8> Binding<'d, ID> for &'tls clients::Pool {
-    type Mode = <Pooled<'tls> as Binding<'d, ID>>::Mode;
+    type Mode = auth::Pooled<'tls, routing::Plain, id::Driver<'d>, true>;
 }
 
 const _: () = assert!(mem::size_of::<Pooled<'static>>() == 0);
@@ -50,12 +51,12 @@ pub struct Socket<'d, const ID: u8, H, B: stream::Recv, M, Q, U: udp::Protocol =
 where
     H: handler::Handler<'d, ID, B, id::Driver<'d>>,
     M: Binding<'d, ID>,
+    Q: buffer::raw::Source,
 {
     pub(super) datagram: SocketState<'d, ID, Q, U>,
     pub(super) udp: U,
     pub(super) rotation: cid::Schedule,
     pub(super) packet: Size,
     pub(super) state: router::State<'d, M::Mode, H::Connection, ID, B>,
-    pub(super) server: Option<<M::Mode as auth::Mode<'d, ID>>::Server>,
-    pub(super) retry: router::Gate,
+    pub(super) server: Option<router::Server<'d, M::Mode, ID>>,
 }

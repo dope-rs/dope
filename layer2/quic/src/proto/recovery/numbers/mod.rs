@@ -8,6 +8,7 @@ use crate::{
         varint,
     },
 };
+use o3::base::num::bounded;
 use packet::kind;
 use std::{mem, time};
 
@@ -176,6 +177,10 @@ impl Sealing {
 
     pub(crate) const fn protected(&self) -> header::Number {
         self.0.protected()
+    }
+
+    pub(crate) fn position(&self) -> bounded::U64<0, 3> {
+        bounded::U64::<0, 3>::mask(u64::from(self.0.encoded_len() - 1))
     }
 }
 

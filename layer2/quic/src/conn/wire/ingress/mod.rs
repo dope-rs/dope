@@ -11,13 +11,20 @@ use std::time;
 use crate::conn::wire::{path, tls::ciphers::OpenError};
 use crate::conn::{self, machine};
 use crate::proto::recovery::pmtud;
+use crate::runtime::mux::auth::Boundary;
 use crate::stream;
 use crate::wire::packet::{self, long, short};
 use crate::wire::stream::Initiator;
 use path::{local, reset};
 
-pub(crate) fn receive<
+pub(in crate::conn) enum Effect {
+    Reset(reset::Token),
+    Retry,
+}
+
+pub(in crate::conn) fn receive<
     'd,
+    A: Boundary,
     const DOMAIN: u8,
     B: stream::Recv,
     const TRACKED: usize,
@@ -34,10 +41,10 @@ pub(crate) fn receive<
     policy: S,
     now: time::Instant,
     mut observer: events::Datagram<'_, J, F, E>,
-) -> (Result<(), conn::Error>, Option<reset::Token>)
+) -> (Result<(), conn::Error>, Option<Effect>)
 where
     P: long::Buffer,
-    for<'p> &'p mut P: long::raw::Sequence,
+    for<'p> &'p mut P: long::Sequence,
     S: Policy<P, B>,
 {
     let mut token = None;
@@ -96,7 +103,7 @@ where
                 Ok(initial) => initial,
                 Err(error) => break 'receive Err(conn::Error::Long(error)),
             };
-            if let Err(error) = S::Prefix::from(policy).try_process(
+            if let Err(error) = S::Prefix::from(policy).try_process::<A, DOMAIN, TRACKED, J, F, E>(
                 Packet::long(initial, now),
                 input,
                 work,
@@ -152,7 +159,7 @@ where
                     input.protocol.handshake.keys.drop_early();
                 }
                 token = None;
-                if let Err(error) = policy.try_process(
+                if let Err(error) = policy.try_process::<A, DOMAIN, TRACKED, J, F, E>(
                     Packet::one_rtt(opened, now, pto),
                     input,
                     work,
@@ -164,14 +171,21 @@ where
                 break;
             }
             if first & 0x30 == 0x30 {
-                let (result, verified) = if closing {
-                    (Ok(()), false)
+                let result = if closing {
+                    Ok(())
                 } else {
-                    retry::receive(input, packet.as_ref(), now)
+                    match retry::receive::<A, DOMAIN, B, TRACKED>(
+                        input,
+                        packet.as_ref(),
+                        &mut token,
+                    ) {
+                        Ok(retry::Outcome::Accepted) => {
+                            return (prior.map_err(conn::Error::Crypto), Some(Effect::Retry));
+                        }
+                        Ok(retry::Outcome::Ignored) => Ok(()),
+                        Err(error) => Err(error),
+                    }
                 };
-                if verified {
-                    token = None;
-                }
                 break 'receive match reset_tail(input, &mut token) {
                     machine::Reset::Accept => Ok(()),
                     machine::Reset::Ignore => {
@@ -179,7 +193,7 @@ where
                     }
                 };
             }
-            let long = match long::raw::Sequence::first(&mut packet) {
+            let long = match long::Sequence::first(&mut packet) {
                 Ok(long) => long,
                 Err(error) => {
                     break 'receive fail_packet(input, &mut token, conn::Error::Long(error));
@@ -198,7 +212,7 @@ where
                 continue;
             }
             let spaces = &input.receive.packet_numbers.spaces;
-            let result = S::Prefix::from(policy).try_process(
+            let result = S::Prefix::from(policy).try_process::<A, DOMAIN, TRACKED, J, F, E>(
                 match long {
                     long::Parsed::Initial(long) if accept => {
                         let Some(key) = input.protocol.handshake.keys.initial() else {
@@ -223,7 +237,7 @@ where
                             }
                         };
                         if let Some(cid) = peer {
-                            if let Err(error) = input.protocol.path.set_peer(cid) {
+                            if let Err(error) = input.protocol.path.set_peer::<A>(cid) {
                                 token = None;
                                 break 'receive Err(error);
                             }
@@ -291,7 +305,7 @@ where
             machine::Reset::Ignore => prior.map_err(conn::Error::Crypto),
         }
     };
-    (result, token)
+    (result, token.map(Effect::Reset))
 }
 
 fn is_repeat(prior: &Result<(), error::Error>, error: &error::Error) -> bool {

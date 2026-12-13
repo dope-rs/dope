@@ -27,8 +27,8 @@ pub(super) struct Path<'owner, L> {
 }
 
 impl Depth {
-    pub(super) const fn get(self) -> usize {
-        self.0.index()
+    const fn prefix_len(self) -> u8 {
+        self.0.index() as u8 + 1
     }
 }
 
@@ -50,7 +50,7 @@ impl<'owner, L> Vacant<'_, 'owner, L> {
     ) -> Depth {
         *self.node = node;
         *self.gap = gap;
-        *self.len = self.depth.get() as u8 + 1;
+        *self.len = self.depth.prefix_len();
         self.depth
     }
 }
@@ -89,7 +89,7 @@ impl<'owner, L> Path<'owner, L> {
 
     pub(super) fn trim(&mut self, depth: Depth, gap: array::Index<{ closed::MAX_CHILDREN }>) {
         *depth.0.get_mut(&mut self.gaps) = gap;
-        self.len = depth.get() as u8 + 1;
+        self.len = depth.prefix_len();
     }
 }
 

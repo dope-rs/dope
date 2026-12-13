@@ -6,7 +6,7 @@ use dope_quic::runtime::mux::{Disposition, handler::Change};
 use dope_quic::{
     conn::{id, scope::Access, wire::ingress::events},
     errors,
-    runtime::{endpoint::Endpoint, mux::handler},
+    runtime::mux::handler,
     stream::release,
 };
 use o3::buffer::hold::evidence;
@@ -85,7 +85,7 @@ impl<I, P, const ID: u8> events::Certificate<I, P> for Pin<&mut &mut Peer<'_, ID
 pub struct App<'events, 'd, 'pool> {
     #[pin]
     #[app(control)]
-    pub server: Endpoint<'d, 0, &'events mut Peer<'d, 0>>,
+    pub server: crate::Host<'d, 0, &'events mut Peer<'d, 0>>,
     #[pin]
     #[app(control)]
     pub client: PooledClient<'d, 'pool, &'events mut Peer<'d, 1>>,

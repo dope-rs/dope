@@ -2,7 +2,7 @@ use crate::assert_live;
 use crate::common::peer::udp::recv;
 use crate::common::suite::drive::{Step, WAIT, once, until, wait_for};
 use crate::common::suite::peers::packet::recv_open;
-use dope_quic::conn::stream;
+use dope_quic::conn::stream::{self, event};
 use dope_quic::runtime::receive;
 
 use crate::common::{
@@ -62,6 +62,15 @@ fn split_merge_reuse() -> Result<(), runtime::Error> {
                                         conn.receiver().hold(recv).expect("completed payload");
                                     let bytes = held.release(&mut conn);
                                     assert_eq!(bytes.as_slice(), b"x", "stream {index}");
+                                    if index == 2 {
+                                        let registry = conn.registry();
+                                        assert!(registry.handle(ids[index]).is_none());
+                                        for &id in &ids[1..=4] {
+                                            let stream =
+                                                registry.resolve_recv(id).expect("direction");
+                                            assert_eq!(registry.is_recv_eof(stream), id != ids[4]);
+                                        }
+                                    }
                                 }
                                 for (index, &id) in ids.iter().enumerate() {
                                     let recv = conn
@@ -97,15 +106,17 @@ fn held_eof_stays_done() -> Result<(), runtime::Error> {
             let wire = peer.packet(bytes::HELD_FIN).expect("final payload");
             relay::send(socket, remote, None, &wire).expect("final payload send");
             let held = until(app, bound, WAIT, |Step(mut endpoint, step)| {
-                assert!(endpoint.handler().received.is_empty());
-                assert!(
-                    endpoint.handler().socket_failures.is_none(),
-                    "{:?}",
-                    endpoint.handler().socket_failures,
-                );
+                endpoint.handler().assert_io();
                 assert_live(endpoint.connections(step.now()), handle, |mut conn| {
-                    let recv = conn.registry().resolve_recv(id).expect("receive half");
-                    let held = conn.receiver().hold(recv)?;
+                    let recv = loop {
+                        match conn.receiver().poll_event()? {
+                            event::Item::Writable => {}
+                            event::Item::Readable { id: recv } => break recv,
+                            _ => panic!("unexpected stream event"),
+                        }
+                    };
+                    assert_eq!(recv.id(), id);
+                    let held = conn.receiver().hold(recv).expect("complete payload");
                     assert_eq!(held.as_ref(), b"held!");
                     assert!(conn.registry().is_recv_eof(recv));
                     let send = conn.registry().resolve_send(id).expect("send half");
@@ -118,18 +129,19 @@ fn held_eof_stays_done() -> Result<(), runtime::Error> {
                 if let Some(packet) =
                     recv_open(peer, socket, remote, buffer).expect("reply protection")
                 {
+                    for frame in Frames::new(packet.body()) {
+                        assert!(!matches!(
+                            frame.expect("reply frame"),
+                            Item::MaxData(_) | Item::MaxStreamsBidi(_)
+                        ));
+                    }
                     let ack = bytes::ack(packet.number().get()).expect("reply packet number");
                     let wire = peer.packet(&ack).expect("reply ACK protection");
                     relay::send(socket, remote, None, &wire).expect("reply ACK send");
                 }
                 let mut turn = app.turn(bound).expect("reply FIN ACK turn");
                 if let Some((endpoint, _)) = turn.step() {
-                    assert!(endpoint.handler().received.is_empty());
-                    assert!(
-                        endpoint.handler().socket_failures.is_none(),
-                        "{:?}",
-                        endpoint.handler().socket_failures,
-                    );
+                    endpoint.handler().assert_io();
                     if endpoint
                         .inspect(handle)
                         .expect("server")
@@ -145,55 +157,70 @@ fn held_eof_stays_done() -> Result<(), runtime::Error> {
                     .expect("reply FIN ACK wait");
             }
 
-            let repeat = peer.numbers[2];
-            let wire = peer
-                .packet(bytes::HELD_FIN)
-                .expect("fresh-number retransmission");
-            relay::send(socket, remote, None, &wire).expect("retransmission send");
-            let mut max_ack = None;
-            loop {
-                if let Some(packet) =
-                    recv_open(peer, socket, remote, buffer).expect("retransmission ACK protection")
-                {
-                    let mut frames = Frames::new(packet.body());
-                    while let Some(item) = frames.next_event(peer).expect("application frame") {
-                        match item {
-                            Item::Ack { largest, .. } => max_ack = max_ack.max(Some(largest)),
-                            Item::Stream {
-                                id,
-                                offset,
-                                fin,
-                                data,
-                            } => {
-                                assert_eq!((id, offset), (0, 0));
-                                assert!(data.is_empty() && fin);
-                            }
-                            other => {
-                                assert!(other.is_flow(), "unexpected retirement frame {other:?}")
+            for (replay, expected) in [
+                (&[0x0e, 0, 5, 0][..], 0),
+                (&[0x0f, 0, 5, 0][..], 1),
+                (&b"\x0a\x00\x05held!"[..], 1),
+                (bytes::HELD_FIN, 1),
+            ] {
+                let repeat = peer.numbers[2];
+                let wire = peer.packet(replay).expect("fresh-number retransmission");
+                relay::send(socket, remote, None, &wire).expect("retransmission send");
+                let mut max_ack = None;
+                loop {
+                    if let Some(packet) = recv_open(peer, socket, remote, buffer)
+                        .expect("retransmission ACK protection")
+                    {
+                        let mut frames = Frames::new(packet.body());
+                        while let Some(item) = frames.next_event(peer).expect("application frame") {
+                            match item {
+                                Item::Ack { largest, .. } => max_ack = max_ack.max(Some(largest)),
+                                Item::Stream {
+                                    id,
+                                    offset,
+                                    fin,
+                                    data,
+                                } => {
+                                    assert_eq!((id, offset), (0, 0));
+                                    assert!(data.is_empty() && fin);
+                                }
+                                Item::MaxData(_) | Item::MaxStreamsBidi(_) => {
+                                    panic!("held receive credit");
+                                }
+                                other => {
+                                    assert!(
+                                        other.is_flow(),
+                                        "unexpected retirement frame {other:?}"
+                                    )
+                                }
                             }
                         }
                     }
-                }
-                let mut turn = app.turn(bound).expect("retransmission turn");
-                if let Some((mut endpoint, step)) = turn.step() {
-                    assert!(endpoint.handler().received.is_empty());
-                    assert!(
-                        endpoint.handler().socket_failures.is_none(),
-                        "{:?}",
-                        endpoint.handler().socket_failures,
-                    );
-                    if max_ack == Some(repeat) {
-                        assert_live(endpoint.connections(step.now()), handle, |mut conn| {
-                            let recv = conn.registry().resolve_recv(id).expect("receive half");
-                            assert!(conn.receiver().hold(recv).is_none());
-                            assert!(conn.registry().is_recv_eof(recv));
-                        });
-                        let _ = turn.finish().expect("finish duplicate observation");
-                        break;
+                    let mut turn = app.turn(bound).expect("retransmission turn");
+                    if let Some((mut endpoint, step)) = turn.step() {
+                        endpoint.handler().assert_io();
+                        if max_ack == Some(repeat) {
+                            assert_live(endpoint.connections(step.now()), handle, |mut conn| {
+                                let recv = conn.registry().resolve_recv(id).expect("receive half");
+                                let mut count = 0;
+                                while let Some(event) = conn.receiver().poll_event() {
+                                    match event {
+                                        event::Item::Writable => {}
+                                        event::Item::Readable { id } if id == recv => count += 1,
+                                        _ => panic!("unexpected replay event"),
+                                    }
+                                }
+                                assert_eq!(count, expected);
+                                assert!(conn.receiver().hold(recv).is_none());
+                                assert!(conn.registry().is_recv_eof(recv));
+                            });
+                            let _ = turn.finish().expect("finish duplicate observation");
+                            break;
+                        }
                     }
+                    turn.wait(bound, Duration::from_millis(10))
+                        .expect("retransmission wait");
                 }
-                turn.wait(bound, Duration::from_millis(10))
-                    .expect("retransmission wait");
             }
             let retained = once(app, bound, WAIT, |Step(mut endpoint, step)| {
                 assert_live(endpoint.connections(step.now()), handle, |mut conn| {
@@ -237,12 +264,7 @@ fn held_eof_stays_done() -> Result<(), runtime::Error> {
                 }
                 let mut turn = app.turn(bound).expect("returned credit turn");
                 if let Some((endpoint, _)) = turn.step() {
-                    assert!(endpoint.handler().received.is_empty());
-                    assert!(
-                        endpoint.handler().socket_failures.is_none(),
-                        "{:?}",
-                        endpoint.handler().socket_failures,
-                    );
+                    endpoint.handler().assert_io();
                     if limits == (Some(10), Some(2)) {
                         let _ = turn.finish().expect("finish credit publication");
                         break;
@@ -258,12 +280,7 @@ fn held_eof_stays_done() -> Result<(), runtime::Error> {
                 .expect("closed and replacement streams");
             relay::send(socket, remote, None, &wire).expect("replacement stream send");
             until(app, bound, WAIT, |Step(mut endpoint, step)| {
-                assert!(endpoint.handler().received.is_empty());
-                assert!(
-                    endpoint.handler().socket_failures.is_none(),
-                    "{:?}",
-                    endpoint.handler().socket_failures,
-                );
+                endpoint.handler().assert_io();
                 let bytes = assert_live(endpoint.connections(step.now()), handle, |mut conn| {
                     let next = conn
                         .registry()
@@ -296,12 +313,7 @@ fn held_eof_stays_done() -> Result<(), runtime::Error> {
                 let _ = recv(socket, remote, buffer).expect("terminal ciphertext");
                 let mut turn = app.turn(bound).expect("connection retirement turn");
                 if let Some((mut endpoint, step)) = turn.step() {
-                    assert!(
-                        endpoint.handler().socket_failures.is_none(),
-                        "{:?}",
-                        endpoint.handler().socket_failures,
-                    );
-                    assert!(endpoint.handler().received.is_empty());
+                    endpoint.handler().assert_io();
                     match endpoint
                         .connections(step.now())
                         .run(handle, |conn| conn.map(|_| ()))

@@ -24,6 +24,7 @@ use dope::core::{
         session,
     },
 };
+use dope_quic::runtime::routing::lb;
 use dope_quic::{
     client::{self, EndpointSpec, RetryCause, SlotId, build},
     conn::{
@@ -187,10 +188,7 @@ fn borrowed_attempt_context() {
                 },
                 Events::new(&observed, stop),
                 traces::Backoff(&history, Duration::from_secs(1)),
-                client::Config {
-                    event_budget: 8,
-                    retry_budget: 8,
-                },
+                retry::budget(8),
             )
             .bind(dial, core.driver(), seeds.1, d1)
             .expect("client");
@@ -276,12 +274,32 @@ fn pool_recycles() {
 
 #[test]
 fn keeps_issuing_shard() {
+    verify_issuer(None);
+
+    let old = lb::Config::try_from(1).expect("old");
+    let prior = lb::Key::new(old, [0x11; 16]);
+    let mut keys = lb::Key::new(lb::Config::try_from(5).expect("active"), [0x22; 16]);
+    keys.retain(old, [0x11; 16]).expect("retain");
+    verify_issuer(Some((&keys, lb::Cipher::try_new(&prior).expect("prior"))));
+}
+
+fn verify_issuer(keys: Option<(&lb::Key, lb::Cipher)>) {
     let (tls, server, _) = protocol::configs::<0x77, 64>().expect("routed TLS");
-    let auth = clients::Authority::try_new((tls, Ipv4Addr::LOCALHOST)).expect("routed authority");
+    let target = (tls, Ipv4Addr::LOCALHOST);
+    let (auth, codecs) = match keys {
+        Some((ring, previous)) => (
+            clients::Authority::try_routed(target, ring).expect("peer keys"),
+            Some((lb::Cipher::try_new(ring).expect("active"), previous)),
+        ),
+        None => (
+            clients::Authority::try_new(target).expect("routed authority"),
+            None,
+        ),
+    };
     let pool = clients::Pool::new(auth, NonZero::<usize>::MIN);
     let server = Arc::new(server);
     let params = Authority::params().expect("peer parameters");
-    let mut issued = Vec::<[u8; routing::ENTROPY_LEN]>::with_capacity(6);
+    let mut issued = Vec::<cid::Id>::with_capacity(6);
     for (lane, fill, early) in [(1_u8, 1, false), (0, 0x66, false), (1, 0x68, true)] {
         let input = Routed {
             route: routing::Shard::from_index(lane),
@@ -292,9 +310,17 @@ fn keeps_issuing_shard() {
             },
         };
         let slot = SlotId::from_index(u32::from(lane));
-        let mut bytes = [fill; routing::CONNECTION_ID_LEN];
-        bytes[0] = lane;
-        let local = cid::Id::try_from(bytes).expect("server CID");
+        let local = match &codecs {
+            Some((active, prior)) => {
+                let encoder = if fill == 1 { prior } else { active };
+                encoder.issue(input.route, [fill; 8], [fill; 8])
+            }
+            None => {
+                let mut bytes = [fill; routing::CONNECTION_ID_LEN];
+                bytes[0] = lane;
+                cid::Id::try_from(bytes).expect("server CID")
+            }
+        };
         let socket = Socket::bind(BIND).expect("peer socket");
         socket.nonblock(true);
         let peer = socket.local_addr().expect("peer address");
@@ -357,12 +383,24 @@ fn keeps_issuing_shard() {
                                 }
                             } else {
                                 let packet = long::Admission::try_new(wire).expect("Initial");
-                                let (prefix, entropy) = packet
-                                    .dcid()
-                                    .into_slice()
-                                    .split_first()
-                                    .expect("routed DCID");
-                                assert_eq!(*prefix, lane);
+                                let dcid = packet.dcid().into_slice();
+                                let entropy = match &codecs {
+                                    Some((active, prior)) => {
+                                        assert_eq!(
+                                            active.shard(dcid).map(routing::Shard::index),
+                                            Some(lane)
+                                        );
+                                        assert_eq!(prior.shard(dcid), None);
+                                        dcid
+                                    }
+                                    None => {
+                                        let (prefix, entropy) =
+                                            dcid.split_first().expect("routed DCID");
+                                        assert_eq!(*prefix, lane);
+                                        assert_eq!(entropy.len(), routing::ENTROPY_LEN);
+                                        entropy
+                                    }
+                                };
                                 issued.push(entropy.try_into().expect("routed CID entropy"));
                                 let (mut peer, _) = packet::accept(
                                     &server, &params, local, None, packet, &socket, remote,
@@ -398,7 +436,9 @@ fn keeps_issuing_shard() {
                                     assert!(view.tls().certs().is_none());
                                     let (_, bytes) =
                                         view.path().local.cids().next().expect("local CID");
-                                    issued.push(bytes.try_into().expect("local CID entropy"));
+                                    assert_eq!(bytes.len(), routing::ENTROPY_LEN);
+                                    issued
+                                        .push(cid::Id::try_from(bytes).expect("local CID entropy"));
                                     if lane == 0 {
                                         assert!(conn.sender().open_bidi().is_err());
                                     } else if early {
@@ -451,6 +491,6 @@ fn keeps_issuing_shard() {
             .expect("QUIC driver and receive retirement");
     }
     assert_eq!(issued.len(), 6);
-    issued.sort_unstable();
+    issued.sort_unstable_by(|a, b| a.as_slice().cmp(b.as_slice()));
     assert!(issued.windows(2).all(|pair| pair[0] != pair[1]));
 }

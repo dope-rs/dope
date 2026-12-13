@@ -1,25 +1,20 @@
 //! Demand-backed packet recovery journals.
 use crate::conn::{
     self,
-    output::{self, cc},
+    output::{self, cc, control::revision},
+    stream::state::transmit::log::NodeTag,
     wire::{crypto::tx::stores, path},
 };
 use crate::proto::recovery::{numbers, pmtud};
 use crate::security::crypto::op;
 use crate::stream;
 
-pub(in crate::conn::output) use window::Window;
-
-pub(super) mod controls;
-pub(in crate::conn::output) mod stack;
-pub(in crate::conn) mod streams;
-pub(in crate::conn) mod table;
-
 pub(in crate::conn) mod pools;
-mod window;
+pub(in crate::conn) mod table;
 
 use crate::conn::output::Count;
 use crate::wire::packet::header;
+use o3::depot::arena::{linked, slab::key};
 use std::{mem, num::NonZero, time};
 
 /// Carrier upper bounds derived from one bounded packet plan.
@@ -40,21 +35,22 @@ impl Demand {
 #[repr(transparent)]
 pub(in crate::conn::output) struct Transmission(u8);
 
-pub(in crate::conn) struct Packet<C = Carriers, K = Option<stores::Key>> {
-    pub(in crate::conn::output) transmission: Transmission,
-    pub(in crate::conn::output::journals) carriers: C,
-    pub(in crate::conn::output) pn: header::Number,
-    pub(in crate::conn::output) sent_time: time::Instant,
-    pub(in crate::conn::output) bytes_sent: NonZero<u16>,
-    pub(in crate::conn::output) crypto: K,
+type Packet = linked::Record<Data, Meta>;
+type Stream = key::Handle<NodeTag>;
+type Reservation<'a> = linked::Reservation<'a, Data, Meta, revision::Key, Stream, 3>;
+
+pub(in crate::conn) struct Data {
+    pub(super) pn: header::Number,
+    pub(super) sent_time: time::Instant,
+    pub(super) crypto: Option<stores::Key>,
 }
 
-pub(in crate::conn) struct Carriers {
-    controls: stack::Head<controls::Tag>,
-    streams: stack::Head<streams::Tag>,
+pub(in crate::conn) struct Meta {
+    pub(super) transmission: Transmission,
+    pub(super) bytes_sent: NonZero<u16>,
 }
 
-impl Packet {
+impl Meta {
     fn flight(&self) -> u32 {
         if self.transmission.is_flight() {
             u32::from(self.bytes_sent.get())
@@ -64,7 +60,14 @@ impl Packet {
     }
 }
 
-impl Packet<(), ()> {
+pub(in crate::conn::output) struct Sent {
+    pub(super) transmission: Transmission,
+    pub(super) pn: header::Number,
+    pub(super) sent_time: time::Instant,
+    pub(super) bytes_sent: NonZero<u16>,
+}
+
+impl Sent {
     pub(in crate::conn::output) fn sealed(
         number: op::Protected<numbers::Sealing>,
         tx: Transmission,
@@ -76,23 +79,20 @@ impl Packet<(), ()> {
             pn: number.auth().protected(),
             bytes_sent: bytes,
             sent_time: now,
-            carriers: (),
-            crypto: (),
         }
     }
 
-    fn tracked(&self, crypto: Option<stores::Key>) -> Packet {
-        Packet {
-            transmission: self.transmission,
+    fn tracked(&self, crypto: Option<stores::Key>) -> (Data, Meta) {
+        let data = Data {
             pn: self.pn,
-            bytes_sent: self.bytes_sent,
             sent_time: self.sent_time,
-            carriers: Carriers {
-                controls: stack::Head::new(),
-                streams: stack::Head::new(),
-            },
             crypto,
-        }
+        };
+        let meta = Meta {
+            transmission: self.transmission,
+            bytes_sent: self.bytes_sent,
+        };
+        (data, meta)
     }
 
     pub(in crate::conn::output) fn commit<

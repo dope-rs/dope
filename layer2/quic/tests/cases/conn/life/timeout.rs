@@ -1,5 +1,5 @@
 use crate::common::peer::udp::{self, recv};
-use crate::common::suite::drive::{Step, WAIT, once, until, wait_for};
+use crate::common::suite::drive::{Step, WAIT, once, try_deadline, until, wait_for};
 use crate::common::{
     peer, recovery,
     retry::{BIND, ENDPOINT, Events},
@@ -26,8 +26,16 @@ use dope_quic::{
 };
 use dope_test::harness::Executor;
 use dope_test::harness::{peer::udp::Socket, scenario::TIMEOUT};
+use dope_tls::config::keys::Identity;
 use o3::base::time::Positive;
 use std::{net::Ipv4Addr, num::NonZero, time::Duration};
+
+const IDLE: Config = Config {
+    max_conns: 2,
+    packet_buffer_bytes: 2048,
+    opening_lifetime: Some(Positive::from_secs::<30>()),
+    ..ENDPOINT
+};
 
 #[test]
 fn rejects_initial_pool() {
@@ -69,11 +77,7 @@ fn rejects_initial_pool() {
             let mut relaylog = relay::Events::default();
             let (endpoint, timeout) = {
                 let driver = core.driver();
-                let timeout = driver
-                    .driver_ref()
-                    .clock()
-                    .now()
-                    .try_add(Duration::from_secs(5))
+                let timeout = try_deadline(driver.driver_ref(), Duration::from_secs(5))
                     .expect("Initial deadline");
                 let endpoint = plan
                     .bind(BIND, &servers, &mut relaylog, driver, seeds.0, d0)
@@ -155,8 +159,6 @@ fn rejects_initial_pool() {
 
 #[test]
 fn returns_client_lease() {
-    use dope_tls::config::keys::Identity;
-
     let (_, key) = peer::raw(0x5a).expect("raw identity");
     let client = Identity::client(key).expect("client configuration");
     let clients = clients::Pool::new(
@@ -167,16 +169,7 @@ fn returns_client_lease() {
         .idle_ms(1)
         .try_build()
         .expect("idle parameters");
-    let plan = client::Plan::<0>::new(
-        BIND,
-        Config {
-            max_conns: 2,
-            packet_buffer_bytes: 2048,
-            opening_lifetime: Some(Positive::from_secs::<30>()),
-            ..ENDPOINT
-        },
-    )
-    .expect("client plan");
+    let plan = client::Plan::<0>::new(BIND, IDLE).expect("client plan");
     let settings = Events::settings(32, plan.as_ref()).expect("endpoint claim");
     let socket = Socket::bind(BIND).expect("server socket");
     socket.nonblock(true);
@@ -185,11 +178,7 @@ fn returns_client_lease() {
         .try_run(Executor((), settings), |core, [d0], seeds| {
             let (endpoint, timeout) = {
                 let driver = core.driver();
-                let timeout = driver
-                    .driver_ref()
-                    .clock()
-                    .now()
-                    .try_add(Duration::from_secs(30))
+                let timeout = try_deadline(driver.driver_ref(), Duration::from_secs(30))
                     .expect("idle deadline");
                 let endpoint = plan
                     .bind::<_, owner::Pooled<'_>>(Auth::default(), driver, seeds.0, d0)
@@ -204,16 +193,8 @@ fn returns_client_lease() {
                         let handle = endpoint
                             .pool_connect(step.now(), peer, &clients, params.clone(), vec![0x51; 8])
                             .expect("timed client");
-                        assert!(
-                            endpoint
-                                .inspect(handle)
-                                .expect("opening client")
-                                .2
-                                .output()
-                                .lifecycle
-                                .state
-                                .is_opening()
-                        );
+                        let (_, _, view) = endpoint.inspect(handle).expect("opening client");
+                        assert!(view.output().lifecycle.state.is_opening());
                         assert!(matches!(
                             endpoint.pool_connect(
                                 step.now(),
@@ -241,8 +222,7 @@ fn returns_client_lease() {
                             assert!(!timeout.is_due(step.now()), "client publication deadline");
                             assert!(endpoint.handler().errors.is_empty());
                         }
-                        turn.wait((), Duration::from_millis(10))
-                            .expect("client publication wait");
+                        turn.wait((), WAIT).expect("client publication wait");
                     }
                     wait_for(app, (), WAIT, |Step(mut endpoint, step)| {
                         assert!(!timeout.is_due(step.now()), "client retirement deadline");
@@ -262,16 +242,8 @@ fn returns_client_lease() {
                                 )
                                 .expect("idle retirement returns the client lease");
                             assert_ne!(handle, next);
-                            assert!(
-                                endpoint
-                                    .inspect(next)
-                                    .expect("replacement client")
-                                    .2
-                                    .output()
-                                    .lifecycle
-                                    .state
-                                    .is_opening()
-                            );
+                            let (_, _, view) = endpoint.inspect(next).expect("replacement client");
+                            assert!(view.output().lifecycle.state.is_opening());
                             true
                         } else {
                             assert!(matches!(result, Ok(()) | Err(errors::Access::Closed)));
@@ -288,8 +260,6 @@ fn returns_client_lease() {
 
 #[test]
 fn returns_server_lease() {
-    use dope_tls::config::keys::Identity;
-
     let (identity, key) = peer::raw(0x5a).expect("raw identity");
     let client = Identity::client(key).expect("client configuration");
     let server = identity.server().expect("server configuration");
@@ -307,13 +277,7 @@ fn returns_server_lease() {
     );
     let mut client = Session::try_new(client, &params).expect("TLS client");
     let initial = client.initial().expect("client Initial");
-    let plan = endpoint::Plan::<0, receive::Adaptive>::new(Config {
-        max_conns: 2,
-        packet_buffer_bytes: 2048,
-        opening_lifetime: Some(Positive::from_secs::<30>()),
-        ..ENDPOINT
-    })
-    .expect("server plan");
+    let plan = endpoint::Plan::<0, receive::Adaptive>::new(IDLE).expect("server plan");
     let settings = Events::settings(32, &plan).expect("endpoint claim");
     let socket = Socket::bind(BIND).expect("client socket");
     recovery::Teardown::new([Id::fixed::<0>()])

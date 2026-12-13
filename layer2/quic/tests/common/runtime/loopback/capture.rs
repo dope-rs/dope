@@ -1,7 +1,6 @@
 use dope::core::driver::schedule::clock;
 use dope::core::{Errno, driver::result::SubmitError, io::datagram::ReceiveError};
 use dope::manifold::network::datagram::{RejectCause, send};
-use dope_quic::runtime::endpoint;
 use dope_quic::runtime::mux::handler::{Observe, SocketEvent};
 use dope_quic::runtime::mux::{Disposition, handler::Change};
 use dope_test::harness::observe::VecCellExt as _;
@@ -11,10 +10,8 @@ use std::net::SocketAddr;
 use std::rc::Rc;
 
 use dope::runtime::shutdown;
-use dope_quic::conn::life::tls::clients::Authority;
 use dope_quic::conn::{id, output::transmit, scope::Access, wire::ingress::events};
 use dope_quic::errors;
-use dope_quic::proto::param;
 use dope_quic::runtime::mux::handler::{self, writable};
 use dope_quic::stream::release;
 use o3::buffer::hold::evidence;
@@ -22,6 +19,7 @@ use std::{num::NonZero, pin::Pin};
 
 use crate::common::runtime::loopback::CLIENT_ROUTE;
 use crate::common::runtime::loopback::load;
+use crate::common::suite;
 
 #[derive(Default)]
 pub struct Events<'d, const ID: u8> {
@@ -116,19 +114,11 @@ impl Observed {
     }
 }
 
-pub struct Connect<P = param::Set> {
-    pub peer: SocketAddr,
-    pub authority: Authority,
-    pub params: P,
-}
-
 pub struct Capture<'d, const ID: u8> {
     pub events: Rc<Events<'d, ID>>,
     pub stop: Rc<Cell<Option<shutdown::Trigger>>>,
-    pub connect: Option<Connect>,
     pub timed_out: Rc<Cell<bool>>,
     pub fairness: Rc<load::Fairness>,
-    pub gso_active: Rc<Cell<Option<bool>>>,
     pub network: Observed,
 }
 
@@ -137,6 +127,27 @@ impl<const ID: u8> Capture<'_, ID> {
         if let Err(error) = stop.fire() {
             self.fairness.failures.push(load::Failure::Signal(error));
         }
+    }
+
+    pub(super) fn timeout(&self) {
+        let Some(stop) = self.stop.take() else {
+            return;
+        };
+        self.timed_out.set(true);
+        self.finish(stop);
+    }
+
+    pub(super) fn fail(&self, error: load::Failure) {
+        self.fairness.failures.push(error);
+        self.is_failed();
+    }
+
+    pub(super) fn is_failed(&self) -> bool {
+        let failed = self.fairness.failures.len() != 0 || self.fairness.stale.get();
+        if failed && let Some(stop) = self.stop.take() {
+            self.finish(stop);
+        }
+        failed
     }
 }
 
@@ -160,10 +171,7 @@ impl<'d, const ID: u8> handler::Handler<'d, ID, Vec<u8>, id::Driver<'d>> for Cap
         handle: id::Handle<id::Driver<'d>, ID>,
         change: Change<clock::Moment<'d>>,
     ) -> Disposition {
-        if let Change::Established(_) = change {
-            self.events.established.push(handle);
-        }
-        Disposition::Accept
+        suite::established_cell(&self.events.established, handle, change)
     }
 
     fn datagram<'scope>(
@@ -197,7 +205,7 @@ impl<'d, const ID: u8> handler::Handler<'d, ID, Vec<u8>, id::Driver<'d>> for Cap
 
     fn close(
         self: Pin<&mut Self>,
-        _: handler::Close<'_>,
+        _: handler::Close,
         _: (),
         handle: id::Handle<id::Driver<'d>, ID>,
     ) {
@@ -218,26 +226,25 @@ impl<'d, const ID: u8> handler::Handler<'d, ID, Vec<u8>, id::Driver<'d>> for Cap
         self: Pin<&mut Self>,
         interest: handler::Interest,
     ) -> Option<impl for<'event> Observe<SocketEvent<'event, id::Driver<'d>, ID>>> {
-        matches!(
-            interest,
-            handler::Interest::Transmit | handler::Interest::Socket | handler::Interest::Queued
-        )
-        .then_some(self)
+        if suite::is_observed::<true>(interest) {
+            Some(self.into_ref().get_ref())
+        } else {
+            None
+        }
     }
 }
 
 impl<'event, 'd, const ID: u8> Observe<SocketEvent<'event, id::Driver<'d>, ID>>
-    for Pin<&mut Capture<'d, ID>>
+    for &Capture<'d, ID>
 {
     fn observe(self, event: SocketEvent<'event, id::Driver<'d>, ID>) {
         match event {
             SocketEvent::Transmit(error) => {
-                let this = self.get_mut();
-                let mut ledger = this.network.0.borrow_mut();
+                let mut ledger = self.network.0.borrow_mut();
                 if matches!(&*ledger, Ledger::Open(_)) {
                     *ledger = Ledger::Failed(Failure::Transmit(error.cause().clone()));
                 }
-                this.events.transmit.push((error, this.events.closed.len()));
+                self.events.transmit.push((error, self.events.closed.len()));
             }
             SocketEvent::Receive(_, error) => {
                 let mut ledger = self.network.0.borrow_mut();
@@ -274,47 +281,6 @@ impl<'event, 'd, const ID: u8> Observe<SocketEvent<'event, id::Driver<'d>, ID>>
     }
 }
 
-pub struct Control<'step, 'd, const ID: u8>(&'step mut Capture<'d, ID>);
-
-impl<'step, 'd, const ID: u8> Control<'step, 'd, ID> {
-    pub fn new(capture: &'step mut Capture<'d, ID>) -> Self {
-        Self(capture)
-    }
-
-    pub fn timeout(&mut self) {
-        let Some(stop) = self.0.stop.take() else {
-            return;
-        };
-        self.0.timed_out.set(true);
-        self.0.finish(stop);
-    }
-
-    pub fn fail(&mut self, error: load::Failure) {
-        self.0.fairness.failures.push(error);
-        self.is_failed();
-    }
-
-    pub fn is_failed(&mut self) -> bool {
-        let failed = self.0.fairness.failures.len() != 0 || self.0.fairness.stale.get();
-        if failed && let Some(stop) = self.0.stop.take() {
-            self.0.finish(stop);
-        }
-        failed
-    }
-
-    pub fn take_connect(&mut self) -> Option<Connect> {
-        self.0.connect.take()
-    }
-
-    pub fn gso_active(&self) -> Option<bool> {
-        self.0.gso_active.get()
-    }
-
-    pub fn set_gso(&mut self, active: bool) {
-        self.0.gso_active.set(Some(active));
-    }
-}
-
 impl<'d, const ID: u8> release::Sink<id::Handle<id::Driver<'d>, ID>> for Pin<&mut Capture<'d, ID>> {
     type Mode = evidence::Off;
 }
@@ -322,22 +288,5 @@ impl<'d, const ID: u8> release::Sink<id::Handle<id::Driver<'d>, ID>> for Pin<&mu
 impl<I, P, const ID: u8> events::Certificate<I, P> for Pin<&mut Capture<'_, ID>> {
     fn certificate(&mut self, _: I, _: P, _: &rustls::Error) {
         self.events.certificates.set(true);
-    }
-}
-
-// SAFETY: the control moves only test-owned command/timer state and cannot
-// replace the handler installed beneath the endpoint.
-unsafe impl<'d, const ID: u8> endpoint::raw::Control<'d, ID> for Capture<'d, ID> {
-    type View<'step>
-        = Control<'step, 'd, ID>
-    where
-        Self: 'step,
-        'd: 'step;
-
-    unsafe fn root<'step>(handler: Pin<&'step mut Self>) -> Self::View<'step>
-    where
-        'd: 'step,
-    {
-        Control::new(handler.get_mut())
     }
 }

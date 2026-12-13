@@ -24,7 +24,7 @@ use dope_quic::{
     errors,
     proto::param,
     runtime::{
-        endpoint::{self, client, server},
+        endpoint::{client, server},
         receive,
     },
 };
@@ -50,10 +50,10 @@ enum Datagrams {
 struct Mutual<'d> {
     #[pin]
     #[app(control)]
-    server: endpoint::Endpoint<'d, 0, Auth<'d, 0>>,
+    server: crate::Host<'d, 0, Auth<'d, 0>>,
     #[pin]
     #[app(control)]
-    client: endpoint::Endpoint<'d, 1, Auth<'d, 1>>,
+    client: crate::Host<'d, 1, Auth<'d, 1>>,
     #[dispatcher(state)]
     connect: Option<(SocketAddr, clients::Authority, Options, Vec<u8>)>,
     #[dispatcher(state)]

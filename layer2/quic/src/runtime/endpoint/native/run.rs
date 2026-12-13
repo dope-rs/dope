@@ -3,9 +3,8 @@
 use std::{net, pin};
 
 use dope::core::driver::{
-    self, route,
+    self,
     schedule::{app, clock},
-    settings,
 };
 use dope::core::executor::work::Cycle;
 use o3::{buffer, mem::quota};
@@ -13,7 +12,7 @@ use o3::{buffer, mem::quota};
 use crate::{
     conn::{id, wire::ingress::events},
     runtime::{
-        endpoint::{Host, Schedule, owner, udp},
+        endpoint::{Host, Native, Schedule, native::idle::Net, owner, udp},
         mux::{self, handler},
         receive::Storage,
     },
@@ -22,18 +21,31 @@ use crate::{
 use mux::app::{Driver, drive, has_work};
 use mux::output::quantum::{Quantum, Reservation};
 
-#[derive(Clone, Copy, Eq, PartialEq, dope::WorkGraph)]
-#[repr(u8)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub(in crate::runtime) enum Work {
     Application,
-    Output,
-    Transport,
+    Network(Net),
+}
+
+const _: () = assert!(size_of::<Work>() == 1);
+
+impl Cycle for Work {
+    const FIRST: Self = Self::Application;
+    const SLOTS: usize = Net::SLOTS + 1;
+
+    fn next(self) -> Self {
+        match self {
+            Self::Application => Self::Network(Net::FIRST),
+            Self::Network(Net::Output) => Self::Network(Net::Transport),
+            Self::Network(Net::Transport) => Self::Application,
+        }
+    }
 }
 
 /// Application scheduler and its endpoint-owned fair-work cursor.
 pub struct Run<A> {
-    pub(in crate::runtime::endpoint) app: A,
-    pub(in crate::runtime::endpoint) work: Work,
+    app: A,
+    work: Work,
 }
 
 impl<A> Run<A> {
@@ -45,7 +57,7 @@ impl<A> Run<A> {
     }
 }
 
-impl<'d, const ID: u8, H, B, A, M, Q, U: udp::Protocol> Schedule<'d>
+impl<'d, const ID: u8, H, B, A, M, Q, U: udp::Protocol> Schedule<'d, ID>
     for Host<'d, ID, H, B, Run<A>, M, Q, U>
 where
     H: handler::Handler<'d, ID, B, id::Driver<'d>>,
@@ -58,14 +70,13 @@ where
 {
     type Cycle = Work;
     type Context = Quantum;
-    const ROUTES: settings::Routes = settings::Routes::singleton::<route::KeyTag<ID>>();
 
     fn cursor(self: pin::Pin<&mut Self>) -> &mut Work {
         &mut self.project().app.work
     }
 
     fn step(
-        mut self: pin::Pin<&mut Self>,
+        self: pin::Pin<&mut Self>,
         source: Work,
         now: clock::Moment<'d>,
         work: app::Work<'_, 'd>,
@@ -90,8 +101,7 @@ where
                     quota::Admission::Empty
                 }
             }
-            Work::Output => self.as_mut().output(work, quantum),
-            Work::Transport => self.project().mux.transport(now, work),
+            Work::Network(source) => Native::network(self, source, now, work, quantum),
         }
     }
 

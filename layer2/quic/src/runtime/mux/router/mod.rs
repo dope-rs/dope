@@ -1,7 +1,7 @@
 use crate::runtime::mux::handler::{Observe, SocketEvent};
 use crate::{
     conn::{
-        self, id,
+        id,
         life::{Reconnect, options, tls::clients},
         wire::path::local::routes,
     },
@@ -9,10 +9,10 @@ use crate::{
     proto::datagram::Size,
     runtime::{
         mux::{self, app::BATCH_QUANTUM, auth, handler, output::Flight},
-        routing::{Count, LocalRoute as _, PeerRoute, Plain, Shard, Spread},
+        routing::{Encode as _, LocalRoute, PeerRoute, Plain},
     },
     stream::{self, release},
-    wire::packet::{cid, long::retry},
+    wire::packet::cid,
 };
 use dope::core::{
     dope_sys::io::reactor::event::Report,
@@ -24,30 +24,30 @@ use dope::core::{
 };
 use o3::{
     alloc,
-    base::{cell::region, time::Positive},
+    base::time::Positive,
     depot::{capacity, heap},
     mem::quota,
 };
 use std::{net, ops::Deref, pin, time};
 
-pub(in crate::runtime) mod ingress;
+pub(crate) mod ingress;
 mod opening;
 pub(crate) use opening::Opening;
 mod owned;
-#[deny(unsafe_code)]
 pub(crate) mod routing;
-#[allow(unsafe_code)]
 mod sealed;
 
-use crate::runtime::mux::router::{routing::issuer::Source as _, sealed::phase::Phase};
+use crate::runtime::mux::router::sealed::phase::Phase;
 pub use owned::Owned;
-pub(in crate::runtime) use sealed::reply::Queued;
+pub(in crate::runtime) use sealed::{reply::Image, state::Install};
 pub use sealed::{set::Set, state::State};
 
-pub(in crate::runtime) enum Gate {
-    Open,
-    Token(retry::Key),
-    Spread(retry::Key, Box<Spread>, (Count, Shard)),
+type Place<R> = <R as LocalRoute>::Place;
+type Installed<R> = <Place<R> as Install<<R as LocalRoute>::Format>>::State;
+
+pub(in crate::runtime) struct Server<'d, A: auth::Mode<'d, DOMAIN>, const DOMAIN: u8> {
+    pub(in crate::runtime) authority: A::Server,
+    gate: Installed<A::LocalRoute>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -65,6 +65,7 @@ impl Step {
 /// Exact failure to allocate the router's resident indices.
 #[derive(Debug)]
 pub enum Error {
+    Dispatch(alloc::Exhausted),
     Entries {
         capacity: capacity::Limit<{ mux::MAX_CONNECTIONS }>,
         error: alloc::Error,
@@ -83,7 +84,7 @@ pub enum Error {
 /// Endpoint identity, local route, and entropy auth fixed at construction.
 pub(crate) struct Binding<'d, A: auth::Mode<'d, DOMAIN>, const DOMAIN: u8> {
     pub(crate) domain: id::Domain<A::Identity, DOMAIN>,
-    pub(crate) route: A::LocalRoute,
+    pub(crate) route: <A::LocalRoute as LocalRoute>::Bound,
     pub(crate) issuer: A::Random,
     pub(crate) opening_lifetime: Option<Positive>,
 }
@@ -92,30 +93,22 @@ impl<'d, A: auth::Mode<'d, DOMAIN>, const DOMAIN: u8> Binding<'d, A, DOMAIN> {
     pub(crate) fn packet_cap(&self, options: &options::Options, out: usize) -> Option<Size> {
         let overhead = self
             .route
-            .prefix()
+            .framing()
             .map_or(0, |prefix| usize::from(prefix.extent().get()));
         Size::new(options.packet_max().min(out.checked_sub(overhead)?) as u64)
     }
     pub(crate) fn next_cid<C, B: stream::Recv>(
         &mut self,
-        registry: &routes::raw::Registry<'d, A, C, DOMAIN, B>,
+        registry: &routes::Registry<'d, A, C, DOMAIN, B>,
         excluded: Option<&[u8]>,
     ) -> Option<(cid::Id, u64)> {
-        const CAPACITY: usize = conn::MAX_ACTIVE_CONNECTION_IDS + 1;
-        const { assert!(mux::MAX_CONNECTIONS <= (usize::MAX - 2) / CAPACITY) };
-        let mut left = registry.active as usize * CAPACITY + 1 + usize::from(excluded.is_some());
-        while left != 0 {
-            left -= 1;
-            let value = self.issuer.cid(self.route.format())?;
-            if excluded.is_some_and(|excluded| value.as_slice() == excluded) {
-                continue;
-            }
-            let hash = registry.cids.state().hash(value.as_slice());
-            if registry.find_cid(value.as_slice(), hash).is_none() {
-                return Some((value, hash));
-            }
-        }
-        None
+        routes::Registry::issue(
+            &registry.entries,
+            &registry.cids,
+            registry.active,
+            self,
+            excluded,
+        )
     }
 }
 
@@ -131,8 +124,7 @@ pub struct Router<
     H: handler::Handler<'d, DOMAIN, B, A::Identity>,
 {
     pub(crate) state: State<'d, A, H::Connection, DOMAIN, B>,
-    pub(in crate::runtime) server: Option<A::Server>,
-    pub(in crate::runtime) retry: Gate,
+    pub(in crate::runtime) server: Option<Server<'d, A, DOMAIN>>,
     #[pin]
     pub(crate) handler: H,
 }
@@ -175,11 +167,14 @@ impl<
         }
         let mux = self.project();
         let open = Opening::preflight(mux.state, options, now.into_raw())?;
-        let (auth, tls) = quota.reserve()?;
-        let conn = open
-            .request(dcid, options)
-            .try_direct(auth.try_clone()?, Plain, None)?;
-        routes::Table::install(open, mux.handler, conn, tls, peer.into(), None)
+        let auth = quota.source();
+        let tls = quota.reserve()?;
+        let conn = open.request(dcid, options).try_direct::<A, DOMAIN, B, _>(
+            auth.try_clone()?,
+            Plain,
+            None,
+        )?;
+        routes::Table::connect(open, mux.handler, conn, tls, peer.into())
     }
 
     pub(crate) fn route_in<R, Q>(
@@ -195,10 +190,11 @@ impl<
         Q: auth::Admission<A::Session, Authority: Deref<Target = clients::Authority>>,
     {
         let this = self.project();
-        let (open, client) = Opening::client(this.state, options, route, now)?;
-        let (auth, tls) = quota.reserve()?;
-        let conn = client.try_direct(auth.try_clone()?, route, None)?;
-        routes::Table::install(open, this.handler, conn, tls, peer.into(), None)
+        let auth = quota.source();
+        let (open, client) = Opening::client(this.state, options, (route, &auth), now)?;
+        let tls = quota.reserve()?;
+        let conn = client.try_direct::<A, DOMAIN, B, _>(auth.try_clone()?, route, None)?;
+        routes::Table::connect(open, this.handler, conn, tls, peer.into())
     }
 
     pub(crate) fn reconnect_in<R, Q>(
@@ -219,27 +215,28 @@ impl<
                 again,
             ));
         }
-        if !again.matches_path(route) {
+        if !again.matches_path::<A>(route) {
             return Err(errors::Reconnect::retained(
                 errors::Preflight::InvalidConfig,
                 again,
             ));
         }
         let tls = match quota.reserve() {
-            Ok((_, tls)) => tls,
+            Ok(tls) => tls,
             Err(error) => return Err(errors::Reconnect::retained(error, again)),
         };
         let this = self.project();
-        let (open, client) = match Opening::client(this.state, options, route, now) {
+        let (open, client) = match Opening::client(this.state, options, (route, again.auth()), now)
+        {
             Ok(admitted) => admitted,
             Err(error) => return Err(errors::Reconnect::retained(error, again)),
         };
         let peer = again.peer();
         let (token, auth) = again.into_parts();
         let conn = client
-            .try_direct(auth, route, Some(token))
+            .try_direct::<A, DOMAIN, B, _>(auth, route, Some(token))
             .map_err(errors::Reconnect::consumed)?;
-        routes::Table::install(open, this.handler, conn, tls, peer.into(), None)
+        routes::Table::connect(open, this.handler, conn, tls, peer.into())
             .map_err(errors::Reconnect::consumed)
     }
 
@@ -282,7 +279,8 @@ impl<
             return quota::Admission::Exhausted;
         };
         let mut turn = self.project();
-        match Phase::drive(turn.state, turn.handler.as_mut(), now) {
+        let server = turn.server.as_ref().map(|server| &server.authority);
+        match Phase::drive(turn.state, server, turn.handler.as_mut(), now) {
             Ok(None) => return quota::Admission::Item(false),
             Ok(Some(Phase::Notify)) => {
                 for _ in 1..usize::from(BATCH_QUANTUM.get()) {
@@ -306,9 +304,9 @@ impl<
                     observer.observe(SocketEvent::Transmit(error));
                 }
                 if let Some((index, _)) = turn.state.lookup(handle) {
-                    region::Seed::scope(&mut turn.state.table, |seed, table| {
-                        table.retire(index, handle, turn.handler.as_mut(), now.into_raw(), seed);
-                    });
+                    turn.state
+                        .table
+                        .retire(index, handle, turn.handler.as_mut(), now.into_raw());
                 }
             }
         }
@@ -325,8 +323,9 @@ impl<
         for<'h> pin::Pin<&'h mut H>: release::Sink<id::Handle<id::Driver<'d>, DOMAIN>>,
     {
         let mut this = self.project();
+        let server = this.server.as_ref().map(|server| &server.authority);
         for _ in 0..256 {
-            if Phase::drive(this.state, this.handler.as_mut(), now)?.is_none() {
+            if Phase::drive(this.state, server, this.handler.as_mut(), now)?.is_none() {
                 break;
             }
         }
@@ -343,9 +342,9 @@ impl<
         let mut this = self.project();
         if let Some(row) = this.state.retiring() {
             if let Some((index, handle)) = row {
-                region::Seed::scope(&mut this.state.table, |seed, table| {
-                    table.retire(index, handle, this.handler.as_mut(), now, seed);
-                });
+                this.state
+                    .table
+                    .retire(index, handle, this.handler.as_mut(), now);
             }
             return Step::Driven;
         }

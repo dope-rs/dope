@@ -45,7 +45,7 @@ pub struct Metrics<'a> {
 
 impl State {
     pub(in crate::conn) fn new(max_pmtu: Maximum) -> Self {
-        let cc = reno::NewReno::new(pmtud::BASE_PMTU);
+        let cc = reno::NewReno::new(Maximum::MIN.into());
         let pacer = pacer::Pacer::new(cc.window(), INITIAL_RTT, cc.mtu());
         Self {
             cc,
@@ -100,7 +100,7 @@ impl State {
             && let Some(probe) = self.take_probe(number)
         {
             self.pmtud.probe_acked();
-            self.cc.set_mtu(probe.get() as u64);
+            self.cc.set_mtu(probe.into());
         }
     }
 
@@ -166,6 +166,10 @@ impl State {
 }
 
 impl Metrics<'_> {
+    pub(in crate::conn) fn mtu(&self) -> num::NonZero<usize> {
+        self.state.cc.size().into()
+    }
+
     pub fn current_mtu(&self) -> u64 {
         self.state.cc.mtu()
     }

@@ -1,10 +1,10 @@
 use crate::common::suite::peers::tls::Auth;
 use dope::manifold::network::datagram::send::Outcome;
-use dope_quic::{
-    proto::datagram::Sealed,
-    runtime::endpoint::{Endpoint, Idle, Native, owner::Owned, udp},
+use dope_quic::runtime::endpoint::{Idle, owner::Owned, udp};
+use o3::{
+    buffer::{pool::borrowed::Frozen, storage::Tagged},
+    depot::queue::ring,
 };
-use o3::depot::queue::ring;
 use std::{net::SocketAddr, ops::ControlFlow};
 
 type ResultQueue = ring::Pool<(u8, Outcome)>;
@@ -28,14 +28,9 @@ impl<'r> Discovery<'r> {
         &self,
         key: u8,
         buffer: Vec<u8>,
-    ) -> Result<udp::Packet<Vec<u8>, udp::Receipt<'r, u8>>, ring::Full> {
-        Ok(udp::Packet {
-            buffer,
-            receipt: udp::Receipt {
-                key,
-                slot: self.results.try_reserve()?,
-            },
-        })
+    ) -> Result<Tagged<Vec<u8>, udp::Receipt<'r, u8>>, ring::Full> {
+        let slot = self.results.try_reserve()?;
+        Ok(Tagged::new(buffer, udp::Receipt { key, slot }))
     }
 }
 
@@ -57,27 +52,20 @@ impl<'r> udp::Protocol for Discovery<'r> {
     }
 }
 
-type Port<'d, 'r, const ID: u8> = Endpoint<
-    'd,
-    ID,
-    Auth<'d, ID>,
-    Vec<u8>,
-    Idle,
-    Owned,
-    Native<'d, ID, Auth<'d, ID>, Vec<u8>, Sealed<'d>, Discovery<'r>>,
->;
+type Port<'d, const ID: u8> =
+    crate::Host<'d, ID, Auth<'d, ID>, Vec<u8>, Idle, Owned, Frozen<'d>, Discovery<'d>>;
 
 #[pin_project::pin_project]
 #[derive(dope::Application)]
 #[dispatcher(driver = 'd)]
-pub struct Peers<'d, 'r> {
+pub struct Peers<'d> {
     #[pin]
     #[app(control)]
-    pub first: Endpoint<'d, 0, Auth<'d, 0>>,
+    pub first: crate::Host<'d, 0, Auth<'d, 0>>,
     #[pin]
     #[app(control)]
-    pub client: Port<'d, 'r, 1>,
+    pub client: Port<'d, 1>,
     #[pin]
     #[app(control)]
-    pub second: Port<'d, 'r, 2>,
+    pub second: Port<'d, 2>,
 }

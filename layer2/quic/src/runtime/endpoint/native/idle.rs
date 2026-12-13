@@ -3,15 +3,14 @@
 use crate::{
     conn::{id, wire::ingress::events},
     runtime::{
-        endpoint::{Host, Schedule, owner, udp},
+        endpoint::{Host, Native, Schedule, owner, udp},
         mux::{handler, output::quantum::Quantum},
         receive::Storage,
     },
 };
 use dope::core::driver::{
-    self, route,
+    self,
     schedule::{app, clock},
-    settings,
 };
 use dope::core::executor::work::Cycle;
 use o3::{buffer, mem::quota};
@@ -35,7 +34,7 @@ pub(in crate::runtime) enum Net {
     Transport,
 }
 
-impl<'d, const ID: u8, H, B, M, Q, U: udp::Protocol> Schedule<'d>
+impl<'d, const ID: u8, H, B, M, Q, U: udp::Protocol> Schedule<'d, ID>
     for Host<'d, ID, H, B, Idle, M, Q, U>
 where
     H: handler::Handler<'d, ID, B, id::Driver<'d>>,
@@ -47,22 +46,18 @@ where
 {
     type Cycle = Net;
     type Context = Quantum;
-    const ROUTES: settings::Routes = settings::Routes::singleton::<route::KeyTag<ID>>();
 
     fn cursor(self: pin::Pin<&mut Self>) -> &mut Net {
         &mut self.project().app.work
     }
     fn step(
-        mut self: pin::Pin<&mut Self>,
+        self: pin::Pin<&mut Self>,
         source: Net,
         now: clock::Moment<'d>,
         work: app::Work<'_, 'd>,
         _: &mut driver::Local<'d>,
         quantum: &mut Quantum,
     ) -> quota::Admission<bool> {
-        match source {
-            Net::Output => self.as_mut().output(work, quantum),
-            Net::Transport => self.project().mux.transport(now, work),
-        }
+        Native::network(self, source, now, work, quantum)
     }
 }

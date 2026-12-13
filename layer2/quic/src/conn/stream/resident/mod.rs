@@ -7,9 +7,12 @@ pub use origin::Origin;
 pub use owner::Owner;
 pub use tag::Tag;
 
-use std::{marker, num};
+use std::{hash, marker, num};
 
-use o3::{base::marker::ThreadBound, depot::map::resident};
+use o3::{
+    base::{cell::region, marker::ThreadBound},
+    depot::map::keyed::Grip,
+};
 
 use crate::{
     conn::{
@@ -26,12 +29,12 @@ pub(in crate::conn::stream) const MAX_GENERATION: u32 = u32::MAX >> 1;
 /// A generational coordinate in one connection's resident registry.
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct Key(pub(in crate::conn::stream) resident::Key<MAX_GENERATION>);
+pub struct Key(pub(in crate::conn::stream) Grip<MAX_GENERATION>);
 
 impl Key {
     #[doc(hidden)]
     pub const fn from_raw(raw: num::NonZero<u64>) -> Option<Self> {
-        match resident::Key::from_raw(raw) {
+        match Grip::from_raw(raw) {
             Some(key) => Some(Self(key)),
             None => None,
         }
@@ -80,14 +83,35 @@ impl From<Local> for stream::Id {
 
 /// Resident stream auth branded to one lexical connection scope.
 #[repr(C)]
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Handle<'conn> {
+pub struct Handle<'conn, Z = ()> {
     local: Local,
-    invariant: marker::PhantomData<fn(&'conn mut ()) -> &'conn mut ()>,
+    invariant: marker::PhantomData<*mut (&'conn (), Z)>,
 }
 
-impl<'conn> Handle<'conn> {
-    pub(in crate::conn) const fn new(local: Local) -> Self {
+impl<Z> Clone for Handle<'_, Z> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<Z> Copy for Handle<'_, Z> {}
+
+impl<Z> PartialEq for Handle<'_, Z> {
+    fn eq(&self, other: &Self) -> bool {
+        self.local == other.local
+    }
+}
+
+impl<Z> Eq for Handle<'_, Z> {}
+
+impl<Z> hash::Hash for Handle<'_, Z> {
+    fn hash<H: hash::Hasher>(&self, state: &mut H) {
+        self.local.hash(state);
+    }
+}
+
+impl<'conn, Z> Handle<'conn, Z> {
+    pub(in crate::conn) const fn new(local: Local, _: region::Identity<'conn, 0, Z>) -> Self {
         Self {
             local,
             invariant: marker::PhantomData,
@@ -105,7 +129,7 @@ impl<'conn> Handle<'conn> {
 
     pub fn try_attach<'d, const DOMAIN: u8, B: Recv, const TRACKED: usize>(
         self,
-        conn: &mut Access<'conn, 'd, DOMAIN, B, TRACKED>,
+        conn: &mut Access<'conn, 'd, DOMAIN, B, TRACKED, Z>,
     ) -> Result<Attach, Stale> {
         let mut entry = conn.machine.streams.state.resident.exact(self.local)?;
         if entry.get().binding != node::BINDING_NONE {
@@ -117,7 +141,7 @@ impl<'conn> Handle<'conn> {
 
     pub fn try_slot<'d, const DOMAIN: u8, B: Recv, const TRACKED: usize>(
         self,
-        conn: &Access<'conn, 'd, DOMAIN, B, TRACKED>,
+        conn: &Access<'conn, 'd, DOMAIN, B, TRACKED, Z>,
     ) -> Result<Option<u32>, Stale> {
         let node = conn.machine.streams.state.resident.try_node(self.local)?;
         Ok(match node.binding {
@@ -128,7 +152,7 @@ impl<'conn> Handle<'conn> {
 
     pub fn try_bind<'d, const DOMAIN: u8, B: Recv, const TRACKED: usize>(
         self,
-        conn: &mut Access<'conn, 'd, DOMAIN, B, TRACKED>,
+        conn: &mut Access<'conn, 'd, DOMAIN, B, TRACKED, Z>,
         slot: u32,
     ) -> Result<Bind, Fault> {
         if slot >= node::BINDING_UNBOUND {
@@ -157,7 +181,7 @@ impl<'conn> Handle<'conn> {
 
     pub fn try_release<'d, const DOMAIN: u8, B: Recv, const TRACKED: usize>(
         self,
-        conn: &mut Access<'conn, 'd, DOMAIN, B, TRACKED>,
+        conn: &mut Access<'conn, 'd, DOMAIN, B, TRACKED, Z>,
     ) -> Result<Release, Stale> {
         let mut entry = conn.machine.streams.state.resident.exact(self.local)?;
         let result = match entry.get().binding {
@@ -176,9 +200,9 @@ pub struct Bound<'a> {
 }
 
 impl<'a> Bound<'a> {
-    pub fn try_new<'conn, 'd, const DOMAIN: u8, B: Recv, const TRACKED: usize>(
-        conn: &'a mut Access<'conn, 'd, DOMAIN, B, TRACKED>,
-        handle: Handle<'conn>,
+    pub fn try_new<'conn, 'd, const DOMAIN: u8, B: Recv, const TRACKED: usize, Z>(
+        conn: &'a mut Access<'conn, 'd, DOMAIN, B, TRACKED, Z>,
+        handle: Handle<'conn, Z>,
         slot: u32,
     ) -> Result<Self, Fault> {
         let local = handle.local();

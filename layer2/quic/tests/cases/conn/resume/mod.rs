@@ -34,7 +34,6 @@ use std::{
     net::{Ipv4Addr, SocketAddr},
     rc::Rc,
     sync::Arc,
-    time::Duration,
 };
 
 mod client;
@@ -65,6 +64,10 @@ fn assert_events<const ID: u8>(events: &Events<'_, ID>) {
 #[test]
 fn handshake() {
     run_handshake(None);
+    run_handshake(Some(Rejection::Payload));
+    for (code, before) in [(Code::ZERO, true), (Code::MAX, false)] {
+        run_handshake(Some(Rejection::Reset { code, before }));
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -160,12 +163,10 @@ fn run_handshake(reject: Option<Rejection>) {
                                 .client
                                 .connect(step.now(), proxy, &auth, params.clone(), vec![0x42; 8])
                                 .expect("native client connection");
-                            turn.wait(bound, Duration::from_millis(10))
-                                .expect("connect progress");
+                            turn.wait(bound, WAIT).expect("connect progress");
                             break handle;
                         }
-                        turn.wait(bound, Duration::from_millis(10))
-                            .expect("connect admission");
+                        turn.wait(bound, WAIT).expect("connect admission");
                     };
                     let srv_h = loop {
                         let turn = app.turn(bound).expect("handshake turn");
@@ -176,8 +177,7 @@ fn run_handshake(reject: Option<Rejection>) {
                             assert_eq!(cli_log.borrow().established, [cli_h]);
                             if let Some(cache) = &cache {
                                 let Some(ticket) = cache.take_tls13_ticket(&name) else {
-                                    turn.wait(bound, Duration::from_millis(10))
-                                        .expect("native ticket wait");
+                                    turn.wait(bound, WAIT).expect("native ticket wait");
                                     continue;
                                 };
                                 assert_eq!(ticket.max_early_data_size(), u32::MAX);
@@ -187,8 +187,7 @@ fn run_handshake(reject: Option<Rejection>) {
                             let _ = turn.finish().expect("handshake settlement");
                             break handle;
                         }
-                        turn.wait(bound, Duration::from_millis(10))
-                            .expect("handshake wait");
+                        turn.wait(bound, WAIT).expect("handshake wait");
                     };
 
                     if let Some(reject) = reject {
@@ -269,8 +268,7 @@ fn run_handshake(reject: Option<Rejection>) {
                                     break;
                                 }
                             }
-                            turn.wait(bound, Duration::from_millis(10))
-                                .expect("early flight wait");
+                            turn.wait(bound, WAIT).expect("early flight wait");
                         }
                         if let Rejection::Reset {
                             code,
@@ -377,8 +375,7 @@ fn run_handshake(reject: Option<Rejection>) {
                                     turn.finish().expect("finish rejection and ACK observation");
                                 break;
                             }
-                            turn.wait(bound, Duration::from_millis(10))
-                                .expect("rejection replay wait");
+                            turn.wait(bound, WAIT).expect("rejection replay wait");
                         }
                     } else {
                         let baseline = loop {
@@ -392,12 +389,10 @@ fn run_handshake(reject: Option<Rejection>) {
                                     .connections(step.now())
                                     .try_datagram(cli_h, b"hello server".to_vec())
                                     .expect("client DATAGRAM");
-                                turn.wait(bound, Duration::from_millis(10))
-                                    .expect("DATAGRAM progress");
+                                turn.wait(bound, WAIT).expect("DATAGRAM progress");
                                 break baseline;
                             }
-                            turn.wait(bound, Duration::from_millis(10))
-                                .expect("DATAGRAM admission");
+                            turn.wait(bound, WAIT).expect("DATAGRAM admission");
                         };
                         loop {
                             let turn = app.turn(bound).expect("duplicate input turn");
@@ -414,8 +409,7 @@ fn run_handshake(reject: Option<Rejection>) {
                                 let _ = turn.finish().expect("duplicate settlement");
                                 break;
                             }
-                            turn.wait(bound, Duration::from_millis(10))
-                                .expect("duplicate wait");
+                            turn.wait(bound, WAIT).expect("duplicate wait");
                         }
                         loop {
                             let mut turn = app.turn(bound).expect("reply turn");
@@ -424,12 +418,10 @@ fn run_handshake(reject: Option<Rejection>) {
                                     .connections(step.now())
                                     .try_datagram(srv_h, b"hello client".to_vec())
                                     .expect("server DATAGRAM");
-                                turn.wait(bound, Duration::from_millis(10))
-                                    .expect("reply progress");
+                                turn.wait(bound, WAIT).expect("reply progress");
                                 break;
                             }
-                            turn.wait(bound, Duration::from_millis(10))
-                                .expect("reply admission");
+                            turn.wait(bound, WAIT).expect("reply admission");
                         }
                         loop {
                             let turn = app.turn(bound).expect("reply receive turn");
@@ -443,8 +435,7 @@ fn run_handshake(reject: Option<Rejection>) {
                                 let _ = turn.finish().expect("reply settlement");
                                 break;
                             }
-                            turn.wait(bound, Duration::from_millis(10))
-                                .expect("reply wait");
+                            turn.wait(bound, WAIT).expect("reply wait");
                         }
                         let stream = loop {
                             let mut turn = app.turn(bound).expect("STREAM turn");
@@ -461,12 +452,10 @@ fn run_handshake(reject: Option<Rejection>) {
                                         stream.id()
                                     },
                                 );
-                                turn.wait(bound, Duration::from_millis(10))
-                                    .expect("STREAM progress");
+                                turn.wait(bound, WAIT).expect("STREAM progress");
                                 break stream;
                             }
-                            turn.wait(bound, Duration::from_millis(10))
-                                .expect("STREAM admission");
+                            turn.wait(bound, WAIT).expect("STREAM admission");
                         };
                         loop {
                             let mut turn = app.turn(bound).expect("STREAM receive turn");
@@ -504,8 +493,7 @@ fn run_handshake(reject: Option<Rejection>) {
                                 let _ = turn.finish().expect("STREAM settlement");
                                 break;
                             }
-                            turn.wait(bound, Duration::from_millis(10))
-                                .expect("STREAM wait");
+                            turn.wait(bound, WAIT).expect("STREAM wait");
                         }
                         loop {
                             let mut turn = app.turn(bound).expect("close turn");
@@ -514,12 +502,10 @@ fn run_handshake(reject: Option<Rejection>) {
                                     .connections(step.now())
                                     .try_close(cli_h)
                                     .expect("client close");
-                                turn.wait(bound, Duration::from_millis(10))
-                                    .expect("close progress");
+                                turn.wait(bound, WAIT).expect("close progress");
                                 break;
                             }
-                            turn.wait(bound, Duration::from_millis(10))
-                                .expect("close admission");
+                            turn.wait(bound, WAIT).expect("close admission");
                         }
                         loop {
                             let turn = app.turn(bound).expect("client retirement turn");
@@ -531,8 +517,7 @@ fn run_handshake(reject: Option<Rejection>) {
                                 let _ = turn.finish().expect("client retirement settlement");
                                 break;
                             }
-                            turn.wait(bound, Duration::from_millis(10))
-                                .expect("client retirement wait");
+                            turn.wait(bound, WAIT).expect("client retirement wait");
                         }
                     }
                     recovery::Teardown::try_finish(app, stop)
@@ -543,16 +528,4 @@ fn run_handshake(reject: Option<Rejection>) {
             result.expect("native retirement").expect("application");
         })
         .expect("QUIC driver and receive retirement");
-}
-
-#[test]
-fn notifies_rejected_resume() {
-    run_handshake(Some(Rejection::Payload));
-}
-
-#[test]
-fn retains_reset() {
-    for (code, before) in [(Code::ZERO, true), (Code::MAX, false)] {
-        run_handshake(Some(Rejection::Reset { code, before }));
-    }
 }

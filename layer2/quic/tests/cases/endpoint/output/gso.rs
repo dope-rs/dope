@@ -1,5 +1,5 @@
 use crate::assert_live;
-use crate::common::suite::drive::{Step, WAIT, once, wait_for};
+use crate::common::suite::drive::{Step, WAIT, once, until, wait_for};
 use crate::common::{
     peer, recovery,
     retry::{self, BIND, ENDPOINT},
@@ -7,7 +7,7 @@ use crate::common::{
     suite::peers::tls,
 };
 use dope::core::{
-    driver::route::Id,
+    driver::{route::Id, schedule::clock::Check},
     executor::{
         drive::clock::{Bound, Span},
         session::PROPAGATE,
@@ -30,6 +30,7 @@ fn groups_keep_storage() {
         let (signing, public) = peer::raw(0x47).expect("identity");
         let options = gso::try_options().expect("GSO options");
         let params = options.params().clone();
+        let delay = Duration::from_millis(params.timing().ack_ms().into());
         let limits = Config {
             max_conns: conns,
             outgoing_bytes_capacity: if conns == 4 && !varied {
@@ -79,12 +80,15 @@ fn groups_keep_storage() {
                             })
                             .collect::<Vec<_>>()
 }).expect("connection");
-                    wait_for(app, bound, WAIT, |Step(peers, _)| {
-                            peers.client.handler().established.len() == conns
+                    let mut at = until(app, bound, WAIT, |Step(peers, step)| {
+                            let now = step.now();
+                            let mut release = now.into_raw();
+                            let ready = peers.client.handler().established.len() == conns
                                 && peers.server.handler().established.len() == conns
                                 && handles.iter().all(|handle| {
                                     let (_, _, conn) =
                                         peers.client.inspect(*handle).expect("established client");
+                                    release = conn.send_at(release);
                                     conn.output().lifecycle.state.is_ready()
                                         && [Epoch::Initial, Epoch::Handshake, Epoch::Application]
                                             .into_iter()
@@ -110,8 +114,10 @@ fn groups_keep_storage() {
                                 && peers.client.handler().settled.len()
                                     == peers.client.handler().accepted.len()
                                 && peers.server.handler().settled.len()
-                                    == peers.server.handler().accepted.len()
+                                    == peers.server.handler().accepted.len();
+                            ready.then(|| now.deadline_at(release))
                         }).expect("handshake turn");
+                    let guard = Check::new(at.try_add(TIMEOUT).expect("wall deadline"), "GSO deadline");
                     let rounds = if conns == 4 && !varied { 3 } else { 1 };
                     let mut previous = Vec::new();
                     for round in 0..rounds {
@@ -130,8 +136,8 @@ fn groups_keep_storage() {
                                 }
                             })
                             .collect();
-                        once(app, bound, WAIT, |Step(mut peers, step)| {
-                            peers.client.enable_gso().expect("native GSO");
+                        once(app, at, Duration::ZERO, |Step(mut peers, step)| {
+                            assert_eq!(peers.client.enable_gso(), gso::NATIVE);
                             {
                                 let mut events = peers.client.view();
                                 let events = events.as_mut().get_mut();
@@ -151,11 +157,16 @@ fn groups_keep_storage() {
                             }
 }).expect("datagram input");
                         let expected = handles.len();
-                        wait_for(app, bound, WAIT, |Step(mut peers, _)| {
-                                let ready = peers.server.handler().datagrams.len() == expected
-                                    && peers.client.handler().settled.len()
-                                        == peers.client.handler().accepted.len()
-                                    && handles.iter().all(|handle| {
+                        wait_for(app, at, Duration::ZERO, |Step(peers, _)| {
+                            guard.check().expect("original datagrams");
+                            peers.server.handler().datagrams.len() == expected
+                                && peers.client.handler().settled.len()
+                                    == peers.client.handler().accepted.len()
+                        }).expect("native datagram settlement");
+                        at = at.try_add(delay).expect("delayed ACK");
+                        wait_for(app, at, Duration::ZERO, |Step(mut peers, _)| {
+                                guard.check().expect("datagram ACKs");
+                                let ready = handles.iter().all(|handle| {
                                         let (_, _, conn) = peers
                                             .client
                                             .inspect(*handle)
@@ -166,8 +177,9 @@ fn groups_keep_storage() {
                                     });
                                 if ready {
                                     let client = peers.client.handler();
+                                    assert_eq!(client.settled.len(), client.accepted.len());
                                     assert!(client.accepted.iter().all(|(address, _, _)| *address == remote));
-                                    let gso = conns == 4 && !varied && round < 2;
+                                    let gso = gso::NATIVE.is_ok() && conns == 4 && !varied && round < 2;
                                     if gso {
                                         assert_eq!(client.accepted.len(), 1);
                                         let (_, bytes, shape) = client.accepted[0];
@@ -189,7 +201,7 @@ fn groups_keep_storage() {
                                             "unmatched queued front keeps its scalar turn"
                                         );
                                     }
-                                    let current: Vec<_> = client
+                                    let mut current: Vec<_> = client
                                         .settled
                                         .iter()
                                         .map(|&(address, ptr, len)| {
@@ -198,6 +210,8 @@ fn groups_keep_storage() {
                                             ptr
                                         })
                                         .collect();
+                                    current.sort_unstable();
+                                    assert!(current.windows(2).all(|pair| pair[0] != pair[1]));
                                     if conns == 4 && !varied && round == 1 {
                                         assert_eq!(
                                             current, previous,

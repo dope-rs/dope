@@ -1,8 +1,4 @@
-use crate::conn::output::journals::{
-    pools,
-    table::{Table, try_loss},
-    window,
-};
+use crate::conn::output::journals::table::{Table, lane, try_loss};
 use crate::conn::{
     output::{cc, control::journal::storage, recovery},
     stream::{
@@ -33,7 +29,7 @@ where
         egress,
         control,
         handshake: session,
-        ..
+        path,
     } = protocol;
     let epoch = meta.epoch();
     let now = meta.now;
@@ -70,94 +66,97 @@ where
     let mut elicits = false;
     let (result, boundary) = {
         let Table {
-            rings,
             pools,
             len: total,
             flight,
         } = &mut egress.recovery.packet_journals;
-        let ring = epoch.bind_mut(rings);
-        if window::raw::edge::<false>(ring).is_none_or(|packet| packet.pn.get() > largest) {
+        if epoch
+            .bind(pools.store.rings())
+            .edge::<false>()
+            .is_none_or(|packet| packet.data.pn.get() > largest)
+        {
             (Ok(()), Some(largest))
         } else {
             let (first, mut rest) = ranges.spans();
             let mut current = Some(first);
             let mut boundary = None;
-            let result = ring.retain::<true, _>(total, |scan| {
-                let result = 'packets: loop {
-                    let Some(mut row) = scan.next() else {
-                        break Ok(());
-                    };
-                    let packet = row.packet();
-                    let selected = loop {
-                        let Some(span) = current else {
-                            break 'packets Ok(());
-                        };
-                        if packet.pn.get() > span.largest() {
-                            break false;
-                        }
-                        boundary.get_or_insert(span.largest());
-                        if packet.pn.get() >= span.smallest() {
-                            break true;
-                        }
-                        current = rest.next();
-                    };
-                    if selected {
-                        let packet = row.remove();
-                        *flight -= packet.flight();
-                        let crypto = packet.crypto;
-                        let (controls, sends) = pools::raw::drain(pools, packet);
-                        changed = true;
-                        elicits |= packet.transmission.is_eliciting();
-                        if packet.pn.get() == largest {
-                            sample = Some(now.saturating_duration_since(packet.sent_time));
-                        }
-                        egress.cc.packet_acked(
-                            u64::from(packet.bytes_sent.get()),
-                            packet.sent_time,
-                            packet.transmission.is_flight(),
-                            cc::Packet::from_epoch(epoch, packet.pn),
-                        );
-                        if let Some(handle) = crypto {
-                            session.crypto.acknowledge(handle);
-                        }
-                        for handle in controls {
-                            if let Err(error) = storage::raw::ack(
-                                control,
-                                handle,
-                                streams,
-                                events,
-                                observer.sink,
-                                observer.identity,
-                            ) {
-                                break 'packets Err(error);
-                            }
-                        }
-                        for handle in sends {
-                            acks::acknowledge(
-                                streams,
-                                events,
-                                effects,
-                                handle,
-                                control,
-                                observer.sink,
-                                observer.identity,
-                            );
-                        }
-                    } else {
-                        if boundary.take().is_some() {
-                            packet.transmission.mark_after();
-                        }
-                        row.keep();
-                    }
+            let mut scan = pools.store.scan::<true>(lane(epoch));
+            let result = 'packets: loop {
+                let Some(mut row) = scan.entry() else {
+                    break Ok(());
                 };
-                if boundary.is_some()
-                    && let Some(mut row) = scan.next()
-                {
-                    row.packet().transmission.mark_after();
-                    boundary = None;
+                let (packet, meta) = row.get_mut();
+                let selected = loop {
+                    let Some(span) = current else {
+                        break 'packets Ok(());
+                    };
+                    if packet.pn.get() > span.largest() {
+                        break false;
+                    }
+                    boundary.get_or_insert(span.largest());
+                    if packet.pn.get() >= span.smallest() {
+                        break true;
+                    }
+                    current = rest.next();
+                };
+                if selected {
+                    let (removed, controls, sends) = row.detach();
+                    let packet = &removed.data;
+                    let meta = &removed.meta;
+                    *flight -= meta.flight();
+                    let crypto = packet.crypto;
+                    changed = true;
+                    elicits |= meta.transmission.is_eliciting();
+                    if packet.pn.get() == largest {
+                        sample = Some(now.saturating_duration_since(packet.sent_time));
+                    }
+                    egress.cc.packet_acked(
+                        u64::from(meta.bytes_sent.get()),
+                        packet.sent_time,
+                        meta.transmission.is_flight(),
+                        cc::Packet::from_epoch(epoch, packet.pn),
+                    );
+                    if let Some(handle) = crypto {
+                        session.crypto.acknowledge(handle);
+                    }
+                    for handle in controls {
+                        if let Err(error) = storage::ack(
+                            control,
+                            &mut path.origin,
+                            handle,
+                            streams,
+                            events,
+                            observer.sink,
+                            observer.identity,
+                        ) {
+                            break 'packets Err(error);
+                        }
+                    }
+                    for handle in sends {
+                        acks::acknowledge(
+                            streams,
+                            events,
+                            effects,
+                            handle,
+                            control,
+                            observer.sink,
+                            observer.identity,
+                        );
+                    }
+                } else {
+                    if boundary.take().is_some() {
+                        meta.transmission.mark_after();
+                    }
+                    row.keep();
                 }
-                result
-            });
+            };
+            if boundary.is_some()
+                && let Some(mut row) = scan.entry()
+            {
+                row.get_mut().1.transmission.mark_after();
+                boundary = None;
+            }
+            *total -= scan.finish();
             if result.is_ok()
                 && let Some(span) = current
             {

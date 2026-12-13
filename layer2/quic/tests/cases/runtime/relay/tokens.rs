@@ -1,8 +1,7 @@
-use crate::common::peer::udp;
 use crate::common::suite::drive::run;
 use crate::common::suite::drive::{Step, once};
 use crate::common::{
-    peer::Initial,
+    peer::{Initial, early, udp},
     retry::{BIND, ENDPOINT, Events},
 };
 use dope_quic::{runtime::endpoint::config::Config, wire::frame::decode::Cursor};
@@ -22,7 +21,7 @@ use dope::core::{
 };
 use dope_quic::{
     conn::life::{accept, options::Options, tls::servers},
-    proto::{datagram::Sealed, param, path::Peer},
+    proto::{param, path::Peer},
     runtime::{
         endpoint::{self, client, owner},
         receive, routing,
@@ -33,6 +32,7 @@ use dope_quic::{
 };
 use dope_test::harness::peer::{self, udp::Socket};
 use dope_test::harness::scenario::TIMEOUT;
+use o3::buffer::pool::borrowed::Frozen;
 use std::{num::NonZero, time::Duration};
 
 #[pin_project::pin_project]
@@ -41,27 +41,21 @@ use std::{num::NonZero, time::Duration};
 struct TokenRoute<'case, 'd, 'tls, 'pool> {
     #[pin]
     #[app(control)]
-    server: endpoint::Endpoint<
+    server: crate::Host<
         'd,
         0,
         &'case mut relay::Events<'d>,
         stream::RecvBuffer<'d>,
         endpoint::Idle,
         owner::Pooled<'tls, routing::SingleRoute>,
-        endpoint::Native<
-            'd,
-            0,
-            &'case mut relay::Events<'d>,
-            stream::RecvBuffer<'d>,
-            Sealed<'pool>,
-        >,
+        Frozen<'pool>,
     >,
     #[pin]
     #[app(control)]
-    client: endpoint::Endpoint<'d, 1, &'case mut Client>,
+    client: crate::Host<'d, 1, &'case mut Client>,
     #[pin]
     #[app(control)]
-    reconnect: endpoint::Endpoint<'d, 2, &'case mut Client>,
+    reconnect: crate::Host<'d, 2, &'case mut Client>,
 }
 
 #[test]
@@ -82,7 +76,7 @@ fn binds_token_routes() {
             outgoing_capacity: 32,
             outgoing_bytes_capacity: 1200 * 32,
             packet_buffer_slots: 32,
-            packet_buffer_bytes: 1200,
+            packet_buffer_bytes: 1500,
             ..ENDPOINT
         };
         let plan = endpoint::Plan::<0, receive::Adaptive>::for_socket(config, &bind)
@@ -151,7 +145,8 @@ fn binds_token_routes() {
                             handle
                         })?;
                         let mut phase = 0;
-                        let mut accepted = Vec::new();
+                        let dcid = [0x91; 8];
+                        let mut accepted = early(&dcid, &[0xa0; 8]);
                         let mut buffer = [0; 2048];
                         run(
                             app,
@@ -196,10 +191,12 @@ fn binds_token_routes() {
                                                     32,
                                                     "NEW_TOKEN reaches reconnect Initial"
                                                 );
-                                                accepted = Initial::new(&[0x91; 8], &[0xa1; 8], 0)
-                                                    .token(token)
-                                                    .seal(&[0x01])
-                                                    .expect("token-bearing Initial");
+                                                accepted.extend_from_slice(
+                                                    &Initial::new(&dcid, &[0xa1; 8], 0)
+                                                        .token(token)
+                                                        .seal(&[0x01])
+                                                        .expect("token-bearing Initial"),
+                                                );
                                                 let other = Some(if original.is_some() {
                                                     changed
                                                 } else {
@@ -330,12 +327,7 @@ fn binds_token_routes() {
                 )
                 .expect("session retirement")
                 .expect("native application");
-                assert!(
-                    events.socket_failures.is_none(),
-                    "{:?}",
-                    events.socket_failures
-                );
-                assert!(events.received.is_empty(), "{:?}", events.received);
+                events.assert_io();
                 assert!(first.received.is_none(), "{:?}", first.received);
                 assert!(renewed.received.is_none(), "{:?}", renewed.received);
             })

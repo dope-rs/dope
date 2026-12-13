@@ -1,4 +1,4 @@
-use crate::common::runtime::Error;
+use crate::common::{runtime::Error, suite};
 use dope::core::driver::schedule::clock;
 use dope_quic::runtime::mux::handler::Delivery;
 use dope_quic::runtime::mux::{Disposition, handler::Change};
@@ -14,8 +14,8 @@ use dope_quic::{
 };
 use dope_quic::{
     conn::{stream::BoundEvent, wire::ingress::events},
-    runtime::mux::handler::writable,
-    stream::{RecvBuffer, release},
+    runtime::{mux::handler::writable, receive::Storage},
+    stream::release,
 };
 use dope_test::harness::observe::VecCellExt as _;
 use o3::buffer::hold::evidence;
@@ -77,21 +77,20 @@ impl<'d, const ID: u8> handler::Handler<'d, ID, Vec<u8>, id::Driver<'d>> for Cap
         handle: Self::Connection,
         change: Change<clock::Moment<'d>>,
     ) -> Disposition {
-        match change {
-            Change::Established(_) => {
-                let mut events = self.events.borrow_mut();
+        let est = matches!(&change, Change::Established(_));
+        let early = matches!(&change, Change::EarlyRejected);
+        {
+            let mut events = self.events.borrow_mut();
+            if est {
                 events.owners.push((*app, handle));
-                events.established.push(handle);
             }
-            Change::EarlyRejected => {
-                let mut events = self.events.borrow_mut();
+            if early {
                 let ready = events.established.len();
                 events.owners.push((*app, handle));
                 events.rejected.push((handle, ready));
             }
-            _ => {}
         }
-        Disposition::Accept
+        suite::established(&mut self.events.borrow_mut().established, handle, change)
     }
 
     fn datagram<'scope>(
@@ -123,7 +122,7 @@ impl<'d, const ID: u8> handler::Handler<'d, ID, Vec<u8>, id::Driver<'d>> for Cap
 
     fn close(
         self: Pin<&mut Self>,
-        _: handler::Close<'_>,
+        _: handler::Close,
         conn: Self::Connection,
         handle: Self::Connection,
     ) {
@@ -199,10 +198,7 @@ impl<'d> handler::Handler<'d, 0, Vec<u8>, id::Driver<'d>> for Defer<'d> {
         handle: id::Handle<id::Driver<'d>, 0>,
         change: Change<clock::Moment<'d>>,
     ) -> Disposition {
-        if let Change::Established(_) = change {
-            self.state.established.push(handle);
-        }
-        Disposition::Accept
+        suite::established_cell(&self.state.established, handle, change)
     }
 
     fn datagram<'scope>(
@@ -277,14 +273,20 @@ pub struct ReplyEvents<'d> {
     pub errors: Vec<errors::Receive>,
 }
 
-impl<'d> handler::Handler<'d, 0, Vec<u8>, id::Driver<'d>> for ReplyEvents<'d> {
+impl<'d, B: Storage<'d>> handler::Handler<'d, 0, B> for ReplyEvents<'d> {
     type Connection = ();
     type Writable = writable::Off;
     const ESTABLISHED: bool = true;
+    const STREAMS: Delivery = if B::RETAINS {
+        Delivery::Pull
+    } else {
+        Delivery::Push
+    };
+    const DATAGRAMS: Delivery = <Self as handler::Handler<'d, 0, B>>::STREAMS;
 
     fn create<'scope>(
         self: Pin<&'scope mut Self>,
-        _: Access<'scope, 'd, 0, Vec<u8>>,
+        _: Access<'scope, 'd, 0, B>,
         _: id::Handle<id::Driver<'d>, 0>,
     ) -> Result<(), handler::Rejected> {
         Ok(())
@@ -293,14 +295,11 @@ impl<'d> handler::Handler<'d, 0, Vec<u8>, id::Driver<'d>> for ReplyEvents<'d> {
     fn transition<'scope>(
         self: Pin<&'scope mut Self>,
         _: &'scope mut (),
-        _: Access<'scope, 'd, 0, Vec<u8>>,
+        _: Access<'scope, 'd, 0, B>,
         handle: id::Handle<id::Driver<'d>, 0>,
         change: Change<clock::Moment<'d>>,
     ) -> Disposition {
-        if let Change::Established(_) = change {
-            self.get_mut().ready = Some(handle);
-        }
-        Disposition::Accept
+        suite::ready(&mut self.get_mut().ready, handle, change)
     }
 
     fn packet_error(self: Pin<&mut Self>, _: SocketAddr, error: errors::Receive, _: usize) {
@@ -313,48 +312,3 @@ impl<'d> release::Sink<id::Handle<id::Driver<'d>, 0>> for Pin<&mut ReplyEvents<'
 }
 
 impl<'d> events::Sink<id::Handle<id::Driver<'d>, 0>, &SocketAddr> for Pin<&mut ReplyEvents<'d>> {}
-
-#[derive(Default)]
-pub struct Protocol<'d> {
-    pub ready: Option<id::Handle<id::Driver<'d>, 0>>,
-    pub received: Vec<errors::Receive>,
-}
-
-impl<'d> handler::Handler<'d, 0, RecvBuffer<'d>, id::Driver<'d>> for Protocol<'d> {
-    type Connection = ();
-    type Writable = writable::Off;
-    const ESTABLISHED: bool = true;
-    const STREAMS: Delivery = Delivery::Pull;
-    const DATAGRAMS: Delivery = Delivery::Pull;
-
-    fn create<'scope>(
-        self: Pin<&'scope mut Self>,
-        _: Access<'scope, 'd, 0, RecvBuffer<'d>>,
-        _: id::Handle<id::Driver<'d>, 0>,
-    ) -> Result<(), handler::Rejected> {
-        Ok(())
-    }
-
-    fn transition<'scope>(
-        self: Pin<&'scope mut Self>,
-        _: &'scope mut (),
-        _: Access<'scope, 'd, 0, RecvBuffer<'d>>,
-        handle: id::Handle<id::Driver<'d>, 0>,
-        change: Change<clock::Moment<'d>>,
-    ) -> Disposition {
-        if let Change::Established(_) = change {
-            self.get_mut().ready = Some(handle);
-        }
-        Disposition::Accept
-    }
-
-    fn packet_error(self: Pin<&mut Self>, _: SocketAddr, error: errors::Receive, _: usize) {
-        self.get_mut().received.push(error);
-    }
-}
-
-impl<'d> release::Sink<id::Handle<id::Driver<'d>, 0>> for Pin<&mut Protocol<'d>> {
-    type Mode = evidence::Off;
-}
-
-impl<'d> events::Sink<id::Handle<id::Driver<'d>, 0>, &SocketAddr> for Pin<&mut Protocol<'d>> {}

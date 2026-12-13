@@ -24,6 +24,83 @@ use dope_test::harness::{peer::udp::Socket, scenario::TIMEOUT};
 use std::time::Duration;
 
 #[test]
+fn withdraws_queued_initial() {
+    use crate::common::suite::{
+        mux::version::try_wire,
+        peers::{packet, tls},
+    };
+    use dope::core::driver::settings;
+    use dope_quic::{conn::Epoch, runtime::mux::builder, wire::packet::long};
+    use dope_test::harness::Executor;
+    use std::pin::pin;
+
+    Executor((), settings::Config::default())
+        .try_clean::<()>(|core, (), _| {
+            let now = core.driver_ref().clock().now();
+            let plan = builder::Plan::try_new(2, 8, 16 << 10).expect("router capacity");
+            let owner = plan
+                .bind(tls::Auth::<0>::default(), None, core.driver())
+                .expect("router");
+            let mut router = pin!(owner);
+            let addr = ([127, 0, 0, 1], 4433).into();
+            let auth = tls::client([0x42; 32]).expect("client authority");
+            let [client, other] = [(); 2].map(|()| {
+                router
+                    .as_mut()
+                    .connect(now, addr, &auth, Options::default(), &packet::CID)
+                    .expect("client")
+            });
+            let _ = router
+                .as_mut()
+                .try_output(now)
+                .expect("queue both openings");
+            let (_, view) = router.state().inspect(client).expect("client");
+            let sent = view.output().recovery.packet_journals.count(Epoch::Initial);
+            assert!(sent > 0);
+            let pto = view.next_timer().expect("Initial PTO");
+            let local = view.path().local.cids().next().expect("client CID").1;
+            let target = [0x22; 8];
+            let mut retry = try_wire(&packet::CID, local, &target, b"token").expect("Retry");
+            router
+                .as_mut()
+                .recv(now, addr, &mut retry)
+                .expect("accept Retry");
+            let local = retry::Ref::decode(&retry).expect("Retry header").dcid();
+            let (_, view) = router.state().inspect(client).expect("retried client");
+            assert_eq!(view.output().recovery.packet_journals.flight(), 0);
+            let (_, other) = router.state().inspect(other).expect("unrelated client");
+            let mut kept = other
+                .output()
+                .recovery
+                .packet_journals
+                .count(Epoch::Initial);
+            assert!(kept > 0);
+            let key = packet::initial_key(&target, rustls::Side::Server).expect("new Initial key");
+            let mut next = sent as u64;
+            for mut flight in router.as_mut().try_output(now).expect("recovered flight") {
+                let initial = long::Admission::try_new(flight.as_mut()).expect("Initial");
+                if kept > 0 {
+                    assert!(initial.scid() != local);
+                    assert_eq!(initial.dcid().into_slice(), &packet::CID);
+                    kept -= 1;
+                } else {
+                    assert!(initial.scid() == local);
+                    assert_eq!(initial.dcid().into_slice(), &target);
+                    assert_eq!(initial.token(), b"token");
+                    let opened =
+                        packet::server_initial(initial.into_inner(), &key).expect("new keys");
+                    assert_eq!(opened.number(), next);
+                    next += 1;
+                }
+            }
+            assert!(next > sent as u64);
+            let (_, view) = router.state().inspect(client).expect("recovered client");
+            assert_eq!(view.next_timer(), Some(pto));
+        })
+        .expect("driver");
+}
+
+#[test]
 fn reuses_completed_backing() {
     for reset in [false, true] {
         let mut options = Options::default();

@@ -1,17 +1,17 @@
 use crate::{
     conn::{
-        Reset,
-        life::options,
+        self, Reset,
         wire::{packet::Destination as _, path::reset},
     },
     errors,
     proto::{epoch, path::Peer},
     runtime::{
-        endpoint,
+        endpoint::sealed::{Reservation, Storage},
         mux::{
             auth, output,
             router::{State, routing::issuer},
         },
+        routing::{Encode, LocalRoute, Offer, Shard},
     },
     security::{relay::Ticket, secrets},
     stream,
@@ -27,75 +27,144 @@ use o3::{
     buffer::{
         self,
         bytes::bounded::{self, Value},
-        storage,
-        write::{Append, Sink as _},
+        storage::inline,
+        write::{
+            self, Commit, Sink as _,
+            consume::{self, Consume as _},
+        },
     },
+    mem::Rejected,
 };
-use std::{num::NonZero, time};
+use std::time;
 
 pub(in crate::runtime::mux::router) struct Reply<'a> {
-    slot: endpoint::raw::Reservation<'a>,
-    needed: usize,
+    slot: Reservation<'a>,
+    grant: write::raw::Grant,
 }
 
-pub(in crate::runtime) struct Queued(());
+type Allocation = Rejected<usize, alloc::Error>;
+
+const MAX: usize = retry::prefix_len(cid::Id::MAX_LEN, cid::Id::MAX_LEN)
+    + secrets::Retry::MAX_LEN
+    + retry::INTEGRITY_TAG_LEN;
+const _: () = assert!(MAX + Ticket::LEN <= conn::MIN_INITIAL_LEN);
+
+pub(in crate::runtime) struct Image(inline::Bytes<MAX>);
+
+impl Image {
+    pub(in crate::runtime) fn replay(
+        &self,
+        outgoing: &mut Storage,
+        from: &Peer,
+    ) -> Result<(), Allocation> {
+        let prefix = match from.ticket() {
+            Some(ticket) => Value::from(ticket.as_bytes()),
+            None => Value::prefix(&[]),
+        };
+        let pair = write::raw::Grant::pair(prefix, Value::from(&self.0));
+        let len = pair.width();
+        let Some(mut slot) = outgoing.reserve(1, len) else {
+            return Ok(());
+        };
+        let bytes = match pair.try_write(slot.take_buffer()) {
+            Ok(bytes) => bytes,
+            Err((packet, error)) => {
+                slot.recycle(packet);
+                return Err(Allocation::new(len, error));
+            }
+        };
+        slot.commit(output::Flight::suffix(from.addr(), retry::suffix(bytes, 0)));
+        Ok(())
+    }
+}
 
 impl<'a> Reply<'a> {
+    pub(in crate::runtime::mux::router) fn failure(rejected: Allocation) -> errors::Receive {
+        let (needed, error) = rejected.into_parts();
+        errors::Receive::Allocation {
+            error,
+            requested: needed,
+        }
+    }
+
     fn try_new(
-        outgoing: &'a mut endpoint::raw::Storage,
+        outgoing: &'a mut Storage,
         wire_len: usize,
         needed: usize,
-    ) -> Result<Option<(Self, Vec<u8>)>, errors::Receive> {
+    ) -> Result<Option<Self>, errors::Receive> {
         let Some(mut slot) = outgoing.reserve(1, wire_len) else {
             return Ok(None);
         };
-        let bytes = slot
-            .try_buffer(needed)
-            .map_err(|error| errors::Receive::Allocation {
-                error,
-                requested: needed,
-            })?;
-        Ok(Some((Self { slot, needed }, bytes)))
+        let grant =
+            slot.try_buffer(needed as u16)
+                .map_err(|error| errors::Receive::Allocation {
+                    error,
+                    requested: needed,
+                })?;
+        Ok(Some(Self { slot, grant }))
     }
 
-    fn reject(self, packet: Vec<u8>, error: alloc::Error) -> errors::Receive {
-        self.slot.recycle(packet);
-        errors::Receive::Allocation {
-            error,
-            requested: self.needed,
-        }
+    fn recycle(self) {
+        self.slot.recycle(self.grant.into_inner().into_inner());
     }
 
-    fn plain(self, from: Peer, packet: storage::NonEmpty<Vec<u8>>) {
-        // SAFETY: this privately constructed version or reset reply fits the native UDP bound.
-        let packet = Value::from_raw(unsafe { bounded::raw::Input::new(packet) });
+    fn plain<const N: usize>(self, from: Peer, tail: &[u8; N]) -> Result<(), errors::Receive> {
+        let packet = match Value::try_from((self.grant, tail)) {
+            Ok(packet) => packet,
+            Err((grant, error)) => {
+                self.slot.recycle(grant.into_inner().into_inner());
+                return Err(errors::Receive::Reply(error));
+            }
+        };
         self.slot.commit(output::Flight::plain(from.addr(), packet));
+        Ok(())
     }
 
     pub(in crate::runtime::mux::router) fn version(
-        outgoing: &'a mut endpoint::raw::Storage,
+        outgoing: &'a mut Storage,
         from: Peer,
         request: version::Unsupported<'_>,
     ) -> Result<(), errors::Receive> {
-        let wire_len = request.encoded_len() + from.overhead();
-        let Some((reply, mut out)) = Self::try_new(outgoing, wire_len, wire_len)? else {
+        let prefix = from.prefix();
+        let wire_len = request.encoded_len() + prefix.len();
+        let Some(mut reply) = Self::try_new(outgoing, wire_len, wire_len)? else {
             return Ok(());
         };
-        if let Some(ticket) = from.ticket()
-            && let Err(error) = out.write_slice(ticket.as_bytes())
-        {
-            return Err(reply.reject(out, error));
+        let mut out = reply.grant.spare();
+        if let Err(error) = request.header(&mut out, prefix) {
+            reply.recycle();
+            return Err(errors::Receive::Reply(error));
         }
-        let packet = match request.encode(out, 0xc0) {
-            Ok(packet) => packet,
-            Err((packet, error)) => return Err(reply.reject(packet, error)),
-        };
-        // SAFETY: Decoded CIDs and the admitted prefix bound this packet by 552 bytes.
-        reply.plain(from, packet);
-        Ok(())
+        Commit::commit(out);
+        reply.plain(from, &QUIC_V1.to_be_bytes())
     }
+
+    fn random(
+        &mut self,
+        prefix: &[u8],
+        issuer: &mut impl issuer::Source,
+    ) -> Result<bool, consume::Error> {
+        let mut out = self.grant.spare();
+        out.write_slice(prefix)?;
+        let Some(mut word) = issuer.reset() else {
+            return Ok(false);
+        };
+        word[0] = (word[0] & 0x3f) | 0x40;
+        while out.remaining() > reset::Token::LEN + word.len() {
+            out.write_slice(&word)?;
+            let Some(next) = issuer.reset() else {
+                return Ok(false);
+            };
+            word = next;
+        }
+        let last = out.remaining().saturating_sub(reset::Token::LEN);
+        out.write_slice(&word[..last])?;
+        Commit::commit(out);
+        Ok(true)
+    }
+
     pub(in crate::runtime::mux::router) fn reset<'d, A, C, const DOMAIN: u8, B: stream::Recv>(
-        root: &mut State<'d, A, C, DOMAIN, B>,
+        root: &'a mut State<'d, A, C, DOMAIN, B>,
         server: Option<&A::Server>,
         from: Peer,
         packet: &[u8],
@@ -124,127 +193,144 @@ impl<'a> Reply<'a> {
         let Some(amp) = packet.len().checked_mul(3) else {
             return Ok(false);
         };
-        let overhead = from.overhead();
+        let prefix = from.prefix();
         let limit = cfg
             .packet_max()
             .min(usize::from(from.max_payload().get()))
-            .min(root.outgoing.bytes_capacity.saturating_sub(overhead))
+            .min(root.outgoing.bytes_capacity.saturating_sub(prefix.len()))
             .min(amp);
         if limit < 22 {
             return Ok(false);
         }
-        let len = NonZero::<usize>::MIN.saturating_add((packet.len() - 1).min(limit) - 1);
-        let prefix = NonZero::<usize>::MIN.saturating_add(len.get() - reset::Token::LEN - 1);
-        let required = len.get() + overhead;
-        let Some((reply, reset)) = Reply::try_new(&mut root.outgoing, required, required)? else {
+        let required = (packet.len() - 1).min(limit) + prefix.len();
+        let Some(mut reply) = Self::try_new(&mut root.outgoing, required, required)? else {
             return Ok(false);
         };
-        let mut reset =
-            match storage::NonEmpty::try_resize(reset, prefix.saturating_add(overhead), 0) {
-                Ok(reset) => reset,
-                Err(rejected) => {
-                    let (packet, error) = rejected.into_parts();
-                    return Err(reply.reject(packet, error));
-                }
-            };
-        if let Err(issuer::Exhausted::Exhausted) = root.binding.issuer.reset(&mut reset[overhead..])
-        {
-            reply.slot.recycle(reset.into_storage());
-            return Ok(false);
+        match reply.random(prefix, &mut root.binding.issuer) {
+            Ok(true) => reply.plain(from, &secret.token_for(dcid))?,
+            Ok(false) => reply.recycle(),
+            Err(error) => {
+                reply.recycle();
+                return Err(errors::Receive::Reply(error));
+            }
         }
-        if let Some(ticket) = from.ticket() {
-            reset[..overhead].copy_from_slice(ticket.as_bytes());
-        }
-        let first = &mut reset[overhead];
-        *first = (*first & 0x3f) | 0x40;
-        if let Err(error) = Append::from(&mut reset).write_slice(&secret.token_for(dcid)) {
-            return Err(reply.reject(reset.into_storage(), error));
-        }
-        // SAFETY: this exact reset ends at len + overhead, bounded by the
-        // original u16 UDP admission; the issuer only mutates its existing prefix.
-        reply.plain(from, reset);
         Ok(false)
     }
-    pub(in crate::runtime::mux::router) fn retry(
-        outgoing: &'a mut endpoint::raw::Storage,
+
+    fn seal(
+        &mut self,
+        from: &Peer,
+        (odcid, dcid, scid): (cid::Ref<'_>, cid::Ref<'_>, cid::Ref<'_>),
+        key: &retry::Key,
+        secret: &secrets::Retry,
+        scope: Option<u8>,
+        expiry: epoch::TokenExpiry<'_>,
+    ) -> Result<bounded::Suffix<&mut write::raw::Grant, MAX>, errors::Receive> {
+        let head = if from.is_relayed() {
+            &[0; Ticket::LEN][..]
+        } else {
+            &[]
+        };
+        let mut out = self.grant.spare();
+        out.write_slices([head, &[odcid.length().get()], odcid.into_slice()])
+            .map_err(errors::Receive::Reply)?;
+        Commit::commit(out);
+        let mut suffix =
+            bounded::Suffix::try_start(&mut self.grant).map_err(errors::Receive::Reply)?;
+        let mut out = suffix.spare();
+        retry::Ref::encode_into(&mut out, QUIC_V1, dcid, scid, &[])
+            .map_err(errors::Receive::Reply)?;
+        secret
+            .issue_into(&mut out, from, odcid, (scid, scope), expiry)
+            .map_err(errors::Receive::Reply)?;
+        Commit::commit(out);
+        let mut aad = suffix.storage();
+        aad.try_consume(head.len())
+            .map_err(errors::Receive::Reply)?;
+        let tag = key.tag_from_aad(aad).map_err(errors::Receive::Retry)?;
+        let mut out = suffix.spare();
+        out.write_slice(&tag).map_err(errors::Receive::Reply)?;
+        Commit::commit(out);
+        Ok(suffix)
+    }
+
+    pub(in crate::runtime::mux::router) fn retry<'d, A, C, const DOMAIN: u8, B: stream::Recv>(
+        root: &'a mut State<'d, A, C, DOMAIN, B>,
         from: Peer,
-        cfg: &options::Options,
         init: &long::Admission<impl buffer::raw::Source>,
         key: &retry::Key,
         secret: &secrets::Retry,
-        (new_scid, expiry): (cid::Id, epoch::TokenExpiry<'_>),
-    ) -> Result<Option<Queued>, errors::Receive> {
+        (target, offer): (Option<Shard>, Option<Offer<'_, '_>>),
+        seen: epoch::Observed<'_>,
+    ) -> Result<(), errors::Receive>
+    where
+        A: auth::Mode<'d, DOMAIN>,
+    {
         let dcid = init.dcid();
         let scid = init.scid();
-        let length = init.datagram_len();
-        let Some(amp) = length.checked_mul(3) else {
-            return Ok(None);
-        };
         let overhead = from.overhead();
-        let Some(amp_cap) = length
-            .checked_add(overhead)
-            .and_then(|bytes| bytes.checked_mul(3))
-        else {
-            return Ok(None);
-        };
-        let limit = cfg.packet_max().min(amp);
-        let len = retry::Suffix::prefix_len(scid, new_scid.as_ref_id())
+        let cid_len = <<A::LocalRoute as LocalRoute>::Bound as Encode>::LEN;
+        let wire_len = retry::prefix_len(scid.len(), cid_len)
             + secrets::Retry::encoded_len(dcid)
-            + retry::INTEGRITY_TAG_LEN;
-        let wire_len = len + overhead;
-        if len > limit || wire_len > outgoing.bytes_capacity || wire_len > amp_cap {
-            return Ok(None);
-        }
-        let prefix = 1 + dcid.len();
-        let required = prefix + wire_len;
-        let Some((reply, mut storage)) = Self::try_new(outgoing, wire_len, required)? else {
-            return Ok(None);
+            + retry::INTEGRITY_TAG_LEN
+            + overhead;
+        let start = 1 + dcid.len();
+        let Some(mut reply) = Self::try_new(&mut root.outgoing, wire_len, start + wire_len)? else {
+            return Ok(());
         };
-        if from.is_relayed()
-            && let Err(error) = storage.write_slice(&[0; Ticket::LEN])
-        {
-            return Err(reply.reject(storage, error));
-        }
-        if let Err(error) = storage.write_slices([&[dcid.length().get()], dcid.into_slice()]) {
-            return Err(reply.reject(storage, error));
-        }
-        let mut storage =
-            match retry::Suffix::encode_into(storage, QUIC_V1, scid, new_scid.as_ref_id(), &[]) {
-                Ok(storage) => storage,
-                Err(rejected) => {
-                    let (storage, error) = rejected.into_parts();
-                    return Err(reply.reject(storage, error));
-                }
-            };
-        if let Err(error) = secret.issue_into(
-            &mut storage.append(),
-            &from,
-            dcid,
-            new_scid.as_ref_id(),
-            expiry,
-        ) {
-            return Err(reply.reject(storage.into_storage(), error));
-        }
-        let tag = match key.tag_from_aad(&storage.storage()[overhead..]) {
-            Ok(tag) => tag,
+        let expiry = match seen.expire(secrets::RETRY_TOKEN_TTL) {
+            Ok(expiry) => expiry,
             Err(error) => {
-                reply.slot.recycle(storage.into_storage());
-                return Err(errors::Receive::Retry(error));
+                reply.recycle();
+                return Err(errors::Receive::Expiry(error));
             }
         };
-        if let Err(error) = storage.append().write_slice(&tag) {
-            return Err(reply.reject(storage.into_storage(), error));
-        }
+        let issued = match target {
+            Some(shard) if root.binding.route.home() != Some(shard) => {
+                let issuer = &mut root.binding.issuer;
+                match issuer.cid(&shard) {
+                    Some(cid) if cid.as_ref_id() == dcid => issuer.cid(&shard),
+                    cid => cid,
+                }
+            }
+            Some(_) | None => root
+                .binding
+                .next_cid(&root.table.registry, Some(dcid.into_slice()))
+                .map(|issued| issued.0),
+        };
+        let Some(new_scid) = issued else {
+            reply.recycle();
+            return Err(errors::Receive::Packet(conn::Error::ConnectionIdLimit));
+        };
+        let suffix = match reply.seal(
+            &from,
+            (dcid, scid, new_scid.as_ref_id()),
+            key,
+            secret,
+            root.binding.route.retry_scope(),
+            expiry,
+        ) {
+            Ok(suffix) => suffix,
+            Err(error) => {
+                reply.recycle();
+                return Err(error);
+            }
+        };
+        let staged = offer.map(|offer| (offer, Image(inline::Bytes::from(suffix.view()))));
+        let mut packet = retry::suffix(reply.grant.into_inner(), start);
         if let Some(ticket) = from.ticket()
-            && let Err(error) = storage.try_prepend(ticket.as_bytes())
+            && let Err(error) =
+                write::raw::Slice::new(packet.as_mut()).write_slice(ticket.as_bytes())
         {
-            return Err(reply.reject(storage.into_storage(), error));
+            reply.slot.recycle(packet.into_inner().into_storage());
+            return Err(errors::Receive::Reply(error));
         }
-        // SAFETY: The admitted packet and fixed relay prefix fit the native signed bound.
-        let storage = Value::from_raw(unsafe { bounded::raw::Input::new(storage) });
         reply
             .slot
-            .commit(output::Flight::suffix(from.addr(), storage));
-        Ok(Some(Queued(())))
+            .commit(output::Flight::suffix(from.addr(), packet));
+        if let Some((offer, image)) = staged {
+            offer.stage(expiry, image).spend();
+        }
+        Ok(())
     }
 }

@@ -5,7 +5,7 @@ use crate::common::{
     peer::{raw, udp},
     receive::client::{PREFIX, RESET, STOPPED, SUFFIX, StreamPush},
     recovery,
-    retry::{BIND, ENDPOINT, Events, traces::Immediate},
+    retry::{BIND, ENDPOINT, Events, budget, traces::Immediate},
     suite::peers::{
         packet::{
             self,
@@ -23,7 +23,7 @@ use dope::core::{
 };
 use dope_quic::runtime::mux::router::Set;
 use dope_quic::{
-    client::{self, EndpointSpec, SlotId, build},
+    client::{EndpointSpec, SlotId, build},
     conn::{life::options::Options, stream::Event},
     errors,
     proto::param,
@@ -73,10 +73,7 @@ fn resumes_buffered_owners() {
                     Options::try_from(params.clone()).expect("client options"),
                     &mut received,
                     retry.clone(),
-                    client::Config {
-                        event_budget: 8,
-                        retry_budget: 8,
-                    },
+                    budget(8),
                 )
                 .bind(dial, driver, seeds.1, d1)
                 .expect("client endpoint");
@@ -245,16 +242,12 @@ fn resumes_buffered_owners() {
                                 let previous = client.protocol().terminals[0].0;
                                 let now = step.now();
                                 let (life, state) = client.connections();
-                                let result = match life.resolve(state.domain().identity(), previous)
-                                {
-                                    Ok(handle) => {
-                                        Set::new(state, now.into_raw()).run(handle, |conn| {
-                                            let _ = conn?;
-                                            Ok(())
-                                        })
-                                    }
-                                    Err(error) => Err(error),
-                                };
+                                let result = life
+                                    .resolve(state.domain().identity(), previous)
+                                    .and_then(|handle| {
+                                        Set::new(state, now.into_raw())
+                                            .run(handle, |conn| conn.map(|_| ()))
+                                    });
                                 assert_eq!(result, Err(errors::Access::InvalidHandle));
                             }
                             true
@@ -279,34 +272,20 @@ fn resumes_buffered_owners() {
             .iter()
             .all(|(active, current)| *active == Some(*current))
     );
-    assert_eq!(
-        received.bytes,
-        [
-            PREFIX.to_vec(),
-            SUFFIX.to_vec(),
-            PREFIX.to_vec(),
-            SUFFIX.to_vec(),
-        ]
-    );
+    assert_eq!(received.bytes, [PREFIX, SUFFIX, PREFIX, SUFFIX]);
     assert_eq!(received.connects.len(), 2);
     assert_eq!(received.ends.len(), 4);
-    for (index, pair) in received.ends.as_chunks::<2>().0.iter().enumerate() {
-        let attempt = pair[0].0;
-        assert_eq!(attempt.slot(), SlotId::from_index(0));
-        assert_eq!(attempt.generation(), index as u32 + 1);
-        assert_eq!(pair[0].1.get(), 1);
-        assert!(pair[0].2);
-        assert_eq!(pair[0].3, (index + 1) * 2);
-        assert_eq!(pair[1].0, attempt);
-        assert_eq!(pair[1].1.get(), 5);
-        assert!(!pair[1].2);
-        assert_eq!(pair[1].3, pair[0].3);
-    }
     assert_eq!(received.terminals.len(), 4);
-    for (index, pair) in received.terminals.as_chunks::<2>().0.iter().enumerate() {
-        let attempt = pair[0].0;
+    let ends = received.ends.as_chunks::<2>().0;
+    let events = received.terminals.as_chunks::<2>().0;
+    for (index, ([data, empty], pair)) in ends.iter().zip(events).enumerate() {
+        let attempt = data.0;
         assert_eq!(attempt.slot(), SlotId::from_index(0));
         assert_eq!(attempt.generation(), index as u32 + 1);
+        assert_eq!((data.1.get(), data.2, data.3), (1, true, (index + 1) * 2));
+        assert_eq!(empty.0, attempt);
+        assert_eq!((empty.1.get(), empty.2, empty.3), (5, false, data.3));
+        assert_eq!(pair[0].0, attempt);
         assert_eq!(pair[1].0, attempt);
         assert!(pair.iter().any(|(_, event)| matches!(
             event, Event::Reset { id, error_code } if id.get() == 9 && *error_code == RESET[index]

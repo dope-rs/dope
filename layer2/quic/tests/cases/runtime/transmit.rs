@@ -5,7 +5,7 @@ use crate::common::{
     peer, recovery,
     runtime::loopback::{
         App, CLIENT_ROUTE, ENDPOINT, SERVER_ROUTE,
-        capture::{Capture, Connect, Events, Failure, Observed},
+        capture::{Capture, Events, Failure, Observed},
         load::{Fairness, Load},
     },
     suite::peers::tls,
@@ -55,8 +55,7 @@ fn retains_scalar_failure() {
             let cli_net = Observed::default();
             let elapsed = Rc::new(Cell::new(false));
             let fairness = Rc::new(Fairness::saturated().expect("fixture scenario"));
-            let gso = Rc::new(Cell::new(Some(false)));
-            let (server, client, timeout) = {
+            let app = {
                 let driver = core.driver();
                 let timeout = driver
                     .driver_ref()
@@ -70,10 +69,8 @@ fn retains_scalar_failure() {
                     Capture {
                         events: Rc::clone(&srv),
                         stop: Rc::clone(&stop),
-                        connect: None,
                         timed_out: Rc::clone(&elapsed),
                         fairness: Rc::clone(&fairness),
-                        gso_active: Rc::clone(&gso),
                         network: srv_net.clone(),
                     },
                     endpoint::Run::new(Load {
@@ -82,19 +79,14 @@ fn retains_scalar_failure() {
                         pending: None,
                     }),
                 );
+                let auth = tls::client(key).expect("client TLS");
                 let client = client
                     .bind(
                         Capture {
                             events: Rc::clone(&cli),
                             stop: Rc::clone(&stop),
-                            connect: Some(Connect {
-                                peer: server.local_addr(),
-                                authority: tls::client(key).expect("client TLS"),
-                                params,
-                            }),
                             timed_out: Rc::clone(&elapsed),
                             fairness: Rc::clone(&fairness),
-                            gso_active: Rc::clone(&gso),
                             network: cli_net.clone(),
                         },
                         driver,
@@ -102,19 +94,16 @@ fn retains_scalar_failure() {
                         d1,
                     )
                     .expect("bound client");
-                (server, client, timeout)
+                App {
+                    server,
+                    client,
+                    connect: Some((auth, params)),
+                    gso_active: Some(false),
+                    timeout,
+                }
             };
             session::PROPAGATE
-                .run(
-                    core,
-                    App {
-                        server,
-                        client,
-                        timeout,
-                    },
-                    TIMEOUT,
-                    |app| app.run(TIMEOUT).map(|_| ()),
-                )
+                .run(core, app, TIMEOUT, |app| app.run(TIMEOUT).map(|_| ()))
                 .expect("session completion")
                 .expect("application completion");
             assert!(!elapsed.get(), "transmit failure must close before timeout");
