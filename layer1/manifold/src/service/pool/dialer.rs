@@ -172,23 +172,22 @@ impl<'d, ID: Identity, T: dope_net::Transport, R: sync::Policy, I> Dialer<'d, ID
         key: attempt::Id<'d, ID>,
         token: &region::Token<region::Identity<'d, 1>>,
         feedback: &F,
-    ) -> attempt::Connection<&I> {
-        let Some(connect) = self.dials.connection(key) else {
-            return attempt::Connection::Stale;
-        };
+    ) -> Result<&I, attempt::Connection> {
+        let connect = self
+            .dials
+            .connection(key)
+            .ok_or(attempt::Connection::Stale)?;
         let members::Set {
             records,
             queue,
             desired,
             ..
         } = &mut self.members;
-        let result =
-            members::Set::<I, T::Addr, R, _>::recover(records, queue, connect, feedback, token);
-        if let attempt::Connection::Applied(_) = result {
-            let present = feedback.is_enabled()
-                && (*desired != 0 || (!R::State::AUTHORITATIVE && self.dials.is_deferred()));
-            self.dials.refresh(present);
-        }
-        result
+        let peer =
+            members::Set::<I, T::Addr, R, _>::recover(records, queue, connect, feedback, token)?;
+        let present = feedback.is_enabled()
+            && (*desired != 0 || (!R::State::AUTHORITATIVE && self.dials.is_deferred()));
+        self.dials.refresh(present);
+        Ok(peer)
     }
 }

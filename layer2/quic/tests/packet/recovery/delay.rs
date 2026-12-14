@@ -12,7 +12,7 @@ use dope_quic::{
 use std::time::Duration;
 
 #[test]
-fn wraps_and_retires() {
+fn wrap_win() {
     let options = Config::default().try_build().expect("transport options");
     relay::Events::try_run::<receive::Adaptive>(
         options,

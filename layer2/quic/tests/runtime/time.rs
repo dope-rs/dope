@@ -1,5 +1,5 @@
 use crate::common::peer::udp::{self, recv};
-use crate::common::suite::drive::{Step, wait_for};
+use crate::common::suite::drive::{Step, try_deadline, wait_for};
 use crate::common::{
     peer::{self, Initial},
     recovery,
@@ -16,7 +16,7 @@ use dope_test::harness::{peer::udp::Socket, scenario::TIMEOUT};
 use std::time::Duration;
 
 #[test]
-fn bad_domain_drops() {
+fn drop_invalid() {
     let (identity, _) = peer::raw(0x49).expect("raw identity");
     let mut options = Options::default();
     options.security.validation = Some(peer::validation([0x8a; 32], false));
@@ -37,12 +37,8 @@ fn bad_domain_drops() {
     recovery::Teardown::new([Id::fixed::<0>()])
         .try_drive(settings, |core, stop, [d0], seeds| {
             let mut events = relay::Events::default();
-            let timeout = core
-                .driver_ref()
-                .clock()
-                .now()
-                .try_add(Duration::from_secs(2))
-                .expect("test deadline");
+            let timeout =
+                try_deadline(core.driver_ref(), Duration::from_secs(2)).expect("test deadline");
             let server = plan
                 .bind(&mut events, core.driver(), seeds.0, d0)
                 .expect("server endpoint");

@@ -20,7 +20,10 @@ use dope_core::driver::{
     schedule::{clock, maint, ready},
 };
 use o3::depot::{
-    arena::slab::{external::errors, sibling},
+    arena::slab::{
+        external::{self, errors},
+        sibling,
+    },
     capacity,
     heap::{self, keyed},
     map::Entry,
@@ -40,11 +43,14 @@ pub mod pending;
 pub mod recv;
 pub mod send;
 pub use key::Key;
-pub(crate) use key::{Keyspace, Parsed};
+pub(crate) use key::Keyspace;
 
 type QueueIndex = bounded::raw::U32<0, MAX>;
 type Rearms = fifo::List<(), QueueIndex>;
 type Pending<'d, ID> = sibling::Pending<Node<'d, ID>, MAX>;
+
+const PARTITIONS: usize = 2;
+type Slab<T, ID, C> = sibling::Table<external::Exclusive<T, Epoch, ID, PARTITIONS>, C>;
 
 type Lookup<T, ID> = Result<T, errors::Lookup<Epoch, ID>>;
 
@@ -131,7 +137,14 @@ where
     }
 
     pub(crate) fn is_send_idle(&self) -> bool {
-        self.pending.is_empty() && !(self.pending.has_waiting() && W::has_capacity(&self.runtime))
+        self.pending.is_empty() && !self.pending.can_wake::<W>(&self.runtime)
+    }
+
+    pub(crate) fn take_pending(&self) -> Option<pending::Batch<'d, ID>> {
+        if self.pending.can_wake::<W>(&self.runtime) {
+            self.pending.release_send();
+        }
+        self.pending.take()
     }
 
     pub(crate) fn retry_recv(&mut self, work: maint::Work<'_, 'd>) -> Option<NonZero<usize>> {
@@ -143,14 +156,13 @@ where
         &mut self,
         target: route::Target<'d, ID>,
     ) -> Lookup<ready::Target<'d>, ID> {
-        let key = Parsed::from_target(target);
         let Self {
             slab,
             runtime,
             pending,
             ..
         } = self;
-        let (mut entry, mut recv) = slab.try_entry(key)?;
+        let (mut entry, mut recv) = slab.try_entry(target)?;
         let ((native, (_, slot)), _) = entry.get_mut();
         if !slot.is_recv_done() && slot.engine.recv.arm.returned().is_needed() {
             recv.rearm.queue();
@@ -269,9 +281,16 @@ impl<'a, 'd, ID: Identity, K: Copy + Ord, L: Copy + Default> TimerSlot<'a, 'd, I
     }
 }
 
+pub(crate) fn from_stamp<'d, ID: Identity>(
+    space: route::Space<'d, ID>,
+    stamp: Stamp,
+) -> route::Target<'d, ID> {
+    space.bind(stamp.0.into(), stamp.1)
+}
+
 impl<'d, ID: Identity, K: Copy + Ord, L: Copy> TimerSlot<'_, 'd, ID, K, L> {
-    pub(crate) fn key(&self) -> Parsed<'d, ID> {
-        Parsed::from_stamp(self.1, self.0.key())
+    pub(crate) fn key(&self) -> route::Target<'d, ID> {
+        from_stamp(self.1, self.0.key())
     }
 
     pub(crate) fn value(&self) -> Priority<'d, K> {

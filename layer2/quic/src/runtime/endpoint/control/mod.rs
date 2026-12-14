@@ -11,7 +11,6 @@ use crate::{
         mux::{auth, handler, manage, router},
         receive::Storage,
     },
-    stream,
     wire::packet::cid::Id,
 };
 use dope::core::driver::schedule::clock;
@@ -31,14 +30,8 @@ where
     pub(in crate::runtime) endpoint: pin::Pin<&'step mut Endpoint<'d, ID, S>>,
 }
 
-impl<'d, const ID: u8, H, B, T, A, M> Deref for Control<'_, 'd, ID, Bundle<H, A, M, T>>
-where
-    T: Transport<'d, ID, Buffer = B>,
-    H: handler::Handler<'d, ID, B, id::Driver<'d>>,
-    B: stream::Recv,
-    M: owner::Binding<'d, ID>,
-{
-    type Target = Endpoint<'d, ID, Bundle<H, A, M, T>>;
+impl<'d, const ID: u8, S: Spec<'d, ID>> Deref for Control<'_, 'd, ID, S> {
+    type Target = Endpoint<'d, ID, S>;
 
     fn deref(&self) -> &Self::Target {
         self.endpoint.as_ref().get_ref()
@@ -116,8 +109,8 @@ where
         let mut config = config.try_into().map_err(Into::<errors::Connect>::into)?;
         let dcid = Id::try_from(dcid)?;
         let host = self.endpoint.as_mut().project();
-        host.transport
-            .connect(host.mux, now, peer, auth, &mut config, dcid)
+        config.cap_udp(host.transport.packet);
+        host.mux.open(now, peer, auth, &mut config, dcid)
     }
 }
 

@@ -2,7 +2,7 @@ use crate::assert_live;
 use crate::common::suite::drive::{Step, WAIT, once, until, wait_for};
 use std::mem;
 
-use crate::common::{runtime::gso, suite::peers::config::Parameters as _};
+use crate::common::{runtime::gso, suite::peers::config};
 use dope_quic::{
     conn::{
         life::options::{self, Options},
@@ -14,10 +14,10 @@ use dope_quic::{
 use dope_test::harness::scenario::TIMEOUT;
 
 #[test]
-fn later_stream_progresses() {
-    gso::Pair::try_run(
-        Options::try_bounds().expect("server stream limits"),
-        Options::try_bounds().expect("client stream limits"),
+fn resume_later() {
+    gso::try_run(
+        config::bounds().expect("server stream limits"),
+        config::bounds().expect("client stream limits"),
         TIMEOUT,
         |app, server, client, bound| {
             once(app, bound, WAIT, |mut turn| {
@@ -64,7 +64,7 @@ fn later_stream_progresses() {
 }
 
 #[test]
-fn replaces_pending_stream() {
+fn replace_slot() {
     let params = param::Set::builder()
         .idle_ms(30_000)
         .datagram(Some(65_535))
@@ -84,7 +84,7 @@ fn replaces_pending_stream() {
         draft.streams.local_uni = 513;
         Options::try_from(draft).expect("local limits")
     });
-    gso::Pair::try_run(srv_opts, cli_opts, TIMEOUT, |app, server, client, bound| {
+    gso::try_run(srv_opts, cli_opts, TIMEOUT, |app, server, client, bound| {
         once(app, bound, WAIT, |mut turn| {
             assert_live(turn.client(), client, |mut conn| {
                 for index in 0..513 {

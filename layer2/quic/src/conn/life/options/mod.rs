@@ -10,7 +10,7 @@ use capacity::Capacities;
 use dgram::Datagrams;
 pub use dgram::Dgram;
 pub use path::Path;
-pub(in crate::conn) use path::{Flow, Identity, Transport};
+pub(in crate::conn) use path::Transport;
 pub use security::Security;
 pub use streams::Streams;
 pub(in crate::conn) use streams::{Limits, Parts};

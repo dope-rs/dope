@@ -111,7 +111,7 @@ impl<'a, 'f, 'slots, 'wire> Group<'a, 'f, 'slots, 'wire> {
         let last = end - 1;
         let stream = streams::Relative::new(id, state.local());
         if stream.is_local() {
-            if !state.can_access(id, Access::Receive) {
+            if !state.can_access(stream, Access::Receive) {
                 return Err(Receive::StreamState);
             }
         } else {

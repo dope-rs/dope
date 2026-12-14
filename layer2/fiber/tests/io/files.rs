@@ -45,6 +45,7 @@ use o3::{
         raw::SizeError,
         resident,
         storage::Owned,
+        write::Sink as _,
     },
     depot::queue::indexed::fifo::resident::Admission,
     mem::{Lease, Rejected},
@@ -53,7 +54,7 @@ use o3::{
 use crate::common::file::{Capture, Completion, Probe, Profile};
 
 #[test]
-fn relative_pooled_read() -> io::Result<()> {
+fn read_pooled() -> io::Result<()> {
     let dir = Directory::try_new("fiber_file_pool", |result| result.expect("remove fixture"))
         .expect("file fixture");
     let assets = dir.path().join("assets");
@@ -70,7 +71,7 @@ fn relative_pooled_read() -> io::Result<()> {
     Executor((), config)
     .try_clean::<()>(|core, (), seed| {
             let output =
-                Lease::open(read::Release::default(), pool.acquire().expect("file slot"));
+                Lease::open(fs::Release::default(), pool.acquire().expect("file slot"));
             let address = output.item().as_ref().as_ptr();
             let storage = layout.try_storage().expect("request slots");
             let (reader, _) = read::Reader::try_new(&storage, core.driver(), First::key(seed))
@@ -106,7 +107,7 @@ fn relative_pooled_read() -> io::Result<()> {
                         assert_eq!(Offset::from(len), Offset::fixed::<3>());
                         let mut file = File::from(file);
                         file.seek(SeekFrom::Start(2)).expect("set cursor");
-                        let mut request = read::Read::try_new(
+                        let mut request = fs::ReadRequest::try_new(
                             fs::File::from(file), output, Offset::fixed::<0>(),
                         ).map_err(Rejected::discard).expect("nonempty output");
                         for (offset, count, expected) in [
@@ -125,7 +126,7 @@ fn relative_pooled_read() -> io::Result<()> {
                         }
                         let (file, output, _) = request.into_parts();
                         assert_eq!(File::from(file).stream_position().expect("cursor"), 2);
-                        let denied = read::Read::try_new(
+                        let denied = fs::ReadRequest::try_new(
                             fs::File::from(writer), output, Offset::fixed::<0>(),
                         ).map_err(Rejected::discard).expect("nonempty output")
                             .try_append(Offset::fixed::<0>())
@@ -152,7 +153,7 @@ fn relative_pooled_read() -> io::Result<()> {
 }
 
 #[test]
-fn returns_charged_owner() -> io::Result<()> {
+fn keep_charge() -> io::Result<()> {
     let dir = Directory::try_new("fiber_file_read", |result| result.expect("remove fixture"))
         .expect("file fixture");
     write(dir.path().join("data"), b"abc")?;
@@ -173,7 +174,7 @@ fn returns_charged_owner() -> io::Result<()> {
             let port = storage.port();
             let budget = domain.try_budget(8,payer).expect("resident budget").any();
             let output = Lease::open(
-                read::Release::default(),
+                fs::Release::default(),
                 Owned::try_allocate(budget,8).expect("charged output"),
             );
             let address = output.item().as_ref().as_ptr();
@@ -204,7 +205,7 @@ fn returns_charged_owner() -> io::Result<()> {
                             let file = result.expect("open succeeds");
                             let fd = file.as_fd().as_raw_fd();
                             let mut request =
-                                read::Read::try_new(file, output, Offset::fixed::<0>())
+                                fs::ReadRequest::try_new(file, output, Offset::fixed::<0>())
                                     .ok().expect("nonempty output");
                             for (offset, append, count, expected) in [
                                 (Offset::fixed::<2>(), false, 1, b"c".as_slice()),
@@ -274,7 +275,7 @@ fn returns_charged_owner() -> io::Result<()> {
 }
 
 #[test]
-fn cancel_preserves_owners() -> io::Result<()> {
+fn cancel_read() -> io::Result<()> {
     let dir = Directory::try_new("fiber_file_cancel", |result| {
         result.expect("remove fixture")
     })
@@ -296,9 +297,10 @@ fn cancel_preserves_owners() -> io::Result<()> {
                 let budget = domain.try_budget(8, payer).expect("resident budget").any();
                 let file = File::open(&path).expect("file");
                 let fd = file.as_raw_fd();
-                let output = Owned::try_allocate(budget, 8).expect("charged output");
+                let mut output = Owned::try_allocate(budget, 8).expect("charged output");
+                output.write_slice(b"old").expect("initialized prefix");
                 let address = output.as_ref().as_ptr();
-                let request = read::Read::try_new(
+                let request = fs::ReadRequest::try_new(
                     file.into(),
                     Lease::open(Capture(&returned), output),
                     Offset::fixed::<0>(),
@@ -357,6 +359,7 @@ fn cancel_preserves_owners() -> io::Result<()> {
                             );
                         } else {
                             assert_eq!(result, Err(read::Error::Cancelled));
+                            assert!(request.output().into_inner().is_empty());
                             assert!(!sent.get());
                         }
                         let (file, output, _) = request.into_parts();
@@ -390,7 +393,7 @@ fn cancel_preserves_owners() -> io::Result<()> {
                     );
                     let output = returned.take().expect("queued owner returned");
                     assert_eq!(output.as_ref(), &[0; 8]);
-                    let request = read::Read::try_new(
+                    let request = fs::ReadRequest::try_new(
                         File::open(&path).expect("file").into(),
                         Lease::open(Capture(&returned), output),
                         Offset::fixed::<0>(),
@@ -438,7 +441,7 @@ fn cancel_preserves_owners() -> io::Result<()> {
 }
 
 #[test]
-fn cancel_reclaims_open() -> io::Result<()> {
+fn cancel_open() -> io::Result<()> {
     let dir = Directory::try_new("fiber_file_late_open", |result| {
         result.expect("remove fixture")
     })

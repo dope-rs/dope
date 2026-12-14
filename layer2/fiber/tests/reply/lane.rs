@@ -20,8 +20,8 @@ use dope_test::harness::{observe::Trace, peer::TcpScript, scenario, signals::Gat
 use o3::depot::capacity;
 
 #[test]
-fn connection_selects_lane() {
-    TcpScript::with_many::<2, _>(
+fn pick_lane() {
+    TcpScript::with_many::<2, _, _>(
         |streams| {
             for stream in streams {
                 let mut byte = [0];

@@ -7,19 +7,14 @@ use crate::{
         route,
         schedule::ready::{
             self, Access, DispatchKey, DynamicIndex, Key, NodeKey, NodeParent, QueueIndex,
-            Retained, Stale,
-            key::{self, Detached},
-            node,
-            sealed::Set,
-            state::State,
-            wake::stream,
+            Retained, Stale, key::Detached, node, sealed::Set, state::State, wake::stream,
         },
         settings,
     },
     io::fd::{domain, identity},
 };
 use node::topology::Root;
-use sealed::{Entry, Layout, Renewal, Table};
+use sealed::{Entry, Layout, Table};
 
 pub(in crate::driver::schedule::ready) mod pool;
 pub(in crate::driver::schedule::ready) mod sealed;
@@ -72,7 +67,7 @@ impl Arena {
         if index.raw() < header.dynamic {
             return self.streams.is_root(key).then_some(Entry::dispatch(index));
         }
-        self.entries.slots.lookup(key::Local(index.0))?.resolve(key)
+        self.entries.slots.lookup(index.into())?.resolve(key)
     }
 
     pub(super) fn free_route<'d, const STREAM: bool>(&'d self, key: DispatchKey<'d, STREAM>) {
@@ -84,12 +79,12 @@ impl Arena {
         self.entries.pool.recycle(&self.entries.slots, held);
     }
 
-    pub(super) fn reclaim_node<'d>(&'d self, key: NodeKey<'d>) -> Renewal<'d> {
+    pub(super) fn reclaim_node<'d>(&'d self, key: NodeKey<'d>) -> Option<ready::ReservedKey<'d>> {
         let Detached { node, root } = key.detach(&self.entries.slots);
         if let Some(root) = root {
             self.entries.pool.recycle(&self.entries.slots, root);
         }
-        self.entries.slots.renew(node)
+        node.renew()
     }
 
     pub(super) fn node_parent<'a, 'd>(

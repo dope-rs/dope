@@ -2,49 +2,37 @@ use std::mem;
 
 use dope_core::driver::route::table;
 
-use crate::network::datagram::plan::Invalid;
+use crate::{
+    ConfigError,
+    network::datagram::plan::{Flights, Pending},
+};
 
 #[derive(Clone, Copy)]
 #[repr(transparent)]
-pub(in crate::network::datagram) struct Pending(table::Capacity);
+pub(super) struct Count<const FLIGHT: bool>(table::Capacity);
 
-#[derive(Clone, Copy)]
-#[repr(transparent)]
-pub(in crate::network::datagram) struct Flights(table::Capacity);
-
-impl Pending {
-    pub(in crate::network::datagram) const fn into_table(self) -> table::Capacity {
+impl<const FLIGHT: bool> Count<FLIGHT> {
+    pub(super) const fn into_table(self) -> table::Capacity {
         self.0
     }
 }
 
-impl Flights {
-    pub(in crate::network::datagram) const fn into_table(self) -> table::Capacity {
-        self.0
-    }
-}
+impl<const FLIGHT: bool> TryFrom<usize> for Count<FLIGHT> {
+    type Error = ConfigError;
 
-fn validate(actual: usize) -> Result<table::Capacity, Invalid> {
-    let capacity = table::Capacity::try_from(actual).map_err(Invalid::Route)?;
-    if capacity.count().get() == 0 {
-        return Err(Invalid::Zero);
-    }
-    Ok(capacity)
-}
-
-impl TryFrom<usize> for Pending {
-    type Error = Invalid;
-
-    fn try_from(actual: usize) -> Result<Self, Self::Error> {
-        validate(actual).map(Self)
-    }
-}
-
-impl TryFrom<usize> for Flights {
-    type Error = Invalid;
-
-    fn try_from(actual: usize) -> Result<Self, Self::Error> {
-        validate(actual).map(Self)
+    fn try_from(actual: usize) -> Result<Self, ConfigError> {
+        if actual == 0 {
+            return Err(if FLIGHT {
+                ConfigError::DatagramFlightZero
+            } else {
+                ConfigError::DatagramPendingZero
+            });
+        }
+        match table::Capacity::try_from(actual) {
+            Ok(cap) => Ok(Self(cap)),
+            Err(cause) if FLIGHT => Err(ConfigError::DatagramFlightCapacity(cause)),
+            Err(cause) => Err(ConfigError::DatagramPendingCapacity(cause)),
+        }
     }
 }
 

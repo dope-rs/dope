@@ -10,6 +10,7 @@ use dope::manifold::network::datagram::Source;
 use dope_sys::io::socket::route::{Plan, count, selector::PrefixPlan};
 use sealed::{BOOTSTRAP, PREFIX, SELECTOR};
 
+mod dispatch;
 mod encode;
 mod group;
 pub mod lb;
@@ -17,12 +18,12 @@ mod parts;
 mod sealed;
 mod spread;
 use crate::runtime::mux::router::Install;
+pub(in crate::runtime) use dispatch::{Dispatch, Offer, Pin, Placed};
 pub use encode::Encode;
 pub use group::Group;
 pub(crate) use parts::Parts;
 pub(crate) use sealed::Sealed;
 pub use spread::Spread;
-pub(in crate::runtime) use spread::{Dispatch, Offer, Pin, Placed, Turn};
 
 /// Unmodified entropy carried by both plain and routed connection IDs.
 pub const ENTROPY_LEN: usize = 8;
@@ -86,6 +87,8 @@ impl TryFrom<u16> for Count {
 pub struct Shard(u8);
 
 impl Shard {
+    const HOME: Self = Self::from_index(count::Index::ZERO.into_raw() as u8);
+
     pub const fn from_index(index: u8) -> Self {
         Self(index)
     }
@@ -120,7 +123,7 @@ impl Sealed for Count {}
 pub trait LocalRoute: Sealed {
     type Native<'g>: Into<Source<'g>>;
     type Format: PeerRoute;
-    type Place: Install<Self::Format>;
+    type Place: Install;
     type Bound: Encode;
 
     fn format(&self) -> Self::Format;
@@ -309,7 +312,7 @@ impl LocalRoute for SingleRoute {
 }
 
 #[doc(hidden)]
-pub trait Placement: Install<Shard> + Sized {
+pub trait Placement: Install + Sized {
     #[doc(hidden)]
     fn seed(&self, shard: Shard) -> Self;
 

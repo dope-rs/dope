@@ -1,7 +1,6 @@
 use crate::{reactor::read, table::change};
 pub use arm::Arm;
-pub(crate) use sealed::Key;
-use sealed::Kind;
+use sealed::registry::Kind;
 
 use crate::store::change::Id;
 

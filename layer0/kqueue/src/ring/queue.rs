@@ -1,13 +1,10 @@
-use crate::reactor::ready::Poll as _;
 use dope_sys::{
     Errno,
     engine::{self, admit},
     io::reactor::{
-        Full,
-        complete::{self, Queue as _, Vacancy as _},
+        Full, complete,
         ready::{Cause, Fault},
     },
-    memory::buffer,
 };
 use o3::depot::capacity::Limit;
 use std::task;
@@ -18,13 +15,13 @@ use crate::{
     store::done,
 };
 
-pub struct Vacancy<'a, T: complete::Token, L: buffer::Receive> {
-    pub(crate) state: &'a mut State<T, L>,
+pub struct Vacancy<'a, T: complete::Token> {
+    pub(crate) state: &'a mut State<T>,
     pub(crate) vacant: done::Vacancy<'a, Event<T>>,
 }
 
-impl<'a, T: complete::Token, L: buffer::Receive> Vacancy<'a, T, L> {
-    pub(super) fn try_new(ring: &'a mut Ring<T, L>) -> Option<Self> {
+impl<'a, T: complete::Token> Vacancy<'a, T> {
+    pub(super) fn try_new(ring: &'a mut Ring<T>) -> Option<Self> {
         const {
             assert!(size_of::<Self>() == 2 * size_of::<usize>());
         }
@@ -35,16 +32,15 @@ impl<'a, T: complete::Token, L: buffer::Receive> Vacancy<'a, T, L> {
     }
 }
 
-pub struct Chain<'a, T: complete::Token, L: buffer::Receive, const N: usize> {
-    pub(super) state: &'a mut State<T, L>,
+pub struct Chain<'a, T: complete::Token, const N: usize> {
+    pub(super) state: &'a mut State<T>,
     pub(super) pending: done::Batch<'a, Event<T>, N>,
 }
 
-impl<'a, T: complete::Token, L: buffer::Receive> engine::Queue<'a, T> for &'a mut Ring<T, L> {
-    type Slot = Slot;
+impl<'a, T: complete::Token> engine::Queue<'a, T> for &'a mut Ring<T> {
     type Reject = Fault;
-    type Vacancy = Vacancy<'a, T, L>;
-    type Chain<const N: usize> = Chain<'a, T, L, N>;
+    type Vacancy = Vacancy<'a, T>;
+    type Chain<const N: usize> = Chain<'a, T, N>;
     type Entry = control::Entry<T>;
     type Retirement = engine::Retirement;
 

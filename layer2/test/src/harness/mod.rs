@@ -46,13 +46,13 @@ impl<B: Build> Executor<B> {
 
     pub fn try_run<'env, E, F, R: 'env, D: Default + 'env>(
         self,
-        reports: &'env mut E,
+        reports: &mut E,
         body: F,
     ) -> Result<R, String>
     where
         B: 'env,
         B::Shutdown: 'env,
-        E: Report<Event = crate::Reported>,
+        E: Report<Event = crate::Reported> + 'env,
         F: 'env
             + for<'d> FnOnce(
                 &mut Core<'env, 'd, B::Shutdown, E>,
@@ -87,10 +87,11 @@ impl<B: Build> Executor<B> {
 
 impl Executor<()> {
     #[track_caller]
-    pub fn audit<T: Into<Route>, const N: usize, D: Default>(
+    pub fn audit<'env, T: Into<Route>, const N: usize, D: Default + 'env>(
         config: Config,
         routes: [T; N],
-        body: impl for<'env, 'd> FnOnce(
+        body: impl 'env
+        + for<'d> FnOnce(
             &mut Core<'env, 'd, (), Reports<N>>,
             &'d mut D,
             region::Seed<'d, ((), ())>,

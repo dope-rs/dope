@@ -1,6 +1,7 @@
-use dope_core::{dope_sys::engine::register, executor};
+use dope_core::{dope_sys::engine::register, executor, platform::poll::Wait};
 use std::{
     cell, convert, marker, mem,
+    ops::ControlFlow,
     os::fd::{self, AsFd as _},
     time,
 };
@@ -179,18 +180,13 @@ fn wait(
     timeout: time::Duration,
 ) -> Result<(), WaitError> {
     let mut entries = [poll::Entry::readable(fd)];
-    let mut elapsed = started.elapsed();
-    loop {
-        let left = timeout.saturating_sub(elapsed);
-        let millis = left.as_millis() + u128::from(!left.subsec_nanos().is_multiple_of(1_000_000));
-        match Backend::wait::<_, Errno>(&mut entries, millis.min(i32::MAX as u128) as i32) {
-            Ok(events) if events.count() != 0 => return Ok(()),
-            Err(error) if !error.is_intr() => return Err(WaitError::Poll(error)),
-            Ok(_) | Err(_) => elapsed = started.elapsed(),
-        }
-        if elapsed >= timeout {
-            return Err(WaitError::Timeout { timeout, elapsed });
-        }
+    let wait = Wait {
+        start: started,
+        timeout: Some(timeout),
+    };
+    match wait.poll(&mut entries).map_err(WaitError::Poll)? {
+        ControlFlow::Continue(()) => Ok(()),
+        ControlFlow::Break(elapsed) => Err(WaitError::Timeout { timeout, elapsed }),
     }
 }
 

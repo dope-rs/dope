@@ -1,3 +1,4 @@
+use crate::common::UDP_CFG;
 use crate::common::driver::{Native as _, Quiesce as _};
 use dope_core::{
     driver::{
@@ -16,15 +17,11 @@ use dope_core::{
 };
 use dope_test::{
     harness::Executor,
-    setup::{
-        profile,
-        support::{ROUTE, Targets as _},
-    },
+    setup::support::{ROUTE, Targets as _},
 };
 use o3::depot::arena::slab::Vacancy;
 
 type Route = KeyTag<ROUTE>;
-const BASE: settings::Config = settings::Config::for_profile::<profile::Datagram<2, 8>>();
 
 fn occupy<'d, const ID: u8, const N: usize>(
     driver: Reference<'d>,
@@ -40,8 +37,8 @@ fn occupy<'d, const ID: u8, const N: usize>(
 }
 
 #[test]
-fn reclaims_unused() {
-    let config = BASE.with_files(settings::FileSlots::fixed::<2, 1>());
+fn free_unused() {
+    let config = UDP_CFG.with_files(settings::FileSlots::fixed::<2, 1>());
     Executor((), config)
         .try_clean(|core, _: &mut (), _| {
             let (_, driver, control) = core.split();
@@ -81,8 +78,8 @@ fn reclaims_unused() {
 }
 
 #[test]
-fn waits_for_last_fd() {
-    let config = BASE.with_files(settings::FileSlots::fixed::<2, 3>());
+fn wait_last_fd() {
+    let config = UDP_CFG.with_files(settings::FileSlots::fixed::<2, 3>());
     Executor((), config)
         .try_clean(|core, _: &mut (), _| {
             let (_, driver, control) = core.split();
@@ -120,8 +117,8 @@ fn waits_for_last_fd() {
 }
 
 #[test]
-fn releases_unsubmitted() {
-    let config = BASE.with_files(settings::FileSlots::fixed::<2, 300>());
+fn drop_unsent() {
+    let config = UDP_CFG.with_files(settings::FileSlots::fixed::<2, 300>());
     Executor((), config)
         .try_clean(|core, _: &mut (), _| {
             let access = core.driver();
@@ -135,8 +132,8 @@ fn releases_unsubmitted() {
 }
 
 #[test]
-fn enforces_route_domain() {
-    let config = BASE.with_files(settings::FileSlots::fixed::<2, 2>());
+fn check_domain() {
+    let config = UDP_CFG.with_files(settings::FileSlots::fixed::<2, 2>());
     Executor((), config)
         .try_clean(|core, _: &mut (), _| {
             let access = core.driver();
@@ -156,8 +153,8 @@ fn enforces_route_domain() {
 }
 
 #[test]
-fn reuses_released_groups() {
-    let config = BASE.with_files(settings::FileSlots::fixed::<2, 8>());
+fn reuse_groups() {
+    let config = UDP_CFG.with_files(settings::FileSlots::fixed::<2, 8>());
     for middle in [true, false] {
         Executor((), config)
             .try_clean(|core, _: &mut (), _| {
@@ -194,8 +191,8 @@ fn reuses_released_groups() {
 }
 
 #[test]
-fn reuses_fragmented_groups() {
-    let config = BASE.with_files(settings::FileSlots::fixed::<2, 10>());
+fn fill_holes() {
+    let config = UDP_CFG.with_files(settings::FileSlots::fixed::<2, 10>());
     Executor((), config)
         .try_clean(|core, _: &mut (), _| {
             let (solo, _) = Install::bind_udp(

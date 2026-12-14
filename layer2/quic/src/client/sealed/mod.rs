@@ -26,7 +26,7 @@ pub(super) fn drain<'d, const ID: u8, P, B, A>(
             break;
         };
         left -= 1;
-        let (index, slot) = match state.select(handle) {
+        let (mut row, registry, binding) = match routes::Table::select(state, handle) {
             Ok(row) => row,
             Err(errors::Access::Closed) => continue,
             Err(cause @ errors::Access::InvalidHandle) => {
@@ -37,8 +37,9 @@ pub(super) fn drain<'d, const ID: u8, P, B, A>(
                 break;
             }
         };
+        let slot = row.get_mut();
         slot.flags.notification = routes::Notification::Ready;
         slot.conn.mark(conn::Effects::NOTIFY);
-        state.table.settle(&mut state.binding, index, now, None);
+        registry.settle(binding, &mut row, now, None);
     }
 }

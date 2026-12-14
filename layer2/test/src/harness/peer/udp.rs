@@ -9,38 +9,23 @@ use fd::AsFd as _;
 
 use crate::harness::{GUARD, peer, peer::scripts, sealed::request};
 
-/// A borrowing view of one scoped UDP peer.
-#[must_use = "call finish to observe the script outcome"]
-pub struct Script<'scope, T> {
-    inner: scripts::Script<'scope, T>,
-}
+pub struct Script;
 
-impl<T: Send> Script<'_, T> {
-    pub fn with<R>(
+impl Script {
+    pub fn with<T: Send, R>(
         script: impl FnOnce(&Socket<'_>) -> T + Send,
-        run: impl for<'scope> FnOnce(Script<'scope, T>) -> R,
+        run: impl for<'scope> FnOnce(peer::Script<'scope, T, Script>) -> R,
     ) -> Result<R, peer::Spawn> {
-        let socket = peer::bind((net::Ipv4Addr::LOCALHOST, 0).into(), socket::Kind::Dgram)
-            .map_err(peer::Spawn::Io)?;
-        let addr = peer::local(socket.as_fd()).map_err(peer::Spawn::Io)?;
-        scripts::Script::with(
+        let (socket, addr) = peer::loopback(socket::Kind::Dgram)?;
+        scripts::with(
+            Script,
             addr,
             move |control| {
                 let socket = Socket::new(socket, Some(control));
                 Ok(script(&socket))
             },
-            |inner| run(Script { inner }),
+            run,
         )
-    }
-}
-
-impl<T> Script<'_, T> {
-    pub const fn addr(&self) -> net::SocketAddr {
-        self.inner.addr
-    }
-
-    pub fn finish(self) -> Result<T, peer::Finish> {
-        self.inner.finish()
     }
 }
 
@@ -80,9 +65,7 @@ impl<'a> Socket<'a> {
     }
 
     pub fn recv(&self, output: &mut [u8]) -> Result<usize, peer::Error> {
-        self.0.io::<_, false>(|| {
-            Backend::recv::<0, Errno>(self.as_fd(), output).map(|bytes| bytes.len())
-        })
+        self.0.receive::<0>(output)
     }
 
     pub fn recv_from(&self, output: &mut [u8]) -> Result<(usize, net::SocketAddr), peer::Error> {

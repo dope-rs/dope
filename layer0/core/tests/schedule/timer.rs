@@ -1,5 +1,4 @@
 use dope_core::driver::route::KeyTag;
-use dope_core::driver::settings::Config;
 
 use std::{
     array,
@@ -28,9 +27,9 @@ use dope_test::setup::{
 };
 
 #[test]
-fn preserves_nofile_limit() {
+fn keep_nofile() {
     let before = Backend::try_limit::<NOFILE>().expect("query open-file limit");
-    Executor((), Config::for_profile::<profile::Datagram<2, 8>>())
+    Executor((), crate::common::UDP_CFG)
         .try_clean(|_, _: &mut (), _| {
             let after = Backend::try_limit::<NOFILE>().expect("query open-file limit");
             assert_eq!(after.rlim_cur, before.rlim_cur);
@@ -40,7 +39,7 @@ fn preserves_nofile_limit() {
 }
 
 #[test]
-fn outlives_scope_drop() {
+fn outlive_drop() {
     let config = profile::Datagram::timers::<3>();
     Executor((), config)
         .try_clean(|core, _: &mut (), _| {
@@ -58,7 +57,7 @@ fn outlives_scope_drop() {
 }
 
 #[test]
-fn due_work_spends_budget() {
+fn spend_due() {
     let config = profile::Datagram::timers::<{ 2 * schedule::LIMIT as u32 }>();
 
     Executor((), config)
@@ -97,7 +96,7 @@ fn due_work_spends_budget() {
 }
 
 #[test]
-fn zero_capacity_rejects() {
+fn reject_zero() {
     let config = profile::Datagram::timers::<0>();
 
     Executor((), config)
@@ -109,7 +108,7 @@ fn zero_capacity_rejects() {
 }
 
 #[test]
-fn lease_gates_slot_reuse() {
+fn gate_reuse() {
     let config = profile::Datagram::timers::<1>();
 
     Executor((), config)

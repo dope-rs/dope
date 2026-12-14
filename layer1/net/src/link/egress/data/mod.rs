@@ -15,7 +15,9 @@ use std::{convert::Infallible, mem::MaybeUninit};
 use crate::link::egress::{Charge, ResidentSize, WireBytes};
 mod content;
 pub use content::Content;
+mod flat;
 mod sealed;
+pub(crate) use flat::Flat;
 pub(crate) use sealed::Sealed;
 pub mod pair;
 
@@ -82,8 +84,7 @@ where
     }
 }
 
-impl<'d, R: mem::Return> Contiguous<'d> for Frame<R> where R::Item: Contiguous<'d> {}
-impl<'d, R: mem::Return> Sealed<'d> for Frame<R> where R::Item: Contiguous<'d> {}
+impl<'d, R: mem::Return> Flat<'d> for Frame<R> where R::Item: Flat<'d> {}
 impl<'d, R: mem::Return> StableOwner<'d> for Frame<R> where R::Item: StableOwner<'d> {}
 
 pub enum Body<'d, B> {
@@ -109,30 +110,9 @@ impl<B: Residency> Residency for Body<'_, B> {
     }
 }
 
-impl<'d, B: Contiguous<'d>> Sealed<'d> for Body<'d, B> {}
+impl<'d, B: Flat<'d>> Flat<'d> for Body<'d, B> {}
 
-impl<'d, B: Contiguous<'d>> Contiguous<'d> for Body<'d, B> {}
-
-pub trait Contiguous<'d>: Sealed<'d> + AsRef<[u8]> + Residency {}
-impl<'d, const N: usize> Contiguous<'d> for inline::Bytes<N, u16> {}
-impl<'d, 'a: 'd> Contiguous<'d> for &'a [u8] {}
-
-impl<'d> Contiguous<'d> for storage::Shared {}
-
-impl<'d> Contiguous<'d> for storage::Shared<resident::State<'d>> {}
-
-impl<'d> Contiguous<'d> for scatter::Backing<'d> {}
-
-impl<'d, L> Contiguous<'d> for pool::Cursor<L> where owners::Plain<L>: buffer::raw::Backing {}
-
-impl<'d, L, S> Contiguous<'d> for pool::Span<owners::Plain<L>, pool::Owned, S> where
-    owners::Plain<L>: buffer::raw::Backing
-{
-}
-
-impl<'d, B: Contiguous<'d>, K> Contiguous<'d> for storage::Tagged<B, K> {}
-
-pub trait StableOwner<'d>: Contiguous<'d> {}
+pub trait StableOwner<'d>: Flat<'d> {}
 
 impl<'d> StableOwner<'d> for storage::Shared {}
 impl<'d> StableOwner<'d> for storage::Shared<resident::State<'d>> {}
@@ -169,7 +149,7 @@ pub trait Payload<'d>: Sealed<'d> {
     fn resume(&self, offset: Offset) -> Option<Self::Cursor<'_>>;
 }
 
-impl<'d, T: Contiguous<'d>> Payload<'d> for T {
+impl<'d, T: Flat<'d>> Payload<'d> for T {
     type Cursor<'a>
         = &'a [u8]
     where

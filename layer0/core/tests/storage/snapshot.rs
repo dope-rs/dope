@@ -10,7 +10,7 @@ use o3::mem::slot;
 use std::mem::MaybeUninit;
 
 #[test]
-fn layout() {
+fn copy_once() {
     Executor((), Config::for_profile::<profile::Datagram<2, 64>>())
         .try_clean(|_, domain: &mut resident::Domain, seed| {
             let budget = Tracker::no_alloc(|| domain.try_budget(64, seed))

@@ -1,3 +1,4 @@
+use crate::conn::stream::state::streams::Relative;
 use crate::wire::stream;
 
 #[derive(Clone, Copy)]
@@ -7,6 +8,11 @@ pub(super) struct Number(u64);
 impl Number {
     fn from_id(id: stream::Id) -> Self {
         Self(id.number())
+    }
+
+    pub(super) fn try_send(stream: Relative) -> Option<Self> {
+        (!stream.is_local() && matches!(stream.direction(), stream::Direction::Bidi))
+            .then_some(Self(stream.number()))
     }
 
     pub(super) const fn get(self) -> u64 {
@@ -77,11 +83,6 @@ impl Half {
             (false, stream::Direction::Uni) => Some(Self::new(number, Kind::PeerUniRecv)),
             (true, stream::Direction::Uni) => None,
         }
-    }
-
-    pub(in crate::conn) fn try_send(id: stream::Id, local: stream::Initiator) -> Option<Self> {
-        (id.initiator() != local && matches!(id.direction(), stream::Direction::Bidi))
-            .then_some(Self::new(Number::from_id(id), Kind::PeerBidiSend))
     }
 
     pub(in crate::conn) fn peer_send(id: stream::Id) -> Self {

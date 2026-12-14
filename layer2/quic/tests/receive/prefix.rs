@@ -12,7 +12,7 @@ use o3::buffer::write::Sink as _;
 use std::time::Duration;
 
 #[test]
-fn prefix_reuses_full_gaps() {
+fn reuse_gaps() {
     let params = param::Set::builder()
         .initial_data(4096)
         .stream_uni(2048)
@@ -97,7 +97,7 @@ fn prefix_reuses_full_gaps() {
 }
 
 #[test]
-fn compacts_interleaved() {
+fn compact_mix() {
     use o3::buffer::Residency;
 
     let params = param::Set::builder()
@@ -167,7 +167,7 @@ fn compacts_interleaved() {
 }
 
 #[test]
-fn retained_slot_retry() {
+fn retry_slot() {
     slot_retry::<receive::Retained>(Layout::Full);
     slot_retry::<receive::Adaptive>(Layout::Compact);
 }

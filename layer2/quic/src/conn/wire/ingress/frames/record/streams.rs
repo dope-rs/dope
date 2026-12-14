@@ -1,9 +1,6 @@
-use crate::conn::wire::{
-    ingress::{
-        events,
-        frames::{self, record},
-    },
-    scratch,
+use crate::conn::wire::ingress::{
+    events,
+    frames::{self, record},
 };
 use crate::conn::{
     self,
@@ -37,7 +34,7 @@ impl Demand {
         group: record::Group<'_, '_, '_, '_>,
         end: usize,
         state: &State<'_, B>,
-        buffers: &mut scratch::Buffers,
+        buffers: &mut conn::Buffers,
         payloads: &mut Payloads,
     ) -> Result<(), detail::Plan> {
         let impact = group.try_plan::<OBSERVE, B>(
@@ -67,7 +64,7 @@ impl Demand {
 pub(super) fn reserve<B: stream::Recv>(
     records: &mut record::Records<'_, '_, '_, '_, '_, '_, '_, '_>,
     state: &mut State<'_, B>,
-    buffers: &mut scratch::Buffers,
+    buffers: &mut conn::Buffers,
 ) -> Result<(usize, credits::Recorded), detail::Plan> {
     records.sort();
     let mut demand = Demand::default();
@@ -117,7 +114,7 @@ pub(super) fn reserve<B: stream::Recv>(
         }
         demand.resident += 1;
     }
-    detail::Slot::Receive.check(demand.recv, state.receive.map.parts().available())?;
+    detail::Slot::Receive.check(demand.recv, state.receive.map.available())?;
     detail::Slot::Send.check(send, state.transmit.map.vacancy())?;
     detail::Slot::Resident.check(demand.resident, state.resident.available())?;
     let credit = state
@@ -165,8 +162,7 @@ pub(super) fn deliver<
                     receive: recv,
                     ..
                 } = &mut *state;
-                let mut slots = recv.map.parts();
-                let Some(slot) = &mut slots.bind(id, table.receive(id, stream.key)) else {
+                let Some(slot) = &mut recv.map.bind(id, table.receive(id, stream.key)) else {
                     continue;
                 };
                 slot.observe(
@@ -188,8 +184,7 @@ pub(super) fn deliver<
                         receive: recv,
                         ..
                     } = &mut *state;
-                    let mut slots = recv.map.parts();
-                    let retired = match slots.prepared(id, reset.key, table) {
+                    let retired = match recv.map.prepared(id, reset.key, table) {
                         map::Slot::Occupied(slot) => slot.reset(
                             reset.end.get(),
                             reset.code,

@@ -1,10 +1,8 @@
-use dope_sys::{
-    Errno,
-    io::{reactor::complete, socket::accept},
-};
+use dope_sys::{Errno, io::socket::accept};
 
 /// Typed read completions delivered into an already reserved queue entry.
-pub trait Complete: complete::Event + Sized {
+pub trait Complete: Sized {
+    type Key: Copy + Eq;
     type Accepted;
     type Flow: Copy + Eq;
 

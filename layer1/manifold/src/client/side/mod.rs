@@ -34,6 +34,10 @@ impl Capacities {
     pub(crate) const fn primary(self) -> conn::Capacity {
         self.primary
     }
+
+    pub(crate) const fn total(self) -> conn::Capacity {
+        self.total
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -57,7 +61,7 @@ impl<M> Capacity<M> {
     }
 
     pub const fn total(&self) -> conn::Capacity {
-        self.0.total
+        self.0.total()
     }
 
     pub(crate) const fn capacities(&self) -> Capacities {
@@ -116,10 +120,9 @@ const _: () = assert!(
     mem::size_of::<Cancellation<'static, KeyTag<0>>>() == mem::size_of::<Id<'static, KeyTag<0>>>()
 );
 const _: () = assert!(mem::size_of::<Disabled>() == 0);
+const _: () = assert!(mem::size_of::<(Disabled, (), Capacities)>() == mem::size_of::<Capacities>());
 const _: () =
-    assert!(mem::size_of::<(Disabled, (), conn::Capacity)>() == mem::size_of::<conn::Capacity>());
-const _: () =
-    assert!(mem::align_of::<(Disabled, (), conn::Capacity)>() == mem::align_of::<conn::Capacity>());
+    assert!(mem::align_of::<(Disabled, (), Capacities)>() == mem::align_of::<Capacities>());
 const _: () = assert!(mem::size_of::<Capacity>() == 2 * mem::size_of::<u32>());
 const _: () = assert!(mem::size_of::<Enabled<u64>>() == mem::size_of::<u64>());
 const _: () = assert!(mem::align_of::<Enabled<u64>>() == mem::align_of::<u64>());

@@ -20,7 +20,7 @@ use std::{
 };
 
 #[test]
-fn completion_progress() {
+fn batch_evs() {
     for mode in [
         Config::for_profile::<Balanced>().progress(),
         Config::for_profile::<Throughput>().progress(),
@@ -30,7 +30,7 @@ fn completion_progress() {
 }
 
 #[test]
-fn receive_domains() {
+fn bind_recv() {
     let cap = Capacity::fixed::<1>();
     let borrowed = Layout::<KeyTag<0>, Delivery<Borrowed, false, false>>::new(cap);
     let coupled = Layout::<KeyTag<0>, Delivery<Borrowed, false, true>>::new(cap);
@@ -48,7 +48,7 @@ fn receive_domains() {
 }
 
 #[test]
-fn datagram_domains() {
+fn bind_udp() {
     let recv = plan::Config::new(1, 0, 1).expect("one receive slot");
     let send = plan::Config::new(1, 1, 1).expect("one send slot");
     for (config, expected) in [

@@ -1,14 +1,7 @@
-use crate::conn::life::{options, tls::clients};
+use crate::conn::life::tls::clients;
 use crate::runtime::routing;
 use crate::security::secrets;
 use crate::wire::packet::cid;
-
-pub(in crate::conn) struct Setup<'a> {
-    pub identities: Identities,
-    pub tokens: Tokens,
-    pub stateless_reset_secret: Option<secrets::Reset>,
-    pub options: options::Identity<'a>,
-}
 
 pub(in crate::conn) struct Identities {
     pub local_cid: cid::Id,

@@ -15,7 +15,6 @@ use crate::{
     engine::admit::Issued,
     io::socket::{addr, msg, record},
     kernel::{self, errno},
-    memory::buffer::Extent,
 };
 use addr::{Addr, Socklen};
 
@@ -54,28 +53,25 @@ pub trait Source: errno::Source {
 
 impl<T: errno::Source> Source for T {}
 
-pub struct Pending<X: Extent, B = ()> {
-    payload: Payload<X>,
+pub struct Pending<B = ()> {
+    payload: Payload,
     borrow: PhantomData<(B, ThreadBound)>,
 }
 
-enum Payload<X: Extent> {
-    Bytes(*const u8, X::Length),
+enum Payload {
+    Bytes(*const u8, Count),
     Message(*const libc::msghdr),
 }
 
-impl<X: Extent> Pending<X> {
-    pub fn bytes(input: Value<&[u8]>) -> Pending<X, &'_ ()> {
+impl Pending {
+    pub fn bytes(input: Value<&[u8]>) -> Pending<&'_ ()> {
         Pending {
-            payload: Payload::Bytes(
-                input.as_slice().as_ptr(),
-                input.len::<{ MAX as u32 }>().into(),
-            ),
+            payload: Payload::Bytes(input.as_slice().as_ptr(), input.len::<{ MAX as u32 }>()),
             borrow: PhantomData,
         }
     }
 
-    pub fn message(input: msg::Message<'_>) -> Pending<X, &'_ ()> {
+    pub fn message(input: msg::Message<'_>) -> Pending<&'_ ()> {
         Pending {
             payload: Payload::Message(input.header().as_raw()),
             borrow: PhantomData,
@@ -93,8 +89,8 @@ impl<X: Extent> Pending<X> {
     }
 }
 
-impl<X: Extent> Pending<X, &'_ ()> {
-    fn retained(self) -> Pending<X> {
+impl Pending<&'_ ()> {
+    fn retained(self) -> Pending {
         Pending {
             payload: self.payload,
             borrow: PhantomData,
@@ -102,24 +98,19 @@ impl<X: Extent> Pending<X, &'_ ()> {
     }
 }
 
-impl<X: Extent, B> Pending<X, B> {
+impl<B> Pending<B> {
     pub fn send<S: Source, E: From<Errno>, const FLAGS: libc::c_int>(
         &self,
         file: BorrowedFd<'_>,
-    ) -> Result<X::Length, E> {
+    ) -> Result<Count, E> {
         const { assert!(FLAGS & !libc::MSG_NOSIGNAL == 0) };
         let fd = file.as_raw_fd();
         unsafe {
             let raw = match self.payload {
-                Payload::Bytes(ptr, len) => {
-                    let len: Count = len.into();
-                    libc::send(fd, ptr.cast(), len.into_usize(), FLAGS)
-                }
+                Payload::Bytes(ptr, len) => libc::send(fd, ptr.cast(), len.into_usize(), FLAGS),
                 Payload::Message(header) => libc::sendmsg(fd, header, FLAGS),
             };
-            Ok(kernel::raw::Status::from_count(raw)
-                .try_count::<S, E>()?
-                .into())
+            kernel::raw::Status::from_count(raw).try_count::<S, E>()
         }
     }
 }

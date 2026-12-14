@@ -1,14 +1,12 @@
 use o3::alloc;
 
-use crate::conn::stream::state::streams::closed;
 use crate::conn::stream::state::streams::closed::half::{Kind, Number};
 use crate::conn::stream::state::streams::closed::lane;
 use crate::conn::stream::state::streams::closed::storage::Pool;
 use crate::conn::stream::state::streams::closed::storage::sealed::index::RawIndex;
 use crate::conn::stream::state::streams::closed::tree::edit::Edit;
-use crate::conn::stream::state::streams::closed::tree::entry::Entry;
 use crate::conn::stream::state::streams::closed::tree::view;
-use crate::wire::stream;
+use crate::conn::stream::state::streams::{Relative, closed};
 
 /// Closed stream halves retained after their resident entries are released.
 pub(in crate::conn) struct Set {
@@ -36,8 +34,11 @@ impl Set {
         }
     }
 
-    pub(in crate::conn) fn is_send_done(&self, id: stream::Id, local: stream::Initiator) -> bool {
-        closed::Half::try_send(id, local).is_some_and(|half| self.contains(half))
+    pub(in crate::conn) fn is_send_done(&self, stream: Relative) -> bool {
+        let Some(number) = Number::try_send(stream) else {
+            return false;
+        };
+        self.has_lane::<lane::PeerBidiSend>(number)
     }
 
     pub(in crate::conn) fn contains(&self, half: closed::Half) -> bool {
@@ -52,12 +53,12 @@ impl Set {
 
     fn insert_lane<L: lane::Lane>(&mut self, number: Number) -> closed::Insertion {
         let lane = const { L::KIND.code() as usize };
-        let edit = Edit::<L>::new(
+        Edit::<L>::new(
             &mut self.prefixes[lane],
             &mut self.roots[lane],
             &mut self.storage,
-        );
-        Entry::insert(edit, number)
+        )
+        .insert(number)
     }
 
     fn has_lane<L: lane::Lane>(&self, number: Number) -> bool {

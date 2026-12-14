@@ -3,7 +3,7 @@ use std::time::Duration;
 use dope_core::io::socket::option;
 
 #[test]
-fn option_bounds() {
+fn bound_opts() {
     assert_eq!(
         option::Buffer::try_from(usize::MAX),
         Err(option::Error::Buffer {

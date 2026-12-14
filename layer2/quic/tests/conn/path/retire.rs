@@ -18,7 +18,7 @@ use dope_quic::{
 };
 
 #[test]
-fn retains_validated_owners() {
+fn keep_owners() {
     for (first, conflict, old) in [
         (None, false, false),
         (Some(false), false, false),

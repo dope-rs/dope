@@ -1,9 +1,10 @@
 use crate::assert_live;
 use crate::common::retry;
+use crate::common::suite::drive::try_deadline;
 use crate::common::{
     recovery,
     suite::peers::{
-        config::{FixedTime, Parameters as _},
+        config::{self, FixedTime},
         tls::{Auth, Forged},
     },
 };
@@ -157,7 +158,7 @@ impl<'d> Mutual<'d> {
 }
 
 #[test]
-fn authenticates_peer_keys() {
+fn verify_keys() {
     let params = param::Set::builder()
         .idle_ms(30_000)
         .try_build()
@@ -222,8 +223,8 @@ fn authenticates_peer_keys() {
             }
             let (srv_opts, cli_opts, dcid) = if index >= 5 {
                 (
-                    Options::try_datagram::<1500>().expect("original server bounds"),
-                    Options::try_datagram::<1500>().expect("original client bounds"),
+                    config::dgram::<1500>().expect("original server bounds"),
+                    config::dgram::<1500>().expect("original client bounds"),
                     vec![if index == 6 { 0x72 } else { 0x71 }; 8],
                 )
             } else {
@@ -246,11 +247,7 @@ fn authenticates_peer_keys() {
             .expect("both endpoint claims");
         recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()]).try_drive(settings, |core, stop, [d0, d1], seeds| {
             let (server, client, timeout) = {
-                let timeout = core
-                    .driver_ref()
-                    .clock()
-                    .now()
-                    .try_add(Duration::from_secs(2))
+                let timeout = try_deadline(core.driver_ref(), Duration::from_secs(2))
                     .expect("authentication deadline");
                 let driver = core.driver();
                 let server = server

@@ -160,10 +160,6 @@ pub(crate) struct Next<'space> {
 }
 
 impl Next<'_> {
-    pub(crate) fn release(self) -> Packet {
-        self.packet
-    }
-
     pub(crate) fn begin(self) -> Sealing {
         self.space.next_pn = self.packet.full() + 1;
         Sealing(self.packet)

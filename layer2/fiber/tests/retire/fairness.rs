@@ -1,11 +1,10 @@
-use dope::core::driver::{schedule, settings::Config};
+use dope::core::driver::schedule;
 use dope_fiber::reply::{
     Progress, Work, layout,
     recv::Accepted,
     store::{Arena, LaneIndex, Pending, Push},
     usage::Bytes,
 };
-use dope_test::harness::Executor;
 use std::task::Poll;
 
 use crate::common::{
@@ -17,10 +16,10 @@ use crate::common::{
 };
 
 #[test]
-fn retire_lanes_fairly() {
+fn rotate_lanes() {
     let drops = Drops::new();
     let failures = Drops::new();
-    Executor((), Config::for_profile::<profile::Tasks>())
+    profile::TASKS
         .try_clean::<()>(|scope, (), seed| {
             let (_, context, control) = scope.split();
             let (token, issue) = context.context().regions_mut();
@@ -74,9 +73,9 @@ fn retire_lanes_fairly() {
 }
 
 #[test]
-fn retained_order_release() {
+fn free_in_turn() {
     let drops = Drops::new();
-    Executor((), Config::for_profile::<profile::Tasks>())
+    profile::TASKS
         .try_clean::<()>(|scope, (), seed| {
             let (_, context, control) = scope.split();
             let (token, issue) = context.context().regions_mut();

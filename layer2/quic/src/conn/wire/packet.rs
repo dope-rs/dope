@@ -103,17 +103,6 @@ pub(crate) trait Sink<const RANGE: usize> {
         overhead: usize,
     ) -> Result<Option<Self::Packet<'_>>, Admission>;
 
-    fn out<'a, 'storage>(
-        packet: &'a mut Self::Packet<'storage>,
-        overhead: usize,
-    ) -> (write::raw::Spare<'a, 0, Self::Target>, usize)
-    where
-        Self: 'storage,
-        Self::Target: 'a,
-    {
-        packet.writer(overhead)
-    }
-
     fn try_publish<'storage>(
         packet: Self::Packet<'storage>,
         peer: &Self::Destination,

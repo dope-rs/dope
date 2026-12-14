@@ -20,7 +20,7 @@ const CONFIG: Config = Config::new(
 );
 
 #[test]
-fn rearm_is_affine() {
+fn rearm_once() {
     Executor((), CONFIG)
         .try_clean(|scope, _: &mut (), _| {
             let (_, context, schedule) = scope.split();

@@ -1,11 +1,12 @@
 use crate::common::{
+    ClientRoot,
     peer::{raw, udp},
     protocol,
     receive::client::Pull,
     recovery,
     retry::{
-        self, BIND, CLIENT_ROUTE, Causal, Close, ENDPOINT, Events, Observed, Pooled, Routed,
-        SERVER_ROUTE, Zero, timing,
+        self, BIND, CLIENT_ROUTE, Close, ENDPOINT, Events, Observed, Routed, SERVER_ROUTE, Zero,
+        timing,
     },
     suite::{
         mux::version::try_wire,
@@ -75,7 +76,7 @@ fn check_events(observed: Observed, connects: u32) {
 }
 
 #[test]
-fn immediate_reuses_slot() {
+fn reuse_slot() {
     let (serve, dial, auth, options) = retry::endpoints().expect("datagram TLS endpoints");
     let settings = Events::settings(64, (serve.as_ref(), dial.as_ref())).expect("endpoint claims");
     let retries = Cell::new(0);
@@ -85,7 +86,7 @@ fn immediate_reuses_slot() {
         .try_drive(settings, |core, stop, [d0, d1], seeds| {
             let driver = core.driver();
             let server = serve
-                .bind(Close(&observed), driver, seeds.0, d0)
+                .bind(Close::<true>(&observed), driver, seeds.0, d0)
                 .expect("server");
             let client = build::Builder::dense(
                 vec![server.local_addr()],
@@ -104,7 +105,7 @@ fn immediate_reuses_slot() {
             assert!(client.path_stats(SlotId::from_index(1)).is_none());
             let bound: Bound<Span> = REOPEN_TIMEOUT.into();
             let result: Result<(), drive::Error> = session::PROPAGATE
-                .run(core, Causal { server, client }, TIMEOUT, |app| {
+                .run(core, ClientRoot { server, client }, TIMEOUT, |app| {
                     loop {
                         let mut turn = app.turn(bound)?;
                         if let Some((mut ends, step)) = turn.step() {
@@ -153,7 +154,7 @@ fn immediate_reuses_slot() {
 }
 
 #[test]
-fn borrowed_attempt_context() {
+fn borrow_state() {
     let (_, pin) = raw(0x3a).expect("TLS identity");
     let dial = Plan::<CLIENT_ROUTE>::new(
         BIND,
@@ -211,7 +212,7 @@ fn borrowed_attempt_context() {
 }
 
 #[test]
-fn pool_recycles() {
+fn reuse_pool() {
     let (serve, dial, auth, options) = retry::endpoints().expect("datagram TLS endpoints");
     let pool = Pool::new(auth, NonZero::<usize>::MIN);
     let settings = Events::settings(64, (serve.as_ref(), dial.as_ref())).expect("endpoint claims");
@@ -234,7 +235,7 @@ fn pool_recycles() {
         .bind(dial, driver, seeds.1, d1)
         .expect("pooled client");
         let bound: Bound<Span> = REOPEN_TIMEOUT.into();
-        let result: Result<(), drive::Error> = session::PROPAGATE.run(core, Pooled { server, client }, TIMEOUT, |app| {
+        let result: Result<(), drive::Error> = session::PROPAGATE.run(core, ClientRoot { server, client }, TIMEOUT, |app| {
             loop {
                 let mut turn = app.turn(bound)?;
                 if let Some((mut ends, step)) = turn.step() {
@@ -260,7 +261,7 @@ fn pool_recycles() {
 }
 
 #[test]
-fn keeps_issuing_shard() {
+fn keep_shard() {
     verify_issuer(None);
 
     let old = lb::Config::try_from(1).expect("old");
@@ -355,7 +356,7 @@ fn verify_issuer(keys: Option<(&lb::Key, lb::Cipher)>) {
                             && let Some(wire) =
                                 udp::recv(&socket, remote, &mut buffer).expect("client packet")
                         {
-                            if let Some(peer) = &mut accepted {
+                            let peer = if let Some(peer) = &mut accepted {
                                 if wire[0] & 0xf0 == 0xd0 {
                                     peer.read_early(
                                         wire,
@@ -372,9 +373,7 @@ fn verify_issuer(keys: Option<(&lb::Key, lb::Cipher)>) {
                                         .receive(wire, &socket, remote, None)
                                         .expect("handshake input");
                                 }
-                                if !early || received == 4 {
-                                    peer.send(&socket, remote).expect("server flight");
-                                }
+                                peer
                             } else {
                                 let packet = long::Admission::try_new(wire).expect("Initial");
                                 let dcid = packet.dcid().into_slice();
@@ -415,10 +414,13 @@ fn verify_issuer(keys: Option<(&lb::Key, lb::Cipher)>) {
                                     }
                                 };
                                 issued.push(entropy.try_into().expect("routed CID entropy"));
-                                let (mut peer, _) = packet::accept(
+                                let (peer, _) = packet::accept(
                                     &server, &params, local, None, packet, &socket, remote,
                                 )
                                 .expect("ClientHello");
+                                accepted.insert(peer)
+                            };
+                            if key.is_none() && !peer.wire.output[0].is_empty() {
                                 key = peer
                                     .tls
                                     .zero_rtt_keys()
@@ -426,10 +428,9 @@ fn verify_issuer(keys: Option<(&lb::Key, lb::Cipher)>) {
                                     .transpose()
                                     .expect("early key");
                                 assert_eq!(key.is_some(), early);
-                                if !early {
-                                    peer.send(&socket, remote).expect("first server flight");
-                                }
-                                accepted = Some(peer);
+                            }
+                            if !early || received == 4 {
+                                peer.send(&socket, remote).expect("server flight");
                             }
                         }
                         let mut turn = app.turn(bound)?;

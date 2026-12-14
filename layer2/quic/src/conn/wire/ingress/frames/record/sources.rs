@@ -7,7 +7,7 @@ use o3::buffer::{bytes, bytes::scope, hold, resident, storage};
 
 use crate::conn::wire::ingress::frames::record;
 use crate::errors::detail;
-use crate::stream::{self, retain};
+use crate::stream;
 use crate::wire::frame::body;
 use crate::wire::ranges::Mask;
 
@@ -86,7 +86,7 @@ impl<'d, P: packet::Backing, Y: resident::Payer, const ADAPTIVE: bool>
     Source<stream::RecvBuffer<'d, ADAPTIVE>> for (&scope::Selection<P>, packet::Retainer<'d, Y>)
 where
     P::Storage: provided::Frozen<'d, Payer = Y>,
-    <P::Storage as provided::Frozen<'d>>::Account: retain::Retain<'d>,
+    <P::Storage as provided::Frozen<'d>>::Account: stream::Registered<'d>,
 {
     type Backing = Storage<<P::Storage as provided::Frozen<'d>>::Account>;
 
@@ -124,7 +124,7 @@ impl<A> Storage<A> {
         payload: Payload<'_>,
     ) -> Result<stream::Projection<stream::RecvBuffer<'d, ADAPTIVE>>, detail::Projection>
     where
-        A: retain::Retain<'d>,
+        A: stream::Registered<'d>,
     {
         match self {
             Self::Driver { packet, base } => {
@@ -187,7 +187,7 @@ impl<A> Storage<A> {
     }
 }
 
-impl<'d, A: retain::Retain<'d>, const ADAPTIVE: bool> Backing<stream::RecvBuffer<'d, ADAPTIVE>>
+impl<'d, A: stream::Registered<'d>, const ADAPTIVE: bool> Backing<stream::RecvBuffer<'d, ADAPTIVE>>
     for Storage<A>
 {
     fn datagram(

@@ -11,14 +11,14 @@ use crate::{
 
 /// Validates every field before classifying aggregate ownership failures.
 pub(super) fn parse(
-    mut input: syn::DeriveInput,
+    input: &mut syn::DeriveInput,
     source: proc_macro2::TokenStream,
-) -> Result<Spec, Failure> {
+) -> Result<Spec<'_>, Failure> {
     use syn::{Data, Fields};
 
     use crate::manifold::attr;
 
-    Receiver::apply(&mut input);
+    Receiver::apply(input);
     attr::check(&input.attrs)?;
     let (core, driver, coord, lending) = options::parse(&mut input.attrs)?;
     let data = match &input.data {
@@ -38,15 +38,49 @@ pub(super) fn parse(
     };
 
     let brand = Brand::try_new(&input.generics, driver, source)?;
-    let mut owners = Vec::<Owner>::with_capacity(named.named.len());
+    let mut owners = Vec::with_capacity(named.named.len());
     let mut states = Vec::new();
+    let mut project = false;
     for field in &named.named {
-        let visible = if let Some(state) = State::parse(field)? {
-            states.push(state);
+        let mut dispatch = None;
+        let mut conflict = None;
+        let mut position = None;
+        let mut pins = [None; 2];
+        let mut apps = [None; 2];
+        for attr in &field.attrs {
+            let Some(path) = attr.path().get_ident() else {
+                continue;
+            };
+            if path == "dispatcher" {
+                if dispatch.replace(attr).is_some() {
+                    return Err(Failure::new(attr, App::DuplicateState));
+                }
+                continue;
+            }
+            let pair = if path == "pin" {
+                &mut pins
+            } else if path == "app" {
+                &mut apps
+            } else {
+                if path == "coordinate" {
+                    position.get_or_insert(attr);
+                    conflict.get_or_insert(attr);
+                } else if path == "manifold" {
+                    conflict.get_or_insert(attr);
+                }
+                continue;
+            };
+            conflict.get_or_insert(attr);
+            let index = usize::from(pair[0].is_some());
+            pair[index].get_or_insert(attr);
+        }
+        let visible = if let Some(attr) = dispatch {
+            states.push(State::parse(field, attr, conflict)?);
             true
         } else {
-            let owner = Owner::parse(field)?;
-            let visible = owner.is_control();
+            let owner = Owner::parse(field, position, pins, apps)?;
+            let visible = owner.control;
+            project |= visible;
             owners.push(owner);
             visible
         };
@@ -61,17 +95,18 @@ pub(super) fn parse(
         }
     }
     if lending {
-        if owners.len() != 2 || owners.iter().any(Owner::is_optional) {
+        let [head, tail] = owners.as_mut_slice() else {
+            return Err(Failure::new(&input.ident, App::Lifecycle));
+        };
+        if head.optional || tail.optional {
             return Err(Failure::new(&input.ident, App::Lifecycle));
         }
-        for (index, owner) in owners.iter_mut().enumerate() {
-            owner.loan(index == 0)?;
-        }
+        head.lend()?;
     }
 
     Ok(Spec {
-        name: input.ident,
-        generics: input.generics,
+        input,
+        project,
         owners,
         states,
         brand,

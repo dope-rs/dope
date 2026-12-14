@@ -1,3 +1,4 @@
+use dope_sys::io::reactor::submit::Slot;
 use std::{
     mem::size_of,
     os::fd::{AsFd, AsRawFd, BorrowedFd},
@@ -7,7 +8,7 @@ use std::{
 use dope_sys::{
     engine::{
         admit::{self, Context, Issued},
-        register::Interest,
+        register::{Interest, Source},
     },
     io::{
         file::{self, native},
@@ -24,7 +25,7 @@ use crate::{
     Backend,
     reactor::{
         buffers::GROUP,
-        op::{controls, files, sockets},
+        op::{files, sockets},
         sq::{self, entry::Command},
         types::OpenHow,
     },
@@ -39,7 +40,7 @@ where
     C: Context<Native = Backend, Key = T>,
     T: complete::Token,
 {
-    fn send(issued: Issued<Self, T, (sq::Fixed, Input<'_>)>) {
+    fn send(issued: Issued<Self, T, (Slot, Input<'_>)>) {
         let (vacancy, key, (slot, input)) = issued.into_parts();
         vacancy.push_send(sq::Descriptor::Fixed(slot), input, key);
     }
@@ -49,7 +50,7 @@ where
         vacancy.push_send(fd.into(), input, key);
     }
 
-    fn send_msg(issued: Issued<Self, T, (sq::Fixed, msg::Message<'_>)>) {
+    fn send_msg(issued: Issued<Self, T, (Slot, msg::Message<'_>)>) {
         let (vacancy, key, (slot, message)) = issued.into_parts();
         vacancy.push_msg(sq::Descriptor::Fixed(slot), message, key);
     }
@@ -59,7 +60,7 @@ where
         vacancy.push_msg(fd.into(), message, key);
     }
 
-    fn accept(issued: Issued<Self, T, (sq::Fixed, &mut addr::Storage)>) {
+    fn accept(issued: Issued<Self, T, (Slot, &mut addr::Storage)>) {
         let (vacancy, key, (listener, peer)) = issued.into_parts();
         let (address, length) = peer.prepare();
         let mut entry = sockets::accept::<false>(listener);
@@ -71,17 +72,7 @@ where
 
     fn poll_fd(issued: Issued<Self, T, (Permit, BorrowedFd<'_>)>) {
         let (vacancy, key, (_, fd)) = issued.into_parts();
-        let command = Command {
-            options: controls::options(Interest::Readable),
-            ..Command::default()
-        };
-        vacancy.push_file(
-            controls::POLL,
-            fd.as_raw_fd(),
-            sq::Flags::NONE,
-            key,
-            command,
-        );
+        vacancy.poll::<false>(Source::new(fd, Interest::Readable), key);
     }
 
     fn recv_fd(issued: Issued<Self, T, (Permit, BorrowedFd<'_>)>) {

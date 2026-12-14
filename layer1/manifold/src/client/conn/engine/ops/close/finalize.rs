@@ -23,7 +23,7 @@ type Failure<'w, 'd, P> = <<P as Spec<'w, 'd>>::App as app::Application<
 >>::Failure;
 
 pub(in crate::client) trait Finalize<'w, 'd: 'w, P: Spec<'w, 'd>>:
-    attempt::Control<'d, Link<'w, 'd, P>, P::Id> + Fail<'w, 'd, P, Failure<'w, 'd, P>>
+    attempt::Retire<'d, Link<'w, 'd, P>, P::Id> + Fail<'w, 'd, P, Failure<'w, 'd, P>>
 {
     type Time;
 

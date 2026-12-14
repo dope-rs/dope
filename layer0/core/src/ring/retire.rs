@@ -4,7 +4,7 @@ use dope_sys::{
     engine::Retirement,
     io::reactor::{
         event::{Reclaimed, Report},
-        submit::Target,
+        submit::Slot,
     },
     table::{closed::File, reclaim::Kind},
 };
@@ -21,7 +21,7 @@ pub(crate) fn submit<'d>(
     report: &mut impl Report<Event = crate::Reported>,
 ) -> Result<Poll<()>, crate::Reject> {
     let (slot, item) = pending.into_parts();
-    let slot = Target::from_le(slot.into_le24());
+    let slot = Slot::from_le(slot.into_le24());
     let result = engine.tuning.retire(&mut engine.ring, slot, &item)?;
     Ok(result.map(|state| settle(view, item, state, report)))
 }

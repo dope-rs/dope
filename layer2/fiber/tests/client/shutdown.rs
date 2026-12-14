@@ -15,8 +15,8 @@ use dope_fiber::net::{client::Plan, error::Write};
 use crate::common::network::rounds::client::{Runtime as _, shutdown::*};
 
 #[test]
-fn shutdown_preserves_write() {
-    TcpScript::with_many::<4, _>(
+fn keep_write() {
+    TcpScript::with_many::<4, _, _>(
         |streams| {
             for stream in streams {
                 let mut bytes = Vec::new();

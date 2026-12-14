@@ -1,9 +1,10 @@
+use crate::table::token::{Frame, Tune, host};
 /// Classified kernel identity before binding it to its owning domain.
-pub enum Decoded<K, R, F, T> {
-    Close(R),
-    Framework(F),
-    Flight(K),
-    CancelFlight(K),
-    CancelTuning(T),
+pub enum Decoded<C: host::Context> {
+    Close(C::Returned),
+    Framework(Frame<C>),
+    Flight(C::Key),
+    CancelFlight(C::Key),
+    CancelTuning(Tune<C::Slot>),
     Invalid,
 }

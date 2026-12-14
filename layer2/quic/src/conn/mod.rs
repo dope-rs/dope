@@ -20,10 +20,12 @@ pub mod scope;
 pub mod stream;
 pub mod wire;
 
+use crate::wire::ranges::Mask;
 pub(in crate::conn) use machine::Protocol;
 pub(crate) use machine::Reset;
 pub use machine::{Machine, packets::Packets};
-use wire::{ingress::frames::record, scratch};
+use stream::resident::slot::store::recv::map;
+use wire::ingress::frames::record;
 
 pub(in crate::conn) struct ReceiveState<B: Recv> {
     pub(in crate::conn) packet_numbers: numbers::Spaces,
@@ -185,13 +187,25 @@ impl<const TRACKED: usize> Effects<TRACKED> {
 
 /// Bounded scratch storage for one serialized receive lane.
 pub struct Workspace {
-    pub(in crate::conn) storage: scratch::Scratch,
+    records: record::Storage,
+    buffers: Buffers,
+}
+
+struct Buffers {
+    ranges: Mask,
+    crypto: record::Scratch,
+    streams: map::Storage,
 }
 
 impl Workspace {
     pub fn try_new() -> Result<Self, alloc::Error> {
         Ok(Self {
-            storage: scratch::Scratch::try_new()?,
+            records: record::Storage::try_new()?,
+            buffers: Buffers {
+                ranges: Mask::try_new()?,
+                crypto: record::Scratch::try_new()?,
+                streams: map::Storage::try_new()?,
+            },
         })
     }
 }
@@ -312,4 +326,10 @@ const _: () = {
     assert!(mem::size_of::<PeerState>() == mem::size_of::<Baseline>());
     assert!(mem::align_of::<PeerState>() == mem::align_of::<Baseline>());
 };
-const _: () = assert!(mem::size_of::<Workspace>() == mem::size_of::<scratch::Scratch>());
+const _: () = assert!(
+    mem::size_of::<Workspace>()
+        == mem::size_of::<record::Storage>()
+            + mem::size_of::<Mask>()
+            + mem::size_of::<record::Scratch>()
+            + mem::size_of::<map::Storage>()
+);

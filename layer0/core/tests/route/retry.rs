@@ -1,4 +1,5 @@
 use crate::common::{
+    UDP_CFG,
     contract::reclaim::Canceled,
     driver::{CancelQueue, FullQueue, Native as _, Quiesce as _, SYNC_CLOSE, SocketQueue},
     wake::Seen,
@@ -29,7 +30,7 @@ const QUEUE: Config =
     Config::for_profile::<profile::Datagram<64, 2048>>().with_queues(QueueLayout::fixed::<8, 8>());
 
 #[test]
-fn full_queue_retries_once() {
+fn retry_full() {
     let config = QUEUE.with_queues(QueueLayout::fixed::<8, 16>());
     for wait in [false, true] {
         let mut reports = Reports::new(config, [<KeyTag<0> as Tag>::ROUTE]);
@@ -67,11 +68,10 @@ fn full_queue_retries_once() {
 }
 
 #[test]
-fn receive_then_cancel() {
-    let config = Config::for_profile::<profile::Datagram<2, 8>>();
-    let mut reports = Reports::new(config, [<KeyTag<0> as Tag>::ROUTE]);
+fn cancel_recv() {
+    let mut reports = Reports::new(UDP_CFG, [<KeyTag<0> as Tag>::ROUTE]);
     let peer = UdpSocket::bind(crate::common::LOCALHOST).expect("sender");
-    Executor((), config)
+    Executor((), UDP_CFG)
         .try_run(&mut reports, |core, _: &mut (), _| {
             let (_, driver, schedule) = core.split();
             let (socket, addr) = Install::bind_udp(
@@ -126,7 +126,7 @@ fn receive_then_cancel() {
 }
 
 #[test]
-fn cancel_retries_once() {
+fn retry_cancel() {
     let mut reports = Reports::new(QUEUE, [<KeyTag<0> as Tag>::ROUTE]);
     Executor((), QUEUE)
         .try_run(&mut reports, |core, _: &mut (), _| {
@@ -220,7 +220,7 @@ fn cancel_retries_once() {
 }
 
 #[test]
-fn socket_retries_once() {
+fn retry_sock() {
     use o3::depot::array::Vec;
 
     let peer = UdpSocket::bind(crate::common::LOCALHOST).expect("connect peer");

@@ -1,20 +1,28 @@
-use o3::mem::quota;
 use std::{convert::Infallible, fmt::Debug, mem, os::fd::OwnedFd, task, time};
 
-use o3::{base::num::bounded, depot::capacity, mem::slot::Occupied};
+use o3::{
+    base::num::bounded,
+    buffer::storage::provided::native,
+    depot::capacity,
+    mem::{
+        quota,
+        slot::{self, Fork, Occupied},
+    },
+};
 
 use crate::{
+    engine::{admit::Boot, ring::config::Build},
     io::{
-        reactor::complete,
-        socket::{self, accept},
+        Close,
+        reactor::{complete, submit::Slot},
+        socket::{self, Prepare, accept, route},
     },
-    memory::buffer,
+    memory::{self, buffer},
     ring::{cqe, enter},
     table,
 };
 
 pub mod admit;
-pub mod raw;
 pub mod register;
 pub mod ring;
 pub mod shutdown;
@@ -33,6 +41,85 @@ impl<'p, P, D, C, R> From<Result<P, Occupied<'p, C>>> for Rejected<'p, P, D, C, 
             Err(state) => Self::Cleanup(state),
         }
     }
+}
+
+type Setup<S, T, Q> = Recovery<<S as Native>::Kept<T>, <S as Native>::Freed<T>, Q>;
+
+type Opened<'p, S, T, Q> = Result<
+    Boot<(
+        <S as Native>::Ring<T>,
+        <S as Native>::Pool,
+        slot::Vacant<'p, Q>,
+    )>,
+    Rejected<
+        'p,
+        <S as Native>::Refuse<T>,
+        (<S as Native>::Removed, Slot),
+        <S as Native>::Kept<T>,
+        <S as Native>::Freed<T>,
+    >,
+>;
+
+/// Backing for the one recovery owner a native construction can return.
+#[repr(transparent)]
+pub struct Recovery<C, R, Q = ()>(mem::MaybeUninit<Fork<C, Fork<R, Q>>>);
+
+impl<C, R, Q> Default for Recovery<C, R, Q> {
+    fn default() -> Self {
+        Self(mem::MaybeUninit::uninit())
+    }
+}
+
+impl<C, R, Q> Recovery<C, R, Q> {
+    pub fn ready<T, P>(&mut self, ring: T, pool: P) -> Boot<(T, P, slot::Vacant<'_, Q>)> {
+        let place = slot::Vacant::new(&mut self.0).after::<(), Q>();
+        Boot::new((ring, pool, place))
+    }
+
+    pub fn cleanup_slot(&mut self) -> slot::Vacant<'_, C> {
+        slot::Vacant::new(&mut self.0).after::<(), C>()
+    }
+
+    pub fn cleanup<P, D>(&mut self, state: C) -> Rejected<'_, P, D, C, R> {
+        Rejected::Cleanup(self.cleanup_slot().insert(state))
+    }
+
+    pub fn release<P, D>(&mut self, state: R) -> Rejected<'_, P, D, C, R> {
+        Rejected::Release(
+            slot::Vacant::new(&mut self.0)
+                .after::<(), R>()
+                .insert(state),
+        )
+    }
+}
+
+pub trait Native: Prepare + route::Source {
+    const SYNC_CLOSE: bool;
+
+    type Ring<T: complete::Token>: Port<T, Error = Self::Poll>
+        + Install<Slot, Self::Handle, Error = Self::Update>
+        + for<'a> Install<Slot, Self::Lease<'a>, Error = Self::Update>
+        + Close;
+    type Poll;
+    type Update;
+    type Pool: memory::Context + native::raw::Context;
+    type Refuse<T: complete::Token>: Copy;
+    type Removed: Copy;
+    type Kept<T: complete::Token>: memory::Cleanup<Self::Refuse<T>>;
+    type Freed<T: complete::Token>: memory::Cleanup<(Self::Removed, Slot)>;
+    type Stopped<T: complete::Token>: shutdown::Cleanup;
+
+    fn try_new<'p, T, Q>(
+        config: Build,
+        recovery: &'p mut Setup<Self, T, Q>,
+    ) -> Opened<'p, Self, T, Q>
+    where
+        T: complete::Token;
+
+    fn try_stop<T: complete::Token>(
+        ring: Self::Ring<T>,
+        context: Self::Pool,
+    ) -> Result<(), Self::Stopped<T>>;
 }
 
 pub trait Inputs: Copy {
@@ -132,9 +219,8 @@ pub trait Port<T: complete::Token>: buffer::Release {
     type Retirement: Default + Into<Retirement>;
     type Reject: Copy + Eq + Debug;
     type Rest: IntoIterator<Item = Option<Self::Error>>;
-    type Slot: Copy + Eq;
     type Error;
-    type Queue<'a>: Queue<'a, T, Slot = Self::Slot, Reject = Self::Reject, Retirement = Self::Retirement>
+    type Queue<'a>: Queue<'a, T, Reject = Self::Reject, Retirement = Self::Retirement>
     where
         Self: 'a;
 
@@ -186,16 +272,15 @@ impl From<()> for Retirement {
 }
 
 pub trait Queue<'a, T: complete::Token>: Sized {
-    type Slot: Copy + Eq;
     type Reject: Copy;
-    type Vacancy: admit::Service<T, Slot = Self::Slot, Reject = Self::Reject>;
-    type Chain<const N: usize>: admit::Chain<T, N, Slot = Self::Slot>;
+    type Vacancy: admit::Service<T, Reject = Self::Reject>;
+    type Chain<const N: usize>: admit::Chain<T, N>;
     type Entry;
     type Retirement: Default + Into<Retirement>;
 
     fn try_retire(
         self,
-        _: Self::Slot,
+        _: Slot,
         entry: Self::Entry,
     ) -> Result<task::Poll<Self::Retirement>, admit::Error<Self::Reject>> {
         self.try_submit(&[entry])

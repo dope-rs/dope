@@ -1,3 +1,4 @@
+use crate::common::UDP_CFG;
 use std::{cell::Cell, time::Duration};
 
 use crate::common::driver::{
@@ -12,21 +13,18 @@ use dope_core::{
     driver::{
         route::{KeyTag, Tag, indices::SlotIndex},
         schedule::ready,
-        settings::{self, Config},
+        settings,
     },
     executor::{root::Runner as _, session::PROPAGATE},
 };
-use dope_test::{
-    harness::Executor,
-    setup::{profile, support::Targets as _},
-};
+use dope_test::{harness::Executor, setup::support::Targets as _};
 
 type Route = KeyTag<0>;
 type Fixed = KeyTag<0, kind::Accept>;
 
 /// Reuses the native slot before host close dispatch and rejects stale readiness.
 #[test]
-fn multishot_slot_reuse() {
+fn reuse_slot() {
     use dope_core::{
         Backend, Errno,
         dope_sys::io::socket::option::Source as _,
@@ -34,8 +32,7 @@ fn multishot_slot_reuse() {
         io::socket::raw::Endpoint as _,
     };
 
-    let config = Config::for_profile::<profile::Datagram<2, 8>>()
-        .with_files(settings::FileSlots::fixed::<1, 2>());
+    let config = UDP_CFG.with_files(settings::FileSlots::fixed::<1, 2>());
     Executor::audit(config, [Fixed::ROUTE], |core, _: &mut (), _| {
         let driver = core.split().1;
         let target = driver.driver_ref().tuned_target::<Fixed>(SlotIndex::ZERO);
@@ -137,7 +134,7 @@ fn multishot_slot_reuse() {
 }
 
 #[test]
-fn polls_owned_streams() {
+fn poll_strms() {
     use dope_core::{
         Errno,
         dope_sys::io::socket::addr,
@@ -161,10 +158,7 @@ fn polls_owned_streams() {
             claim::Claim::new(settings::Routes::singleton::<Route>()).streams(Slots::fixed::<2>()),
         )
         .expect("stream claim")
-        .apply_to(
-            Config::for_profile::<profile::Datagram<2, 8>>()
-                .with_files(settings::FileSlots::fixed::<0, 1>()),
-        )
+        .apply_to(UDP_CFG.with_files(settings::FileSlots::fixed::<0, 1>()))
         .expect("stream config");
     Executor::audit(config, [Route::ROUTE], |core, _: &mut (), _| {
         let driver = core.split().1;

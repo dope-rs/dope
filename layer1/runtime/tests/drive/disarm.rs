@@ -22,7 +22,7 @@ use dope_test::{
 };
 
 #[test]
-fn install_retains_disarm() {
+fn keep_disarm() {
     use o3::buffer::{
         resident,
         storage::provided::{self, Arenas as _},
@@ -84,7 +84,7 @@ fn install_retains_disarm() {
 }
 
 #[test]
-fn timeout_reuses_session() {
+fn reuses_run() {
     let cause = Errno::try_from(libc::EPERM).expect("permission errno");
     Executor::audit::<route::Route, 0, ()>(PROFILE_CONFIG, [], |session, _, _| {
         Observer::<0, true>::timeout(session, Some(cause));
@@ -104,7 +104,7 @@ fn timeout_reuses_session() {
 }
 
 #[test]
-fn lending_disarm_drop() {
+fn drop_client() {
     let mut reports = Reports::new::<route::Route>(PROFILE_CONFIG, []);
     let events = Cell::new(0);
     let cause = Errno::try_from(libc::EPERM).expect("permission errno");
@@ -146,7 +146,7 @@ fn lending_disarm_drop() {
 }
 
 #[test]
-fn resume_failure_output() {
+fn keep_out() {
     let count = NonZero::new(schedule::LIMIT + 1).expect("excess");
     for failure in [
         executor::raw::ParkError::Overflow,

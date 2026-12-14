@@ -1,7 +1,7 @@
 use dope_core::io::{fs, transfer};
 
 #[test]
-fn reports_overflow() {
+fn see_overflow() {
     let offset = fs::Offset::fixed::<{ i64::MAX as u64 - 3 }>();
     let length = transfer::Len::fixed::<7>();
     assert!(offset.checked_add(length).is_err());

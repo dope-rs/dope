@@ -43,7 +43,7 @@ use {
 };
 
 #[test]
-fn wait_keeps_deadlines() {
+fn keep_wait() {
     for (draining, abandon, quota) in [
         (false, false, false),
         (true, false, false),
@@ -196,7 +196,7 @@ fn wait_keeps_deadlines() {
 }
 
 #[test]
-fn shutdown_keeps_deadline() {
+fn keep_on_stop() {
     let entered = Gate::new();
     let release = Gate::new();
     let gates: [LocalGate; 2] = Default::default();

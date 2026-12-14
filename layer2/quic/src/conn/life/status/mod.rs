@@ -59,32 +59,28 @@ impl<'conn, 'd, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>
     }
 
     pub fn try_open(&self, id: Id) -> Result<bool, Error> {
-        Access::Send.check(id, self.conn.peer.local)?;
+        let stream = Access::Send.check(id, self.conn.peer.local)?;
         let streams = &self.conn.streams;
-        if !streams.can_access(id, Access::Send) {
+        if !streams.can_access(stream, Access::Send) {
             return Ok(false);
         }
-        Ok(streams
-            .transmit
-            .map
-            .find(id, &streams.resident)
-            .map_or_else(
-                || id.initiator() != self.conn.peer.local && !streams.is_send_done(id),
-                |entry| matches!(entry.phase(), queue::Phase::Open),
-            ))
+        Ok(match streams.transmit.map.find(id, &streams.resident) {
+            Some(entry) => matches!(entry.phase(), queue::Phase::Open),
+            None => !stream.is_local() && !streams.closed.is_send_done(stream),
+        })
     }
 
     pub fn try_done(&self, id: Id) -> Result<bool, Error> {
-        Access::Send.check(id, self.conn.peer.local)?;
+        let stream = Access::Send.check(id, self.conn.peer.local)?;
         let streams = &self.conn.streams;
-        if streams.is_send_done(id) {
+        if streams.closed.is_send_done(stream) {
             return Ok(true);
         }
         Ok(match streams.transmit.map.find(id, &streams.resident) {
             Some(entry) => matches!(entry.phase(), queue::Phase::Acked),
             None => {
-                id.initiator() == streams.local()
-                    && id.number() < *id.direction().bind(&streams.local_initiated.opened)
+                stream.is_local()
+                    && stream.number() < *stream.direction().bind(&streams.local_initiated.opened)
             }
         })
     }

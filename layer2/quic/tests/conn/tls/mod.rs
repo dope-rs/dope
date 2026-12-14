@@ -1,6 +1,6 @@
 use crate::assert_live;
 use crate::common::peer::udp::{self, recv};
-use crate::common::suite::drive::{Step, WAIT, once, until, wait_for};
+use crate::common::suite::drive::{Step, WAIT, once, try_deadline, until, wait_for};
 mod keys;
 
 use crate::common::{
@@ -39,7 +39,7 @@ use rustls::{client::Resumption, server::ServerSessionMemoryCache};
 use std::{net::Ipv4Addr, num::NonZero, sync::Arc, time::Duration};
 
 #[test]
-fn reserves_max_parameters() {
+fn reserve_max() {
     let maximum = param::Codec::decode(&[10, 1, 20, 11, 2, 0x7f, 0xff, 12, 0])
         .expect("maximum ACK settings and disabled migration")
         .to_builder()
@@ -66,7 +66,7 @@ fn reserves_max_parameters() {
 }
 
 #[test]
-fn recycles_client_leases() {
+fn reuse_client() {
     use dope_tls::config::keys::Identity;
 
     let (identity, key) = peer::raw(0x4a).expect("raw identity");
@@ -117,14 +117,10 @@ fn recycles_client_leases() {
     let peer = socket.local_addr().expect("server address");
     let sinkaddr = capture.local_addr().expect("ticket capture address");
     recovery::Teardown::new([Id::fixed::<0>()])
-        .try_run(Executor((), settings), |core, [d0], seeds| {
+        .run(Executor((), settings), |core, [d0], seeds| {
             let (endpoint, timeout) = {
                 let driver = core.driver();
-                let timeout = driver
-                    .driver_ref()
-                    .clock()
-                    .now()
-                    .try_add(Duration::from_secs(5))
+                let timeout = try_deadline(driver.driver_ref(), Duration::from_secs(5))
                     .expect("pool deadline");
                 let endpoint = plan
                     .bind::<_, owner::Pooled<'_>>(Auth::default(), driver, seeds.0, d0)
@@ -393,12 +389,11 @@ fn recycles_client_leases() {
                 })
                 .expect("native retirement");
         })
-        .expect("driver retirement")
-        .expect("endpoint retirement");
+        .expect("driver and endpoint retirement");
 }
 
 #[test]
-fn recycles_server_leases() {
+fn reuse_server() {
     use dope_tls::config::keys::Identity;
 
     let (identity, key) = peer::raw(0x39).expect("raw identity");
@@ -440,15 +435,11 @@ fn recycles_server_leases() {
     let socket = Socket::bind(BIND).expect("client socket");
     socket.nonblock(true);
     recovery::Teardown::new([Id::fixed::<0>()])
-        .try_run(Executor((), settings), |core, [d0], seeds| {
+        .run(Executor((), settings), |core, [d0], seeds| {
             let mut relaylog = relay::Events::default();
             let (endpoint, timeout) = {
                 let driver = core.driver();
-                let timeout = driver
-                    .driver_ref()
-                    .clock()
-                    .now()
-                    .try_add(Duration::from_secs(5))
+                let timeout = try_deadline(driver.driver_ref(), Duration::from_secs(5))
                     .expect("pool deadline");
                 let endpoint = plan
                     .bind(BIND, &servers, &mut relaylog, driver, seeds.0, d0)
@@ -587,6 +578,5 @@ fn recycles_server_leases() {
                 relaylog.received
             );
         })
-        .expect("driver retirement")
-        .expect("endpoint retirement");
+        .expect("driver and endpoint retirement");
 }

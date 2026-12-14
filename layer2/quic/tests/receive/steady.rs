@@ -2,11 +2,10 @@ use crate::assert_live;
 use crate::common::suite::drive::{Step, WAIT, until, wait_for};
 use crate::common::{
     runtime::{self, gso},
-    suite::peers::config::Parameters as _,
+    suite::peers::config,
 };
 use dope_quic::{
     conn::{
-        life::options::Options,
         scope::Access,
         stream::{Error, Event, id::Identity},
     },
@@ -36,10 +35,10 @@ fn read_into<'conn>(
 
 /// Complete the STOP/RESET ACK edge even when compact headers coalesce controls.
 #[test]
-fn reuses_receive_slots() -> Result<(), runtime::Error> {
-    gso::Pair::try_run(
-        Options::try_recv().expect("server receive bounds"),
-        Options::try_recv().expect("client receive bounds"),
+fn reuse_slots() -> Result<(), runtime::Error> {
+    gso::try_run(
+        config::uni(64, 2).expect("server receive bounds"),
+        config::uni(64, 2).expect("client receive bounds"),
         Duration::from_secs(30),
         |app, server, client, bound| {
             let mut received = Vec::with_capacity(129);

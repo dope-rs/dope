@@ -52,14 +52,10 @@ pub mod send;
 pub mod side;
 pub mod switch;
 
-pub trait Configure: settings::Resource {
-    fn configured(&self) -> Result<settings::Config, errors::Claim>;
-}
-impl<T: settings::Resource> Configure for T {
-    fn configured(&self) -> Result<settings::Config, errors::Claim> {
-        Needs::from_tree(self)
-            .and_then(|needs| needs.apply_to(settings::Config::for_profile::<timing::Balanced>()))
-    }
+pub(crate) fn configured(
+    plan: &impl settings::Resource,
+) -> Result<settings::Config, errors::Claim> {
+    Needs::from_tree(plan)?.resolve::<timing::Balanced>()
 }
 
 pub mod connect;

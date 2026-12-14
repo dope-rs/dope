@@ -40,7 +40,7 @@ use dope_test::{
 use o3::buffer::storage;
 
 #[test]
-fn releases_on_send_abort() {
+fn free_on_stop() {
     for (direct, abort, expected) in [
         (0, false, handler::Disposition::Sent),
         (1, false, handler::Disposition::Sent),
@@ -94,7 +94,7 @@ fn releases_on_send_abort() {
 }
 
 #[test]
-fn deferred_recv_at_close() {
+fn defer_read() {
     use crate::common::manifold::{
         client::switch::terminal::queued, listener::coupled::QUEUED_BODY,
     };
@@ -115,7 +115,6 @@ fn deferred_recv_at_close() {
                 ..Default::default()
             });
     let settings = setup.settings::<KeyTag<0>, Env>().expect("listener layout");
-    let mut reports = Reports::new(settings, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
     let fault = queued::State::try_reset().expect("receive reset");
     let app = App::<Fixed, true> {
         _native: Default::default(),
@@ -133,8 +132,10 @@ fn deferred_recv_at_close() {
     let released = app.released.clone();
     let retired = app.retired.clone();
     let events = Rc::clone(&app.events);
-    Executor((), settings)
-        .try_run(&mut reports, |session, domains, seed| {
+    Executor::audit(
+        settings,
+        [<FrameworkTag<kind::Any> as Tag>::ROUTE],
+        |session, domains, seed| {
             let watch = listener::Watch::new();
             let inner = setup
                 .try_build::<KeyTag<0>, _, Env, _>(
@@ -162,9 +163,8 @@ fn deferred_recv_at_close() {
                     case.reach(&retired, 1);
                 })
                 .expect("normal close");
-        })
-        .expect("native lifecycle");
-    reports.assert_empty();
+        },
+    );
     fault.assert_reset();
     assert_eq!((closed.hits(), retired.hits()), (1, 1));
     let events = events.values().expect("retirement events");
@@ -178,7 +178,7 @@ fn deferred_recv_at_close() {
 }
 
 #[test]
-fn header_credit() {
+fn bill_hdr() {
     let body = &[0x5a; 2 * 1024 * 1024];
     let seen = Writes::default();
     Writes::assert_reply(
@@ -206,7 +206,7 @@ fn header_credit() {
 }
 
 #[test]
-fn rejects_missing_capacity() {
+fn deny_empty() {
     let seen = Writes::default();
     assert!(matches!(
         rejected_egress(Credit::fixed::<1, { write::HEADER_CAPACITY as u32 - 1 }>(), Bounded(&seen)),
@@ -268,7 +268,7 @@ where
 }
 
 #[test]
-fn stored_custody() {
+fn store_owner() {
     use crate::common::manifold::listener::finish::teardown::Teardown;
 
     let released = Gate::new();

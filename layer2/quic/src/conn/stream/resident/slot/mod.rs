@@ -4,8 +4,7 @@ use o3::{
     base::num::Generation,
     depot::queue::{indexed::keyed, links::Index},
 };
-pub(in crate::conn) use occupied::Occupied;
-pub(in crate::conn) use table::Table;
+use store::recv;
 
 use crate::{conn, wire::stream};
 
@@ -67,6 +66,9 @@ impl Vacancy {
 const MAX_GENERATION: u32 = u32::MAX;
 
 pub(in crate::conn) trait Reusable {
+    type Side;
+    type Auxiliary: Default;
+    type Plane: Policy;
     type Layout: keyed::Schedule;
     type Init;
 
@@ -79,27 +81,6 @@ pub(in crate::conn) trait Recycle {
 
     fn recycle(self, value: &mut Self::Value);
 }
-
-#[repr(transparent)]
-pub(in crate::conn) struct Id<Side>(stream::Id, marker::PhantomData<fn() -> Side>);
-
-impl<Side> Id<Side> {
-    pub(in crate::conn) const fn new(id: stream::Id) -> Self {
-        Self(id, marker::PhantomData)
-    }
-
-    pub(in crate::conn) const fn id(self) -> stream::Id {
-        self.0
-    }
-}
-
-impl<Side> Clone for Id<Side> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<Side> Copy for Id<Side> {}
 
 #[repr(C)]
 #[derive(Debug)]
@@ -164,11 +145,10 @@ impl Capacity {
     }
 }
 
-const _: () = assert!(std::mem::size_of::<Id<()>>() == std::mem::size_of::<u64>());
 const _: () = assert!(std::mem::size_of::<Handle<()>>() == std::mem::size_of::<u64>());
 const _: () = assert!(std::mem::size_of::<Option<Handle<()>>>() == std::mem::size_of::<u64>());
 const _: () = assert!(
-    std::mem::size_of::<Occupied<'static, (), store::recv::Entry<Vec<u8>>, ()>>()
+    std::mem::size_of::<store::Occupied<'static, recv::Entry<Vec<u8>>>>()
         == 2 * std::mem::size_of::<usize>()
 );
 const _: () =
@@ -178,6 +158,3 @@ const _: () = assert!(std::mem::size_of::<Option<Index>>() == 4);
 const _: () = assert!(std::mem::size_of::<Vacancy>() == 4);
 const _: () = assert!(std::mem::size_of::<Option<Free>>() == 4);
 const _: () = assert!(std::mem::size_of::<Node<u64, u64>>() == 32);
-
-mod occupied;
-mod table;

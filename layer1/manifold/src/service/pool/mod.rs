@@ -415,14 +415,9 @@ where
         &mut self,
         key: attempt::Id<'d, ID>,
         token: &region::Token<region::Identity<'d, 1>>,
-    ) -> Result<attempt::Connection, Self::Error> {
-        Ok(match self.dialer.attached(key, token, &self.feedback) {
-            attempt::Connection::Applied(_) => attempt::Connection::Applied(()),
-            attempt::Connection::Stale => attempt::Connection::Stale,
-            attempt::Connection::Disabled => attempt::Connection::Disabled,
-            attempt::Connection::Retired => attempt::Connection::Retired,
-            attempt::Connection::Exhausted => attempt::Connection::Exhausted,
-        })
+    ) -> Result<(), attempt::Connection> {
+        self.dialer.attached(key, token, &self.feedback)?;
+        Ok(())
     }
 
     fn activation<'source>(
@@ -457,14 +452,8 @@ where
         &mut self,
         key: attempt::Id<'d, ID>,
         token: &region::Token<region::Identity<'d, 1>>,
-    ) -> Result<attempt::Connection<Self::Target>, Self::Error> {
-        Ok(match self.dialer.attached(key, token, &self.feedback) {
-            attempt::Connection::Applied(peer) => attempt::Connection::Applied(*peer),
-            attempt::Connection::Stale => attempt::Connection::Stale,
-            attempt::Connection::Disabled => attempt::Connection::Disabled,
-            attempt::Connection::Retired => attempt::Connection::Retired,
-            attempt::Connection::Exhausted => attempt::Connection::Exhausted,
-        })
+    ) -> Result<Self::Target, attempt::Connection> {
+        self.dialer.attached(key, token, &self.feedback).copied()
     }
 
     fn activation<'source>(

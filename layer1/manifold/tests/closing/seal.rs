@@ -32,7 +32,7 @@ use {
 };
 
 #[test]
-fn drains_existing() {
+fn drain_active() {
     for per_ip in [None, Some(PerIp::fixed::<4>())] {
         let mut config = One::config();
         config.connections = Capacity::fixed::<4>();

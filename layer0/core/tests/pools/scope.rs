@@ -1,17 +1,13 @@
-use crate::common::driver::Quiesce as _;
+use crate::common::{UDP_CFG, driver::Quiesce as _};
 
-use dope_core::driver::{
-    route::{KeyTag, lease},
-    settings::Config,
-};
-use dope_test::{alloc::Tracker, harness::Executor, setup::profile};
+use dope_core::driver::route::{KeyTag, lease};
+use dope_test::{alloc::Tracker, harness::Executor};
 
 #[test]
-fn quiesces_without_alloc() {
-    let config = Config::for_profile::<profile::Datagram<2, 8>>();
-    let receive = config.receive();
+fn drain_free() {
+    let receive = UDP_CFG.receive();
     for live in [false, true] {
-        Executor((), config)
+        Executor((), UDP_CFG)
             .try_clean(|core, _: &mut (), seed| {
                 if live {
                     let (_, routes) = seed.split();

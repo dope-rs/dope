@@ -2,14 +2,13 @@ use crate::reactor::register::owned;
 use dope_sys::{
     io::{Close, reactor::complete},
     kernel,
-    memory::buffer,
     probe::{State, Stopped, cleanup::Failure},
     ring::map::{Storage, Unmap},
 };
 use o3::mem::slot;
 
 use crate::{
-    Probe, ProbeFault, Ring, error,
+    Observed, Probe, ProbeFault, Ring, error,
     reactor::{
         Held,
         buffers::{cleanup, probe::Canary},
@@ -20,22 +19,21 @@ use crate::{
 type Closed<S> = <S as Close>::State;
 type Error<T> = Failure<Storage<kernel::Errno<error::Unmap>>, ProbeFault<T>>;
 type Retained<T, F> = Stage<T, cleanup::Pending, F>;
-
-pub(in crate::reactor::ring) struct Recovery<T: complete::Token, L: buffer::Canary, P> {
+pub(in crate::reactor::ring) struct Recovery<T: complete::Token, P> {
     primary: P,
-    state: Pending<T, L>,
+    state: Pending<T>,
 }
 
-enum Pending<T: complete::Token, L: buffer::Canary> {
+enum Pending<T: complete::Token> {
     File(Held<ring::Closing<T>, owned::Occupied>),
-    Session(Closed<Session<T, Canary<L>>>),
-    Receive(Closed<Session<T, Canary<L>, owned::Occupied>>),
-    Socket(Closed<Session<T, Canary<L>, Direct>>),
+    Session(Closed<Session<T, Canary>>),
+    Receive(Closed<Session<T, Canary, owned::Occupied>>),
+    Socket(Closed<Session<T, Canary, Direct>>),
     Option(Stopped<Retained<T, Direct>, ProbeFault<T>>),
     Cancel(Stopped<Retained<T, owned::Occupied>, ProbeFault<T>>),
 }
 
-impl<T: complete::Token, L: buffer::Canary, P: Copy> Recovery<T, L, P> {
+impl<T: complete::Token, P: Copy> Recovery<T, P> {
     pub(in crate::reactor::ring) fn primary(&self) -> P {
         self.primary
     }
@@ -50,139 +48,108 @@ impl<T: complete::Token, L: buffer::Canary, P: Copy> Recovery<T, L, P> {
             Pending::Cancel(stopped) => Failure::Wait(stopped.cause),
         }
     }
+
     pub(in crate::reactor::ring) fn file<'p>(
-        ring: Ring<T>,
+        result: Result<(), Held<ring::Closing<T>, owned::Occupied>>,
         primary: P,
-        file: owned::Occupied,
-        slot: slot::Vacant<'p, Resources<T, L, P>>,
-    ) -> Stored<'p, T, L, P> {
-        let closed = ring.try_close().map_err(|ring| Held::new(ring, file));
-        Self::closed(closed, primary, Pending::File, slot)
+        slot: slot::Vacant<'p, Resources<T, P>>,
+    ) -> Stored<'p, T, P> {
+        Self::closed(result.map_err(Pending::File), primary, slot)
     }
 
     pub(in crate::reactor::ring) fn session<'p>(
-        state: Session<T, Canary<L>>,
+        state: Session<T, Canary>,
         primary: P,
-        slot: slot::Vacant<'p, Resources<T, L, P>>,
-    ) -> Stored<'p, T, L, P> {
-        Self::closed(state.try_close(), primary, Pending::Session, slot)
+        slot: slot::Vacant<'p, Resources<T, P>>,
+    ) -> Stored<'p, T, P> {
+        Self::closed(state.try_close().map_err(Pending::Session), primary, slot)
     }
 
     pub(in crate::reactor::ring) fn receive<'p>(
-        state: Session<T, Canary<L>, owned::Occupied>,
-        stopped: Stopped<State<(), Probe>, P>,
-        slot: slot::Vacant<'p, Resources<T, L, P>>,
-    ) -> Stored<'p, T, L, P> {
-        Self::pending(state, stopped, Pending::Cancel, Pending::Receive, slot)
+        (mut state, phase): Retained<T, owned::Occupied>,
+        observed: Option<Observed<T>>,
+        primary: P,
+        slot: slot::Vacant<'p, Resources<T, P>>,
+    ) -> Stored<'p, T, P> {
+        let result = match Self::cancel(state.ring(), phase, observed) {
+            Ok(()) => state.try_close().map_err(Pending::Receive),
+            Err(failure) => Err(Pending::Cancel(Stopped {
+                state: (state, failure.state),
+                cause: failure.cause,
+            })),
+        };
+        Self::closed(result, primary, slot)
     }
 
     pub(in crate::reactor::ring) fn socket<'p>(
-        state: Session<T, Canary<L>, Direct>,
+        state: Session<T, Canary, Direct>,
         primary: P,
-        slot: slot::Vacant<'p, Resources<T, L, P>>,
-    ) -> Stored<'p, T, L, P> {
-        Self::closed(state.try_close(), primary, Pending::Socket, slot)
+        slot: slot::Vacant<'p, Resources<T, P>>,
+    ) -> Stored<'p, T, P> {
+        Self::closed(state.try_close().map_err(Pending::Socket), primary, slot)
     }
 
     pub(in crate::reactor::ring) fn option<'p>(
-        state: Session<T, Canary<L>, Direct>,
-        stopped: Stopped<State<(), Probe>, P>,
-        slot: slot::Vacant<'p, Resources<T, L, P>>,
-    ) -> Stored<'p, T, L, P> {
-        Self::pending(state, stopped, Pending::Option, Pending::Socket, slot)
+        (mut state, phase): Retained<T, Direct>,
+        observed: Option<Observed<T>>,
+        primary: P,
+        slot: slot::Vacant<'p, Resources<T, P>>,
+    ) -> Stored<'p, T, P> {
+        let result = match Self::cancel(state.ring(), phase, observed) {
+            Ok(()) => state.try_close().map_err(Pending::Socket),
+            Err(failure) => Err(Pending::Option(Stopped {
+                state: (state, failure.state),
+                cause: failure.cause,
+            })),
+        };
+        Self::closed(result, primary, slot)
     }
 
     pub(in crate::reactor::ring) fn advance<'p>(
         self,
-        slot: slot::Vacant<'p, Resources<T, L, P>>,
-    ) -> Stored<'p, T, L, P> {
+        slot: slot::Vacant<'p, Resources<T, P>>,
+    ) -> Stored<'p, T, P> {
         let Self { primary, state } = self;
-        match state {
-            Pending::File(state) => Self::closed(retry(state), primary, Pending::File, slot),
-            Pending::Session(state) => Self::closed(retry(state), primary, Pending::Session, slot),
-            Pending::Receive(state) => Self::closed(retry(state), primary, Pending::Receive, slot),
-            Pending::Socket(state) => Self::closed(retry(state), primary, Pending::Socket, slot),
+        let result = match state {
+            Pending::File(state) => state.retry().map_err(Pending::File),
+            Pending::Session(state) => state.retry().map_err(Pending::Session),
+            Pending::Receive(state) => state.retry().map_err(Pending::Receive),
+            Pending::Socket(state) => state.retry().map_err(Pending::Socket),
             Pending::Option(stopped) => {
-                Self::resume(stopped, primary, Pending::Option, Pending::Socket, slot)
+                return Self::option(stopped.state, stopped.cause.unread(), primary, slot);
             }
             Pending::Cancel(stopped) => {
-                Self::resume(stopped, primary, Pending::Cancel, Pending::Receive, slot)
+                return Self::receive(stopped.state, stopped.cause.unread(), primary, slot);
             }
-        }
-    }
-
-    fn resume<'p, F>(
-        stopped: Stopped<Retained<T, F>, ProbeFault<T>>,
-        primary: P,
-        active: impl FnOnce(Stopped<Retained<T, F>, ProbeFault<T>>) -> Pending<T, L>,
-        closed: impl FnOnce(Closed<Session<T, cleanup::Pending, F>>) -> Pending<T, L>,
-        slot: slot::Vacant<'p, Resources<T, L, P>>,
-    ) -> Stored<'p, T, L, P> {
-        let (mut state, phase) = stopped.state;
-        if let State::Active(probe) = phase
-            && let Some(observed) = stopped.cause.unread()
-            && let Err(cause) = wait::acknowledge(state.ring(), probe, observed)
-        {
-            let state = active(Stopped {
-                state: (state, phase),
-                cause,
-            });
-            return Err(slot.insert(Resources::from(Self { primary, state })));
-        }
-        Self::pending(
-            state,
-            Stopped {
-                state: phase,
-                cause: primary,
-            },
-            active,
-            closed,
-            slot,
-        )
-    }
-
-    fn closed<'p, S>(
-        result: Result<(), S>,
-        primary: P,
-        retain: impl FnOnce(S) -> Pending<T, L>,
-        slot: slot::Vacant<'p, Resources<T, L, P>>,
-    ) -> Stored<'p, T, L, P> {
-        let state = match result {
-            Ok(()) => return Ok(primary),
-            Err(state) => state,
         };
-        Err(slot.insert(Resources::from(Self {
-            primary,
-            state: retain(state),
-        })))
+        Self::closed(result, primary, slot)
     }
 
-    fn pending<'p, S: Into<cleanup::Pending>, F>(
-        state: Session<T, S, F>,
-        stopped: Stopped<State<(), Probe>, P>,
-        active: impl FnOnce(Stopped<Retained<T, F>, ProbeFault<T>>) -> Pending<T, L>,
-        closed: impl FnOnce(Closed<Session<T, cleanup::Pending, F>>) -> Pending<T, L>,
-        slot: slot::Vacant<'p, Resources<T, L, P>>,
-    ) -> Stored<'p, T, L, P> {
-        let Stopped {
-            state: phase,
-            cause: primary,
-        } = stopped;
-        let mut state = state.into_pending();
-        if let State::Active(probe) = phase
-            && let Err(failure) = wait::cancel_active(state.ring(), probe)
-        {
-            let state = active(Stopped {
-                state: (state, failure.state),
-                cause: failure.cause,
-            });
-            return Err(slot.insert(Resources::from(Self { primary, state })));
+    fn closed<'p>(
+        result: Result<(), Pending<T>>,
+        primary: P,
+        slot: slot::Vacant<'p, Resources<T, P>>,
+    ) -> Stored<'p, T, P> {
+        match result {
+            Ok(()) => Ok(primary),
+            Err(state) => Err(slot.insert(Resources::from(Self { primary, state }))),
         }
-        Self::closed(state.try_close(), primary, closed, slot)
     }
-}
 
-fn retry<S: Unmap<Error = kernel::Errno<error::Unmap>>>(state: S) -> Result<(), S> {
-    let (owner, _) = state.recover().into_parts();
-    owner.try_close()
+    fn cancel(
+        ring: &mut Ring<T>,
+        phase: State<(), Probe>,
+        observed: Option<Observed<T>>,
+    ) -> wait::Cancelled<T> {
+        let State::Active(probe) = phase else {
+            return Ok(());
+        };
+        if let Some(reported) = observed {
+            wait::acknowledge(ring, probe, reported).map_err(|cause| Stopped {
+                state: phase,
+                cause,
+            })?;
+        }
+        wait::cancel_active(ring, probe)
+    }
 }

@@ -3,7 +3,7 @@ use o3::depot::arena::slab::key;
 use o3::depot::queue::indexed::keyed;
 
 use crate::conn::output::control::{self, kind};
-use crate::conn::stream::resident::slot;
+use crate::conn::stream::resident::slot::{self, plane};
 use crate::conn::stream::state::streams;
 use crate::conn::stream::state::transmit::{
     log, peer,
@@ -151,6 +151,9 @@ impl Entry {
 }
 
 impl slot::Reusable for Entry {
+    type Side = queue::Side;
+    type Auxiliary = ();
+    type Plane = plane::RoundRobin;
     type Layout = keyed::Scan;
     type Init = varint::VarInt;
 

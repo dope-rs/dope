@@ -8,7 +8,7 @@ use dope_sys::{
 };
 
 #[test]
-fn completion_flags() {
+fn decode_flags() {
     for buffer in 0..=u16::MAX {
         for bits in 0..8 {
             let flags = Flags::new((u32::from(buffer) << 16) | bits);
@@ -27,7 +27,7 @@ fn completion_flags() {
 }
 
 #[test]
-fn completion_results() {
+fn decode_val() {
     for (raw, canceled, aborted) in [
         (i32::MIN, false, false),
         (-i32::MAX, false, false),

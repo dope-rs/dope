@@ -41,7 +41,7 @@ use crate::common::{
 type Env<W> = Bundle<Tcp, W, Balanced>;
 
 #[test]
-fn owner_survives_barrier() {
+fn keep_owner() {
     for (behavior, expected, staged) in [
         (Mode::Duplex, b"RAW".as_slice(), false),
         (Mode::Duplex, b"".as_slice(), false),

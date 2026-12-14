@@ -1,3 +1,4 @@
+use crate::common::suite::drive::try_deadline;
 use crate::common::suite::peers::packet::receive_open;
 use crate::common::{
     peer::udp,
@@ -116,12 +117,8 @@ impl<'d> Link<'d> {
         use crate::common::routes;
         use dope_test::harness::Executor;
         let native = Executor(source, settings).try_run(&mut teardown, |core, domains, seed| {
-            let deadline = core
-                .driver_ref()
-                .clock()
-                .now()
-                .try_add(Duration::from_secs(2))
-                .map_err(Error::Timer)?;
+            let deadline =
+                try_deadline(core.driver_ref(), Duration::from_secs(2)).map_err(Error::Timer)?;
             let endpoint = plan
                 .bind(
                     ReplyEvents::default(),

@@ -14,7 +14,7 @@ use crate::common::{
 };
 
 #[test]
-fn preserves_hash_namespace() {
+fn keep_domain() {
     let seed = Seed::acquire().expect("seed entropy");
     let name = random::HashSeed::from_seed(&seed, HASH_DOMAIN.instance(0));
     let same = random::HashSeed::from_seed(&seed, HASH_DOMAIN.instance(0));
@@ -53,7 +53,7 @@ fn preserves_hash_namespace() {
 }
 
 #[test]
-fn separates_roots() {
+fn split_roots() {
     const PATH: u64 = 0x7061_7468;
     Executor((), QUIC)
         .try_clean::<()>(|core, (), _| {

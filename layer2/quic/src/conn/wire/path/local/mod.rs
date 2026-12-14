@@ -182,12 +182,10 @@ impl Set {
         self.slots.iter().filter_map(|slot| slot.cid.get())
     }
 
-    fn missing(&self) -> usize {
-        let usable = self
-            .iter()
+    fn usable(&self) -> usize {
+        self.iter()
             .filter(|cid| cid.phase != Phase::Retiring)
-            .count();
-        usize::from(self.target).saturating_sub(usable)
+            .count()
     }
 
     fn watermark(&self) -> varint::VarInt {
@@ -198,8 +196,8 @@ impl Set {
             .unwrap_or(varint::VarInt::ZERO)
     }
 
-    fn fill(&mut self, removals: Mask) {
-        let missing = self.missing();
+    fn fill(&mut self, removals: Mask, usable: usize) {
+        let missing = usize::from(self.target).saturating_sub(usable);
         let blocked = removals.union(self.burned);
         let mut slots = Ordinal::iter().zip(&mut self.slots);
         for _ in 0..missing {
@@ -295,7 +293,7 @@ impl State {
             return;
         }
         self.cids.target = limit.min(conn::MAX_ACTIVE_CONNECTION_IDS as u64) as u8;
-        self.cids.fill(self.removals);
+        self.cids.fill(self.removals, self.cids.usable());
         if !self.cids.issues.is_empty() {
             derived.advertise();
         }
@@ -340,36 +338,36 @@ impl State {
         control: &control::State,
         derived: &mut Derived,
     ) -> Rotation {
-        if self.cids.iter().any(|cid| cid.phase == Phase::Retiring) {
+        let mut victim: Option<&mut Cid> = None;
+        let mut sent = varint::VarInt::ZERO;
+        let mut occupied = 0;
+        for slot in &mut self.cids.slots {
+            let Some(cid) = slot.cid.get_mut() else {
+                continue;
+            };
+            if cid.phase == Phase::Retiring {
+                return Rotation::Unavailable;
+            }
+            occupied += 1;
+            if cid.sequence <= self.cids.largest_sent {
+                sent = sent.max(cid.sequence);
+            }
+            if victim
+                .as_ref()
+                .is_none_or(|old| cid.sequence < old.sequence)
+            {
+                victim = Some(cid);
+            }
+        }
+        let Some(cid) = victim else {
+            return Rotation::Unavailable;
+        };
+        if sent <= cid.sequence {
             return Rotation::Unavailable;
         }
-        let Some((victim, seq)) = self
-            .cids
-            .slots
-            .iter()
-            .enumerate()
-            .filter_map(|(index, slot)| slot.cid.get().map(|cid| (index, cid.sequence)))
-            .min_by_key(|item| item.1)
-        else {
-            return Rotation::Unavailable;
-        };
-        let has_next = self.cids.slots.iter().any(|slot| {
-            slot.cid
-                .get()
-                .is_some_and(|cid| cid.sequence > seq && cid.sequence <= self.cids.largest_sent)
-        });
-        if !has_next {
-            return Rotation::Unavailable;
-        }
-        let Some(slot) = self.cids.slots.get_mut(victim) else {
-            return Rotation::Unavailable;
-        };
-        let Some(cid) = slot.cid.get_mut() else {
-            return Rotation::Unavailable;
-        };
         cid.phase = Phase::Retiring;
         if self.secret.is_some() {
-            self.cids.fill(self.removals);
+            self.cids.fill(self.removals, occupied - 1);
         }
         if changes::admission(control, self).is_some() {
             derived.advertise();
@@ -408,7 +406,7 @@ impl State {
             self.removals.insert(index);
             self.cids.issues.remove(index);
             control.storage.remove(&mut retired.control);
-            if self.cids.missing() != 0 {
+            if self.cids.usable() < usize::from(self.cids.target) {
                 derived.advertise();
             }
             return Ok(());

@@ -1,8 +1,11 @@
 use dope_core::dope_sys::io::reactor::event::Report;
 use dope_net::link::egress::data;
-use std::{convert::Infallible, task};
+use std::{convert::Infallible, mem, task};
 
-use crate::network::{conn::oneshot, wire};
+use crate::network::{
+    conn::{oneshot, pool},
+    wire,
+};
 use dope_core::{
     driver::{
         life::{self, finish::Finish},
@@ -15,27 +18,32 @@ use dope_core::{
     },
     io::socket,
 };
+use lanes::{Lane, Reception};
 use o3::base::time::Positive;
 pub(crate) use sealed::links::Links;
 
 use crate::{
     app::creation,
     client::{
-        deadline::{self, book},
-        side,
-        side::{mode::Mode, registry},
+        deadline,
+        side::{self, mode::Mode, registry},
     },
 };
 
+mod lanes;
 pub(super) mod refresh;
 pub(super) mod turn;
+
+type Book<'d, ID> = pool::Timers<'d, ID, deadline::Kind, Lane<'d>>;
+type Entry<'a, 'd, ID> = pool::TimerEntry<'a, 'd, ID, deadline::Kind, Lane<'d>>;
+type Head<'d> = Option<clock::Deadline<'d>>;
 
 pub(crate) struct State<'d, ID: Identity, P, X>
 where
     P: socket::Prepared,
     X: Mode<'d, ID>,
 {
-    book: book::Book<'d, ID>,
+    book: Book<'d, ID>,
     alarm: timer::Alarm<'d>,
     pub(in crate::client) io: X::Transport<P>,
 }
@@ -63,7 +71,11 @@ where
         proof: &mut Finish<'_, 'd, impl Report<Event = crate::Reported>>,
     );
 
-    fn earliest(state: &State<'d, ID, P, Self>) -> Option<clock::Deadline<'d>>;
+    fn side_at(state: &State<'d, ID, P, Self>) -> Head<'d>;
+
+    fn earliest(state: &State<'d, ID, P, Self>) -> Head<'d> {
+        first(state.book.earliest(), Self::side_at(state))
+    }
 
     fn is_runnable(&self, state: &State<'d, ID, P, Self>) -> bool;
 
@@ -82,147 +94,167 @@ where
         timer: timer::Timer<'d>,
     ) -> Result<Self, creation::Error> {
         Ok(Self {
-            book: book::Book::try_new(capacity, space).map_err(creation::Error::Heap)?,
+            book: Book::try_new(capacity.count(), space).map_err(creation::Error::Heap)?,
             alarm: timer.try_alarm().map_err(creation::Error::Timer)?,
             io,
         })
     }
 }
 
-impl<'d, ID: Identity, P, X> State<'d, ID, P, X>
-where
-    P: socket::Prepared,
-    X: Schedule<'d, ID, P>,
-{
-    pub(crate) fn arm_after<'w, W: wire::Spec + 'w + 'd>(
+impl<'d, ID: Identity, P: socket::Prepared, X: Schedule<'d, ID, P>> State<'d, ID, P, X> {
+    fn sync_book(&mut self, before: Head<'d>, target: ready::Target<'d>) {
+        let after = self.book.earliest();
+        if before != after {
+            let other = X::side_at(self);
+            update(&self.alarm, before, after, other, target);
+        }
+    }
+
+    pub(crate) fn arm_after(
         &mut self,
-        source: &crate::Control<'w, 'd, ID, W>,
+        source: &crate::Control<'_, 'd, ID, impl wire::Spec>,
         target: ready::Target<'d>,
         kind: deadline::Fixed,
         now: clock::Moment<'d>,
         window: Positive,
-    ) where
-        'd: 'w,
-        ID: 'w,
-    {
+    ) {
         self.arm_at(source, target, kind, now.clamp_add(window));
     }
 
-    pub(in crate::client) fn ensure_after<'w, W: wire::Spec + 'w + 'd>(
+    pub(in crate::client) fn arm_at(
         &mut self,
-        source: &crate::Control<'w, 'd, ID, W>,
-        target: ready::Target<'d>,
-        kind: deadline::Fixed,
-        now: clock::Moment<'d>,
-        window: Positive,
-    ) where
-        'd: 'w,
-        ID: 'w,
-    {
-        let before = X::earliest(self);
-        self.book.ensure_after(source, kind, now, window);
-        self.sync(before, target);
-    }
-
-    pub(in crate::client) fn cancel<'w, W: wire::Spec + 'w + 'd>(
-        &mut self,
-        source: &crate::Control<'w, 'd, ID, W>,
-        target: ready::Target<'d>,
-        kind: deadline::Kind,
-    ) where
-        'd: 'w,
-        ID: 'w,
-    {
-        if let Some(removed) = self.book.cancel(source, kind) {
-            let after = X::earliest(self);
-            if after.is_none_or(|next| next > removed) {
-                self.set(after, target);
-            }
-        }
-    }
-
-    pub(in crate::client) fn arm_inbound<'w, W: wire::Spec + 'w + 'd>(
-        &mut self,
-        source: &crate::Control<'w, 'd, ID, W>,
-        target: ready::Target<'d>,
-        now: clock::Moment<'d>,
-        seen: Option<clock::Moment<'d>>,
-        window: Positive,
-    ) where
-        'd: 'w,
-        ID: 'w,
-    {
-        let before = X::earliest(self);
-        self.book.arm_inbound(source, now, seen, window);
-        self.sync(before, target);
-    }
-    pub(in crate::client) fn clear<'w, W: wire::Spec + 'w + 'd>(
-        &mut self,
-        source: &crate::Control<'w, 'd, ID, W>,
-        target: ready::Target<'d>,
-    ) where
-        'd: 'w,
-        ID: 'w,
-    {
-        let before = X::earliest(self);
-        self.book.clear(source);
-        self.sync(before, target);
-    }
-
-    pub(in crate::client) fn closing<'w, W: wire::Spec + 'w + 'd>(
-        &mut self,
-        source: &crate::Control<'w, 'd, ID, W>,
-        target: ready::Target<'d>,
-        now: clock::Moment<'d>,
-        window: Positive,
-    ) where
-        'd: 'w,
-        ID: 'w,
-    {
-        let before = X::earliest(self);
-        self.book.closing(source, now, window);
-        self.sync(before, target);
-    }
-
-    pub(in crate::client) fn arm_at<'w, W: wire::Spec + 'w + 'd>(
-        &mut self,
-        source: &crate::Control<'w, 'd, ID, W>,
+        source: &crate::Control<'_, 'd, ID, impl wire::Spec>,
         target: ready::Target<'d>,
         kind: deadline::Fixed,
         at: clock::Deadline<'d>,
-    ) where
-        'd: 'w,
-        ID: 'w,
-    {
-        let before = X::earliest(self);
-        self.book.arm_at(source, kind, at);
-        self.sync(before, target);
+    ) {
+        let before = self.book.earliest();
+        Lane::arm_fixed(self.book.entry(source), kind, at);
+        self.sync_book(before, target);
     }
 
-    pub(in crate::client) fn rearm(&mut self, target: ready::Target<'d>) {
-        let deadline = X::earliest(self);
-        self.set(deadline, target);
-    }
-
-    pub(in crate::client) fn sync(
+    pub(in crate::client) fn ensure_after(
         &mut self,
-        before: Option<clock::Deadline<'d>>,
+        source: &crate::Control<'_, 'd, ID, impl wire::Spec>,
+        target: ready::Target<'d>,
+        kind: deadline::Fixed,
+        now: clock::Moment<'d>,
+        window: Positive,
+    ) {
+        let before = self.book.earliest();
+        let mut entry = self.book.entry(source);
+        if entry
+            .lane()
+            .is_some_and(|lane| lane.fixed[kind.index()].is_some())
+        {
+            return;
+        }
+        Lane::arm_fixed(entry, kind, now.clamp_add(window));
+        self.sync_book(before, target);
+    }
+
+    pub(in crate::client) fn cancel(
+        &mut self,
+        source: &crate::Control<'_, 'd, ID, impl wire::Spec>,
+        target: ready::Target<'d>,
+        kind: deadline::Kind,
+    ) {
+        let Entry::Occupied(mut slot) = self.book.entry(source) else {
+            return;
+        };
+        slot.lane().cancel(kind);
+        let (removed, first) = slot.value();
+        if first == kind {
+            Lane::advance(slot);
+            let after = X::earliest(self);
+            if after.is_none_or(|next| next > removed) {
+                set(&self.alarm, after, target);
+            }
+        }
+    }
+
+    pub(in crate::client) fn arm_inbound(
+        &mut self,
+        source: &crate::Control<'_, 'd, ID, impl wire::Spec>,
+        target: ready::Target<'d>,
+        now: clock::Moment<'d>,
+        seen: clock::Moment<'d>,
+        window: Positive,
+    ) {
+        let before = self.book.earliest();
+        let mut entry = self.book.entry(source);
+        let since = entry.lane().map_or(now, |lane| lane.recv_since(now, seen));
+        let recv = Reception {
+            at: since.clamp_add(window),
+            since,
+        };
+        let armed = (recv.at, deadline::Kind::Inbound);
+        match entry {
+            Entry::Occupied(mut slot) => {
+                let lane = slot.lane();
+                if lane.reception == Some(recv) {
+                    return;
+                }
+                lane.reception = Some(recv);
+                Lane::changed(slot, armed);
+            }
+            Entry::Vacant(slot) => slot.insert(armed).reception = Some(recv),
+        }
+        self.sync_book(before, target);
+    }
+
+    pub(in crate::client) fn clear(
+        &mut self,
+        source: &crate::Control<'_, 'd, ID, impl wire::Spec>,
         target: ready::Target<'d>,
     ) {
-        let after = X::earliest(self);
-        if before != after {
-            self.set(after, target);
+        let before = self.book.earliest();
+        if let Entry::Occupied(slot) = self.book.entry(source) {
+            slot.commit(None);
+            self.sync_book(before, target);
         }
     }
 
-    fn set(&mut self, deadline: Option<clock::Deadline<'d>>, target: ready::Target<'d>) {
-        match deadline {
-            Some(deadline) => {
-                let wake = wake::Address::from(target);
-                self.alarm.arm(deadline, wake);
-            }
-            None => self.alarm.clear(),
-        }
+    pub(in crate::client) fn closing(
+        &mut self,
+        source: &crate::Control<'_, 'd, ID, impl wire::Spec>,
+        target: ready::Target<'d>,
+        now: clock::Moment<'d>,
+        window: Positive,
+    ) {
+        let kind = deadline::Fixed::Send;
+        let before = self.book.earliest();
+        let mut entry = self.book.entry(source);
+        let at = entry
+            .lane()
+            .and_then(|lane| lane.fixed[kind.index()])
+            .unwrap_or_else(|| now.clamp_add(window));
+        entry.reset((at, kind.kind())).fixed[kind.index()] = Some(at);
+        self.sync_book(before, target);
+    }
+}
+
+fn first<'d>(a: Head<'d>, b: Head<'d>) -> Head<'d> {
+    a.into_iter().chain(b).min()
+}
+
+fn update<'d>(
+    alarm: &timer::Alarm<'d>,
+    before: Head<'d>,
+    after: Head<'d>,
+    other: Head<'d>,
+    target: ready::Target<'d>,
+) {
+    let next = first(after, other);
+    if first(before, other) != next {
+        set(alarm, next, target);
+    }
+}
+
+fn set<'d>(alarm: &timer::Alarm<'d>, deadline: Head<'d>, target: ready::Target<'d>) {
+    match deadline {
+        Some(deadline) => alarm.arm(deadline, wake::Address::from(target)),
+        None => alarm.clear(),
     }
 }
 
@@ -253,8 +285,8 @@ where
         match side {}
     }
 
-    fn earliest(state: &State<'d, ID, P, side::Disabled>) -> Option<clock::Deadline<'d>> {
-        state.book.earliest()
+    fn side_at(_: &State<'d, ID, P, Self>) -> Head<'d> {
+        None
     }
 
     fn is_runnable(&self, _: &State<'d, ID, P, Self>) -> bool {
@@ -266,8 +298,7 @@ where
     }
 }
 
-impl<'r, 'd, ID: Identity + 'd, P, I> Schedule<'d, ID, P>
-    for side::Enabled<&'r registry::Table<'d, I, ID>>
+impl<'d, ID: Identity + 'd, P, I> Schedule<'d, ID, P> for side::Enabled<&registry::Table<'d, I, ID>>
 where
     P: socket::Prepared,
     I: data::StableOwner<'d> + 'd,
@@ -315,16 +346,8 @@ where
         }
     }
 
-    fn earliest(
-        state: &State<'d, ID, P, side::Enabled<&'r registry::Table<'d, I, ID>>>,
-    ) -> Option<clock::Deadline<'d>> {
-        state
-            .book
-            .earliest()
-            .into_iter()
-            .chain(state.io.io.earliest())
-            .chain(state.io.retry)
-            .min()
+    fn side_at(state: &State<'d, ID, P, Self>) -> Head<'d> {
+        first(state.io.io.earliest(), state.io.retry)
     }
 
     fn is_runnable(&self, state: &State<'d, ID, P, Self>) -> bool {
@@ -344,6 +367,20 @@ where
     P: socket::Prepared,
     I: data::StableOwner<'d> + 'd,
 {
+    pub(in crate::client) fn sync(&mut self, before: Head<'d>, target: ready::Target<'d>) {
+        let after = self.io.io.earliest();
+        if before != after {
+            let other = first(self.book.earliest(), self.io.retry);
+            update(&self.alarm, before, after, other, target);
+        }
+    }
+
+    fn retry_at(&mut self, after: Head<'d>, target: ready::Target<'d>) {
+        let before = mem::replace(&mut self.io.retry, after);
+        let other = first(self.book.earliest(), self.io.io.earliest());
+        update(&self.alarm, before, after, other, target);
+    }
+
     pub(in crate::client) fn retry_ready(
         &mut self,
         now: clock::Moment<'d>,
@@ -355,9 +392,7 @@ where
         if at > now {
             return task::Poll::Pending;
         }
-        let before = Schedule::earliest(self);
-        self.io.retry = None;
-        self.sync(before, target);
+        self.retry_at(None, target);
         task::Poll::Ready(())
     }
 
@@ -369,9 +404,8 @@ where
         if self.io.retry.is_some() {
             return;
         }
-        let before = Schedule::earliest(self);
-        self.io.retry = Some(self.io.attempts.defer(now));
-        self.sync(before, target);
+        let at = self.io.attempts.defer(now);
+        self.retry_at(Some(at), target);
     }
 
     pub(in crate::client) fn finish_retry(&mut self, deferred: bool, target: ready::Target<'d>) {
@@ -383,12 +417,9 @@ where
 
     pub(in crate::client) fn resume_retry(&mut self, target: ready::Target<'d>) {
         self.io.attempts = super::Attempts::INITIAL;
-        if self.io.retry.is_none() {
-            return;
+        if self.io.retry.is_some() {
+            self.retry_at(None, target);
         }
-        let before = Schedule::earliest(self);
-        self.io.retry = None;
-        self.sync(before, target);
     }
 
     pub(in crate::client) fn finish(

@@ -11,7 +11,7 @@ use dope_net::tcp::Tcp;
 use dope_test::harness::{peer::Peer, signals::Gate};
 
 #[test]
-fn replay_close_order() {
+fn deliver_eof() {
     for (reply, attempts, cut, cause) in [
         (Reply::Continue, 16, false, Cause::PeerEof),
         (Reply::Close, 1, false, Cause::Handler),

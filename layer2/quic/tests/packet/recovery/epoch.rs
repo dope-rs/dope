@@ -6,11 +6,9 @@ use dope_quic::runtime::receive;
 use o3::buffer::write::Sink as _;
 
 use crate::common::suite::peers::{
-    config::Parameters as _,
+    config,
     packet::frames::{Frames, Item},
 };
-
-use dope_quic::conn::life::options::Options;
 
 use crate::common::runtime::relay;
 use dope_quic::{
@@ -20,9 +18,9 @@ use dope_quic::{
 use std::time::Duration;
 
 #[test]
-fn loss_preserves_epochs() {
+fn keep_epochs() {
     relay::Events::try_run::<receive::Adaptive>(
-        Options::try_datagram::<1200>().expect("transport options"),
+        config::dgram::<1200>().expect("transport options"),
         Duration::from_secs(5),
         |app, peer, socket, remote, handle, buffer, bound| {
             let mut prior: Option<(_, u64)> = None;

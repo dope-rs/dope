@@ -15,7 +15,7 @@ use std::mem::{self, MaybeUninit};
 use crate::common::storage::replies::support::{Counted, Drops, Setup, capacity};
 
 #[test]
-fn admission_is_atomic() {
+fn admit_all() {
     const COMMANDS: usize = 257;
     const CAPACITY: usize = COMMANDS + 4;
     region::Seed::scope(&mut (), |seed, ()| {
@@ -83,7 +83,7 @@ fn admission_is_atomic() {
 }
 
 #[test]
-fn rejection_returns_owners() {
+fn retry_owners() {
     let drops = Drops::new();
     region::Seed::scope(&mut (), |seed, ()| {
         let Setup(mut token, mut issue, seed) = Setup::new(seed);
@@ -127,7 +127,7 @@ fn rejection_returns_owners() {
 }
 
 #[test]
-fn reuse_abandoned_credit() {
+fn reuse_credit() {
     region::Seed::scope(&mut (), |seed, ()| {
         let Setup(mut token, mut issue, seed) = Setup::new(seed);
         let (held, seed) = seed.split();
@@ -163,7 +163,7 @@ fn reuse_abandoned_credit() {
 }
 
 #[test]
-fn skip_full_queue() {
+fn skip_full() {
     region::Seed::scope(&mut (), |seed, ()| {
         let layout = Layout::bounded(capacity(3, 3, 3, 3, 3)).expect("layout");
         let (mut token, mut issue, arena, queue) =

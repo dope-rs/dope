@@ -1,6 +1,6 @@
 use crate::app::{Spec, output::project::Project};
 
-pub(crate) fn generate(app: &Spec) -> proc_macro2::TokenStream {
+pub(crate) fn generate(app: &Spec<'_>) -> proc_macro2::TokenStream {
     let root = &app.brand.app;
     let recv = &app.brand.owner;
     let [view, waits, phase, clock, deadline] =
@@ -9,9 +9,9 @@ pub(crate) fn generate(app: &Spec) -> proc_macro2::TokenStream {
     let core = &app.core;
     let life = app.brand.lifetime();
     let mut limits = proc_macro2::TokenStream::new();
-    for field in app.states.iter().filter(|field| field.is_scheduled()) {
-        let name = field.name();
-        let ty = field.ty();
+    for field in app.states.iter().filter(|field| field.scheduled) {
+        let name = field.name;
+        let ty = field.ty;
         limits.extend(quote::quote! {
             if let ::core::option::Option::Some(#deadline) =
                 <#ty as #core::driver::schedule::timing::Deadline<#life>>::deadline(&#root.get_ref().#name, #clock)
@@ -33,7 +33,7 @@ pub(crate) fn generate(app: &Spec) -> proc_macro2::TokenStream {
     });
     let mutable = (!app.owners.is_empty()).then(|| quote::quote!(mut));
     let owners = app.owners.iter().map(|owner| {
-        let inner = owner.inner();
+        let inner = owner.inner;
         let project = Project::new(owner, app);
         project.shared(quote::quote! {
             <#inner as #core::executor::raw::App<#life>>::progress::<#phase>(

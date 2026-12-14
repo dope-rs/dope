@@ -4,8 +4,7 @@ use crate::common::{
     peer::udp,
     protocol,
     suite::peers::{
-        cid,
-        config::Parameters as _,
+        cid, config,
         packet::{
             bytes,
             frames::{Frames, Item},
@@ -14,16 +13,12 @@ use crate::common::{
     },
 };
 use dope::core::driver::schedule::clock::{Check, Deadline};
-use dope_quic::{
-    conn::{Epoch, life::options::Options},
-    proto::path::Peer,
-    wire::frame,
-};
+use dope_quic::{conn::Epoch, proto::path::Peer, wire::frame};
 use std::time::Duration;
 
 #[test]
-fn preserves_path_capacity() {
-    let mut journal = Options::try_journal().expect("two packet slots");
+fn keep_room() {
+    let mut journal = config::journal().expect("two packet slots");
     journal.security.reset(Some([0x51; 32]));
     for (options, streamed, rebind) in [
         (cid::path_options(4).expect("peer exchange"), true, false),

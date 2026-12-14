@@ -34,7 +34,7 @@ use dope_test::harness::{peer::udp::Socket, scenario::TIMEOUT};
 use std::{sync::Arc, time::Duration};
 
 #[test]
-fn retains_local_reset() {
+fn keep_cause() {
     let (signing, public) = crate::common::peer::raw(0x47).expect("identity");
     let options = Config::default().try_build().expect("server transport");
     let client = keys::Identity::client(public).expect("client TLS");
@@ -58,7 +58,7 @@ fn retains_local_reset() {
     socket.nonblock(true);
     let settings = retry::Events::settings(32, plan.as_ref()).expect("native claims");
     recovery::Teardown::new([route::Id::fixed::<0>()])
-        .try_run(Executor((), settings), |core, [d0], seeds| {
+        .run(Executor((), settings), |core, [d0], seeds| {
             let mut events = Events::default();
             let endpoint = plan
                 .bind(&mut events, core.driver(), seeds.0, d0)
@@ -228,8 +228,7 @@ fn retains_local_reset() {
             assert!(events.error.is_none(), "{:?}", events.error);
             assert!(events.transmitted.is_empty(), "{:?}", events.transmitted);
         })
-        .expect("native lifecycle")
-        .expect("native retirement");
+        .expect("native lifecycle and retirement");
 }
 
 fn resets<'d>(
@@ -253,7 +252,7 @@ fn resets<'d>(
 }
 
 fn peer_reset<'d, const HELD: bool>(
-    app: &mut session::App<'_, '_, 'd, gso::Pair<'_, 'd, '_>, recovery::Teardown<2>>,
+    app: &mut session::App<'_, '_, 'd, crate::GsoPair<'_, 'd, '_>, recovery::Teardown<2>>,
     bound: Bound<Span>,
     server: Handle<Driver<'d>, 0>,
     client: Handle<Driver<'d>, 1>,
@@ -305,7 +304,7 @@ fn peer_reset<'d, const HELD: bool>(
 }
 
 #[test]
-fn reset_retains_owners() {
+fn keep_owners() {
     for code in [0x93, 0x91, 0x92] {
         let mut config = Config::new(5, 5, if code == 0x92 { 0 } else { 8 }, 1);
         if code == 0x92 {
@@ -313,7 +312,7 @@ fn reset_retains_owners() {
         }
         let srv_opts = config.try_build().expect("server transport");
         let cli_opts = config.try_build().expect("client transport");
-        gso::Pair::try_run(
+        gso::try_run(
             srv_opts,
             cli_opts,
             Duration::from_secs(5),
@@ -384,6 +383,7 @@ fn reset_retains_owners() {
                                 .registry()
                                 .resolve_recv(stream)
                                 .expect("reset receive direction");
+                            assert!(matches!(conn.receiver().recv_eof(recv), (None, true)));
                             conn.sender()
                                 .stop(recv, VarInt::MAX_VALUE.into())
                                 .expect("late stop after RESET");

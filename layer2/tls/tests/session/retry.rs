@@ -15,10 +15,7 @@ use dope::manifold::network::wire::{open, terminal};
 use dope::manifold::timing::Balanced;
 use dope::net::tcp::Tcp;
 use dope_fiber::net::{client::Plan, error::read};
-use dope_test::{
-    harness::{Executor, peer::AcceptScript, scenario::TIMEOUT},
-    reclaim::Reports,
-};
+use dope_test::harness::{Executor, peer::AcceptScript, scenario::TIMEOUT};
 use dope_tls::{
     config::keys::Identity,
     rustls,
@@ -32,7 +29,7 @@ use crate::common::{
 };
 
 #[test]
-fn reconnects() {
+fn retry_auth() {
     for mutual in [false, true] {
         let server = Identity::from_seed(&KEY_SEED).expect("server identity");
         let client = Identity::from_seed(&[0x6b; 32]).expect("client identity");
@@ -89,8 +86,7 @@ fn reconnects() {
                     .expect("client storage");
                 let needs = Needs::from_tree(&plan).expect("client requirements");
                 let driver = needs.resolve::<Balanced>().expect("driver configuration");
-                let mut reports = Reports::<1>::new(driver, [Id::fixed::<0>()]);
-                Executor((),driver.with_queues(state::QUEUES)).try_run(&mut reports, |core, _: &mut (), seed| {
+                Executor::audit(driver.with_queues(state::QUEUES), [Id::fixed::<0>()], |core, _: &mut (), seed| {
                         let route = seed.split().1.split().1.rank::<0>();
                         let Ok(wire) = plan.wire_domain().bind(config);
                         let store = plan.try_build(core.driver().storage()).expect("client port storage");
@@ -136,8 +132,7 @@ fn reconnects() {
                                 }
                         });
                         assert!(result.is_ok(), "client machine and shutdown");
-                    }).expect("client route");
-                    reports.assert_empty();
+                });
                 server.finish().expect("join native TLS peer").expect("native TLS peer");
             },
         )

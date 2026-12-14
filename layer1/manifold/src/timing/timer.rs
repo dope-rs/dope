@@ -18,8 +18,7 @@ pub(crate) struct Timer<'d, ID: Identity> {
 }
 
 impl<'d, ID: Identity> Timer<'d, ID> {
-    pub(crate) fn new(driver: &mut driver::Local<'d>) -> Result<Self, creation::Error> {
-        let owner = driver.driver_ref();
+    pub(crate) fn new(owner: driver::Reference<'d>) -> Result<Self, creation::Error> {
         let target = owner
             .targets::<ID>()
             .bind(indices::SlotIndex::ZERO, Epoch::INITIAL);
@@ -28,11 +27,7 @@ impl<'d, ID: Identity> Timer<'d, ID> {
             .make_slot(target.dispatch())
             .map_err(creation::Error::Ready)?;
         Ok(Self {
-            alarm: driver
-                .driver_ref()
-                .timer()
-                .try_alarm()
-                .map_err(creation::Error::Timer)?,
+            alarm: owner.timer().try_alarm().map_err(creation::Error::Timer)?,
             ready,
         })
     }

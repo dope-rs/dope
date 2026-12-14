@@ -6,7 +6,7 @@ use dope_test::alloc::Tracker;
 use o3::{buffer::pool::borrowed, mem::Rejected};
 
 #[test]
-fn routed_capacity() {
+fn cap_payload() {
     assert_eq!(
         datagram::Arena::payload_max(1200, dope_quic::runtime::routing::CONNECTION_ID_LEN),
         Some(1169)
@@ -14,7 +14,7 @@ fn routed_capacity() {
 }
 
 #[test]
-fn batch_limits() {
+fn bound_batch() {
     {
         let arena = Arena::try_new(7, 1200).expect("arena");
         let source = batch::Source::<8>::try_new(&arena, 64).expect("batch source");
@@ -55,7 +55,7 @@ fn batch_limits() {
 }
 
 #[test]
-fn warmed_no_alloc() {
+fn reuse_warm() {
     let arena = Arena::try_new(8, 1200).expect("arena");
     let source = batch::Source::<8>::try_new(&arena, 64).expect("batch source");
     {
@@ -79,7 +79,7 @@ fn warmed_no_alloc() {
 }
 
 #[test]
-fn writes_fixed_payload() {
+fn write_fixed() {
     let arena = Arena::try_new(1, 32).expect("packet arena");
     let mut entered = false;
     assert!(matches!(
@@ -117,7 +117,7 @@ fn writes_fixed_payload() {
 }
 
 #[test]
-fn failure_keeps_position() {
+fn keep_cursor() {
     use dope_quic::security::crypto::error::Error;
 
     let arena = Arena::try_new(2, 1200).expect("arena");
@@ -153,7 +153,7 @@ fn failure_keeps_position() {
 }
 
 #[test]
-fn retry_preserves_order() {
+fn retry_fifo() {
     let arena = Arena::try_new(3, 1200).expect("arena");
     let source = batch::Source::<3>::try_new(&arena, 8).expect("batch source");
     let mut writable = source.try_acquire().expect("three packets");

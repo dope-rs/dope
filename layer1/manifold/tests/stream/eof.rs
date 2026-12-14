@@ -44,7 +44,7 @@ use {
 };
 
 #[test]
-fn eof_retry_and_cancel() {
+fn retry_cancel() {
     for (defer, cancel) in [
         (false, None),
         (true, None),
@@ -168,7 +168,7 @@ fn eof_retry_and_cancel() {
 }
 
 #[test]
-fn eof_commits_then_settles() {
+fn commit_first() {
     for (split, excess) in [(true, false), (true, true), (false, false), (false, true)] {
         let (listener, addr) = Peer::bind().expect("bind terminal peer");
         let terminal = Eof::new(if excess {

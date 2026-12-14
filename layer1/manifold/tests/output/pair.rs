@@ -12,7 +12,7 @@ use {
     },
 };
 #[test]
-fn retains_empty_owners() {
+fn keep_empty() {
     let pool = pool::Pool::try_new(1, 16).expect("prefix pool");
     let prefix = pool.cursor().expect("prefix");
     let body: storage::Shared = storage::Shared::new();
@@ -35,7 +35,7 @@ fn retains_empty_owners() {
 }
 
 #[test]
-fn remeasures_empty_owners() {
+fn weigh_empty() {
     let pool = pool::Pool::try_new(1, 16).expect("prefix pool");
     let mut body = storage::Shared::<resident::State<'_>>::from(
         storage::Shared::try_copy(b"body").expect("body storage"),
@@ -66,7 +66,7 @@ fn remeasures_empty_owners() {
 }
 
 #[test]
-fn resumes_split_edges() {
+fn resume_split() {
     let pool = pool::Pool::try_new(1, 16).expect("prefix pool");
     let bytes = b"abcdef";
     for split in [0, 2, 6] {

@@ -1,48 +1,32 @@
-use std::marker;
+use dope_sys::io::reactor::complete::Dequeued;
+use o3::{alloc, depot::queue::ring};
+use std::num::NonZero;
 
-use dope_sys::io::reactor::complete::{self, Dequeued, Event};
-use o3::{
-    alloc,
-    depot::{self, queue::ring},
-};
-
-use crate::store::done::{Entry, Vacancy};
+use crate::store::done::{Entry, Event, Vacancy};
 
 /// Owns completion resources until draining binds them to a driver lifetime.
 #[repr(transparent)]
-pub struct Queue<E: Event, C: depot::raw::Count> {
+pub struct Queue<E> {
     pub(super) pending: ring::Fifo<Entry<E>>,
-    capacity: marker::PhantomData<C>,
 }
 
-impl<E: Event, C: depot::raw::Count> complete::Queue for Queue<E, C> {
-    type Event = E;
-    type Capacity = C;
-    type Vacancy<'a>
-        = Vacancy<'a, E>
-    where
-        Self: 'a;
-
-    fn try_new(capacity: C) -> Result<Self, alloc::Error> {
+impl<E> Queue<E> {
+    pub fn try_new(capacity: NonZero<u32>) -> Result<Self, alloc::Error> {
+        use o3::depot::raw::Count as _;
         Ok(Self {
             pending: ring::Fifo::try_new(capacity.count())?,
-            capacity: marker::PhantomData,
         })
     }
 
-    fn is_empty(&self) -> bool {
-        self.pending.is_empty()
-    }
-
-    fn available(&self) -> usize {
+    pub(crate) fn available(&self) -> usize {
         self.pending.capacity() - self.pending.len()
     }
 
-    fn vacant(&mut self) -> Option<Self::Vacancy<'_>> {
+    pub fn vacant(&mut self) -> Option<Vacancy<'_, E>> {
         self.pending.vacant().map(Vacancy)
     }
 
-    fn pop_front(&mut self) -> Option<Dequeued<E>> {
+    pub fn pop_front(&mut self) -> Option<Dequeued<E>> {
         self.pending.pop_front().map(|entry| {
             if entry.suppressed {
                 Dequeued::Reclaim(entry.event)
@@ -52,7 +36,10 @@ impl<E: Event, C: depot::raw::Count> complete::Queue for Queue<E, C> {
         })
     }
 
-    fn suppress(&mut self, target: E::Key) {
+    pub fn suppress(&mut self, target: E::Key)
+    where
+        E: Event,
+    {
         for entry in &mut self.pending {
             if entry.event.token() == Some(target) {
                 entry.suppressed = true;
@@ -60,15 +47,7 @@ impl<E: Event, C: depot::raw::Count> complete::Queue for Queue<E, C> {
         }
     }
 
-    fn is_terminal(&self, target: E::Key) -> bool {
-        (&self.pending)
-            .into_iter()
-            .any(|entry| entry.event.token() == Some(target) && entry.event.is_terminal())
-    }
-}
-
-impl<E: Event, C: depot::raw::Count> Queue<E, C> {
-    pub(crate) fn len(&self) -> usize {
-        self.pending.len()
+    pub fn entries(&self) -> &ring::Fifo<Entry<E>> {
+        &self.pending
     }
 }

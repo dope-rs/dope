@@ -126,24 +126,26 @@ impl Cache {
 }
 
 impl Storage {
-    pub(in crate::runtime) fn can_flush<'d, A, C, const DOMAIN: u8, B>(
+    pub(in crate::runtime) fn flushable<'d, A, C, const DOMAIN: u8, B>(
         &self,
         table: &routes::Table<'d, A, C, DOMAIN, B>,
         previous: usize,
-    ) -> bool
+    ) -> Option<(usize, usize)>
     where
         A: auth::Mode<'d, DOMAIN>,
         B: stream::Recv,
     {
         let bytes = self.pending.bytes();
+        if self.pending.packets >= self.pending.flights.capacity() || bytes >= self.bytes_capacity {
+            return None;
+        }
         let blocked = if previous == bytes {
-            table.flush_blocked
+            table.registry.flush_blocked
         } else {
             0
         };
-        self.pending.packets < self.pending.flights.capacity()
-            && bytes < self.bytes_capacity
-            && blocked < table.registry.entries.state()[mux::FLUSH_QUEUE].len()
+        let count = table.entries.state()[mux::FLUSH_QUEUE].len();
+        (blocked < count).then_some((count, blocked))
     }
 
     pub(crate) fn withdraw(&mut self, opening: Opening) {
@@ -222,10 +224,10 @@ impl Storage {
             count = 1;
         }
         let opening = slot.opening(handle);
-        let (sent, result) = if let Some((_, path)) = gso {
+        let (sent, result) = if let Some((limits, path)) = gso {
             let mut buffer = Vec::new();
             let wire = (count * width.get()).max(outer.get());
-            match self.gso(&mut buffer, count, wire, 1)? {
+            match self.gso(limits, &mut buffer, count, wire, 1)? {
                 None => (0, Ok(())),
                 Some(mut flight) => {
                     let result = batch::fill(
@@ -306,29 +308,31 @@ impl Storage {
         })
     }
 
-    pub(in crate::runtime) fn gso_room(&self, max: NonZero<usize>) -> usize {
-        let Some(limits) = self.cache.gso else {
-            return 0;
-        };
+    pub(in crate::runtime) fn gso_room(
+        &self,
+        limits: datagram::GsoLimits,
+        max: NonZero<usize>,
+    ) -> usize {
         let count = limits
             .capacity()
             .count()
             .min(conn::MAX_BATCH_PACKETS)
             .min(self.pending.remaining())
             .min(self.bytes_capacity.saturating_sub(self.pending.bytes()) / max);
-        Gso::capacity(limits, self.bytes_capacity, max, count)
+        let wire = (count * max.get()).min(limits.max_bytes().into_raw());
+        count.saturating_sub(usize::from(
+            wire > Gso::wire_room(self.bytes_capacity, count),
+        ))
     }
 
     pub(in crate::runtime) fn gso<'a>(
         &'a mut self,
+        limits: datagram::GsoLimits,
         bytes: &'a mut Vec<u8>,
         packet: usize,
         wire: usize,
         peers: usize,
     ) -> Result<Option<Gso<'a>>, transmit::Admission> {
-        let Some(limits) = self.cache.gso else {
-            return Ok(None);
-        };
         let wire = wire.min(limits.max_bytes().into_raw());
         let Some(mut slot) = self.reserve(packet, wire) else {
             return Ok(None);

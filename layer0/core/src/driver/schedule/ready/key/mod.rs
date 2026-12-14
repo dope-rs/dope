@@ -1,12 +1,12 @@
 use std::{marker::PhantomData, mem, num};
 
-use o3::mem::Return;
+use o3::{base::num::Step, mem::Return};
 
 use crate::{
     driver,
     driver::{
         route::indices,
-        schedule::ready::{self, DispatchKey, NodeKey, ReservedKey, TopologyKey, state},
+        schedule::ready::{self, DispatchKey, Local, NodeKey, ReservedKey, TopologyKey, state},
     },
     io::fd::{handles, identity},
 };
@@ -28,74 +28,41 @@ pub(in crate::driver::schedule::ready) struct Detached<'d> {
     pub(in crate::driver::schedule::ready) root: Option<ReservedKey<'d>>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
-pub(in crate::driver::schedule::ready) struct FreeIndex(num::NonZero<u32>);
+pub(super) struct Index<S>(num::NonZero<u32>, PhantomData<S>);
 
-#[derive(Clone, Copy)]
-#[repr(transparent)]
-pub(in crate::driver::schedule::ready) struct NodeIndex(num::NonZero<u32>);
+impl<S> Clone for Index<S> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
 
-#[derive(Clone, Copy)]
-#[repr(transparent)]
-pub(in crate::driver::schedule::ready) struct RootIndex(num::NonZero<u32>);
+impl<S> Copy for Index<S> {}
+
+impl<S> Index<S> {
+    pub(super) const fn code(self) -> num::NonZero<u32> {
+        self.0
+    }
+}
 
 /// Absolute index in the validated shared ready arena.
 #[derive(Clone, Copy)]
 #[repr(transparent)]
 pub(crate) struct DynamicIndex(pub(in crate::driver::schedule::ready) num::NonZero<u32>);
 
-#[derive(Clone, Copy)]
-#[repr(transparent)]
-pub(super) struct Local(pub(super) num::NonZero<u32>);
-
-pub(super) trait Index {
-    type State;
-
-    fn code(self) -> num::NonZero<u32>;
-}
-
 pub(crate) trait QueueIndex {
     fn queue_index(&self) -> DynamicIndex;
 }
 
-impl Index for FreeIndex {
-    type State = state::Free;
-
-    fn code(self) -> num::NonZero<u32> {
-        self.0
+impl From<DynamicIndex> for Local {
+    fn from(index: DynamicIndex) -> Self {
+        Self(index.0, PhantomData)
     }
 }
 
-impl Index for RootIndex {
-    type State = state::Topology;
-
-    fn code(self) -> num::NonZero<u32> {
-        self.0
-    }
-}
-
-impl Index for NodeIndex {
-    type State = state::Node;
-
-    fn code(self) -> num::NonZero<u32> {
-        self.0
-    }
-}
-
-impl Index for Local {
-    type State = state::Any;
-
-    fn code(self) -> num::NonZero<u32> {
-        self.0
-    }
-}
-
-impl<S> Index for &Phase<'_, S> {
-    type State = S;
-
-    fn code(self) -> num::NonZero<u32> {
-        self.0.raw().index_code()
+impl<S> From<&Phase<'_, S>> for Index<S> {
+    fn from(key: &Phase<'_, S>) -> Self {
+        Self(key.0.raw().index_code(), PhantomData)
     }
 }
 
@@ -156,6 +123,11 @@ impl<'d> Phase<'d, state::Reserved> {
         Self(ready::Key::from_index(index.0, epoch), PhantomData)
     }
 
+    pub(super) fn renew(self) -> Option<Self> {
+        let epoch = self.0.raw().epoch().next()?;
+        Some(Self::new(ready::FreeIndex::from(self.0), epoch))
+    }
+
     pub(super) fn dispatch<const STREAM: bool>(self) -> DispatchKey<'d, STREAM> {
         Phase(self.0, PhantomData)
     }
@@ -210,25 +182,21 @@ impl Phase<'_, state::Topology> {
     }
 }
 
-impl FreeIndex {
+impl Index<state::Free> {
     pub(super) const fn from_code(code: num::NonZero<u32>) -> Self {
-        Self(code)
-    }
-
-    pub(super) fn from_key(key: ready::Key<'_>) -> Self {
-        Self(key.raw().index_code())
+        Self(code, PhantomData)
     }
 }
 
-impl NodeIndex {
-    pub(in crate::driver::schedule::ready) const fn from_code(code: num::NonZero<u32>) -> Self {
-        Self(code)
+impl From<ready::Key<'_>> for Index<state::Free> {
+    fn from(key: ready::Key<'_>) -> Self {
+        Self(key.raw().index_code(), PhantomData)
     }
 }
 
-impl RootIndex {
-    pub(super) fn new(key: &TopologyKey<'_>) -> Self {
-        Self(key.key().raw().index_code())
+impl Index<state::Node> {
+    pub(super) const fn from_code(code: num::NonZero<u32>) -> Self {
+        Self(code, PhantomData)
     }
 }
 
@@ -243,9 +211,9 @@ const _: () = {
     assert!(mem::size_of::<TopologyKey<'static>>() == mem::size_of::<Stored>());
     assert!(mem::size_of::<Option<DispatchKey<'static>>>() == mem::size_of::<Stored>());
     assert!(mem::size_of::<Option<TopologyKey<'static>>>() == mem::size_of::<Stored>());
-    assert!(mem::size_of::<FreeIndex>() == mem::size_of::<u32>());
-    assert!(mem::size_of::<NodeIndex>() == mem::size_of::<u32>());
-    assert!(mem::size_of::<RootIndex>() == mem::size_of::<u32>());
+    assert!(mem::size_of::<ready::FreeIndex>() == mem::size_of::<u32>());
+    assert!(mem::size_of::<ready::NodeIndex>() == mem::size_of::<u32>());
+    assert!(mem::size_of::<ready::RootIndex>() == mem::size_of::<u32>());
     assert!(mem::size_of::<Local>() == mem::size_of::<u32>());
-    assert!(mem::size_of::<Option<NodeIndex>>() == mem::size_of::<u32>());
+    assert!(mem::size_of::<Option<ready::NodeIndex>>() == mem::size_of::<u32>());
 };

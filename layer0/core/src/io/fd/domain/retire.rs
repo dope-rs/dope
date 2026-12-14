@@ -4,14 +4,11 @@ use dope_sys::table::{reclaim::Kind, token::host};
 use o3::base::{marker::ThreadBound, num};
 use resident::{
     Entry, Phase, Side,
-    retire::{Release, Retirement},
+    retire::{RETIRE_BIT, Release, Retirement, SIDE_BIT},
 };
 
 use crate::{
-    driver::{
-        route,
-        route::{indices, indices::SlotIndex},
-    },
+    driver::route::{self, indices::SlotIndex},
     io::fd::{
         Returned, domain,
         domain::{Outbound, resident},
@@ -19,9 +16,6 @@ use crate::{
     },
 };
 
-const GENERATION_SHIFT: u32 = route::SLOT_BITS;
-const RETIRE_BIT: u64 = 1 << (GENERATION_SHIFT + u32::BITS);
-const SIDE_BIT: u64 = RETIRE_BIT << 1;
 const RETIREMENT_MASK: u64 = RETIRE_BIT - 1;
 const ITEM_MASK: u64 = RETIREMENT_MASK | SIDE_BIT;
 const PRESENT_BIT: u64 = 1 << 63;
@@ -162,7 +156,7 @@ impl View<'_> {
 
 impl<'d> Pending<'d> {
     fn new(inner: Retirement, class: handles::Retirement) -> Self {
-        let packed = pack(&inner)
+        let packed = inner.0
             | if class == handles::Retirement::Standalone {
                 RETIRE_BIT
             } else {
@@ -202,7 +196,7 @@ impl<'d> View<'d> {
         if raw & !(ITEM_MASK | RETIRE_BIT) != 0 {
             return Err(Rejected::Missing);
         }
-        let inner = unpack(raw & ITEM_MASK);
+        let inner = Retirement(raw & ITEM_MASK);
         let store = &self.domain.resident;
         let entry = store.rows.get(inner.index()).ok_or(Rejected::Missing)?;
         let meta = entry.words.meta().get();
@@ -269,7 +263,7 @@ impl<'d> View<'d> {
     }
 
     pub(crate) fn commit(&self, retire: Retire<'d>) -> handles::PhysicalSlot {
-        let token = unpack(retire.0);
+        let token = Retirement(retire.0);
         let slot = handles::PhysicalSlot::from_index(token.index());
         self.standalone(self.dequeue(&token), slot);
         slot
@@ -277,7 +271,7 @@ impl<'d> View<'d> {
 
     pub(crate) fn submitted(&self, pending: Kind<Close<'d>, Retire<'d>>) {
         let token = match pending {
-            Kind::Close(Close(raw, ..)) | Kind::Retire(Retire(raw, ..)) => unpack(raw),
+            Kind::Close(Close(raw, ..)) | Kind::Retire(Retire(raw, ..)) => Retirement(raw),
         };
         let entry = self.dequeue(&token);
         let store = &self.domain.resident;
@@ -302,29 +296,6 @@ impl host::Retire for Retire<'_> {
     fn echo(&self) -> u64 {
         self.0 | RETIRE_BIT
     }
-}
-
-fn pack(inner: &Retirement) -> u64 {
-    let side = match inner.side() {
-        resident::Side::Zero => 0,
-        resident::Side::One => SIDE_BIT,
-    };
-    (u64::from(inner.generation().get()) << GENERATION_SHIFT)
-        | u64::from(inner.index().raw())
-        | side
-}
-
-fn unpack(raw: u64) -> Retirement {
-    let side = if raw & SIDE_BIT == 0 {
-        resident::Side::Zero
-    } else {
-        resident::Side::One
-    };
-    Retirement::new(
-        indices::SlotIndex::from_field(raw),
-        num::Generation::from_raw((raw >> GENERATION_SHIFT) as u32),
-        side,
-    )
 }
 
 const _: () = {

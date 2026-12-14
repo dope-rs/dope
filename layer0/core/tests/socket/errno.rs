@@ -5,7 +5,7 @@ use dope_sys::io::{fd::Fd as _, socket::Socket as _};
 use dope_test::harness::Native as _;
 
 #[test]
-fn connect_retains_errno() {
+fn keep_errno() {
     let pipe = io::pipe().expect("pipe");
     for ip in [
         net::IpAddr::V4(net::Ipv4Addr::LOCALHOST),
@@ -19,7 +19,7 @@ fn connect_retains_errno() {
 }
 
 #[test]
-fn connects_peer() {
+fn connect_peer() {
     let listener = net::TcpListener::bind((net::Ipv4Addr::LOCALHOST, 0)).expect("listener");
     let local = listener.local_addr().expect("address");
     let binding = socket::Listener::bind(local);

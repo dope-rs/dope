@@ -102,7 +102,12 @@ impl<'a> Outbound<'a> {
             });
         };
         let physical = handles::PhysicalSlot::from_index(index.0);
-        let version = self.0.resident.claim(index, states::SlotState::STANDALONE);
+        let version = self
+            .0
+            .resident
+            .rows
+            .at(index)
+            .install(states::SlotState::STANDALONE);
         Ok(Solo(identity::Identity::new(physical, version)))
     }
 
@@ -168,17 +173,18 @@ impl<'a> Outbound<'a> {
             .outbound
             .get(owner.raw(), local.raw())
             .ok_or(Vacancy::Full)?;
-        let state = self.0.resident.mapped(index);
-        if state.is_exhausted() {
+        let entry = self.0.resident.rows.at(index);
+        if entry.is_exhausted() {
             return Err(Vacancy::NoIdentity);
         }
-        if !state.get().is_state(states::Phase::MAPPED, owner) {
+        if !entry
+            .lifecycle()
+            .get()
+            .is_state(states::Phase::MAPPED, owner)
+        {
             return Err(Vacancy::Full);
         }
-        let version = self.0.resident.claim(
-            index,
-            states::SlotState::route(states::Phase::UNOPENED_ONE, owner),
-        );
+        let version = entry.install(states::SlotState::route(states::Phase::UNOPENED_ONE, owner));
         Ok(identity::Identity::new(
             handles::OutboundSlot::new(index.0, owner),
             version,

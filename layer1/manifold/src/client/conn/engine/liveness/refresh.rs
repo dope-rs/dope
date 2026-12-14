@@ -1,4 +1,3 @@
-use crate::client::close::Request as _;
 use crate::client::session::Observation as _;
 
 use dope_core::driver::{
@@ -35,10 +34,7 @@ pub(in crate::client::conn::engine) fn inspect<'w, 'd: 'w, ID, N, E, X>(
     N: app::Application<'w, 'd, E::Wire, ID>,
     X: liveness::Schedule<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
 {
-    if matches!(
-        state.closing.status(),
-        conn::CloseStatus::Closing(conn::ClosePhase::Finalized | conn::ClosePhase::Claimed, _),
-    ) {
+    if state.closing.is_final() {
         liveness.cancel(control, target, deadline::Kind::Inbound);
         return;
     }
@@ -56,7 +52,7 @@ pub(in crate::client::conn::engine) fn inspect<'w, 'd: 'w, ID, N, E, X>(
             liveness.cancel(control, target, deadline::Kind::Inbound);
         }
         app::Inbound::Awaiting(window) => {
-            liveness.arm_inbound(control, target, now, Some(active.last_recv), window);
+            liveness.arm_inbound(control, target, now, active.last_recv, window);
         }
     }
 }

@@ -26,7 +26,7 @@ use o3::{
 use crate::common::scenario::case::attempt::{Mail, Observe};
 
 #[test]
-fn avoids_allocation() {
+fn avoid_alloc() {
     Executor((), Config::for_profile::<Throughput>())
         .try_clean::<()>(|core, (), _| {
             let mailbox = Domain::<Tcp, u64, u64>::try_new(Count::new(1)).expect("mailbox");
@@ -46,7 +46,7 @@ fn avoids_allocation() {
 }
 
 #[test]
-fn returns_reservations() {
+fn free_slots() {
     Executor((), Config::for_profile::<Throughput>())
         .try_clean::<()>(|core, (), seed| {
             let mailbox = &Domain::<Tcp, u64, u64>::try_new(Count::new(1)).expect("mailbox");

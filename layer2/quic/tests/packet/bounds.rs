@@ -1,4 +1,5 @@
 use crate::common::peer::udp::{self, recv};
+use crate::common::suite::drive::try_deadline;
 use crate::common::{
     peer::{self, sealer},
     recovery,
@@ -34,7 +35,7 @@ use rustls::{pki_types::ServerName, quic};
 use std::{net::Ipv4Addr, sync::Arc, time::Duration};
 
 #[test]
-fn crypto_reassembly() {
+fn fill_gaps() {
     use dope_tls::config::keys::Identity;
     use rustls::{
         AlertDescription::UnexpectedMessage, Error::PeerMisbehaved,
@@ -128,12 +129,8 @@ fn crypto_reassembly() {
             .try_drive(settings, |core, stop, [d0], seeds| {
                 let (endpoint, timeout) = {
                     let driver = core.driver();
-                    let timeout = driver
-                        .driver_ref()
-                        .clock()
-                        .now()
-                        .try_add(TIMEOUT)
-                        .expect("native deadline");
+                    let timeout =
+                        try_deadline(driver.driver_ref(), TIMEOUT).expect("native deadline");
                     (
                         plan.bind(ReplyEvents::default(), driver, seeds.0, d0)
                             .expect("native endpoint"),

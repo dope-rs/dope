@@ -3,18 +3,22 @@ use o3::alloc;
 
 pub(super) mod rows;
 
-pub(super) fn stage(
+pub(super) fn stage<const SPLIT: bool>(
     scratch: &mut Vec<libc::kevent>,
     mut updates: impl Iterator<Item = Update>,
 ) -> usize {
     scratch.clear();
-    let mut first = usize::MAX;
+    let mut deletes = 0;
     while let Some(cell) = alloc::raw::Vacant::spare(scratch) {
         let Some(update) = updates.next() else { break };
         cell.insert(update.native());
-        if update.flags & libc::EV_DELETE != 0 {
-            first = first.min(scratch.len() - 1);
+        if SPLIT && update.flags & libc::EV_DELETE != 0 {
+            let last = scratch.len() - 1;
+            if last != deletes {
+                scratch.swap(last, deletes);
+            }
+            deletes += 1;
         }
     }
-    first
+    deletes
 }

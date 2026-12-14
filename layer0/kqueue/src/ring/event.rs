@@ -1,5 +1,6 @@
 use std::os::fd::{AsRawFd, OwnedFd};
 
+use crate::Count;
 use crate::reactor::{read, retry};
 use dope_sys::{
     Errno,
@@ -15,14 +16,11 @@ use dope_sys::{
     },
     table::registry::Failure,
 };
-use o3::{base::num::bounded, buffer::bytes::bounded::MAX};
 
 use crate::{
     ring::sealed::slots::{Accepted, Slots},
-    store::buffer::Buffer,
+    store::{buffer::Buffer, done},
 };
-
-type Count = bounded::raw::U32<0, { MAX as u32 }>;
 
 pub(crate) struct Event<T> {
     raw: Cqe<T>,
@@ -106,19 +104,16 @@ impl<T: complete::Token> Event<T> {
     }
 }
 
-impl<T: complete::Token> complete::Event for Event<T> {
+impl<T: complete::Token> done::Event for Event<T> {
     type Key = usize;
 
     fn token(&self) -> Option<usize> {
         Some(self.raw.into_parts().token.encode() as usize)
     }
-
-    fn is_terminal(&self) -> bool {
-        self.raw.into_parts().flags.meta().flow() == Flow::Last
-    }
 }
 
 impl<T: complete::Token> read::Complete for Event<T> {
+    type Key = usize;
     type Accepted = Accepted;
     type Flow = Flow;
 

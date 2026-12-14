@@ -3,7 +3,7 @@ use crate::common::suite::drive::{Step, once, until, wait_for};
 use crate::common::{
     peer, recovery,
     retry::{self, BIND, ENDPOINT},
-    runtime::gso::{self, Events, Pair},
+    runtime::gso::{self, Events},
     suite::peers::tls,
 };
 use dope::core::{
@@ -32,7 +32,7 @@ use o3::depot::capacity::Reason;
 use std::time::Duration;
 
 #[test]
-fn journal_keeps_prefix() {
+fn keep_prefix() {
     const STREAMS: usize = 160;
     const BYTES: usize = 40;
     let params = param::Set::builder()
@@ -97,7 +97,7 @@ fn journal_keeps_prefix() {
                 let remote = server.local_addr();
                 let local = client.local_addr();
                 PROPAGATE
-                    .run(core, Pair { server, client }, TIMEOUT, |app| {
+                    .run(core, crate::GsoPair { server, client }, TIMEOUT, |app| {
                         let cli_id = once(
                             app,
                             bound,
@@ -419,7 +419,7 @@ fn journal_keeps_prefix() {
 }
 
 #[test]
-fn reuses_rejected_packet() {
+fn reuse_pkt() {
     use crate::common::{
         peer::udp,
         runtime::relay::NEGOTIATION,

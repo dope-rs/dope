@@ -8,7 +8,7 @@ use dope_sys::{
 use o3::buffer::bytes::bounded::Value;
 
 #[test]
-fn sends_selected_source() {
+fn choose_ip() {
     for (bind, ip) in [
         (
             net::IpAddr::V4(net::Ipv4Addr::UNSPECIFIED),
@@ -51,7 +51,7 @@ fn sends_selected_source() {
         let mut builder = msg::Builder::new(&mut header);
         builder.name(address.as_addr());
         builder.control(control.as_ref());
-        Pending::<()>::message(builder.finish(&mut vector, &bytes))
+        Pending::message(builder.finish(&mut vector, &bytes))
             .send::<Backend, Errno, 0>(sender.as_fd())
             .expect("send selected source");
         let mut output = [0u8];
@@ -64,7 +64,7 @@ fn sends_selected_source() {
 }
 
 #[test]
-fn local_uses_capacity() {
+fn bound_local() {
     let socket = net::TcpListener::bind((net::Ipv4Addr::LOCALHOST, 0)).expect("listener");
     let expected = socket.local_addr().expect("bound address");
     let mut storage = addr::Storage::empty();
@@ -75,7 +75,7 @@ fn local_uses_capacity() {
 }
 
 #[test]
-fn rejects_abstract_unix() {
+fn reject_name() {
     assert!(matches!(
         addr::Unix::from_name::<Backend>(b"name\0tail"),
         Err(addr::PathError::Unsupported)

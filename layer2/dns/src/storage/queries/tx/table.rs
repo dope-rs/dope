@@ -1,18 +1,83 @@
-use std::mem;
+use std::{mem, ops::ControlFlow};
 
+use dope::{
+    core::{driver::route::Identity, io::datagram::source::Source},
+    manifold::network::datagram::{self, send, socket},
+};
 use o3::{alloc, depot::index::set};
-use wire::Id;
 
 use crate::{
-    config,
+    Datagram, QueryPacket, config,
     lookup::error,
     net::entropy,
     storage::queries::{
         index,
-        tx::{self, cookies, lease},
+        ledger::starts::{Outcome, Ready, Transport},
+        state,
+        tx::{self, Removed, cookies, lease},
     },
-    wire::{self, cookies::Server},
+    wire::{Id, frames},
 };
+
+pub(in crate::storage::queries) struct Queue<'a, 'd, ID: Identity> {
+    pub(in crate::storage::queries) random: &'a entropy::Datagram<'d>,
+    pub(in crate::storage::queries) buffer: QueryPacket,
+    pub(in crate::storage::queries) sender: &'a mut socket::Sender<'d, ID, Datagram, send::Sourced>,
+    pub(in crate::storage::queries) sources: &'a [Source; config::MAX_SERVERS],
+}
+
+impl<ID: Identity> Transport for Queue<'_, '_, ID> {
+    fn send<F: state::Select>(self, branch: index::Branch, ready: Ready<'_, '_>) -> Outcome {
+        let ids = ready.ids;
+        let server = ready.request.server();
+        let removed = match ids.take_udp(self.random.start(ids.cursor)) {
+            Ok(removed) => removed,
+            Err(cause) => {
+                return Outcome::Fail(error::Kind::Identity(cause), ControlFlow::Break(()));
+            }
+        };
+        let (cookie, cached) = match ids.cookies.issue(server, self.random) {
+            Ok(pair) => pair,
+            Err(cause) => {
+                removed.restore();
+                return Outcome::Fail(error::Kind::Identity(cause), ControlFlow::Break(()));
+            }
+        };
+        ids.cursor = ids.cursor.wrapping_add(1);
+        let index = removed.index();
+        ids.owners[usize::from(index.raw())] = Some(branch);
+        let id = Id::from_ordinal(index);
+        let lease = tx::Lease::Udp(lease::Udp::new(removed, ids.epoch, cookie));
+        let frame = frames::Builder::new(id, ready.request.name(), F::VERSION).udp(
+            self.buffer,
+            ids.epoch,
+            cookie.client(),
+            cached,
+        );
+        let cause = match self.sender.queue(frame, *server.get(self.sources)) {
+            Ok(()) => {
+                ready.phase.insert(lease);
+                return Outcome::Commit;
+            }
+            Err(rejected) => rejected.cause(),
+        };
+        ids.release(lease);
+        match cause {
+            datagram::RejectCause::QueueFull | datagram::RejectCause::Resident { .. } => {
+                Outcome::Defer
+            }
+            cause @ (datagram::RejectCause::Inactive
+            | datagram::RejectCause::IdentityExhausted
+            | datagram::RejectCause::Submit(_)
+            | datagram::RejectCause::Transfer(_)
+            | datagram::RejectCause::BudgetMissing { .. }
+            | datagram::RejectCause::Slot { .. }) => Outcome::Fail(
+                error::Kind::Datagram(error::Datagram::Rejected(cause)),
+                ControlFlow::Break(()),
+            ),
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(transparent)]
@@ -49,14 +114,7 @@ impl<'s> Table<'s> {
     }
 
     /// Restores a refused identity lease before reporting the allocation failure.
-    pub(in crate::storage::queries) fn try_udp(
-        &mut self,
-        owner: index::Branch,
-        server: crate::ServerIndex,
-        random: &entropy::Datagram<'_>,
-    ) -> Result<lease::Udp<'s>, error::Identity> {
-        let next = self.cursor.wrapping_add(1);
-        let start = random.start(self.cursor);
+    fn take_udp(&mut self, start: Id) -> Result<Removed<'s>, error::Identity> {
         let removed = match self.pool.take_from(self.epochs[0], start.ordinal()) {
             Some(removed) => removed,
             None => {
@@ -72,23 +130,7 @@ impl<'s> Table<'s> {
                 removed
             }
         };
-        let cookie = match self.cookies.issue(server, random) {
-            Ok(cookie) => cookie,
-            Err(error) => {
-                removed.restore();
-                return Err(error);
-            }
-        };
-        self.cursor = next;
-        self.owners[usize::from(removed.index().raw())] = Some(owner);
-        Ok(lease::Udp::new(removed, self.epoch, cookie))
-    }
-
-    pub(in crate::storage::queries) fn cookies(
-        &self,
-        server: crate::ServerIndex,
-    ) -> Option<&Server> {
-        self.cookies.active(server)
+        Ok(removed)
     }
 
     pub(in crate::storage::queries) fn try_tcp(
@@ -108,14 +150,14 @@ impl<'s> Table<'s> {
     pub(in crate::storage::queries) fn release(&mut self, lease: tx::Lease<'s>) {
         match lease {
             tx::Lease::Tcp(id) => self.release_tcp(id),
-            tx::Lease::Udp { removed, epoch, .. } => {
-                self.owners[usize::from(removed.index().raw())] = None;
-                let free = if epoch == self.epoch {
+            tx::Lease::Udp(lease) => {
+                self.owners[usize::from(lease.removed.index().raw())] = None;
+                let free = if lease.epoch() == self.epoch {
                     self.epochs[1]
                 } else {
                     self.epochs[0]
                 };
-                removed.insert(free);
+                lease.removed.insert(free);
             }
         }
     }

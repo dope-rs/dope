@@ -1,3 +1,8 @@
+use crate::reactor::ring;
+use dope_sys::ring::cqe;
+
+type Setup = ring::ffi::Mapped<*const cqe::Cqe<()>>;
+
 pub mod message;
 pub(crate) use message::{Capacity, Length, Output};
 mod queue;

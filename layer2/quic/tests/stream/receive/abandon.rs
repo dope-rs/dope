@@ -16,7 +16,7 @@ use dope_quic::{
 use std::time::{Duration, Instant};
 
 #[test]
-fn abandons_late_data() {
+fn drop_late() {
     let config = Config::default();
     let Connections(mut server, mut client, mut work) = Connections::try_new(
         config.try_build().expect("server options"),
@@ -125,7 +125,7 @@ fn abandons_late_data() {
 }
 
 #[test]
-fn preserves_held_frontier() {
+fn keep_prefix() {
     let mut server: options::Config = Config::default()
         .try_build()
         .expect("server options")

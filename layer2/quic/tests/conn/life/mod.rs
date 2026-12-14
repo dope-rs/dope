@@ -13,14 +13,14 @@ use std::time::Duration;
 mod timeout;
 
 #[test]
-fn terminal() {
+fn reach_close() {
     for idle in [None, Some(50), Some(100)] {
         let params = param::Set::builder()
             .idle_ms(idle.unwrap_or(30_000))
             .datagram(Some(65_535))
             .try_build()
             .expect("lifecycle parameters");
-        gso::Pair::try_run(
+        gso::try_run(
             Options::try_from(params.clone()).expect("server options"),
             Options::try_from(params).expect("client options"),
             Duration::from_secs(2),

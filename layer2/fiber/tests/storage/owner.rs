@@ -1,14 +1,11 @@
 use std::{cell::Cell, mem, pin::pin, rc::Rc, task::Poll};
 
-use dope::core::driver::{
-    schedule::{
-        self,
-        ready::node::owner::{
-            Owner,
-            Scope::{Any, Exact},
-        },
+use dope::core::driver::schedule::{
+    self,
+    ready::node::owner::{
+        Owner,
+        Scope::{Any, Exact},
     },
-    settings::Config,
 };
 use dope_fiber::task::{
     Ready,
@@ -17,7 +14,7 @@ use dope_fiber::task::{
     storage::fixed::schedule::queue::{Error, OwnerError, Wake},
     storage::fixed::schedule::result::Selection,
 };
-use dope_test::{alloc::Tracker, harness::Executor, turn::Harness};
+use dope_test::{alloc::Tracker, turn::Harness};
 use o3::base::cell::region;
 
 use crate::common::{
@@ -27,8 +24,8 @@ use crate::common::{
 };
 
 #[test]
-fn restores_task_vacancy() {
-    Executor((), Config::for_profile::<profile::Tasks>())
+fn free_slot() {
+    profile::TASKS
         .try_clean::<()>(|core, (), _| {
             let root = Harness::try_root(core.driver().driver_ref()).expect("ready slot");
             let parent = RootWaker::from(root.target());
@@ -65,9 +62,9 @@ fn restores_task_vacancy() {
 }
 
 #[test]
-fn lease_order() {
+fn order_leases() {
     for (input, expected) in [(&[7][..], &[7][..]), (&[1, 2, 3][..], &[3, 4][..])] {
-        Executor((), Config::for_profile::<profile::Tasks>())
+        profile::TASKS
             .try_clean::<()>(|core, (), _| {
                 let (_, context, schedule) = core.split();
                 let turn = schedule.begin();
@@ -124,8 +121,8 @@ fn lease_order() {
 }
 
 #[test]
-fn exact_moves_to_back() {
-    Executor((), Config::for_profile::<profile::Tasks>())
+fn move_to_back() {
+    profile::TASKS
         .try_clean::<()>(|core, (), _| {
             let (_, context, schedule) = core.split();
             let turn = schedule.begin();
@@ -161,8 +158,8 @@ fn exact_moves_to_back() {
 }
 
 #[test]
-fn scope_keeps_foreign() {
-    Executor((), Config::for_profile::<profile::Tasks>())
+fn keep_foreign() {
+    profile::TASKS
         .try_clean::<()>(|core, (), _| {
             let (_, context, schedule) = core.split();
             let turn = schedule.begin();
@@ -230,8 +227,8 @@ fn scope_keeps_foreign() {
 }
 
 #[test]
-fn phase_defers_self_wakes() {
-    Executor((), Config::for_profile::<profile::Tasks>())
+fn defer_wake() {
+    profile::TASKS
         .try_clean::<()>(|core, (), _| {
             let (_, context, schedule) = core.split();
             let turn = schedule.begin();
@@ -272,8 +269,8 @@ fn phase_defers_self_wakes() {
 }
 
 #[test]
-fn ingress_uses_work() {
-    Executor((), Config::for_profile::<profile::Tasks>())
+fn bill_ingress() {
+    profile::TASKS
         .try_clean::<()>(|core, (), _| {
             let (_, context, schedule) = core.split();
             let turn = schedule.begin();

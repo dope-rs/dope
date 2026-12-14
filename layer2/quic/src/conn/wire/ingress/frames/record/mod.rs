@@ -239,9 +239,8 @@ where
         .saturating_sub(input.receive.datagrams.len());
     let max = input.receive.local_max_datagram_frame_size;
     let mut elicit = false;
-    let work = &mut scratch.storage;
-    let buffers = &mut work.buffers;
-    let storage = &mut work.records;
+    let buffers = &mut scratch.buffers;
+    let storage = &mut scratch.records;
     let result = region::Seed::scope(&mut *storage.frames, |keys, frames| {
         region::Seed::scope(&mut storage.receives, |recv, receives| {
             region::Seed::scope(&mut storage.sends, |send, sends| {

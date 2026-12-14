@@ -26,8 +26,7 @@ use dope_sys::io::{
     file::{File as _, metadata},
     reactor::event::Report,
 };
-use dope_test::setup::support::Targets as _;
-use o3::{alloc, mem::slot::Borrow};
+use o3::{alloc, base::num::Epoch, mem::slot::Borrow};
 
 use crate::common::driver::Native as _;
 
@@ -149,18 +148,14 @@ impl<'d> executor::Observer<'d> for Opens<'_, 'd> {
         };
         let driver = life.context();
         for (index, request) in requests.iter_mut().enumerate() {
-            let target = driver
-                .driver_ref()
-                .tuned_target::<route::KeyTag<7>>(SlotIndex::from(index as u16));
-            let route = (&this.slots, target);
             let result = fs::Request::try_submit(
                 driver,
                 Borrow::new(request),
                 permit,
-                route,
-                route,
-                route,
-                |request| fs::Request::Open(request),
+                (SlotIndex::from(index as u16), Epoch::INITIAL),
+                &this.slots,
+                &this.slots,
+                &this.slots,
             );
             assert!(matches!(result, Ok(fs::Submitted::Open(_))));
         }

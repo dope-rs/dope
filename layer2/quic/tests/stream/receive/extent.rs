@@ -13,7 +13,7 @@ use dope_quic::{
 use std::time::Duration;
 
 #[test]
-fn uses_consumed_extent() {
+fn use_extent() {
     for maximum in [4, 3] {
         let params = param::Set::builder()
             .datagram(Some(maximum))

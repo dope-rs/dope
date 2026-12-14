@@ -37,7 +37,7 @@ fn no_alloc<'d>(app: &mut impl Runner<'d>, source: impl Input<'d> + Copy) {
 }
 
 #[test]
-fn manual_clock_alloc() {
+fn time_alloc() {
     let mut polls = Some(0);
     Executor((), THROUGHPUT)
         .try_clean(|session, _: &mut (), _| {
@@ -74,7 +74,7 @@ fn manual_clock_alloc() {
 }
 
 #[test]
-fn rejects_wall_regression() {
+fn reject_older() {
     Executor((), THROUGHPUT)
         .try_clean(|session, _: &mut (), _| {
             let future = session
@@ -105,7 +105,7 @@ fn rejects_wall_regression() {
 }
 
 #[test]
-fn reject_keeps_clock() {
+fn keep_clock() {
     let (main, worker) = control::Main::try_pair().expect("installation lifecycle");
     let outcome = worker.run(|source| {
         Executor(source, THROUGHPUT)
@@ -168,7 +168,7 @@ fn reject_keeps_clock() {
 }
 
 #[test]
-fn issued_is_owned() {
+fn owns_lease() {
     let mut polls = Some(0);
     Executor((), THROUGHPUT)
         .try_clean(|session, _: &mut (), _| {
@@ -191,7 +191,7 @@ fn issued_is_owned() {
 }
 
 #[test]
-fn issues_client() {
+fn issue_client() {
     let mut polls = Some(0);
     Executor((), THROUGHPUT)
         .try_clean(|session, _: &mut (), _| {

@@ -7,10 +7,6 @@ use dope_kqueue::store::table;
 use std::{fs, num::NonZeroUsize, os::fd::AsFd as _, time};
 
 use dope_kqueue::Backend;
-use dope_kqueue::{
-    reactor::ready::{Poll as _, delivery::Event as _},
-    table::{Files as _, change::Interest as _},
-};
 use dope_sys::{
     Cloexec, Errno, Nonblock,
     io::{fd::Fd, reactor::ready},
@@ -26,17 +22,16 @@ type Files = table::Files<Slots>;
 type Poll = watch::Poll<Slots, Failure>;
 
 #[test]
-fn owns_cloexec_fd() {
+fn sets_cloexec() {
     let queue = Poll::try_new().expect("kqueue creation must succeed");
     let flags = Backend::flags::<Cloexec>(queue.as_fd()).expect("queue flags");
     assert_ne!(flags & libc::FD_CLOEXEC, 0);
 }
 
 #[test]
-fn fault_stops_native_work() {
+fn halt_on_fail() {
     use crate::common::cancel::write::{Blocked, Key};
-    use dope_kqueue::{output, reactor::retry::State as _, table::change::Changes as _};
-    use dope_sys::io::reactor::complete::Queue as _;
+    use dope_kqueue::output;
 
     let mut write = Blocked::try_new().expect("blocked write");
     let source = quota::Ledger::<()>::new(1);
@@ -63,13 +58,13 @@ fn fault_stops_native_work() {
         vacant,
     );
     assert_eq!(write.poll.check(), Err(first));
-    assert_eq!(write.state.first(), Some(Key::Active));
-    assert!(write.queue.is_empty());
+    assert!(write.state.occupied(Key::Active).is_some());
+    assert!(write.queue.entries().is_empty());
     assert!(write.files.changes().is_empty());
 }
 
 #[test]
-fn returns_ready_events() {
+fn yield_ready() {
     let mut queue = Poll::try_new().expect("kqueue creation must succeed");
     let mut files = Files::try_new(Layout).expect("file table must allocate");
     let mut storage = Poll::storage();
@@ -95,8 +90,9 @@ fn returns_ready_events() {
         .establish(handle)
         .expect("accepted prefix must have one free row");
     files
-        .try_read(accepted.physical())
+        .output::<{ libc::EVFILT_READ }>(accepted.physical())
         .expect("accepted descriptor must be registered")
+        .1
         .arm(
             libc::EV_ADD | libc::EV_CLEAR,
             NonZeroUsize::new(1).expect("nonzero token"),
@@ -135,7 +131,7 @@ fn returns_ready_events() {
 }
 
 #[test]
-fn rejects_large_timeout() {
+fn bound_wait() {
     let mut queue = Poll::try_new().expect("kqueue creation must succeed");
     let mut files = Files::try_new(Layout).expect("file table must allocate");
     let mut storage = Poll::storage();
@@ -155,7 +151,7 @@ fn rejects_large_timeout() {
 }
 
 #[test]
-fn retains_pending_events() {
+fn keeps_evs() {
     let mut queue = Poll::try_new().expect("kqueue creation must succeed");
     let mut files = Files::try_new(Layout).expect("file table must allocate");
     let mut storage = Poll::storage();
@@ -210,7 +206,7 @@ fn retains_pending_events() {
 }
 
 #[test]
-fn flag_updates_keep_status() {
+fn keeps_flags() {
     let file = fs::File::open("/dev/null").expect("native descriptor");
     Backend::set::<{ libc::F_SETFL }, Errno>(file.as_fd(), libc::O_APPEND)
         .expect("initial status flag");

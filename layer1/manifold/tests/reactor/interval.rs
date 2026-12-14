@@ -16,7 +16,7 @@ use crate::common::{
 };
 
 #[test]
-fn reuses_route_after_ticks() {
+fn reuse_route() {
     Executor((), Runtime::throughput().config())
         .try_clean::<()>(|session, (), _| {
             for (ticks, seconds) in [(0, 2), (2, 3), (1, 2)] {
@@ -44,7 +44,7 @@ fn reuses_route_after_ticks() {
 }
 
 #[test]
-fn observes_manual_time() {
+fn set_time() {
     Executor((), Runtime::throughput().config())
         .try_clean::<()>(|session, (), _| {
             let start = session

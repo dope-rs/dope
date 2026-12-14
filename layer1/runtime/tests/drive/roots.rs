@@ -14,7 +14,7 @@ use crate::common::{
 };
 
 #[test]
-fn manual_observes_drop() {
+fn observe_drop() {
     let root = Cell::new(false);
     let count = Count {
         root: Some(&root),
@@ -44,7 +44,7 @@ fn manual_observes_drop() {
 }
 
 #[test]
-fn terminal_drops_root() {
+fn drops_first() {
     let root = Cell::new(false);
     let count = Count::default();
     Executor::try_stopped(QUIC)
@@ -65,7 +65,7 @@ fn terminal_drops_root() {
 }
 
 #[test]
-fn drain_orders_completion() {
+fn order_drain() {
     let fatal = Poll::Ready(Err(19));
     for (output, shutdown, left, draining) in [
         (Poll::Pending, true, 3, true),

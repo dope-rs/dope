@@ -2,6 +2,7 @@ use crate::client::close::Request as _;
 use dope_core::driver::retained::flight;
 use dope_core::io::transfer::NonZero;
 use dope_net::link::egress::data;
+use o3::base::cell::region;
 
 use dope_core::driver::{
     self,
@@ -10,7 +11,7 @@ use dope_core::driver::{
 };
 use std::ops::ControlFlow;
 
-use crate::client::conn::engine::{Bundle, Ready, Spec};
+use crate::client::conn::engine::{Bundle, Spec};
 use crate::{
     app::env,
     client::{
@@ -26,6 +27,7 @@ use crate::{
                 ops::close::gate,
             },
         },
+        session,
     },
     network::{
         conn::{
@@ -58,29 +60,16 @@ type Sent<'w, 'd, P> = <<P as Spec<'w, 'd>>::App as app::Application<
     <P as Spec<'w, 'd>>::Id,
 >>::Send;
 
-type Continuation<'w, 'd, P> = <<P as Spec<'w, 'd>>::App as app::Application<
-    'w,
-    'd,
-    <P as Spec<'w, 'd>>::Wire,
-    <P as Spec<'w, 'd>>::Id,
->>::Continuation;
-
 pub(in crate::client) trait Policy<'w, 'd: 'w, P: Spec<'w, 'd>>:
-    request::Mode + Sized
+    request::Mode
 {
     fn drain(
         self,
-        _: &mut engine::State<'w, 'd, P>,
-        _: &mut engine::Slot<'w, 'd, P::Id, P::App, P::Wire>,
-        _: (
-            pending::Handle<'_, 'd, P::Id>,
-            engine::Queue<'_, 'd, Sent<'w, 'd, P>>,
-        ),
-        _: ready::Target<'d>,
-        _: schedule::Turn<'_, 'd>,
-        _: &mut driver::Local<'d>,
-    ) where
-        P::Side: liveness::Schedule<'d, P::Id, Ready<'w, 'd, P>>;
+        _: &P::App,
+        _: &mut session::Connection<'w, 'd, P::Id, P::App, P::Wire>,
+        _: &mut request::Requests<'_, '_, 'd, Sent<'w, 'd, P>, P::Id>,
+        _: &mut region::Token<region::Identity<'d, 1>>,
+    ) -> request::State;
 }
 
 type Submission<'a, 'd, ID, B> = (
@@ -113,12 +102,7 @@ pub(in crate::client::conn::engine) fn submit<'w, 'd: 'w, ID: Identity + 'd, N, 
     if !closing && !control.0.is_connected() {
         return;
     }
-    if closing
-        || matches!(
-            local.closing.status(),
-            conn::CloseStatus::Closing(conn::ClosePhase::Finalized | conn::ClosePhase::Claimed, _),
-        )
-    {
+    if closing || local.closing.is_final() {
         let _ = gate::request(&state.app, control, &mut local.closing);
         return;
     }
@@ -252,142 +236,24 @@ where
 {
     fn drain(
         self,
-        state: &mut engine::State<'w, 'd, P>,
-        slot: &mut engine::Slot<'w, 'd, P::Id, P::App, P::Wire>,
-        (handle, queue): (
-            pending::Handle<'_, 'd, P::Id>,
-            engine::Queue<'_, 'd, Sent<'w, 'd, P>>,
-        ),
-        target: ready::Target<'d>,
-        turn: schedule::Turn<'_, 'd>,
-        driver: &mut driver::Local<'d>,
-    ) where
-        P::Side: liveness::Schedule<'d, P::Id, Ready<'w, 'd, P>>,
-    {
-        let app = &mut state.app;
-        let liveness = &mut state.liveness;
-        let (control, (local, phase)) = slot;
-        let fields = control.fields();
-        let key = fields.key;
-        match local.closing.status() {
-            conn::CloseStatus::Closing(
-                conn::ClosePhase::Finalized | conn::ClosePhase::Claimed,
-                _,
-            ) => {
-                return;
-            }
-            conn::CloseStatus::Open | conn::CloseStatus::Closing(..) => {}
-        }
-        let wake = control.0.wake_target();
-        if <Continuation<'w, 'd, P> as resume::Mode<'w, 'd, P::Wire, P::App, P::Id>>::RESUMABLE
-            && local.work.has_priority()
-            && !fields.engine.is_discarded()
-        {
-            local.work.drain();
-            handle.wake();
-            return;
-        }
-        let Some(active) = phase else {
-            return;
-        };
-        let before =
-            if <Continuation<'w, 'd, P> as resume::Mode<'w, 'd, P::Wire, P::App, P::Id>>::RESUMABLE
-            {
-                turn.reborrow().app().remaining()
-            } else {
-                0
-            };
-        let (region, token) = driver.regions_mut();
-        let mut requests = request::Requests {
-            connection: conn::Id::from_key(key),
-            lane: request::Lane {
-                queue,
-                work: turn.reborrow().app(),
-                wake,
-                state: request::State::EMPTY,
-            },
-            region,
-            close: None,
-        };
-        app::Requests::drain(app, &mut active.conn, &mut requests, token);
-        let flags = requests.lane.state;
-        if !flags.contains(request::Flag::Waiting) {
-            queue.row.account().cancel(requests.region);
-        }
-        let served =
-            <Continuation<'w, 'd, P> as resume::Mode<'w, 'd, P::Wire, P::App, P::Id>>::RESUMABLE
-                && turn.reborrow().app().remaining() < before;
-        local.work.drained(
-            flags.contains(request::Flag::Waiting) || flags.contains(request::Flag::Exhausted),
-            served,
-        );
-        let queued = !queue.is_empty();
-        let update = 'deadline: {
-            let urgency = match requests.close {
-                None => claim::Urgency::Deferred,
-                Some(rule) => {
-                    let (claimed, urgency) = gate::apply(control, &mut local.closing, rule);
-                    if claimed {
-                        handle.wake();
-                        break 'deadline Deadline::Cancel;
-                    }
-                    urgency
-                }
-            };
-            if flags.contains(request::Flag::WriteShutdown) {
-                let (_, (_, fields)) = &mut *control;
-                fields.shutdown();
-            }
-            if flags.contains(request::Flag::Exhausted) {
-                local.work.drain();
-            }
-            if requests.close.is_some()
-                || flags.contains(request::Flag::WriteShutdown)
-                || flags.contains(request::Flag::Exhausted)
-                || queued
-            {
-                handle.wake();
-            }
-            if matches!(urgency, claim::Urgency::Immediate) {
-                break 'deadline Deadline::Cancel;
-            }
-            let status = control.send_status();
-            if local.work.has_requests()
-                || queued
-                || status.is_inflight()
-                || status.retention() == outcome::Retention::Held
-                || status.is_closing()
-            {
-                Deadline::Ensure
-            } else {
-                Deadline::Cancel
-            }
-        };
-        update.apply(
-            liveness,
-            control,
-            target,
-            driver.driver_ref().clock().now(),
-            <<P::Env as env::Spec>::Timing as timing::Policy>::SEND_DEADLINE,
-        );
+        app: &P::App,
+        conn: &mut session::Connection<'w, 'd, P::Id, P::App, P::Wire>,
+        requests: &mut request::Requests<'_, '_, 'd, Sent<'w, 'd, P>, P::Id>,
+        token: &mut region::Token<region::Identity<'d, 1>>,
+    ) -> request::State {
+        app::Requests::drain(app, conn, requests, token);
+        requests.lane.state
     }
 }
 
 impl<'w, 'd: 'w, P: Spec<'w, 'd>> Policy<'w, 'd, P> for request::Disabled {
     fn drain(
         self,
-        _: &mut engine::State<'w, 'd, P>,
-        _: &mut engine::Slot<'w, 'd, P::Id, P::App, P::Wire>,
-        _: (
-            pending::Handle<'_, 'd, P::Id>,
-            engine::Queue<'_, 'd, Sent<'w, 'd, P>>,
-        ),
-        _: ready::Target<'d>,
-        _: schedule::Turn<'_, 'd>,
-        _: &mut driver::Local<'d>,
-    ) where
-        P::Side: liveness::Schedule<'d, P::Id, Ready<'w, 'd, P>>,
-    {
+        _: &P::App,
+        _: &mut session::Connection<'w, 'd, P::Id, P::App, P::Wire>,
+        _: &mut request::Requests<'_, '_, 'd, Sent<'w, 'd, P>, P::Id>,
+        _: &mut region::Token<region::Identity<'d, 1>>,
+    ) -> request::State {
         match self {}
     }
 }

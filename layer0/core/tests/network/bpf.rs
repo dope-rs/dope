@@ -35,7 +35,7 @@ use crate::common::{
 };
 
 #[test]
-fn routes_packets() {
+fn route_pkts() {
     fn loopback(addr: net::SocketAddr) -> net::SocketAddr {
         if addr.is_ipv4() {
             crate::common::LOCALHOST
@@ -378,7 +378,7 @@ fn routes_packets() {
 }
 
 #[test]
-fn preserves_dense_routes() {
+fn keep_dense() {
     for raw in [1, 3, 256] {
         let count = count::Count::try_from(raw).expect("route count");
         let address = crate::common::LOCALHOST;
@@ -412,7 +412,7 @@ fn preserves_dense_routes() {
 }
 
 #[test]
-fn rejects_bound_address() {
+fn reject_bound() {
     let occupied = net::UdpSocket::bind("127.0.0.1:0").expect("occupied address");
     let address = occupied.local_addr().expect("bound address");
     let count = count::Count::try_from(256).expect("route count");

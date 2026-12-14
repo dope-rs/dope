@@ -8,7 +8,7 @@ use o3::base::time::Positive;
 use crate::common::ring::seccomp::Filter;
 
 #[test]
-fn rejects_range() {
+fn reject_range() {
     let input = Positive::from_secs::<{ u64::MAX }>();
     assert!(matches!(
         <Backend as Thread>::Timer::try_new(input),
@@ -17,7 +17,7 @@ fn rejects_range() {
 }
 
 #[test]
-fn retains_handle() {
+fn keep_handle() {
     let timer = <Backend as Thread>::Timer::try_new(Positive::from_secs::<3600>())
         .expect("kernel watchdog creation");
     timer.try_refresh().expect("kernel watchdog refresh");
@@ -26,7 +26,7 @@ fn retains_handle() {
 }
 
 #[test]
-fn rejects_arming() {
+fn reject_arm() {
     use dope::runtime::process;
     let result = Join::scope(
         || {
@@ -43,7 +43,7 @@ fn rejects_arming() {
 }
 
 #[test]
-fn pauses_on_refresh() {
+fn pause_update() {
     use dope::{
         core::{
             driver::{route::KeyTag, schedule::ready::Readiness},

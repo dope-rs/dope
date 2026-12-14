@@ -6,9 +6,7 @@ use std::{marker, mem, num};
 use dope_sys::{
     engine, io,
     io::reactor::complete,
-    kernel,
-    memory::buffer,
-    probe,
+    kernel, probe,
     probe::accept,
     ring::{create, prepare, prepare::inspect},
 };
@@ -40,20 +38,18 @@ mod map;
 
 type Checked<T> = Outcome<T, Probe>;
 type Stage<T, S, F> = (Session<T, S, F>, probe::State<(), Probe>);
-type Stored<'p, T, L, P> = Result<P, Occupied<'p, Resources<T, L, P>>>;
-type SetupSlot<T, L, P, Q> = engine::raw::Recovery<Resources<T, L, P>, Released<T, L, Removed>, Q>;
+type Stored<'p, T, P> = Result<P, Occupied<'p, Resources<T, P>>>;
+type SetupSlot<T, P, Q> = engine::Recovery<Resources<T, P>, Released<T, Removed>, Q>;
 
-type Probed<'p, T, L, P, Q, S> =
-    Result<(S, &'p mut SetupSlot<T, L, P, Q>), SetupError<'p, T, L, P>>;
+type Probed<'p, T, P, Q, S> = Result<(S, &'p mut SetupSlot<T, P, Q>), SetupError<'p, T, P>>;
 
 impl<T: complete::Token> Ring<T> {
-    pub(crate) fn accept<'p, L, P, Q>(
+    pub(crate) fn accept<'p, P, Q>(
         mut self,
         range: Range,
-        recovery: &'p mut SetupSlot<T, L, P, Q>,
-    ) -> Probed<'p, T, L, P, Q, Self>
+        recovery: &'p mut SetupSlot<T, P, Q>,
+    ) -> Probed<'p, T, P, Q, Self>
     where
-        L: buffer::Canary,
         P: Copy
             + From<ProbeFault<T>>
             + From<probe::Syscall<Probe, probe::Creation>>
@@ -63,11 +59,9 @@ impl<T: complete::Token> Ring<T> {
     {
         use std::os::fd::AsFd as _;
 
-        use complete::flags::Flow;
-        use dope_sys::{Errno, engine::Rejected, io::fd::Fd};
-
-        use crate::{Backend, reactor::op::sockets, sockets::probe::Loopback};
-        use wait::{Accepted, Listener};
+        use crate::{reactor::Held, sockets::probe::Loopback};
+        use dope_sys::{engine::Rejected, io::Close as _};
+        use wait::{Listener, recovery::Recovery};
 
         let probe = Probe::RegisterAcceptListener;
         let link = match Loopback::new() {
@@ -96,67 +90,13 @@ impl<T: complete::Token> Ring<T> {
             range,
             file,
         };
-        if let Err(cause) = state.direct::<P>() {
-            return Err(Rejected::from(state.fail(cause, recovery.cleanup_slot())));
-        }
-        let probe = Probe::DirectAcceptMultishot;
-        let client = match state.link.connect() {
-            Ok(client) => client,
-            Err(error) => {
-                return Err(Rejected::from(state.fail(
-                    probe::Syscall { probe, error }.into(),
-                    recovery.cleanup_slot(),
-                )));
-            }
-        };
-        let entry = sockets::accept::<true>(state.range.fixed()).user_data(probe.token::<T>());
-        let (active, done) = match Accepted::submit(&mut state.ring, &entry, probe) {
-            Ok(done) => done,
-            Err(cause) => {
-                return Err(Rejected::from(
-                    state.fail(cause.into(), recovery.cleanup_slot()),
-                ));
-            }
-        };
-        if let Err(error) = <Backend as Fd>::close::<Errno>(client) {
-            return Err(Rejected::from(state.fail(
-                probe::Syscall { probe, error }.into(),
+        if let Err(cause) = state.verify::<P>() {
+            let held = Held::new(state.ring.into_release(()), state.file);
+            return Err(Rejected::from(Recovery::file(
+                held.try_close(),
+                cause,
                 recovery.cleanup_slot(),
             )));
-        }
-        let flow = done.meta().flow();
-        let result = match done.success() {
-            Ok(result) => result,
-            Err(error) => {
-                return Err(Rejected::from(state.fail(
-                    ProbeFault::<T>::Check(error).into(),
-                    recovery.cleanup_slot(),
-                )));
-            }
-        };
-        if flow == Flow::Last {
-            return Err(Rejected::from(
-                state.fail(accept::Check::Early(probe).into(), recovery.cleanup_slot()),
-            ));
-        }
-        let slot = match state.range.accepted(result) {
-            Ok(slot) => slot,
-            Err(cause) => {
-                return Err(Rejected::from(state.fail(
-                    accept::Check::Outside { probe, cause }.into(),
-                    recovery.cleanup_slot(),
-                )));
-            }
-        };
-        if let Err(cause) = active.cancel() {
-            return Err(Rejected::from(
-                state.fail(cause.into(), recovery.cleanup_slot()),
-            ));
-        }
-        if let Err(cause) = state.close(slot, Probe::CloseDirectAcceptMultishot) {
-            return Err(Rejected::from(
-                state.fail(cause.into(), recovery.cleanup_slot()),
-            ));
         }
         let removed = match state.ring.registry().try_remove(state.file) {
             Ok(()) => return Ok((state.ring, recovery)),
@@ -166,9 +106,11 @@ impl<T: complete::Token> Ring<T> {
             probe: Probe::ReleaseAcceptListener,
             error: removed.failure,
         });
-        Err(match Released::raw(state.ring, removed.file, primary) {
-            Ok(refused) => Rejected::Removed(refused),
-            Err(retained) => recovery.release(retained),
+        let slot = removed.file.slot();
+        let held = Held::new(state.ring.into_release(()), removed.file);
+        Err(match held.try_close() {
+            Ok(()) => Rejected::Removed((primary, slot)),
+            Err(state) => recovery.release(Released::raw(state, primary)),
         })
     }
 

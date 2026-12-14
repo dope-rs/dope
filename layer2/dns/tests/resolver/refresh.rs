@@ -120,7 +120,7 @@ impl Peer<'_> {
 }
 
 #[test]
-fn tcp_quiet_selection() {
+fn pick_tcp() {
     let (server, addrs) = stream::Server::new().expect("stream fixture");
     let servers = config::Servers::try_new(addrs).expect("server list");
     let run = Run::new(false, 1);
@@ -133,7 +133,7 @@ fn tcp_quiet_selection() {
 }
 
 #[test]
-fn stops_pending_datagram() {
+fn stop_udp() {
     let servers = config::Servers::try_new([fixture::SERVER]).expect("DNS server");
     let mut config = fixture::configure(servers, 1);
     config.query.attempt_timeout = Duration::from_secs(60);
@@ -198,7 +198,7 @@ fn stops_pending_datagram() {
 }
 
 #[test]
-fn refresh_cases() {
+fn renew_ttl() {
     enum Check {
         Both(bool),
         Retained,

@@ -1,14 +1,8 @@
 use crate::common::driver::FIRST;
-use dope_core::driver::{
-    schedule::ready::node::{self, pool, topology},
-    settings,
-};
+use dope_core::driver::schedule::ready::node::{self, pool, topology};
 use dope_test::{
     harness::Executor,
-    setup::{
-        profile,
-        support::{Configure as _, Targets as _},
-    },
+    setup::support::{Configure as _, Targets as _},
 };
 use std::num::NonZero;
 
@@ -18,10 +12,10 @@ const FULL: node::Error = node::Error::Capacity {
 };
 
 #[test]
-fn admission() {
+fn limit_ready() {
     const PREFIX: usize = 65_536;
     for capacity in [2, 4, PREFIX + 3] {
-        let config = settings::Config::for_profile::<profile::Datagram<2, 8>>()
+        let config = crate::common::UDP_CFG
             .with_ready(capacity)
             .expect("ready capacity");
         Executor((), config)

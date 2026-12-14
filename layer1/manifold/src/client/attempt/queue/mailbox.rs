@@ -382,11 +382,16 @@ impl<'d, T: dope_net::Transport, C, O, ID: Identity> attempt::Connected<'d, T, I
         &mut self,
         key: attempt::Id<'d, ID>,
         _: &region::Token<region::Identity<'d, 1>>,
-    ) -> Result<attempt::Connection, Self::Error> {
-        if !self.queue.table().try_accept(key.handle)? {
-            return Ok(attempt::Connection::Stale);
+    ) -> Result<(), attempt::Connection<Self::Error>> {
+        if !self
+            .queue
+            .table()
+            .try_accept(key.handle)
+            .map_err(attempt::Connection::Failed)?
+        {
+            return Err(attempt::Connection::Stale);
         }
-        Ok(attempt::Connection::Applied(()))
+        Ok(())
     }
 
     fn activation<'source>(

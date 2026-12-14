@@ -8,11 +8,11 @@ use dope_sys::{
         Close,
         reactor::{
             complete::{self, flags::Flow},
-            submit::{Control as _, Target as _},
+            submit::{Control as _, Slot},
         },
         socket::Domain,
     },
-    memory::{self, Failure as _, buffer},
+    memory::{self, Failure as _},
     probe,
     probe::{Cause, State, Stopped, receive, session::Checked},
 };
@@ -37,8 +37,8 @@ mod direct;
 
 use buffers::CANARY;
 const PAYLOADS: [&[u8]; 3] = [b"a", b"b", b"c"];
-const SLOT: sq::Fixed = sq::Fixed::ZERO;
-type Inspection<T, L> = Result<(), Inspected<T, L>>;
+const SLOT: Slot = Slot::ZERO;
+type Inspection<T> = Result<(), Inspected<T>>;
 type ProbeStop<T> = Stopped<State<(), Probe>, ProbeFault<T>>;
 
 pub struct Session<T, S, F = ()> {
@@ -52,17 +52,16 @@ impl<T, S, F> Session<T, S, F> {
     }
 }
 
-impl<T: complete::Token, L: buffer::Canary> Session<T, Canary<L>> {
+impl<T: complete::Token> Session<T, Canary> {
     pub(crate) fn try_new<'p, P, Q>(
         mut ring: Ring<T>,
-        recovery: &'p mut SetupSlot<T, L, P, Q>,
-    ) -> Probed<'p, T, L, P, Q, Self>
+        recovery: &'p mut SetupSlot<T, P, Q>,
+    ) -> Probed<'p, T, P, Q, Self>
     where
         P: Copy + From<crate::Primary> + From<memory::Error> + From<Setup>,
     {
-        use dope_sys::memory::buffer::canary::Storage as _;
         const {
-            assert!(size_of::<Session<T, Canary<L>, Direct>>() == size_of::<Self>());
+            assert!(size_of::<Session<T, Canary, Direct>>() == size_of::<Self>());
             assert!(size_of::<State<(), Probe>>() == size_of::<Probe>());
             assert!(
                 size_of::<Stage<T, cleanup::Pending, owned::Occupied>>()
@@ -70,7 +69,7 @@ impl<T: complete::Token, L: buffer::Canary> Session<T, Canary<L>> {
                         + align_of::<Session<T, cleanup::Pending, owned::Occupied>>()
             );
         }
-        let canary = match Canary::new() {
+        let canary = match Canary::try_new(memory::Receive::PROBE) {
             Ok(canary) => canary,
             Err(error) => {
                 return Err(Rejected::from(
@@ -101,8 +100,8 @@ impl<T: complete::Token, L: buffer::Canary> Session<T, Canary<L>> {
 
     pub(crate) fn socket<'p, P, Q>(
         mut self,
-        recovery: &'p mut SetupSlot<T, L, P, Q>,
-    ) -> Probed<'p, T, L, P, Q, Self>
+        recovery: &'p mut SetupSlot<T, P, Q>,
+    ) -> Probed<'p, T, P, Q, Self>
     where
         P: Copy + From<ProbeFault<T>>,
     {
@@ -123,8 +122,9 @@ impl<T: complete::Token, L: buffer::Canary> Session<T, Canary<L>> {
         };
         if let Err(stopped) = state.option(Probe::SocketOption) {
             return Err(Rejected::from(Recovery::option(
-                state,
-                stopped.convert(),
+                (state.into_pending(), stopped.state),
+                None,
+                stopped.cause.into(),
                 recovery.cleanup_slot(),
             )));
         }
@@ -145,12 +145,12 @@ impl<T: complete::Token, L: buffer::Canary> Session<T, Canary<L>> {
 
     pub(crate) fn receive<'p, P, Q>(
         mut self,
-        recovery: &'p mut SetupSlot<T, L, P, Q>,
-    ) -> Probed<'p, T, L, P, Q, Self>
+        recovery: &'p mut SetupSlot<T, P, Q>,
+    ) -> Probed<'p, T, P, Q, Self>
     where
         P: Copy
             + From<ProbeFault<T>>
-            + From<Inspected<T, L>>
+            + From<Inspected<T>>
             + From<probe::Syscall<Probe, dope_sys::Errno>>
             + From<probe::Syscall<Probe, probe::Creation>>
             + From<receive::Install<Update>>
@@ -214,7 +214,7 @@ impl<T: complete::Token, L: buffer::Canary> Session<T, Canary<L>> {
                         Err(cause) => {
                             break 'probe Stopped {
                                 state: State::Active(probe),
-                                cause: Inspected::<T, L>::Wait(cause).into(),
+                                cause: Inspected::<T>::Wait(cause).into(),
                             };
                         }
                     };
@@ -264,8 +264,9 @@ impl<T: complete::Token, L: buffer::Canary> Session<T, Canary<L>> {
                 continue 'modes;
             };
             return Err(Rejected::from(Recovery::receive(
-                state,
-                stopped,
+                (state.into_pending(), stopped.state),
+                None,
+                stopped.cause,
                 recovery.cleanup_slot(),
             )));
         }
@@ -274,8 +275,8 @@ impl<T: complete::Token, L: buffer::Canary> Session<T, Canary<L>> {
 
     pub(crate) fn finish<'p, P, Q>(
         self,
-        recovery: &'p mut SetupSlot<T, L, P, Q>,
-    ) -> Probed<'p, T, L, P, Q, Ring<T>>
+        recovery: &'p mut SetupSlot<T, P, Q>,
+    ) -> Probed<'p, T, P, Q, Ring<T>>
     where
         P: Copy + From<crate::Primary> + From<memory::Error> + From<Setup>,
     {
@@ -303,7 +304,7 @@ impl<T: complete::Token, L: buffer::Canary> Session<T, Canary<L>> {
     }
 }
 
-impl<T: complete::Token, L: buffer::Canary> Session<T, Canary<L>, Direct> {
+impl<T: complete::Token> Session<T, Canary, Direct> {
     fn option(&mut self, probe: Probe) -> Result<(), ProbeStop<T>> {
         let entry = sockets::keep_alive(SLOT).user_data(probe.token::<T>());
         wait::submit(self.ring(), &entry, probe).map_err(|cause| Stopped {
@@ -327,13 +328,13 @@ impl<T: complete::Token, L: buffer::Canary> Session<T, Canary<L>, Direct> {
     }
 }
 
-impl<T: complete::Token, L: buffer::Canary> Session<T, Canary<L>, owned::Occupied> {
+impl<T: complete::Token> Session<T, Canary, owned::Occupied> {
     fn inspect(
         &mut self,
         probe: Probe,
         mode: receive::Mode,
         expected: &[u8],
-    ) -> Result<(Flow, Inspection<T, L>), ProbeFault<T>> {
+    ) -> Result<(Flow, Inspection<T>), ProbeFault<T>> {
         let done = wait::next(self.ring(), probe)?;
         let meta = done.meta();
         let result = match (done.success(), meta.buffer()) {
@@ -342,7 +343,7 @@ impl<T: complete::Token, L: buffer::Canary> Session<T, Canary<L>, owned::Occupie
             (Ok(len), Some(buffer)) => self
                 .owner
                 .storage_mut()
-                .inspect(buffer, len.into(), mode, expected)
+                .inspect(buffer, len, mode, expected)
                 .map_err(|failure| Checked::Buffer { probe, failure }),
         };
         Ok((meta.flow(), result))
@@ -350,7 +351,7 @@ impl<T: complete::Token, L: buffer::Canary> Session<T, Canary<L>, owned::Occupie
 }
 
 impl<T, S> Session<T, S, owned::Occupied> {
-    pub(super) fn slot(&self) -> sq::Fixed {
+    pub(super) fn slot(&self) -> Slot {
         self.file.slot()
     }
 }

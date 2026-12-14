@@ -1,5 +1,5 @@
 use dope_core::dope_sys::io::reactor::event::Report;
-use dope_core::io::event::{Dispatch, Selected};
+use dope_core::io::event::{Control, Dispatch, Selected};
 use std::{cell::Cell, marker::PhantomData, ops::ControlFlow, pin::Pin};
 
 use dope_core::{
@@ -107,7 +107,9 @@ unsafe impl<'d> executor::raw::App<'d> for Failure<'_, 'd> {
     {
         let this = this.get_mut();
         let event = event.select();
-        if let Selected::RecvCancelled(done) = event {
+        if let Selected::RecvControl(ref done) = event
+            && matches!(done.get().data(), Control::Cancelled)
+        {
             let done = done.get();
             driver.received(done.token(), done.flow(), Err(Errno::CANCELED));
             return ControlFlow::Continue(());

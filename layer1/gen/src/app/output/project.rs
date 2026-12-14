@@ -3,20 +3,20 @@ use proc_macro2::TokenStream;
 use crate::app::{Owner, Spec};
 
 pub(crate) struct Project<'a> {
-    owner: &'a Owner,
-    app: &'a Spec,
+    owner: &'a Owner<'a>,
+    app: &'a Spec<'a>,
 }
 
 impl<'a> Project<'a> {
-    pub(crate) const fn new(owner: &'a Owner, app: &'a Spec) -> Self {
+    pub(crate) const fn new(owner: &'a Owner<'a>, app: &'a Spec<'a>) -> Self {
         Self { owner, app }
     }
 
     pub(crate) fn exclusive(&self, keep: TokenStream, body: TokenStream) -> TokenStream {
         let brand = &self.app.brand;
         let (vapp, vfield, vowner) = (&brand.app, &brand.field, &brand.owner);
-        let name = self.owner.name();
-        if self.owner.is_optional() {
+        let name = self.owner.name;
+        if self.owner.optional {
             quote::quote! {{
                 let #vfield = #vapp.as_mut().project().#name;
                 match ::core::option::Option::as_pin_mut(#vfield) {
@@ -36,8 +36,8 @@ impl<'a> Project<'a> {
     pub(crate) fn shared(&self, body: TokenStream) -> TokenStream {
         let brand = &self.app.brand;
         let (vapp, vfield, vowner) = (&brand.app, &brand.field, &brand.owner);
-        let name = self.owner.name();
-        if self.owner.is_optional() {
+        let name = self.owner.name;
+        if self.owner.optional {
             quote::quote! {{
                 let #vfield = #vapp.project_ref().#name;
                 if let ::core::option::Option::Some(#vowner) =
@@ -60,7 +60,7 @@ impl<'a> Project<'a> {
             return source;
         }
         let core = &self.app.core;
-        if !self.owner.is_loan() {
+        if !self.owner.loan {
             let root = &self.app.brand.app;
             return if mutable {
                 quote::quote!(#core::topology::lending::Bound::tail_mut(#root.as_mut()))
@@ -68,7 +68,7 @@ impl<'a> Project<'a> {
                 quote::quote!(#core::topology::lending::Bound::tail(#root))
             };
         }
-        let inner = self.owner.inner();
+        let inner = self.owner.inner;
         let method = quote::format_ident!("{}", if mutable { "exclusive" } else { "shared" });
         quote::quote!(#core::topology::lending::Project::<#inner>::#method(#source))
     }

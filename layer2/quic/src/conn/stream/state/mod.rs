@@ -4,7 +4,7 @@ use crate::conn::stream::{
     resident::Key,
     state::{
         resident::{events, table},
-        streams::closed,
+        streams::{Relative, closed},
         transmit::queue,
     },
 };
@@ -53,10 +53,10 @@ impl Stop {
         peer: &mut conn::PeerState<TRACKED>,
         observer: &mut release::Bound<'_, I, E>,
     ) -> Result<(), Error> {
-        if state.is_send_done(id) {
+        let relative = Relative::new(id, state.local());
+        if state.closed.is_send_done(relative) {
             return Ok(());
         }
-        let relative = streams::Relative::new(id, state.local());
         let transmit = &mut state.transmit;
         let Some((token, mut occupied)) = transmit.map.prepare(
             id,
@@ -96,17 +96,12 @@ pub(in crate::conn) enum Access {
 }
 
 impl Access {
-    fn allows(self, stream: streams::Relative) -> bool {
+    fn allows(self, stream: Relative) -> bool {
         matches!(stream.direction(), Direction::Bidi)
             || matches!(self, Self::Send) == stream.is_local()
     }
 
-    fn is_open<const CHECK_DIR: bool>(
-        self,
-        stream: streams::Relative,
-        local: &Local,
-        peer: &Peer,
-    ) -> bool {
+    fn is_open<const CHECK_DIR: bool>(self, stream: Relative, local: &Local, peer: &Peer) -> bool {
         (!CHECK_DIR || self.allows(stream))
             && if stream.is_local() {
                 stream.number() < *stream.direction().bind(&local.opened)
@@ -117,7 +112,7 @@ impl Access {
 
     pub(in crate::conn) fn validate<const CHECK_DIR: bool>(
         self,
-        stream: streams::Relative,
+        stream: Relative,
         local: &Local,
         peer: &Peer,
         ready: bool,
@@ -131,12 +126,11 @@ impl Access {
         Ok(())
     }
 
-    pub(in crate::conn) fn check(self, id: Id, local: Initiator) -> Result<(), Error> {
-        if self.allows(streams::Relative::new(id, local)) {
-            Ok(())
-        } else {
-            Err(Error::InvalidDirection)
-        }
+    pub(in crate::conn) fn check(self, id: Id, local: Initiator) -> Result<Relative, Error> {
+        let stream = Relative::new(id, local);
+        self.allows(stream)
+            .then_some(stream)
+            .ok_or(Error::InvalidDirection)
     }
 }
 
@@ -171,12 +165,12 @@ impl Peer {
         }
     }
 
-    fn is_open(&self, stream: streams::Relative) -> bool {
+    fn is_open(&self, stream: Relative) -> bool {
         stream.number() < *stream.direction().bind(&self.opened_count)
     }
 
     pub(in crate::conn) fn open(&mut self, id: Id, local: Initiator) {
-        let stream = streams::Relative::new(id, local);
+        let stream = Relative::new(id, local);
         if !stream.is_local() {
             let dir = stream.direction();
             let count = stream.number() + 1;
@@ -202,7 +196,7 @@ impl Local {
             .all(|(&opened, limit)| opened <= limit)
     }
 
-    pub(in crate::conn) fn allows(&self, stream: streams::Relative) -> bool {
+    pub(in crate::conn) fn allows(&self, stream: Relative) -> bool {
         !stream.is_local() || stream.number() < *stream.direction().bind(&self.peer_max)
     }
 }
@@ -216,12 +210,15 @@ impl<B: stream::Recv> State<'_, B> {
         self.peer_initiated.open(id, self.local());
     }
 
-    pub(in crate::conn) fn try_peer(&self, id: Id, access: Access) -> Result<(), detail::Access> {
-        let stream = streams::Relative::new(id, self.local());
-        let dir = stream.direction();
-        if !access.allows(stream) {
+    pub(in crate::conn) fn try_peer(
+        &self,
+        id: Id,
+        access: Access,
+    ) -> Result<Relative, detail::Access> {
+        let Ok(stream) = access.check(id, self.local()) else {
             return Err(detail::Access::State);
-        }
+        };
+        let dir = stream.direction();
         if stream.is_local() {
             if stream.number() >= *dir.bind(&self.local_initiated.opened) {
                 return Err(detail::Access::State);
@@ -229,11 +226,10 @@ impl<B: stream::Recv> State<'_, B> {
         } else if stream.number() >= dir.bind(&self.peer_initiated.published).get() {
             return Err(detail::Access::Limit);
         }
-        Ok(())
+        Ok(stream)
     }
 
-    pub(in crate::conn) fn can_access(&self, id: Id, access: Access) -> bool {
-        let stream = streams::Relative::new(id, self.local());
+    pub(in crate::conn) fn can_access(&self, stream: Relative, access: Access) -> bool {
         access.is_open::<true>(stream, &self.local_initiated, &self.peer_initiated)
     }
 
@@ -250,12 +246,8 @@ impl<B: stream::Recv> State<'_, B> {
         closed::Half::try_receive(id, self.local()).is_some_and(|half| self.closed.contains(half))
     }
 
-    pub(in crate::conn) fn is_send_done(&self, id: Id) -> bool {
-        self.closed.is_send_done(id, self.local())
-    }
-
     pub(in crate::conn) fn close_recv(&mut self, id: Id, ctrl: &mut control::State) {
-        let stream = streams::Relative::new(id, self.local());
+        let stream = Relative::new(id, self.local());
         let dir = stream.direction();
         let local = stream.is_local()
             && matches!(dir, Direction::Bidi)
@@ -275,7 +267,8 @@ impl<B: stream::Recv> State<'_, B> {
         if self.closed.insert(half) != closed::Insertion::Inserted {
             return;
         }
-        if !stream.is_local() && (matches!(dir, Direction::Uni) || self.is_send_done(id)) {
+        if !stream.is_local() && (matches!(dir, Direction::Uni) || self.closed.is_send_done(stream))
+        {
             self.release_peer(dir, ctrl);
         } else if let Some(count) = count {
             self.local_initiated.active[0] = count;
@@ -289,7 +282,7 @@ impl<B: stream::Recv> State<'_, B> {
         ctrl: &mut control::State,
     ) {
         let local = self.local();
-        let stream = streams::Relative::new(id, local);
+        let stream = Relative::new(id, local);
         let dir = stream.direction();
         if stream.is_local() {
             if matches!(dir, Direction::Uni) || self.is_recv_done(id) {
@@ -315,8 +308,7 @@ impl<B: stream::Recv> State<'_, B> {
             receive: recv,
             ..
         } = self;
-        let mut slots = recv.map.parts();
-        let Some(slot) = slots.get(id, table) else {
+        let Some(slot) = recv.map.get(id, table) else {
             return;
         };
         if !slot.state().is_eof() || slot.state().is_reset() {
@@ -353,10 +345,10 @@ impl<B: stream::Recv> State<'_, B> {
         params: Option<&param::Set>,
         ctrl: &mut control::State,
     ) -> Result<(), Error> {
-        if self.is_send_done(id) {
+        let stream = Relative::new(id, self.local());
+        if self.closed.is_send_done(stream) {
             return Ok(());
         }
-        let stream = streams::Relative::new(id, self.local());
         let Some((_, mut occupied)) =
             self.transmit
                 .map
@@ -377,9 +369,9 @@ impl<B: stream::Recv> State<'_, B> {
         id: Id,
         stop: bool,
     ) -> Result<Option<queue::Impact>, detail::Access> {
-        self.try_peer(id, Access::Send)?;
-        let local = streams::Relative::new(id, self.local()).is_local();
-        if local && !stop || self.is_send_done(id) {
+        let stream = self.try_peer(id, Access::Send)?;
+        let local = stream.is_local();
+        if local && !stop || self.closed.is_send_done(stream) {
             return Ok(None);
         }
         let row = self.resident.lookup(id);

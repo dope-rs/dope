@@ -34,23 +34,18 @@ use {
     dope_net::tcp::{self, Tcp},
     dope_test::harness::{
         peer::{self, Peer},
-        signals::Gate,
+        signals::{Gate, LocalGate},
     },
     o3::buffer::{bytes::TryRetain, resident, storage},
-    std::{cell::Cell, convert, net::SocketAddr, pin::Pin, rc::Rc, task},
+    std::{cell::Cell, convert, net::SocketAddr, pin::Pin, task},
 };
 
 #[derive(Default)]
-pub struct Trace {
-    pub(crate) accepted: Cell<usize>,
-    pub(crate) closed: Gate,
-    pub(crate) retired: Gate,
-    pub(crate) received: Gate,
-}
-
-pub struct App<const SLOT_ZERO: bool> {
-    pub(crate) trace: Rc<Trace>,
-    pub(crate) gate: Gate,
+pub struct Trace<const SLOT_ZERO: bool> {
+    pub(crate) accepted: LocalGate,
+    pub(crate) closed: LocalGate,
+    pub(crate) retired: LocalGate,
+    pub(crate) received: LocalGate,
 }
 
 #[pin_project::pin_project]
@@ -71,7 +66,7 @@ pub enum Connection<'d, ID: route::Identity> {
 }
 
 impl<'w, 'd: 'w, ID: route::Identity, const SLOT_ZERO: bool> Application<'w, 'd, ID>
-    for App<SLOT_ZERO>
+    for &Trace<SLOT_ZERO>
 {
     type Build = convert::Infallible;
     type Conn = Connection<'d, ID>;
@@ -97,9 +92,7 @@ impl<'w, 'd: 'w, ID: route::Identity, const SLOT_ZERO: bool> Application<'w, 'd,
     ) -> Outcome {
         assert!(matches!(state, Connection::Opening));
         *state = Connection::Accepted(conn.id());
-        let this = self.as_ref().get_ref();
-        this.trace.accepted.set(this.trace.accepted.get() + 1);
-        this.gate.hit();
+        self.accepted.handle().hit();
         Outcome::Continue
     }
 
@@ -117,7 +110,7 @@ impl<'w, 'd: 'w, ID: route::Identity, const SLOT_ZERO: bool> Application<'w, 'd,
             Connection::Opening => Outcome::CloseAfter,
             Connection::Accepted(id) => {
                 assert!(*id == conn.id());
-                self.as_ref().get_ref().trace.received.hit();
+                self.received.handle().hit();
                 Outcome::Continue
             }
         }
@@ -125,19 +118,18 @@ impl<'w, 'd: 'w, ID: route::Identity, const SLOT_ZERO: bool> Application<'w, 'd,
 }
 
 impl<'w, 'd: 'w, ID: route::Identity, const SLOT_ZERO: bool> events::Closing<'w, 'd, ID, Self>
-    for App<SLOT_ZERO>
+    for &Trace<SLOT_ZERO>
 {
     fn closing(self: Pin<&mut Self>, state: &mut Connection<'d, ID>, end: events::End<'_, 'd, ID>) {
-        let trace = &self.as_ref().get_ref().trace;
         match end {
             events::End::Closing { id, .. } => {
                 assert!(matches!(state, Connection::Accepted(key) if *key == id));
                 if SLOT_ZERO {
                     assert_eq!(id.index().into_usize(), 0);
                 }
-                trace.closed.hit();
+                self.closed.handle().hit();
             }
-            events::End::Retired(_) => trace.retired.hit(),
+            events::End::Retired(_) => self.retired.handle().hit(),
         }
     }
 }

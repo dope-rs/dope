@@ -81,31 +81,17 @@ where
             observed,
         ),
     };
-    if close || REPLAY || ended {
-        return finish::<REPLAY, ID, A>(
-            resident,
-            recv,
-            (close, ended),
-            call,
-            output,
-            queue,
-            driver,
-        );
+    if !close && !REPLAY && !ended {
+        return ControlFlow::Break(());
     }
-    ControlFlow::Break(())
+    finish::<REPLAY, ID, A>(resident, recv, (close, ended), call, output, queue, driver)
 }
 
-pub(in crate::network::listener) fn finish<'a, 'watch, 'w, 'd: 'w, const REPLAY: bool, ID, A>(
+pub(in crate::network::listener) fn finish<'a, 'w, 'd: 'w, const REPLAY: bool, ID, A>(
     mut resident: Resident<'a, 'w, 'd, ID, A>,
     mut recv: Receive<'a, 'w, 'd, ID, A>,
     (close, ended): (bool, bool),
-    call: &mut listener::Dispatch<
-        '_,
-        'watch,
-        'w,
-        'd,
-        impl listener::Spec<'w, 'd, Id = ID, App = A>,
-    >,
+    call: &mut listener::Dispatch<'_, '_, 'w, 'd, impl listener::Spec<'w, 'd, Id = ID, App = A>>,
     output: &mut conn::Control<'d, ID, A::Egress, A::EgressTag>,
     queue: listener::Queue<'_, 'd, ID, A::Egress, A::EgressTag, A::EgressMode>,
     driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
@@ -143,7 +129,7 @@ where
         };
         queue.row.account().cancel(driver.context().region_token());
         let retry = 'close: {
-            let (conn, tail) = tail::Store::bind(&mut resident);
+            let (conn, tail) = tail::Store::split(&mut resident);
             let (source, (app_conn, admit)) = conn;
             let mut control = match close::prepare::<ID, A::Wire, A::Input, (), _>(
                 source,

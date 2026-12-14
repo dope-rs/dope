@@ -23,16 +23,6 @@ pub(in crate::runtime) struct Gso<'a> {
 }
 
 impl<'a> Gso<'a> {
-    pub(super) fn capacity(
-        limits: datagram::GsoLimits,
-        bytes: usize,
-        outer: NonZero<usize>,
-        packets: usize,
-    ) -> usize {
-        let wire = (packets * outer.get()).min(limits.max_bytes().into_raw());
-        packets.saturating_sub(usize::from(wire > Self::wire_room(bytes, packets)))
-    }
-
     pub(super) const fn wire_room(bytes: usize, peers: usize) -> usize {
         bytes.saturating_sub(Footer::extent(peers as u8))
     }

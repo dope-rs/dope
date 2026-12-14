@@ -169,7 +169,7 @@ fn application_ack(
 }
 
 #[test]
-fn early_replay_and_tickets() {
+fn replay_early() {
     use Mode::{Close, Disabled, Foreign, Fresh, Limits, Lost, Replay};
 
     let warm = Authority::params().expect("original warm client parameters");

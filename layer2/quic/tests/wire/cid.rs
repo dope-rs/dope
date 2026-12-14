@@ -3,7 +3,7 @@ use std::num::NonZero;
 use dope_quic::proto::param;
 
 #[test]
-fn oversized_keeps_failures() {
+fn keep_errors() {
     for id in [0x00, 0x0f, 0x10] {
         let mut wire = [0; 23];
         wire[0] = id;

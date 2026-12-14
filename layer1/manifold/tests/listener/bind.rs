@@ -12,7 +12,7 @@ use {
 };
 
 #[test]
-fn releases_bound_owner() {
+fn drop_owner() {
     let mut domain = pin::pin!(resident::Domain::new());
     region::Seed::scope(&mut domain, |seed, domain| {
         let domain = domain.as_mut();

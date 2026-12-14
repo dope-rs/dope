@@ -29,16 +29,12 @@ use dope::{
 use o3::{
     base::{cell::region, num::Epoch},
     buffer::resident,
-    mem::quota,
 };
 
 use crate::{
     Datagram, Packets, Report, Resolver, config,
     net::{entropy, sealed},
-    storage::{
-        self,
-        queries::{self, receive},
-    },
+    storage::{self, queries::receive},
 };
 
 type Reported = <Engine as Spec>::Reported;
@@ -134,12 +130,8 @@ impl<
                 this.rng,
                 (sender, this.sources),
             );
-            match next {
-                quota::Admission::Item(queries::Submission::Committed) => {}
-                quota::Admission::Item(queries::Submission::Deferred)
-                | quota::Admission::Item(queries::Submission::Failed(_))
-                | quota::Admission::Empty
-                | quota::Admission::Exhausted => return,
+            if next.is_break() {
+                return;
             }
         }
     }

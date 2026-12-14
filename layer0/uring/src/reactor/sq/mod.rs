@@ -2,23 +2,20 @@ use std::{
     array,
     cell::Cell,
     convert::Infallible,
-    marker, mem, num, ops,
+    marker, mem, ops,
     os::fd::{self, AsRawFd, BorrowedFd},
     ptr,
+    sync::atomic,
 };
 
 use dope_sys::{
-    engine::{
-        self,
-        admit::{self, Context},
-    },
+    engine::{self, admit, register},
     io::{
-        reactor::{
-            Full, complete,
-            submit::{Poll as _, Target},
+        reactor::{Full, complete, submit::Slot},
+        socket::{
+            self, msg,
+            option::{self, Step as _},
         },
-        request,
-        socket::{self, msg, option},
     },
     kernel,
 };
@@ -29,11 +26,9 @@ use o3::{
 };
 
 use crate::{
-    Backend,
-    driver::poll::Poll,
-    error,
+    Backend, error,
     reactor::{
-        op::{self, buffers, files, messages, sockets},
+        op::{self, buffers, controls, files, messages, sockets},
         ring,
         ring::enter,
     },
@@ -44,49 +39,17 @@ use entry::Command;
 pub(crate) use entry::Entry;
 pub(crate) use flags::Flags;
 pub(crate) use owned::Owned;
-pub(crate) use submit::Submit;
+pub use prepared::Prepared;
 
 mod borrowed;
 mod entry;
 mod flags;
 mod owned;
+mod prepared;
 mod sealed;
 pub(crate) use sealed::State;
-mod source;
-mod submit;
 
-/// A fixed-file table index proven to fit the kernel's 24-bit field.
-#[derive(Clone, Copy, Eq, PartialEq, Debug)]
-#[repr(transparent)]
-pub struct Fixed(num::NonZero<u32>);
-
-impl Fixed {
-    pub const fn new(bytes: [u8; 3]) -> Self {
-        let raw = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], 0]);
-        Self(num::NonZero::<u32>::MIN.saturating_add(raw))
-    }
-
-    pub(crate) const fn encode(self) -> u32 {
-        self.0.get()
-    }
-}
-
-impl Target for Fixed {
-    const ZERO: Self = Self::new([0; 3]);
-
-    fn from_le(bytes: [u8; 3]) -> Self {
-        Self::new(bytes)
-    }
-
-    fn index(self) -> u32 {
-        self.0.get() - 1
-    }
-}
-
-const _: () = {
-    assert!(mem::size_of::<Fixed>() == mem::size_of::<u32>());
-    assert!(mem::size_of::<Option<Fixed>>() == mem::size_of::<u32>());
-};
+type Setup = ring::ffi::Mapped<(*const atomic::AtomicU32, ptr::NonNull<Entry>)>;
 
 /// Number of submission entries currently pending in the queue.
 #[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -111,7 +74,7 @@ impl Pending {
 
 pub(crate) enum Descriptor {
     File(fd::RawFd),
-    Fixed(Fixed),
+    Fixed(Slot),
 }
 
 impl From<fd::BorrowedFd<'_>> for Descriptor {
@@ -143,12 +106,6 @@ pub struct Vacancy<'queue, T>(&'queue mut State, marker::PhantomData<fn(T) -> T>
 pub struct Reservation<'queue, T, const N: usize> {
     queue: Queue<'queue, T>,
     count: capacity::Limit<N>,
-}
-
-#[must_use = "prepared submission entries must be pushed or released"]
-pub struct Prepared<'queue, 'entries, T, const N: usize> {
-    state: &'queue mut State,
-    entries: &'entries [Owned<T>; N],
 }
 
 impl<'queue, T> Queue<'queue, T> {
@@ -191,7 +148,6 @@ impl<'queue, T: complete::Token> Queue<'queue, T> {
 }
 
 impl<'queue, T: complete::Token> engine::Queue<'queue, T> for Queue<'queue, T> {
-    type Slot = Fixed;
     type Reject = Infallible;
     type Vacancy = Vacancy<'queue, T>;
     type Chain<const N: usize> = Reservation<'queue, T, N>;
@@ -244,10 +200,7 @@ impl<'queue, T: complete::Token> Queue<'queue, T> {
         if !self.0.has_capacity(count) {
             return Err(Full);
         }
-        Ok(Prepared {
-            state: self.0,
-            entries,
-        })
+        Ok(self.0.prepare(entries))
     }
 }
 
@@ -294,25 +247,28 @@ impl<'queue, T: complete::Token> Vacancy<'queue, T> {
     }
 
     fn push(self, entry: Entry, token: T) {
-        *self.0.entry() = entry.with_token(token);
-        self.0.advance();
+        let mut slot = State::edit(self);
+        *slot.get_mut() = entry.with_token(token);
+        slot.advance();
     }
 
-    pub fn poll(self, poll: &Poll<'_, T>) {
-        self.0.push(array::from_ref(poll.entry()));
+    pub fn poll<const MULTI: bool>(self, source: register::Source<'_>, token: T) {
+        let command = Command {
+            length: u32::from(MULTI),
+            options: controls::options(source.interest),
+            ..Command::default()
+        };
+        self.push_file(
+            controls::POLL,
+            source.as_raw_fd(),
+            Flags::NONE,
+            token,
+            command,
+        );
     }
 
     pub fn prepare<'entries>(self, entry: &'entries Owned<T>) -> Prepared<'queue, 'entries, T, 1> {
-        Prepared {
-            state: self.0,
-            entries: array::from_ref(entry),
-        }
-    }
-}
-
-impl<T, const N: usize> Prepared<'_, '_, T, N> {
-    pub fn push(self) {
-        self.state.push(self.entries);
+        self.0.prepare(array::from_ref(entry))
     }
 }
 
@@ -330,74 +286,50 @@ const _: () = {
 type Values<const N: usize> = [Cell<libc::c_int>; N];
 
 impl<T: complete::Token, const N: usize> admit::Chain<T, N> for Reservation<'_, T, N> {
-    type Slot = Fixed;
-
-    fn submit(issued: admit::Issued<Self, T, (&Values<N>, impl option::Cursor, Fixed)>) {
+    fn submit(issued: admit::Issued<Self, T, (&Values<N>, impl option::Cursor, Slot)>) {
         let (Self { queue, count }, token, (values, mut options, slot)) = issued.into_parts();
         for value in values.iter().take(count.get()) {
-            let entry = Self::option(slot, options.pop(), value, token);
-            queue.0.push(array::from_ref(&entry));
-        }
-    }
-}
-
-impl<T: complete::Token, const N: usize> Reservation<'_, T, N> {
-    fn option<'a>(
-        slot: Fixed,
-        step: impl option::Step,
-        value: &'a Cell<libc::c_int>,
-        token: T,
-    ) -> Submit<'a, T> {
-        let (kind, linked) = match step.kind() {
-            ops::ControlFlow::Continue(kind) => (kind, true),
-            ops::ControlFlow::Break(kind) => (kind, false),
-        };
-        value.set(step.value().raw());
-        let entry = sockets::set_option(slot, kind, value).user_data(token);
-        if linked {
-            entry.flags(Flags::LINK)
-        } else {
-            entry
+            let step = options.pop();
+            let (kind, flags) = match step.kind() {
+                ops::ControlFlow::Continue(kind) => (kind, Flags::LINK),
+                ops::ControlFlow::Break(kind) => (kind, Flags::NONE),
+            };
+            value.set(step.value().raw());
+            let vacancy = Vacancy(queue.0, marker::PhantomData);
+            sockets::set_option(slot, kind, value).push(vacancy, token, flags);
         }
     }
 }
 
 use crate::reactor::buffers::GROUP;
-type Slot<C> = <<C as Context>::Inputs as request::Context>::Target;
 
 impl<C, T> admit::Guard<C> for Vacancy<'_, T>
 where
     C: admit::Context<Native = Backend, Key = T>,
     T: complete::Token,
 {
-    fn socket(
-        self,
-        slot: <C::Inputs as request::Context>::Outbound,
-        domain: socket::Domain,
-        key: C::Key,
-    ) {
-        let entry = Entry::socket(Fixed::new(slot.into()), domain);
+    fn socket(self, slot: C::Outbound, domain: socket::Domain, key: C::Key) {
+        let entry = Entry::socket(Slot::from_le(slot.into()), domain);
         self.push(entry, key);
     }
 
-    fn accept_multi(self, listener: <C::Inputs as request::Context>::Target, key: C::Key) {
-        let listener = <Backend as request::Source<C::Inputs>>::target(listener);
+    fn accept_multi(self, listener: C::Target, key: C::Key) {
+        let listener = Slot::from_le(listener.into());
         self.push(sockets::accept::<true>(listener), key);
     }
 
-    fn recv(self, slot: Slot<C>, key: C::Key) {
-        let slot = <Backend as request::Source<C::Inputs>>::target(slot);
+    fn recv(self, slot: C::Target, key: C::Key) {
+        let slot = Slot::from_le(slot.into());
         self.push(Entry::recv::<GROUP>(Descriptor::Fixed(slot)), key);
     }
 
-    fn recv_msg(self, fd: &<C::Inputs as request::Context>::Datagram<'_>, key: C::Key) {
-        let slot = Slot::<C>::from(fd);
-        let slot = <Backend as request::Source<C::Inputs>>::target(slot);
+    fn recv_msg(self, fd: &C::Datagram<'_>, key: C::Key) {
+        let slot = Slot::from_le(C::Target::from(fd).into());
         self.push(Entry::recv_msg::<GROUP>(slot), key);
     }
 
-    fn shutdown(self, slot: Slot<C>, key: C::Key) {
-        let slot = <Backend as request::Source<C::Inputs>>::target(slot);
+    fn shutdown(self, slot: C::Target, key: C::Key) {
+        let slot = Slot::from_le(slot.into());
         self.shut_write(Descriptor::Fixed(slot), key);
     }
 }
@@ -427,7 +359,8 @@ impl<T: complete::Token> Vacancy<'_, T> {
     }
 
     fn push_file(self, code: op::Code, fd: i32, flags: Flags, token: T, command: Command) {
-        self.0.entry().file(code, fd, flags, token, command);
-        self.0.advance();
+        let mut slot = State::edit(self);
+        slot.get_mut().file(code, fd, flags, token, command);
+        slot.advance();
     }
 }

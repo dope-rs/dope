@@ -4,7 +4,7 @@ use crate::{
     client::{
         self,
         app::{Application, resume},
-        attempt,
+        attempt::{self, queue::mailbox::Domain},
         conn::engine::{
             Bundle, Control, Drive, Found, Input, Peers, Receipt, Record, Spec, State, Storage,
             liveness::{self, Links},
@@ -32,12 +32,21 @@ use dope_core::{
     executor,
     topology::lending,
 };
-use dope_net::link::egress::Config;
+use dope_net::{Transport, link::egress::Config};
 use o3::base::{num::Epoch, time::Positive};
 use std::{iter, marker::PhantomData, pin};
 
 mod app;
 mod cycle;
+
+trait Passive {}
+
+impl<T: Transport, C, O, ID: Identity> Passive for &Domain<'_, T, C, O, ID> {}
+
+impl<ID: Identity, T: Transport, R: sync::Policy, I: Eq, const N: usize, const MAX: usize> Passive
+    for service::Pool<'_, ID, T, R, I, N, discover::Silent<MAX>>
+{
+}
 
 #[pin_project::pin_project(!Unpin)]
 pub struct Machine<'w, 'd: 'w, P: Spec<'w, 'd>> {
@@ -69,9 +78,10 @@ where
         S::Discovery: Default,
         R: change::Prepare<'w, 'd, ID, E::Wire>,
     {
-        let (aux, io, total) =
+        let (aux, io, caps) =
             aux.prepare::<<E::Transport as dope_net::Transport>::Prepared>(caps, driver)?;
         let main = caps.primary();
+        let total = caps.total();
         let count = total.entries().get();
         let handle = driver.driver_ref();
         let capacity = handle.outbound_cap().get();
@@ -115,7 +125,7 @@ where
             .make_slot(target.dispatch())
             .map_err(creation::Error::Ready)?;
         let drive = Drive::new(timer, ready).map_err(creation::Error::Timer)?;
-        let links = Links::try_new(base, flights, route, main, total.into(), driver)?;
+        let links = Links::try_new(base, flights, route, caps, driver)?;
         let liveness = liveness::State::try_new(main.into(), space, io, timer)?;
         let side = aux.start(drive.target());
         Ok(Self {

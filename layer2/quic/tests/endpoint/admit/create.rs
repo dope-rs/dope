@@ -34,7 +34,7 @@ const ENDPOINT: Config = Config {
 };
 
 #[test]
-fn reject_reuses_slot() {
+fn reuse_slot() {
     {
         let (warm, _) = peer::raw(0x7a).expect("initialize identity");
         drop(warm.server().expect("initialize native TLS configuration"));

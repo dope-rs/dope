@@ -1,27 +1,7 @@
 use o3::depot;
 
 mod bound;
-mod changes;
-mod id;
-mod interest;
-mod write;
 pub(crate) use bound::Bound;
-pub use changes::Changes;
-pub use id::Id;
-pub use interest::Interest;
-pub use write::Write;
-
-/// Owns a fully validated deletion plan and its exclusive changelist borrow.
-pub trait Delete {
-    fn commit(self);
-}
-
-#[must_use = "a successful readiness submission must commit its changelist"]
-pub trait Tail: Batch {
-    fn as_mut_slice(&mut self) -> &mut [Self::Event];
-    fn commit(self);
-}
-
 pub trait Slots {
     type Index: depot::raw::Compact + Eq;
     type Physical: Copy + Eq + Into<Self::Index>;

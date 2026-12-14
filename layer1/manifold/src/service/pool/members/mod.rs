@@ -171,18 +171,16 @@ impl<'d, I, A, R: sync::Policy, B: Copy> Set<'d, I, A, R, B> {
         connect: dials::Connect<'_, B>,
         feedback: &F,
         token: &region::Token<region::Identity<'d, 1>>,
-    ) -> Connection<&'record I> {
+    ) -> Result<&'record I, Connection> {
         let target = connect.target();
         let member = target.member;
-        let Some(entry) = records.entry(member) else {
-            return Connection::Retired;
-        };
+        let entry = records.entry(member).ok_or(Connection::Retired)?;
         if !feedback.is_retained(&entry.get().id, token) {
-            return Connection::Disabled;
+            return Err(Connection::Disabled);
         }
         if !entry.get().is_desired() {
             connect.commit(target);
-            return Connection::Applied(&entry.into_mut().id);
+            return Ok(&entry.into_mut().id);
         }
         let record = match entry.state() {
             keyed::State::Ready(mut entry) => {
@@ -191,7 +189,7 @@ impl<'d, I, A, R: sync::Policy, B: Copy> Set<'d, I, A, R, B> {
                     && let Err(self::Exhausted) = entry.get_mut().health.try_ready(Ready::Healthy)
                 {
                     entry.remove();
-                    return Connection::Exhausted;
+                    return Err(Connection::Exhausted);
                 }
                 entry.into_mut()
             }
@@ -203,16 +201,16 @@ impl<'d, I, A, R: sync::Policy, B: Copy> Set<'d, I, A, R, B> {
                     {
                         slot.into_inner()
                     }
-                    _ => return Connection::Exhausted,
+                    _ => return Err(Connection::Exhausted),
                 };
                 match Record::try_resume(entry, Ready::Healthy) {
                     Ok(record) => record,
-                    Err(self::Exhausted) => return Connection::Exhausted,
+                    Err(self::Exhausted) => return Err(Connection::Exhausted),
                 }
             }
         };
         connect.commit(record.health.target(member));
-        Connection::Applied(&record.id)
+        Ok(&record.id)
     }
 
     /// Releases only this generation's unfinished probe without asserting peer health.

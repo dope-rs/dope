@@ -4,7 +4,7 @@ use dope_sys::{
 };
 use o3::{buffer::storage::provided::native, depot};
 
-impl<T: complete::Token, L: buffer::Receive> buffer::Release for Ring<T, L> {
+impl<T: complete::Token> buffer::Release for Ring<T> {
     fn release(issued: Issued<&mut Self, (), Buffer>) {
         let (ring, (), bid) = issued.into_parts();
         native::raw::Pool::recycle(unsafe {

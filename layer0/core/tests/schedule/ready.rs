@@ -1,23 +1,18 @@
+use crate::common::UDP_CFG;
 use dope_core::driver::schedule::ready::node::{pool, topology};
 use dope_test::harness::Executor;
 
-use dope_test::setup::{
-    profile,
-    support::{Configure as _, Targets as _},
-};
+use dope_test::setup::support::{Configure as _, Targets as _};
 
-use dope_core::driver::{
-    schedule::ready::{Readiness, node},
-    settings,
-};
+use dope_core::driver::schedule::ready::{Readiness, node};
 
 use crate::common::driver::FIRST;
 use o3::depot::queue::links::Index;
 use std::num::NonZero;
 
 #[test]
-fn wake_ceiling() {
-    let config = settings::Config::for_profile::<profile::Datagram<2, 8>>()
+fn cap_wakes() {
+    let config = UDP_CFG
         .with_ready(node::MAX_WAKE_HOPS * 2 + 1)
         .expect("ready capacity");
 
@@ -59,10 +54,8 @@ fn wake_ceiling() {
         .expect("native retirement");
 }
 #[test]
-fn stale_wake() {
-    let config = settings::Config::for_profile::<profile::Datagram<2, 8>>()
-        .with_ready(65_536 + 4)
-        .expect("ready capacity");
+fn ignore_stale() {
+    let config = UDP_CFG.with_ready(65_536 + 4).expect("ready capacity");
 
     Executor((), config)
         .try_clean(|core, _: &mut (), _| {
@@ -103,10 +96,8 @@ fn stale_wake() {
 }
 
 #[test]
-fn releases_topology() {
-    let config = settings::Config::for_profile::<profile::Datagram<2, 8>>()
-        .with_ready(3)
-        .expect("ready capacity");
+fn free_node() {
+    let config = UDP_CFG.with_ready(3).expect("ready capacity");
 
     Executor((), config)
         .try_clean(|core, _: &mut (), _| {

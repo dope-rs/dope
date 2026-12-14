@@ -13,7 +13,7 @@ use std::{cell::Cell, rc::Rc, task::Poll};
 use crate::common::{fibers::*, native, owners::Order, poll::Probe as _};
 
 #[test]
-fn storage_reuses_maximum() {
+fn reuse_peak() {
     let one = fiber!('_, fibers => async move {
         {
             let storage: [u8; 4096] = [1; 4096];
@@ -38,7 +38,7 @@ fn storage_reuses_maximum() {
 }
 
 #[test]
-fn expressions() -> Result<(), String> {
+fn borrow_scope() -> Result<(), String> {
     Executor((), native::CONFIG).try_run(&mut native::Report, |session, _: &mut (), _| {
         let retained = Rc::new(());
         let captured = Rc::clone(&retained);

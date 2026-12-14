@@ -30,7 +30,7 @@ use std::{
 };
 
 #[test]
-fn packet_lengths() {
+fn check_sizes() {
     for packet in [&[][..], &[0xA5]] {
         assert_delivery::<2, 1>(Check::Payload, &[packet]);
     }
@@ -38,13 +38,13 @@ fn packet_lengths() {
 }
 
 #[test]
-fn retained_packets() {
+fn hold_pkts() {
     assert_delivery::<2, 1>(Check::Recycle, &[&[1], &[2], &[3]]);
     assert_delivery::<4096, 2048>(Check::Budget, &[&[1], &[2]]);
 }
 
 #[test]
-fn slots_overflow() {
+fn exceed_slots() {
     Executor((), Runtime::quic::<2, 2048>().config())
         .try_clean(|session, domains, seed| {
             let config = Config::new(1, 0, 1)

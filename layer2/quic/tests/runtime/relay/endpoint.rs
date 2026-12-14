@@ -44,7 +44,7 @@ use crate::common::{
 };
 
 #[test]
-fn bind_precedes_app() {
+fn bind_first() {
     use dope::{core::io::socket::install, manifold::app::creation, net::BindingError};
     use endpoint::BindError;
     use std::{
@@ -113,7 +113,7 @@ fn bind_precedes_app() {
 }
 
 #[test]
-fn relay_socket_capacity() {
+fn cap_tickets() {
     let bind = routing::Single::new(BIND);
     let direct = endpoint::Plan::<0, receive::Copied>::new(CONFIG).expect("direct plan");
     let relay =
@@ -173,7 +173,7 @@ fn relay_socket_capacity() {
 }
 
 #[test]
-fn bind_rejects_framing() {
+fn deny_framing() {
     let (identity, _) = crate::common::peer::raw(0x36).expect("identity");
     let source = identity.server().expect("server");
     let issuer = accept::Authority::new(source.clone(), Options::default()).expect("authority");
@@ -243,7 +243,7 @@ fn bind_rejects_framing() {
 }
 
 #[test]
-fn owned_routes_start_app() {
+fn start_app() {
     use routing::{LocalRoute as _, Socket as _};
 
     let address = ([127, 0, 0, 1], 0).into();

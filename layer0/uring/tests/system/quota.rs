@@ -7,8 +7,8 @@ use dope_uring::Backend;
 use o3::base::time::Positive;
 
 #[test]
-fn timer_eagain() {
-    if !Child::try_run("system::quota::timer_eagain").expect("isolated process") {
+fn hit_eagain() {
+    if !Child::try_run("system::quota::hit_eagain").expect("isolated process") {
         return;
     }
     Backend::try_exhaust(libc::RLIMIT_SIGPENDING as u8).expect("pending signal limit");

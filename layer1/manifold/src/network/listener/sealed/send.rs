@@ -38,13 +38,11 @@ pub(super) fn pump_send<'w, 'd: 'w, P: topology::Spec<'w, 'd>>(
     let this = listener.project();
     let keys = this.owner.pool.keys;
     let (slab, egress, mut call) = listener::Dispatch::parts(this, turn);
-    let key = match keys.parse(token) {
-        Ok(parsed) => parsed.connection(),
-        Err(_) => return,
+    let Ok(target) = keys.parse(token) else {
+        return;
     };
-    let (mut resident, recv) = match slab.try_entry(key) {
-        Ok(pair) => pair,
-        Err(_) => return,
+    let Ok((mut resident, recv)) = slab.try_entry(target) else {
+        return;
     };
     let key = recv.rearm.key();
     let (output, queue) = egress.lanes.bind_mut(key);

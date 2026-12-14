@@ -215,11 +215,10 @@ impl<
 
     fn probes(&mut self, sink: &mut S, mtu: usize) -> Result<bool, transmit::Admission> {
         let left = self.remaining;
-        let probe = &self.conn.protocol.egress.recovery.probe;
-        if left == 0 || !probe.allowance.is_armed() {
+        if left == 0 {
             return Ok(false);
         }
-        let Some(epoch) = probe.epoch else {
+        let Some(epoch) = self.conn.protocol.egress.recovery.probe.allowance.epoch() else {
             return Ok(false);
         };
         let keys = &self.conn.protocol.handshake.keys;
@@ -240,7 +239,8 @@ impl<
                 .recovery
                 .probe
                 .allowance
-                .is_armed()
+                .epoch()
+                .is_some()
         {
             if !fit::can_probe(self.conn, epoch) {
                 break;

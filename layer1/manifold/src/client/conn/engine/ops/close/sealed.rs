@@ -1,3 +1,4 @@
+use crate::client::attempt::Retire;
 use crate::client::conn::{
     engine::ops::close::{Finalize, gate},
     open,
@@ -22,14 +23,12 @@ use crate::{
     client::{
         Destination,
         app::{self, resume},
-        attempt,
         close::{Capacity, Directive, Policy, Reason},
         conn::{
             self, claim,
             engine::{self, liveness, ops::fail},
         },
         deadline,
-        side::mode::Mode,
     },
     network::{
         conn::{
@@ -73,9 +72,8 @@ where
     E: env::Spec,
     E::Wire: wire::Spec + 'd,
     N: app::Application<'w, 'd, E::Wire, ID>,
-    S: attempt::Retire<'d, E::Transport, ID>,
-    S: Finalize<'w, 'd, Bundle<ID, N, S, E, X, F>>,
-    X: Mode<'d, ID> + liveness::Schedule<'d, ID, <E::Transport as Transport>::Prepared>,
+    S: Retire<'d, E::Transport, ID> + Finalize<'w, 'd, Bundle<ID, N, S, E, X, F>>,
+    X: liveness::Schedule<'d, ID, <E::Transport as Transport>::Prepared>,
 {
     let Io {
         flights,
@@ -85,7 +83,7 @@ where
     } = io;
     let key = recv.rearm.key();
     let id = conn::Id::from_key(key);
-    let ((control, (local, phase)), tail) = tail::Store::bind(&mut resident);
+    let ((control, (local, phase)), tail) = tail::Store::split(&mut resident);
     let closing = &mut local.closing;
     let owner;
     let packed;

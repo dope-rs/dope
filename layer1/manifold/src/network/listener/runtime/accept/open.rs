@@ -40,14 +40,12 @@ where
 {
     let done = member.get();
     let this = root.project();
-    let parsed = match this.owner.pool.keys.parse(done.token()) {
-        Ok(key) => key,
-        Err(_) => return Err(member),
+    let Ok(target) = this.owner.pool.keys.parse(done.token()) else {
+        return Err(member);
     };
     let (slab, egress, mut call) = listener::Dispatch::parts(this, turn);
-    let mut row = match slab.try_row(parsed.connection()) {
-        Ok(row) => row,
-        Err(_) => return Err(member),
+    let Ok(mut row) = slab.try_row(target) else {
+        return Err(member);
     };
     let ((native, (_, fields)), _) = row.get_mut();
     let done = setup::tuned(native, done, fields.engine.is_closing());

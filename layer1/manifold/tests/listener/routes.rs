@@ -3,7 +3,7 @@ use dope_test::harness::Executor;
 use dope_test::turn::Reach as _;
 use {
     crate::common::{
-        manifold::listener::trace::{self, App, Connect as _, One},
+        manifold::listener::trace::{self, Connect as _, One},
         scenario::case::{Failure, Listener},
     },
     dope_core::{
@@ -39,23 +39,23 @@ use {
     dope_test::{
         harness::{
             peer::{Error, Peer},
-            signals::{Gate, Progress as _},
+            signals::Progress as _,
         },
         reclaim::{Events, Reports},
     },
-    std::{env::consts, rc::Rc, time::Duration},
+    std::{env::consts, time::Duration},
 };
 #[test]
-fn local_slots_reuse() {
+fn reuse_slots() {
     for (per_ip, burst) in [
         (PerIp::UNLIMITED, false),
         (PerIp::fixed::<1>(), false),
         (PerIp::fixed::<2>(), false),
         (PerIp::UNLIMITED, true),
     ] {
-        let first = Rc::new(trace::Trace::default());
-        let second = Rc::new(trace::Trace::default());
-        let accepted = [Gate::new(), Gate::new()];
+        let first = trace::Trace::<true>::default();
+        let second = trace::Trace::<true>::default();
+        let accepted = [first.accepted.handle(), second.accepted.handle()];
         let left =
             Layout::<KeyTag<0>, Delivery<Borrowed, false, false>>::new(Capacity::fixed::<1>());
         let right =
@@ -87,25 +87,13 @@ fn local_slots_reuse() {
                     .prepare::<_, _, _>(hash, session.driver(), key.rank::<0>())
                     .expect("first listener");
                     let left = prepared
-                        .build(
-                            App::<true> {
-                                trace: first.clone(),
-                                gate: accepted[0].clone(),
-                            },
-                            &watch_a,
-                            session.driver(),
-                            left,
-                        )
+                        .build(&first, &watch_a, session.driver(), left)
                         .expect("bind prepared first listener");
                     let a = left.local_addr();
                     let hash =
                         random::HashState::new(session.driver(), listener::Domain::for_listener(1));
                     let mut config = One::config();
                     config.per_ip = Some(per_ip);
-                    let app = App::<true> {
-                        trace: second.clone(),
-                        gate: accepted[1].clone(),
-                    };
                     let watch_b = listener::Watch::new();
                     let prepared = Install::<KeyTag<1>, Bundle<Tcp, Identity, Throughput>, _>::new(
                         config, Identity,
@@ -113,7 +101,7 @@ fn local_slots_reuse() {
                     .prepare::<_, _, _>(hash, session.driver(), rest.split().1.rank::<1>())
                     .expect("second listener");
                     let right = prepared
-                        .build(app, &watch_b, session.driver(), right)
+                        .build(&second, &watch_b, session.driver(), right)
                         .expect("second listener");
 
                     let b = right.local_addr();
@@ -141,30 +129,30 @@ fn local_slots_reuse() {
                                     }
                                     Backend::reset::<Error>(peer).expect("second reset");
                                     drop(held);
-                                    host.reach(&first.closed, 1);
-                                    host.reach(&first.retired, accepted[0].hits());
+                                    host.reach(&first.closed.handle(), 1);
+                                    host.reach(&first.retired.handle(), accepted[0].hits());
                                     let want = accepted[1].hits();
                                     if want != 0 {
-                                        host.reach(&second.closed, want);
-                                        host.reach(&second.retired, want);
+                                        host.reach(&second.closed.handle(), want);
+                                        host.reach(&second.retired.handle(), want);
                                     }
                                     let peer = Peer::at(a).try_connect().expect("first recovery");
                                     peer.write_all(b"first").expect("first data");
-                                    host.reach(&first.received, 1);
+                                    host.reach(&first.received.handle(), 1);
                                     let peer = Peer::at(b).try_connect().expect("second recovery");
                                     peer.write_all(b"second").expect("second data");
-                                    host.reach(&second.received, 1);
+                                    host.reach(&second.received.handle(), 1);
                                     return;
                                 }
                                 host.reach(&accepted[1], 1);
-                                assert_eq!(first.closed.hits(), 0);
+                                assert_eq!(first.closed.handle().hits(), 0);
                                 drop(peer);
-                                host.reach(&second.closed, 1);
+                                host.reach(&second.closed.handle(), 1);
                                 let peer = Peer::at(b).try_connect().expect("reused peer");
                                 host.reach(&accepted[1], 2);
-                                assert_eq!(first.closed.hits(), 0);
+                                assert_eq!(first.closed.handle().hits(), 0);
                                 drop(peer);
-                                host.reach(&second.closed, 2);
+                                host.reach(&second.closed.handle(), 2);
                                 drop(held);
                             },
                         )
@@ -176,14 +164,17 @@ fn local_slots_reuse() {
             assert_burst(&reports);
         } else {
             reports.assert_empty();
-            assert_eq!((first.accepted.get(), second.accepted.get()), (1, 2));
-            assert_eq!((first.closed.hits(), second.closed.hits()), (1, 2));
+            assert_eq!((accepted[0].hits(), accepted[1].hits()), (1, 2));
+            assert_eq!(
+                (first.closed.handle().hits(), second.closed.handle().hits()),
+                (1, 2)
+            );
         }
     }
 }
 
 #[test]
-fn control_keeps_failure() {
+fn fail_accept() {
     use std::{net::SocketAddr, ops::ControlFlow, os::fd::AsFd as _};
 
     use dope_core::executor::drive;
@@ -218,10 +209,7 @@ fn control_keeps_failure() {
             transport: Default::default(),
             egress: Default::default(),
         };
-        let app = App::<true> {
-            trace: Rc::new(trace::Trace::default()),
-            gate: Gate::new(),
-        };
+        let app = trace::Trace::<true>::default();
         let runtime = Needs::from_tree(
             &Layout::<KeyTag<0>, Delivery<Borrowed, false, false>>::new(config.connections()),
         )
@@ -241,7 +229,7 @@ fn control_keeps_failure() {
                 let mut watched = listener::Watch::new();
                 let prepared = install.prepare::<_, _, _>(hash, session.driver(), crate::common::route(seed))?;
                 let (watch, wait) = watched.split();
-                let host = prepared.build(app, watch, session.driver(), domains)?;
+                let host = prepared.build(&app, watch, session.driver(), domains)?;
                 assert_eq!(host.local_addr(), addr);
                 let shutdown = Backend::shutdown::<Errno>(fault.as_fd(), How::READ);
                 if consts::OS == "macos" {
@@ -315,15 +303,11 @@ fn control_keeps_failure() {
 }
 
 #[test]
-fn burst_recovers() {
-    let trace = Rc::new(trace::Trace::default());
-    let gate = Gate::new();
+fn retry_burst() {
+    let trace = trace::Trace::<true>::default();
+    let gate = trace.accepted.handle();
     let setup = Listener::<Delivery<Borrowed, false, false>>::new::<1>(Default::default())
         .per_ip(PerIp::UNLIMITED);
-    let app = App::<true> {
-        trace: trace.clone(),
-        gate: gate.clone(),
-    };
     let settings = setup
         .settings::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>>()
         .expect("listener layout");
@@ -333,7 +317,7 @@ fn burst_recovers() {
             let watch = listener::Watch::new();
             let native = setup
                 .try_build::<KeyTag<0>, _, Bundle<Tcp, Identity, Throughput>, _>(
-                    app,
+                    &trace,
                     Identity,
                     &watch,
                     session.driver(),
@@ -349,13 +333,13 @@ fn burst_recovers() {
                     case.reach(&gate, 1);
                     Backend::reset::<Error>(extra).expect("surplus reset");
                     drop(held);
-                    case.reach(&trace.closed, 1);
-                    case.reach(&trace.retired, gate.hits());
+                    case.reach(&trace.closed.handle(), 1);
+                    case.reach(&trace.retired.handle(), gate.hits());
                     assert_eq!(watch.error(), None);
                     assert_eq!(case.inspect().len().get(), 0);
                     let recovery = peer.try_connect().expect("recovery peer");
                     recovery.write_all(b"recovered").expect("recovery data");
-                    case.reach(&trace.received, 1);
+                    case.reach(&trace.received.handle(), 1);
                 })
                 .map_err(Failure::Application)
         })

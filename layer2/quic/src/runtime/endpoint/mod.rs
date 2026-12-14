@@ -11,7 +11,7 @@ use dope::core::{
 };
 use dope::manifold::{
     app::creation,
-    network::datagram::{Source, plan, socket},
+    network::datagram::{plan, socket},
 };
 use dope_sys::io::socket::route::selector::PrefixPlan;
 use o3::{
@@ -269,12 +269,10 @@ impl<const ID: u8, R: receive::Policy> Plan<ID, R> {
         }
         let mut config = pool.authority().options().copy();
         config.cap_udp(self.packet);
-        let routing::Parts(source, route) = socket.into_parts();
         let server = auth::PooledServer { config, pool };
         let socket = self.open::<H, owner::Pooled<'tls, S::Route>, _>(
-            source,
+            socket.into_parts(),
             driver,
-            route,
             Some(server),
             (seed, domains),
         )?;
@@ -283,9 +281,11 @@ impl<const ID: u8, R: receive::Policy> Plan<ID, R> {
 
     fn open<'d, 'g: 'd, H, M, Q>(
         self,
-        source: impl Into<Source<'g>>,
+        routing::Parts(source, route): routing::Parts<
+            'g,
+            <M::Mode as auth::Mode<'d, ID>>::LocalRoute,
+        >,
         driver: &mut driver::Local<'d>,
-        route: <M::Mode as auth::Mode<'d, ID>>::LocalRoute,
         server: Option<<M::Mode as auth::Mode<'d, ID>>::Server>,
         (seed, domains): (Seed<'d, ID>, &'d mut Domains),
     ) -> Prepared<'d, ID, H, R, M, Q>
@@ -440,16 +440,13 @@ const _: () = {
     assert!(size_of::<Plan<0, receive::Copied>>() == size_of::<Plan<0, receive::Retained>>());
 };
 
-impl<'d, const ID: u8, H, B, T, A, M> Project<'d> for Endpoint<'d, ID, Bundle<H, A, M, T>>
+impl<'d, const ID: u8, S: Spec<'d, ID>> Project<'d> for Endpoint<'d, ID, S>
 where
-    T: Transport<'d, ID, Buffer = B>,
-    H: handler::Handler<'d, ID, B, id::Driver<'d>>,
-    B: receive::Storage<'d>,
-    M: owner::Binding<'d, ID>,
+    S::Buffer: receive::Storage<'d>,
     Self: executor::raw::App<'d, Access = Self>,
 {
     type View<'step>
-        = Control<'step, 'd, ID, Bundle<H, A, M, T>>
+        = Control<'step, 'd, ID, S>
     where
         Self: 'step,
         'd: 'step;
@@ -464,15 +461,8 @@ where
     }
 }
 
-impl<'d, const ID: u8, H, B, T, A, M> executor::raw::Layout<'d>
-    for Endpoint<'d, ID, Bundle<H, A, M, T>>
-where
-    B: stream::Recv,
-    T: Transport<'d, ID, Buffer = B>,
-    H: handler::Handler<'d, ID, B, id::Driver<'d>>,
-    M: owner::Binding<'d, ID>,
-{
-    type Scope = T::Scope;
+impl<'d, const ID: u8, S: Spec<'d, ID>> executor::raw::Layout<'d> for Endpoint<'d, ID, S> {
+    type Scope = <S::Link as Transport<'d, ID>>::Scope;
     type ParkPlan = ();
 }
 

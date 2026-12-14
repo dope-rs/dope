@@ -10,7 +10,7 @@ use dope_quic::{
 use std::time::Duration;
 
 #[test]
-fn admission_and_retirement() {
+fn reuse_slot() {
     let one: &[(u64, &[u64])] = &[(1, &[0])];
     let two: &[(u64, &[u64])] = &[(2, &[0, 1])];
     let mixed: &[(u64, &[u64])] = &[
@@ -34,7 +34,7 @@ fn admission_and_retirement() {
             draft.streams.local_bidi = count;
             cli_opts = Options::try_from(draft).expect("local stream capacity");
         }
-        gso::Pair::try_run(
+        gso::try_run(
             srv_opts,
             cli_opts,
             Duration::from_secs(5),

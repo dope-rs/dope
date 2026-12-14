@@ -1,4 +1,7 @@
-use crate::driver::{route, settings::RouteSpan};
+use crate::driver::{
+    route,
+    settings::{RouteSpan, errors},
+};
 
 /// Words in one route set; its bit count equals the complete route namespace.
 const WORDS: usize = 4;
@@ -58,19 +61,20 @@ impl Routes {
         }
     }
 
-    /// Finds an overlapping identity inside the complete, u8-bounded route bitset.
-    pub(in crate::driver::settings) const fn overlap(self, other: Self) -> Option<route::Id> {
+    pub(crate) fn try_add(&mut self, other: Self) -> Result<(), errors::Claim> {
         const { assert!(WORDS * (u64::BITS as usize) == route::CAPACITY) };
-        let mut word = 0;
-        while word < WORDS {
-            let overlap = self.0[word] & other.0[word];
+        for (word, (&owned, &incoming)) in self.0.iter().zip(&other.0).enumerate() {
+            let overlap = owned & incoming;
             if overlap != 0 {
                 let base = (word as u8) * (u64::BITS as u8);
-                return route::Route::from_bits(base + overlap.trailing_zeros() as u8).app();
+                let route = route::Route::from_bits(base + overlap.trailing_zeros() as u8);
+                if let Some(id) = route.app() {
+                    return Err(errors::Claim::DuplicateRoute(id));
+                }
             }
-            word += 1;
         }
-        None
+        *self = self.join(other);
+        Ok(())
     }
 
     /// Joins application route ownership as an idempotent set union.

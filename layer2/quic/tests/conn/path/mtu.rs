@@ -44,7 +44,7 @@ enum Case {
 }
 
 #[test]
-fn negotiated_path() {
+fn apply_limit() {
     for case in [
         Case::Preferred { empty: false },
         Case::Preferred { empty: true },

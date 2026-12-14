@@ -6,7 +6,7 @@ use dope_quic::wire::{
 use o3::base::num::bounded;
 
 #[test]
-fn canonicalizes_width() {
+fn shrink_width() {
     assert!(matches!(
         VarInt::decode(&[0x40]),
         Err(Error::Underflow {
@@ -18,7 +18,7 @@ fn canonicalizes_width() {
 }
 
 #[test]
-fn bounds_packed_wire() {
+fn bound_wire() {
     const MAX: u64 = 1 << 60;
     for (raw, wire) in [
         (0, &[0][..]),
@@ -57,7 +57,7 @@ fn bounds_packed_wire() {
 }
 
 #[test]
-fn retains_rejected_length() {
+fn keep_len() {
     assert!(VarInt::new(VarInt::MAX + 1).is_none());
     for value in [Id::MAX + 1, u64::MAX] {
         assert_eq!(Id::try_from(value), Err(Error::TooLarge { value }));

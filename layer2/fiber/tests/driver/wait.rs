@@ -49,7 +49,7 @@ fn targets<'d, const N: usize>(
 }
 
 #[test]
-fn waiter_transitions() {
+fn move_waiter() {
     executor()
         .try_clean::<()>(|session, (), _| {
             let site = session.driver_ref();
@@ -201,7 +201,7 @@ fn waiter_transitions() {
 }
 
 #[test]
-fn retains_live_waiters() {
+fn keep_live() {
     let mut reports = Events::default();
     executor()
         .try_run(&mut reports, |scope, _: &mut (), _| {
@@ -282,7 +282,7 @@ fn retains_live_waiters() {
 }
 
 #[test]
-fn rejects_installed_tail() {
+fn reject_tail() {
     use std::{cell::Cell, convert::Infallible};
 
     use dope_core::{

@@ -1,3 +1,4 @@
+use crate::common::suite::drive::try_deadline;
 use crate::common::{
     peer::udp,
     protocol, recovery,
@@ -25,7 +26,7 @@ use dope_test::harness::{observe::VecCellExt as _, peer::udp::Socket, scenario::
 use std::rc::Rc;
 
 #[test]
-fn deferred_events() {
+fn defer_evs() {
     for batched in [false, true] {
         let (keys, streams, datagram) = if batched {
             (protocol::configs::<0x3b, 8>(), 512, Some(1200))
@@ -57,12 +58,7 @@ fn deferred_events() {
         socket.nonblock(true);
         recovery::Teardown::new([Id::fixed::<0>()])
             .try_drive(settings, |core, stop, [d0], seeds| {
-                let deadline = core
-                    .driver_ref()
-                    .clock()
-                    .now()
-                    .try_add(TIMEOUT)
-                    .expect("deadline");
+                let deadline = try_deadline(core.driver_ref(), TIMEOUT).expect("deadline");
                 let defer = Defer::default();
                 let state = Rc::clone(&defer.state);
                 let endpoint = plan

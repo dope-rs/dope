@@ -110,13 +110,6 @@ impl Store {
         })
     }
 
-    pub(super) fn claim(&self, index: Index, state: states::SlotState) -> num::Generation {
-        let entry = self.rows.at(index);
-        entry.claim();
-        entry.lifecycle().set(state);
-        entry.generation.get()
-    }
-
     pub(super) fn try_claim(&self, index: indices::SlotIndex) -> Option<num::Generation> {
         let entry = self.rows.get(index)?;
         if !entry
@@ -165,6 +158,12 @@ impl Store {
 }
 
 impl<'a> Entry<'a> {
+    pub(super) fn install(self, state: states::SlotState) -> num::Generation {
+        self.claim();
+        self.lifecycle().set(state);
+        self.generation.get()
+    }
+
     pub(super) fn lifecycle(&self) -> Lifecycle<'a> {
         Lifecycle {
             meta: self.words.meta(),

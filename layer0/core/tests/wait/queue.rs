@@ -16,7 +16,7 @@ use dope_test::harness::Executor;
 use crate::common::wake::{ONE_LANE, Ready, THREE_LANES, TWO_LANES};
 
 #[test]
-fn lanes_keep_fifo() {
+fn keep_fifo() {
     Executor((), settings::Config::default())
         .try_clean(|core, _: &mut (), _| {
             let driver = core.driver_ref();
@@ -63,7 +63,7 @@ fn lanes_keep_fifo() {
 }
 
 #[test]
-fn next_is_round_robin() {
+fn rotate_lanes() {
     Executor((), settings::Config::default())
         .try_clean(|core, _: &mut (), _| {
             let driver = core.driver_ref();
@@ -90,7 +90,7 @@ fn next_is_round_robin() {
 }
 
 #[test]
-fn wake_reserves_rearm() {
+fn reserve_wake() {
     Executor((), settings::Config::default())
         .try_clean(|core, _: &mut (), _| {
             let driver = core.driver_ref();
@@ -135,7 +135,7 @@ fn wake_reserves_rearm() {
 }
 
 #[test]
-fn hot_path_has_no_alloc() {
+fn skip_alloc() {
     Executor((), settings::Config::default())
         .try_clean(|core, _: &mut (), _| {
             let driver = core.driver_ref();

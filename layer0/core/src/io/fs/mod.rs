@@ -1,8 +1,12 @@
-use std::{fs, mem, os::fd};
+use std::{fs, marker, mem, os::fd};
 
 use dope_sys::io::{fd::Fd as _, file, file::native};
 use file::File as _;
-use o3::{base::marker::ThreadBound, buffer, mem::Return};
+use o3::{
+    base::marker::ThreadBound,
+    buffer::{self, bytes::bounded::Value, resident::Budget, storage},
+    mem::{Lease, Rejected, Return, credit, lease::Open},
+};
 
 use crate::{
     Backend, Errno,
@@ -28,23 +32,118 @@ pub use submit::{
 
 type Watch = <Backend as native::Dir>::Watch;
 
-pub struct Read<R: Return, F = File, P = Offset>(F, buffer::raw::Output<R>, P);
+#[derive(Debug)]
+pub struct Release<T>(marker::PhantomData<T>);
 
-impl<R: Return<Item: buffer::raw::Target>> Read<R> {
-    pub fn new(file: File, mut output: buffer::raw::Output<R>, offset: Offset) -> Self {
-        output.truncate();
-        Self(file, output, offset)
-    }
-
-    pub fn watch(watch: Watch, mut output: buffer::raw::Output<R>) -> Read<R, Watch, ()> {
-        output.reset();
-        Read(watch, output, ())
+impl<T> Default for Release<T> {
+    fn default() -> Self {
+        Self(marker::PhantomData)
     }
 }
 
-impl<R: Return, F, P> Read<R, F, P> {
-    pub fn into_parts(self) -> (F, buffer::raw::Output<R>, P) {
-        (self.0, self.1, self.2)
+impl<T> Return for Release<T> {
+    type Item = T;
+
+    fn return_item(self, item: Self::Item) {
+        drop(item);
+    }
+}
+
+type Parts<F, R, O> = (F, Lease<R, Open>, O);
+
+/// A read whose nonempty buffer capacity was admitted exactly once.
+pub struct ReadRequest<R: Return, F = File, O = Offset> {
+    file: F,
+    output: buffer::raw::Output<R>,
+    offset: O,
+}
+
+impl<R: Return<Item: buffer::raw::Target>> ReadRequest<R> {
+    /// Reuses the admitted allocation without filling or copying it.
+    pub fn at(mut self, offset: Offset) -> Self {
+        self.offset = offset;
+        self
+    }
+
+    pub const fn offset(&self) -> Offset {
+        self.offset
+    }
+
+    /// Selects the left allocation without copying its initialized prefix.
+    pub fn try_append(
+        mut self,
+        offset: Offset,
+    ) -> Result<Self, Rejected<Self, buffer::raw::SizeError>> {
+        if self.output.try_append().is_err() {
+            return Err(Rejected::new(self, buffer::raw::SizeError::Empty));
+        }
+        Ok(self.at(offset))
+    }
+}
+
+impl<'d> ReadRequest<Release<storage::Owned<Budget<'d>>>> {
+    pub fn try_allocate(
+        file: File,
+        budget: &Budget<'d>,
+        length: transfer::NonZero,
+        offset: Offset,
+    ) -> Result<Self, storage::AllocError<credit::Error>> {
+        Ok(Self {
+            file,
+            output: buffer::raw::Output::try_allocate(Release::default(), *budget, length.bound())?,
+            offset,
+        })
+    }
+}
+
+impl<R: Return<Item: buffer::raw::Target>, F, O> ReadRequest<R, F, O> {
+    pub fn try_new(
+        file: F,
+        output: Lease<R, Open>,
+        offset: O,
+    ) -> Result<Self, Rejected<Parts<F, R, O>, buffer::raw::SizeError>> {
+        match buffer::raw::Output::try_new(output) {
+            Ok(output) => Ok(Self {
+                file,
+                output,
+                offset,
+            }),
+            Err(rejected) => {
+                let (output, cause) = rejected.into_parts();
+                Err(Rejected::new((file, output, offset), cause))
+            }
+        }
+    }
+
+    pub fn into_parts(self) -> Parts<F, R, O> {
+        (self.file, self.output.into_lease(), self.offset)
+    }
+
+    pub fn output(&self) -> Value<&[u8]> {
+        self.output.initialized()
+    }
+}
+
+#[repr(transparent)]
+pub struct Read<R: Return, F = File, O = Offset>(ReadRequest<R, F, O>);
+
+impl<R: Return<Item: buffer::raw::Target>> From<ReadRequest<R>> for Read<R> {
+    fn from(mut request: ReadRequest<R>) -> Self {
+        request.output.truncate();
+        Self(request)
+    }
+}
+
+impl<R: Return<Item: buffer::raw::Target>> From<ReadRequest<R, Watch, ()>> for Read<R, Watch, ()> {
+    fn from(mut request: ReadRequest<R, Watch, ()>) -> Self {
+        request.output.reset();
+        Self(request)
+    }
+}
+
+impl<R: Return, F, O> Read<R, F, O> {
+    pub fn into_request(self) -> ReadRequest<R, F, O> {
+        self.0
     }
 }
 

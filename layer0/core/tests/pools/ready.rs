@@ -1,3 +1,4 @@
+use crate::common::UDP_CFG;
 use dope_core::executor::root::Runner as _;
 
 use std::{cell::Cell, time::Duration};
@@ -20,7 +21,7 @@ use dope_test::setup::{
 
 #[test]
 fn drains_empty() {
-    let config = settings::Config::for_profile::<profile::Datagram<2, 8>>()
+    let config = UDP_CFG
         .with_files(settings::FileSlots::fixed::<0, 1>())
         .with_ready(0)
         .expect("zero slots");
@@ -42,7 +43,7 @@ fn drains_empty() {
 }
 
 #[test]
-fn distinguishes_drivers() {
+fn split_drvs() {
     let config =
         settings::Config::for_profile::<profile::Minimal>().set_schedule(Schedule::fixed::<1, 0>());
     Executor((), config)
@@ -66,7 +67,7 @@ fn distinguishes_drivers() {
 }
 
 #[test]
-fn preserves_sparse_rounds() {
+fn keep_sparse() {
     let single = settings::FileSlots::fixed::<0, 1>();
     for (files, count) in [
         (single, 1),
@@ -79,7 +80,7 @@ fn preserves_sparse_rounds() {
         (single, 131_072),
         (settings::FileSlots::fixed::<0, 33_024>(), 40_964),
     ] {
-        let config = settings::Config::for_profile::<profile::Datagram<2, 8>>()
+        let config = UDP_CFG
             .with_files(files)
             .with_ready(count + 1)
             .expect("ready and root capacity");

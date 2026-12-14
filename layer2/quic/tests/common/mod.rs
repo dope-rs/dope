@@ -9,11 +9,7 @@ pub mod suite;
 
 use dope::core::driver::route::{Identity, KeyTag};
 use dope::core::ring::{Engine, Spec};
-use dope_quic::runtime::endpoint::{self, owner};
-use o3::{
-    base::cell::region,
-    buffer::{pool::borrowed::Frozen, resident},
-};
+use o3::{base::cell::region, buffer::resident};
 
 type Reported = <Engine as Spec>::Reported;
 type Domains = (resident::Domain, resident::Domain);
@@ -27,5 +23,24 @@ pub(crate) fn routes(seed: region::Seed<'_, ((), ())>) -> Routes<'_> {
     (first.rank::<0>(), second.rank::<1>(), third.rank::<2>())
 }
 
-type PooledClient<'d, 'pool, H> =
-    crate::Host<'d, 1, H, Vec<u8>, endpoint::Idle, owner::Owned, Frozen<'pool>>;
+#[pin_project::pin_project]
+#[derive(dope::Application)]
+pub(crate) struct Peers<S, C> {
+    #[pin]
+    #[app(control)]
+    pub server: S,
+    #[pin]
+    #[app(control)]
+    pub client: C,
+}
+
+#[pin_project::pin_project]
+#[derive(dope::Application)]
+pub(crate) struct ClientRoot<S, C> {
+    #[pin]
+    #[app]
+    pub server: S,
+    #[pin]
+    #[app(control)]
+    pub client: C,
+}

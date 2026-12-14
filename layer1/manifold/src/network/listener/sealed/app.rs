@@ -13,10 +13,7 @@ use dope_core::{
 };
 
 use crate::network::{
-    conn::pool::{
-        self,
-        change::{self, close},
-    },
+    conn::pool::change::{self, close},
     listener::{
         self, Input, Listener, Native, Wire,
         handler::{self, Application, events::Wake},
@@ -163,19 +160,7 @@ where
             Selected::RecvData(member) => {
                 ingress::data(this.as_mut(), member, turn.reborrow(), &mut *driver)?;
             }
-            Selected::RecvEof(member) => {
-                ingress::done(this.as_mut(), member, turn.reborrow(), &mut *driver)
-            }
-            Selected::RecvCancelled(member) => {
-                ingress::done(this.as_mut(), member, turn.reborrow(), &mut *driver)
-            }
-            Selected::RecvExhausted(member) => {
-                ingress::done(this.as_mut(), member, turn.reborrow(), &mut *driver)
-            }
-            Selected::RecvStarved(member) => {
-                ingress::done(this.as_mut(), member, turn.reborrow(), &mut *driver)
-            }
-            Selected::RecvFailed(member) => {
+            Selected::RecvControl(member) => {
                 ingress::done(this.as_mut(), member, turn.reborrow(), &mut *driver)
             }
             Selected::Send(member) => {
@@ -200,12 +185,13 @@ where
         finish: &mut Finish<'_, 'd, impl Report<Event = crate::Reported>>,
     ) {
         let mut this = app.project();
-        this.accept.finish(this.owner.pool.driver, finish);
+        this.accept.as_mut().finish(this.owner.pool.driver, finish);
         let listener::Owner { pool, writes, .. } = this.owner;
-        let Some(cap) = pool.slab.finish(finish.credit()) else {
+        pool.slab.detach(finish.credit());
+        if pool.slab.is_empty() {
             return;
-        };
-        for index in cap {
+        }
+        for index in this.accept.capacity() {
             let Some((resident, mut recv)) = close::finish_recv::<_, _, _, Input<'w, 'd, P>, (), _>(
                 &mut pool.slab,
                 index,
@@ -277,8 +263,7 @@ where
         }
         {
             let (slab, egress, mut call) = listener::Dispatch::parts(app.as_mut().project(), turn);
-            let key = pool::Parsed::from_target(target);
-            let Ok((mut resident, recv)) = slab.try_entry(key) else {
+            let Ok((mut resident, recv)) = slab.try_entry(target) else {
                 return ControlFlow::Break(());
             };
             let key = recv.rearm.key();

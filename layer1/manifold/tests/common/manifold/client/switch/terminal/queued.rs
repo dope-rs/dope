@@ -6,7 +6,7 @@ use dope_core::{
         },
         kernel,
     },
-    io::event::{Dispatch, Selected},
+    io::event::{Control, Dispatch, Selected},
 };
 use std::{cell::Cell, marker::PhantomData, ops::ControlFlow, rc::Rc};
 
@@ -116,22 +116,27 @@ where
                 }
                 (member.dispatch(), None)
             }
-            (Selected::RecvCancelled(member), Some(state))
+            (Selected::RecvControl(member), Some(state))
                 if state.queued.hits() == 0 && self.pending.is_none() =>
             {
                 let (done, slot) = member.take();
-                state.cancelled_flow.set(Some(done.flow()));
-                self.pending = Some(done.token());
-                let Ok(failed) = done.terminal(state.error, slot).scoped() else {
+                let token = done.token();
+                let flow = done.flow();
+                let (event, stopped) = done.terminal(state.error, slot);
+                if stopped {
+                    state.cancelled_flow.set(Some(flow));
+                    self.pending = Some(token);
+                }
+                let Ok(done) = event.scoped() else {
                     unreachable!("route")
                 };
-                (failed, Some(&state.queued))
+                (done, stopped.then_some(&state.queued))
             }
-            (Selected::RecvFailed(member), Some(state)) => {
+            (Selected::RecvControl(member), Some(state)) => {
                 let done = member.get();
                 let replay = state.queued.hits() == 0
                     && done.flow() == Flow::Last
-                    && *done.data() == state.error
+                    && matches!(done.data(), Control::Failed(error) if *error == state.error)
                     && self
                         .pending
                         .is_some_and(|pending| route::Token::from(pending) == done.token().into());

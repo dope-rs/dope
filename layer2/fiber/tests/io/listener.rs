@@ -41,7 +41,7 @@ use dope_test::{
 use crate::common::network::rounds::CopyTo as _;
 
 #[test]
-fn fiber_listener_roundtrip() {
+fn serve_tcp() {
     let held = socket::Listener::bind(([127, 0, 0, 1], 0).into())
         .expect("listener address must be reserved");
     let addr = held.local_addr();
@@ -132,7 +132,7 @@ fn fiber_listener_roundtrip() {
 }
 
 #[test]
-fn unix_listener_roundtrip() {
+fn reply_unix() {
     use common::network::accept::Probe;
     use dope::net::unix::StreamConfig;
     use std::io::ErrorKind;
@@ -234,14 +234,13 @@ fn unix_listener_roundtrip() {
 }
 
 #[test]
-fn writes_after_eof() {
+fn write_at_eof() {
     use dope::manifold::{
         client::conn::Transmit::Io,
         network::{conn::event::SendFailure, listener::conn::Transmit::Send},
     };
     use dope::net::tcp::StreamConfig;
     use dope_fiber::net::error::Write;
-    use dope_test::reclaim::Reports;
     use std::{net::Shutdown, pin::pin};
 
     enum Reset {
@@ -259,8 +258,7 @@ fn writes_after_eof() {
     for reset in [Reset::BeforeWrite, Reset::DuringWrite, Reset::AfterDrop] {
         let held = socket::Listener::bind(([127, 0, 0, 1], 0).into()).expect("listener address");
         let addr = held.local_addr();
-        let mut reports = Reports::new(setup, [Id::fixed::<0>()]);
-        Executor((), setup).try_run(&mut reports, |core, domains, seed| {
+        Executor::audit(setup, [Id::fixed::<0>()], |core, domains, seed| {
             let hash = HashState::new(core.driver(), Domain::DEFAULT);
             let storage = plan
                 .try_build(core.driver().storage())
@@ -394,7 +392,6 @@ fn writes_after_eof() {
             )
             .expect("listener lifecycle")
             .expect("listener progress");
-        }).expect("driver lifecycle");
-        reports.assert_empty();
+        });
     }
 }

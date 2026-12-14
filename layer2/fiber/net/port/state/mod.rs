@@ -1,8 +1,5 @@
 use crate::core::driver::schedule::ready::wake::store;
-use crate::net::error;
 use crate::net::error::read;
-use crate::net::port::entry;
-use crate::net::port::result;
 use dope::manifold::network::conn::event;
 use std::cell;
 use std::mem;
@@ -100,25 +97,10 @@ impl<'d, E> State<'d, E> {
 
     pub(crate) fn detach(&self) -> Detach {
         if !self.detached.replace(true) {
-            self.terminal.retire();
+            self.terminal.receive();
             Detach::First
         } else {
             Detach::Repeated
-        }
-    }
-
-    pub(super) fn send_status(&self, pending: entry::Presence) -> result::SendStatus<'d> {
-        use crate::net::port::result::SendStatus;
-        let terminal = self.terminal.phase();
-        if terminal == Phase::Failed {
-            return SendStatus::Failed(error::Write::ConnectionFailed { payload: None });
-        }
-        match pending {
-            entry::Presence::Absent => SendStatus::Complete,
-            entry::Presence::Present if terminal == Phase::Closed => {
-                SendStatus::Failed(error::Write::ConnectionClosed { payload: None })
-            }
-            entry::Presence::Present => SendStatus::Pending,
         }
     }
 

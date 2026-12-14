@@ -14,7 +14,7 @@ use crate::common::storage::replies::{
 };
 
 #[test]
-fn holds_until_snapshot() {
+fn pin_snap() {
     let drops = Drops::new();
     let layout = layout::Layout::bounded(capacity(1, 1, 2, 4, 4)).expect("layout");
     let reserved = usage::Usage::new(usage::Bytes::new(4), 4);
@@ -56,7 +56,7 @@ fn holds_until_snapshot() {
 }
 
 #[test]
-fn retires_acknowledgement() {
+fn retire_ack() {
     let bytes = usage::Bytes::new(9);
     let layout = layout::Layout::one(
         layout::Lanes::new(1),

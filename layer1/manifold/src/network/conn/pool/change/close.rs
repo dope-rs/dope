@@ -4,7 +4,7 @@ use dope_core::dope_sys::engine::admit;
 use dope_core::dope_sys::io::reactor::event::Report;
 use std::{ops::Deref, task::Poll};
 
-use crate::network::conn::event::{Buffered, Completion, Deferred};
+use crate::network::conn::event::{Buffered, Completion};
 use crate::network::wire::{
     self,
     receive::{Policy, reserve::Kind as _},
@@ -16,7 +16,7 @@ use dope_core::driver::{
     retained::flight,
     route::{Identity, indices::SlotIndex},
 };
-use dope_core::{Errno, io::transfer::Len};
+use dope_core::{Errno, io::event::Control};
 
 use crate::network::conn::{
     Rearm,
@@ -33,7 +33,7 @@ use crate::network::conn::{
 
 pub(crate) fn prepare<'p, 'a, 'w, 'd: 'w, ID, W, M, C: 'a, N: Native<'d>>(
     control: &'p mut crate::Control<'w, 'd, ID, W, N>,
-    tail: <pool::Tail<'w, 'd, ID, W, M> as tail::Store>::Borrow<'_>,
+    tail: <pool::Tail<'w, 'd, ID, W, M> as tail::Store>::Stash<'_>,
     recv: &mut pool::Receive<'a, 'd, ID, W, M, C>,
     runtime: &mut W::Runtime<'w, 'd, ID>,
     pending: &pending::Queue<'d, ID>,
@@ -58,9 +58,7 @@ where
             runtime,
             Id::new(key.target().dispatch()),
         );
-        if let Some(tail) = tail.into_iter().next() {
-            tail.clear();
-        }
+        <pool::Tail<'w, 'd, ID, W, M> as tail::Store>::clear(tail);
         let engine = &mut fields.engine;
         let receiver = match native.cancel(receiver, &mut engine.lifecycle.close, driver.context())
         {
@@ -88,17 +86,16 @@ where
         if let Some(front) = recv.storage.prepare_pop() {
             if let Completion::Control(Buffered(token, flow, kind)) = front.pop() {
                 match kind {
-                    Deferred::Cancelled => {}
-                    Deferred::Eof => {
+                    Control::Cancelled => {}
+                    Control::Eof => {
                         if !fields.terminal.is_done() && !fields.terminal.is_read_done() {
                             <<W::Receive as Policy<W>>::Eof as Capture<W>>::capture(control);
                         }
                     }
-                    Deferred::Exhausted(_) => {
-                        driver.received(token, flow, Err(Errno::NO_BUFFER_SPACE))
+                    Control::Exhausted(_) | Control::Starved(_) => {
+                        driver.received(token, flow, kind.result())
                     }
-                    Deferred::Starved(cause) => driver.received(token, flow, Err(cause.into())),
-                    Deferred::Failed(cause) => {
+                    Control::Failed(cause) => {
                         control.discard(Cause::transport(cause));
                         return Err(cause);
                     }
@@ -191,7 +188,7 @@ pub(crate) fn release_send<'w, 'd: 'w, ID, W>(
     ID: Identity + 'w,
     W: wire::Spec + 'w + 'd,
 {
-    if W::SEND_CAN_WAIT && pending.has_waiting() && W::has_capacity(runtime) {
+    if W::SEND_CAN_WAIT && pending.can_wake::<W>(runtime) {
         pending.release_send();
     }
 }
@@ -217,20 +214,11 @@ where
     );
     while let Some(front) = recv.storage.prepare_pop() {
         if let Completion::Control(Buffered(token, flow, kind)) = front.pop() {
-            let result = match kind {
-                Deferred::Eof => Ok(Len::ZERO),
-                Deferred::Cancelled => Err(Errno::CANCELED),
-                Deferred::Exhausted(_) => Err(Errno::NO_BUFFER_SPACE),
-                Deferred::Starved(cause) => Err(cause.into()),
-                Deferred::Failed(cause) => Err(cause),
-            };
-            finish.received(token, flow, result);
+            finish.received(token, flow, kind.result());
         }
     }
-    let (conn, tail) = tail::Store::bind(&mut resident);
-    if let Some(tail) = tail.into_iter().next() {
-        tail.clear();
-    }
+    let (conn, tail) = tail::Store::split(&mut resident);
+    <pool::Tail<'w, 'd, ID, W, M> as tail::Store>::clear(tail);
     let ((native, (_, fields)), _) = conn;
     fields.engine.recv.arm.clear(native.receiver());
     Some((resident, recv))

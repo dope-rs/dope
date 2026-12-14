@@ -147,12 +147,6 @@ impl Set {
         Ok(())
     }
 
-    pub(in crate::conn) fn clear(&mut self, signal: &mut owner::Signal) {
-        let mut owner = signal.owner();
-        self.remove(&mut owner);
-        signal.clear();
-    }
-
     pub(in crate::conn) fn is_queued<K>(&self, owner: Option<owner::Key<K>>) -> bool {
         self.entry(owner)
             .is_some_and(|entry| matches!(entry.status, Status::Queued))

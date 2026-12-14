@@ -14,7 +14,7 @@ type Plan<const OUTBOUND: usize, const UDP: u8 = 0, const TCP: u8 = 1> =
     topology::Plan<KeyTag<UDP>, KeyTag<TCP>, OUTBOUND, 1, 4, ()>;
 
 #[test]
-fn rejects_invalid_bounds() {
+fn check_bounds() {
     assert!(matches!(
         Plan::<0>::new(egress::Config::default(), ()),
         Err(Prepare::Datagram(ConfigError::DatagramPendingZero))
@@ -42,7 +42,7 @@ fn rejects_invalid_bounds() {
 }
 
 #[test]
-fn claims_resident_domains() {
+fn own_domains() {
     let plan = Plan::<1>::new(egress::Config::default(), ()).expect("DNS topology");
     let needs = Needs::from_tree(&plan).expect("DNS resource claim");
     let defaults = settings::Config::for_profile::<Balanced>();
@@ -58,7 +58,7 @@ fn claims_resident_domains() {
 }
 
 #[test]
-fn rejects_duplicate_routes() {
+fn reject_clash() {
     let plan = Plan::<1, 7, 7>::new(egress::Config::default(), ()).expect("DNS topology");
     assert!(matches!(
         Needs::from_tree(&plan),

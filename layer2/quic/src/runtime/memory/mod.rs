@@ -190,12 +190,9 @@ where
                 source.transport.flush.block();
                 break;
             };
-            let Some(credit) = quantum.credit() else {
-                break;
-            };
             let (flight, target) = front.get();
             let count = flight.packet_count().into();
-            let Some(grant) = credit.try_reserve(count) else {
+            let Some(grant) = quantum.try_reserve(count) else {
                 break;
             };
             let actual = target.addr;

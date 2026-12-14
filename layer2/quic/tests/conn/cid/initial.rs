@@ -23,7 +23,7 @@ use dope_quic::{
 use dope_test::harness::{peer::udp::Socket, scenario::TIMEOUT};
 
 #[test]
-fn routes_initial_dcids() {
+fn route_dcids() {
     let dcid = [0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03, 0x04];
     let scid = [0xaa, 0xbb, 0xcc, 0xdd];
     let inputs = [

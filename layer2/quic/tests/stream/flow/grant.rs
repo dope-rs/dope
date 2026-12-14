@@ -1,11 +1,8 @@
 use crate::assert_live;
 use crate::common::suite::drive::{Step, WAIT, once, wait_for};
-use crate::common::{runtime::gso, suite::peers::config::Parameters as _};
+use crate::common::{runtime::gso, suite::peers::config};
 use dope_quic::{
-    conn::{
-        life::options::Options,
-        stream::{SendOutcome, event::Item},
-    },
+    conn::stream::{SendOutcome, event::Item},
     errors::Code,
     stream::send,
 };
@@ -13,21 +10,21 @@ use dope_test::alloc::Tracker;
 use std::time::Duration;
 
 #[test]
-fn credit_has_no_alloc() {
+fn avoid_alloc() {
     for retained in [true, false] {
         let srv_opts = if retained {
-            Options::try_steady()
+            config::steady()
         } else {
-            Options::try_credit()
+            config::credit()
         }
         .expect("original server options");
         let cli_opts = if retained {
-            Options::try_steady()
+            config::steady()
         } else {
-            Options::try_credit()
+            config::credit()
         }
         .expect("original client options");
-        gso::Pair::try_run(
+        gso::try_run(
             srv_opts,
             cli_opts,
             Duration::from_secs(5),

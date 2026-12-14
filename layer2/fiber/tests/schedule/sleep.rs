@@ -4,7 +4,7 @@ use dope_test::{harness::Executor, setup::profile, turn::Harness};
 use std::{pin::pin, task::Poll, time::Duration};
 
 #[test]
-fn sleep_from_first_poll() {
+fn start_poll() {
     Executor((), profile::Datagram::timers::<1>())
         .try_clean::<()>(|scope, (), _| {
             let (_, driver, schedule) = scope.split();

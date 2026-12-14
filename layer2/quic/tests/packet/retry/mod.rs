@@ -24,7 +24,7 @@ use dope_test::harness::{peer::udp::Socket, scenario::TIMEOUT};
 use std::time::Duration;
 
 #[test]
-fn withdraws_queued_initial() {
+fn drop_initial() {
     use crate::common::suite::{
         mux::version::try_wire,
         peers::{packet, tls},
@@ -101,7 +101,7 @@ fn withdraws_queued_initial() {
 }
 
 #[test]
-fn reuses_completed_backing() {
+fn reuse_buf() {
     for reset in [false, true] {
         let mut options = Options::default();
         if reset {

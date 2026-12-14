@@ -5,7 +5,7 @@ use std::num::NonZero;
 use dope_core::driver::schedule::ready::node::owner::{self, Generation, Lane};
 
 #[test]
-fn distinguishes_last() {
+fn detect_last() {
     let before = NonZero::new(u64::MAX - 1).expect("previous generation");
     assert_ne!(
         Generation::from_route(before.epoch()),
@@ -14,7 +14,7 @@ fn distinguishes_last() {
 }
 
 #[test]
-fn owner_u32_bounds() {
+fn limit_lanes() {
     std::assert_matches!(Lane::try_from(u32::MAX).err(), Some(owner::Invalid));
     assert!(Lane::try_from(u32::MAX - 1).is_ok());
 }

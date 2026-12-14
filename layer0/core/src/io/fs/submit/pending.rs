@@ -173,14 +173,14 @@ type Watched<'p, D, R, O> = Result<
 pub struct Batch<R: Return>(fs::Read<R, Watch, ()>, Authority);
 
 impl<R: Return<Item: buffer::raw::Target>> Batch<R> {
-    pub fn into_parts(self) -> (Watch, buffer::raw::Output<R>, ()) {
-        self.0.into_parts()
+    pub fn into_read(self) -> fs::ReadRequest<R, Watch, ()> {
+        self.0.into_request()
     }
 
     pub fn events(&self) -> <Backend as native::Dir>::Events<'_> {
-        let fs::Read(watch, output, ()) = &self.0;
-        let issued = Complete(output.initialized().into_inner()).issue(&self.1);
-        <Backend as native::Dir>::watch_events(watch, issued.into())
+        let fs::Read(request) = &self.0;
+        let issued = Complete(request.output().into_inner()).issue(&self.1);
+        <Backend as native::Dir>::watch_events(&request.file, issued.into())
     }
 }
 
@@ -195,8 +195,8 @@ impl<'d, 'p, D: Domain, F, R: Return<Item: buffer::raw::Target>, P, O, N>
         if let Ok(amount) = result
             && let Some(count) = amount.nonzero()
         {
-            let output = &mut pending.grant.get_mut().1;
-            Complete((output, count.widen()))
+            let fs::Read(request) = pending.grant.get_mut();
+            Complete((&mut request.output, count.widen()))
                 .issue(&pending.host)
                 .complete();
         }

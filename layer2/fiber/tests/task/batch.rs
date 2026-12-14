@@ -1,15 +1,12 @@
-use dope_test::{harness::Executor, turn::Harness};
+use dope_test::turn::Harness;
 use std::{cell::Cell, pin::pin, rc::Rc, task::Poll};
 
-use dope::core::driver::{
-    schedule::{
-        self,
-        app::PollResult,
-        ready::{Readiness, node::pool},
-    },
-    settings::Config,
+use crate::common::runtime::profile::THROUGHPUT;
+use dope::core::driver::schedule::{
+    self,
+    app::PollResult,
+    ready::{Readiness, node::pool},
 };
-use dope::manifold::timing::Throughput;
 use dope_fiber::task::{Ready, Task, context::Context, context::wake::RootWaker};
 use dope_test::alloc::Tracker;
 use o3::depot::array;
@@ -23,8 +20,8 @@ use dope_fiber::task::{batch::Join, batch::Pool};
 use crate::common::schedule::tasks::fixtures::*;
 
 #[test]
-fn indexed_construction() {
-    Executor((), Config::for_profile::<Throughput>())
+fn build_by_id() {
+    THROUGHPUT
         .try_clean::<()>(|session, (), _| {
             let (_, context, control) = session.split();
             let turn = control.begin();
@@ -72,8 +69,8 @@ fn indexed_construction() {
 }
 
 #[test]
-fn construction_has_ceiling() {
-    Executor((), Config::for_profile::<Throughput>())
+fn cap_build() {
+    THROUGHPUT
         .try_clean::<()>(|session, (), _| {
             let driver = session.driver();
             let root = Harness::try_root(driver.driver_ref()).expect("ready slot");
@@ -92,8 +89,8 @@ fn construction_has_ceiling() {
 }
 
 #[test]
-fn batches_share_ceiling() {
-    Executor((), Config::for_profile::<Throughput>())
+fn share_limit() {
+    THROUGHPUT
         .try_clean::<()>(|session, (), _| {
             let (_, context, control) = session.split();
             let turn = control.begin();
@@ -131,8 +128,8 @@ fn batches_share_ceiling() {
 }
 
 #[test]
-fn idle_retargets_root() {
-    Executor((), Config::for_profile::<Throughput>())
+fn retarget_top() {
+    THROUGHPUT
         .try_clean::<()>(|session, (), _| {
             let (_, context, control) = session.split();
             let turn = control.begin();
@@ -175,8 +172,8 @@ fn idle_retargets_root() {
 }
 
 #[test]
-fn nested_wake_reaches_root() {
-    Executor((), Config::for_profile::<Throughput>())
+fn wake_outer() {
+    THROUGHPUT
         .try_clean::<()>(|session, (), _| {
             let (_, context, control) = session.split();
             let turn = control.begin();
@@ -227,11 +224,11 @@ fn nested_wake_reaches_root() {
 }
 
 #[test]
-fn rejects_foreign_wake() {
+fn deny_foreign() {
     use dope_fiber::task::PollFn;
     use std::{mem, pin::Pin};
 
-    Executor((), Config::for_profile::<Throughput>())
+    THROUGHPUT
         .try_clean::<()>(|session, (), _| {
             let (_, context, control) = session.split();
             let turn = control.begin();
@@ -279,10 +276,10 @@ fn rejects_foreign_wake() {
 }
 
 #[test]
-fn changed_root_reclaims() {
+fn reclaim_root() {
     use dope_fiber::task::{batch::Error, batch::RootError};
 
-    Executor((), Config::for_profile::<Throughput>())
+    THROUGHPUT
         .try_clean::<()>(|session, (), _| {
             let (_, context, control) = session.split();
             let turn = control.begin();

@@ -17,10 +17,10 @@ use dope_quic::{errors, wire::stream::Id};
 use std::time::Duration;
 
 #[test]
-fn split_merge_reuse() -> Result<(), runtime::Error> {
+fn merge_splits() -> Result<(), runtime::Error> {
     let mut config = Config::new(1 << 20, 1 << 20, 0, 512);
     config.local = Some([0, 512]);
-    gso::Pair::try_run(
+    gso::try_run(
         config.try_build().expect("server stream capacity"),
         config.try_build().expect("client stream capacity"),
         Duration::from_secs(30),
@@ -95,7 +95,7 @@ fn split_merge_reuse() -> Result<(), runtime::Error> {
 }
 
 #[test]
-fn held_eof_stays_done() -> Result<(), runtime::Error> {
+fn keep_eof() -> Result<(), runtime::Error> {
     let mut config = Config::new(5, 5, 1, 0);
     config.local = Some([0, 0]);
     relay::Events::try_run::<receive::Adaptive>(

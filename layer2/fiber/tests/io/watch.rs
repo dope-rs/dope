@@ -9,6 +9,7 @@ use dope::{
             settings::{Config, claim::Needs},
         },
         executor::{drive, session::PROPAGATE},
+        io::fs::{ReadRequest, Release},
     },
     manifold::file::read,
 };
@@ -25,7 +26,7 @@ use o3::{
 use crate::common::{First as _, file::Profile, poll::Probe as _};
 
 #[test]
-fn watch_registration() -> io::Result<()> {
+fn watch_folder() -> io::Result<()> {
     check_watch::<<Backend as Dir>::Watch>()
 }
 
@@ -69,10 +70,9 @@ where
             .expect("resident budget")
             .any();
         let output = Owned::try_allocate(budget, 8).expect("small output");
-        let request =
-            read::Read::try_new(native, Lease::open(read::Release::default(), output), ())
-                .map_err(Rejected::discard)
-                .expect("nonempty read");
+        let request = ReadRequest::try_new(native, Lease::open(Release::default(), output), ())
+            .map_err(Rejected::discard)
+            .expect("nonempty read");
         PROPAGATE
             .run(core, reader, GUARD, |app| {
                 let result = app
@@ -87,7 +87,7 @@ where
                 let output = Owned::try_allocate(budget, 512).expect("record buffer");
                 let address = output.as_ref().as_ptr();
                 let mut request =
-                    read::Read::try_new(native, Lease::open(read::Release::default(), output), ())
+                    ReadRequest::try_new(native, Lease::open(Release::default(), output), ())
                         .map_err(Rejected::discard)
                         .expect("record capacity");
                 for name in [c"first", c"second"] {
@@ -140,7 +140,7 @@ where
                 let native: W = Backend::watch_dir(folder.as_fd())
                     .expect("new registration")
                     .expect("missing watch");
-                let request = read::Read::try_new(native, output, ())
+                let request = ReadRequest::try_new(native, output, ())
                     .map_err(Rejected::discard)
                     .expect("reuse buffer");
                 let mut op = Task::new(Operation::new(port, request));

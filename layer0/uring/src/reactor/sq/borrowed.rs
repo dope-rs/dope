@@ -8,13 +8,18 @@ use crate::reactor::sq;
 #[repr(transparent)]
 pub(crate) struct Borrowed<'a>(sq::Entry, marker::PhantomData<&'a mut ()>);
 
-impl<'a> Borrowed<'a> {
+impl Borrowed<'_> {
     pub(crate) const fn new(entry: sq::Entry) -> Self {
         Self(entry, marker::PhantomData)
     }
 
-    pub(crate) fn user_data<T: complete::Token>(self, token: T) -> sq::Submit<'a, T> {
-        self.0.bind(token)
+    pub(super) fn push<T: complete::Token>(
+        self,
+        vacancy: sq::Vacancy<'_, T>,
+        token: T,
+        flags: sq::Flags,
+    ) {
+        vacancy.push(self.0.flags(flags), token);
     }
 }
 

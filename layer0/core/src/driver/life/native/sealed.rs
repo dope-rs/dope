@@ -1,8 +1,7 @@
-use o3::mem::quota;
-use std::{mem, time};
+use std::mem;
 
 use crate::{
-    driver::{Local, receive, result::poll},
+    driver::{Local, receive},
     ring::sealed::host,
 };
 
@@ -14,23 +13,7 @@ const _: () = {
     assert!(mem::size_of::<usize>() == mem::size_of::<u64>());
 };
 
-pub(in crate::driver) fn wait(
-    local: &mut Local<'_>,
-    timeout: Option<time::Duration>,
-    pending: bool,
-    budget: &quota::Ledger<impl Sized>,
-) -> Result<(), poll::Error> {
-    let owner = local.driver_ref();
-    let busy = local.retry || pending || owner.has_deferred() || owner.ready().has_ready();
-    local
-        .backend
-        .wait(timeout, busy, budget)
-        .map_err(poll::Error::from_backend)?;
-    local.retry = false;
-    Ok(())
-}
-
-pub(in crate::driver) fn reclaim(local: &mut Local<'_>, limit: usize) {
+pub(in crate::driver) fn reclaim(local: &mut Local<'_>, limit: usize) -> usize {
     let driver = local.driver;
     let owners = driver.owners();
     let mut count = 0;
@@ -44,4 +27,5 @@ pub(in crate::driver) fn reclaim(local: &mut Local<'_>, limit: usize) {
     if count != 0 {
         receive::release(driver);
     }
+    count
 }

@@ -1,4 +1,4 @@
-use dope_core::driver::settings::Config;
+use crate::common::UDP_CFG;
 use dope_core::executor::root::Runner as _;
 use std::{
     cell::Cell, io::Write as _, mem::MaybeUninit, os::unix::net::UnixStream, time::Duration,
@@ -20,23 +20,22 @@ use crate::common::driver::{
     Quiesce as _,
     tuning::{Bind, Notified},
 };
-use dope_test::setup::{profile, support::Targets as _};
+use dope_test::setup::support::Targets as _;
 
 #[test]
-fn keeps_unrelated_event() {
+fn keep_other() {
     let (source, mut notify) = UnixStream::pair().expect("shutdown wake pair");
     source.set_nonblocking(true).expect("nonblocking source");
     notify.set_nonblocking(true).expect("nonblocking sender");
-    let config = Config::for_profile::<profile::Datagram<2, 8>>();
     let observed = Cell::new(0);
-    let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
+    let mut reports = Reports::<_>::new(UDP_CFG, [<FrameworkTag<Any> as Tag>::ROUTE]);
     Executor(
         Notified {
             source: &source,
             selected: Cell::new(false),
             observed: &observed,
         },
-        config,
+        UDP_CFG,
     )
     .try_run(&mut reports, |core, _: &mut (), _| {
         notify.write_all(&[1]).expect("shutdown signal");
@@ -57,7 +56,7 @@ fn keeps_unrelated_event() {
 }
 
 #[test]
-fn dropped_tuning_reuses() {
+fn reuse_drop() {
     use crate::common::driver::{Native as _, Rebind, SYNC_CLOSE, tuning::Tuned};
     use dope_core::{
         Errno,
@@ -77,7 +76,7 @@ fn dropped_tuning_reuses() {
     let setting = option::Buffer::try_from(4096_usize).expect("socket buffer size");
     let options =
         option::Set::new(Some(setting), Some(setting), None, None, None, None, None).prepare();
-    let config = Config::for_profile::<profile::Datagram<2, 8>>()
+    let config = UDP_CFG
         .with_files(FileSlots::fixed::<0, 2>())
         .with_queues(QueueLayout::fixed::<8, 8>());
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);

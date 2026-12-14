@@ -38,7 +38,7 @@ const IDLE: Config = Config {
 };
 
 #[test]
-fn rejects_initial_pool() {
+fn deny_initial() {
     let (identity, _) = peer::raw(0x5b).expect("raw identity");
     let server = identity.server().expect("server configuration");
     let servers = Pool::new(
@@ -73,7 +73,7 @@ fn rejects_initial_pool() {
     .expect("native receive capacity");
     let socket = Socket::bind(BIND).expect("client socket");
     recovery::Teardown::new([Id::fixed::<0>()])
-        .try_run(Executor((), settings), |core, [d0], seeds| {
+        .run(Executor((), settings), |core, [d0], seeds| {
             let mut relaylog = relay::Events::default();
             let (endpoint, timeout) = {
                 let driver = core.driver();
@@ -153,12 +153,11 @@ fn rejects_initial_pool() {
                 relaylog.received
             );
         })
-        .expect("driver retirement")
-        .expect("endpoint retirement");
+        .expect("driver and endpoint retirement");
 }
 
 #[test]
-fn returns_client_lease() {
+fn free_client() {
     let (_, key) = peer::raw(0x5a).expect("raw identity");
     let client = Identity::client(key).expect("client configuration");
     let clients = Pool::new(
@@ -175,7 +174,7 @@ fn returns_client_lease() {
     socket.nonblock(true);
     let peer = socket.local_addr().expect("server address");
     recovery::Teardown::new([Id::fixed::<0>()])
-        .try_run(Executor((), settings), |core, [d0], seeds| {
+        .run(Executor((), settings), |core, [d0], seeds| {
             let (endpoint, timeout) = {
                 let driver = core.driver();
                 let timeout = try_deadline(driver.driver_ref(), Duration::from_secs(30))
@@ -248,12 +247,11 @@ fn returns_client_lease() {
                 })
                 .expect("native retirement");
         })
-        .expect("driver retirement")
-        .expect("endpoint retirement");
+        .expect("driver and endpoint retirement");
 }
 
 #[test]
-fn returns_server_lease() {
+fn free_server() {
     let (identity, key) = peer::raw(0x5a).expect("raw identity");
     let client = Identity::client(key).expect("client configuration");
     let server = identity.server().expect("server configuration");
@@ -275,7 +273,7 @@ fn returns_server_lease() {
     let settings = Events::settings(32, &plan).expect("endpoint claim");
     let socket = Socket::bind(BIND).expect("client socket");
     recovery::Teardown::new([Id::fixed::<0>()])
-        .try_run(Executor((), settings), |core, [d0], seeds| {
+        .run(Executor((), settings), |core, [d0], seeds| {
             let mut relaylog = relay::Events::default();
             let (endpoint, timeout, started) = {
                 let driver = core.driver();
@@ -343,6 +341,5 @@ fn returns_server_lease() {
             );
             assert!(relaylog.received.is_empty(), "{:?}", relaylog.received);
         })
-        .expect("driver retirement")
-        .expect("endpoint retirement");
+        .expect("driver and endpoint retirement");
 }

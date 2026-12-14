@@ -3,11 +3,17 @@ use std::{ops::ControlFlow, task};
 use dope_core::{Errno, dope_sys::io::file::Kind, driver::schedule::ready::wake, io::fs};
 use o3::{base::Either, depot::queue::indexed::fifo::resident, mem::Return};
 
-use crate::file::read::{self, Buffer, Domain, OpenError, OpenResult, Release, Request, Size};
+use crate::file::read::{self, Buffer, Domain, OpenError, OpenResult, Request, Size};
 
 /// Opens a confined file and obtains metadata from that same descriptor.
 #[repr(transparent)]
 pub struct Inspect(pub fs::OpenRequest);
+
+impl From<Inspect> for fs::OpenRequest {
+    fn from(request: Inspect) -> Self {
+        request.0
+    }
+}
 
 pub struct Completion<'p, 'd, O: Request<R>, R: Return>(
     resident::Terminal<'p, Domain<'d, R>, O::Path>,
@@ -57,12 +63,12 @@ impl<R: Return> Completion<'_, '_, Inspect, R> {
 
 /// An affine reply registration; dropping it requests cancellation, not reclamation.
 #[must_use = "poll the operation or drop its ticket to cancel it"]
-pub struct Ticket<'p, 'd, O: Request<R>, R: Return = Release<Buffer<'d>>>(
+pub struct Ticket<'p, 'd, O: Request<R>, R: Return = fs::Release<Buffer<'d>>>(
     pub(in crate::file::read) resident::Ticket<'p, Domain<'d, R>, O::Path>,
 );
 
 #[must_use = "a pending operation retains its reply registration"]
-pub enum Poll<'p, 'd, O: Request<R>, R: Return = Release<Buffer<'d>>> {
+pub enum Poll<'p, 'd, O: Request<R>, R: Return = fs::Release<Buffer<'d>>> {
     Pending(Ticket<'p, 'd, O, R>),
     Ready(O::Output),
 }

@@ -5,10 +5,10 @@ use dope_quic::conn::Epoch;
 use std::time::Duration;
 
 #[test]
-fn reuses_acked_lane() {
+fn reuse_lane() {
     let srv_opts = Config::default().try_build().expect("server transport");
     let cli_opts = Config::default().try_build().expect("client transport");
-    gso::Pair::try_run(
+    gso::try_run(
         srv_opts,
         cli_opts,
         Duration::from_secs(5),

@@ -1,4 +1,8 @@
-use dope_core::driver::route::{indices, table};
+use dope_core::driver::route::{
+    Identity, indices,
+    table::{self, conn::Capacity},
+};
+use dope_net::link::egress::data;
 
 use crate::client::side::registry;
 
@@ -36,24 +40,11 @@ enum Next {
     Lane,
 }
 
-#[must_use = "a shutdown plan must be completed only after work is admitted"]
-pub(super) enum Plan<'a> {
-    Intake(&'a mut Cursor),
-    Lane(
-        &'a mut Cursor,
-        indices::SlotIndex,
-        Option<indices::SlotIndex>,
-    ),
-}
-
 impl Cursor {
-    pub(super) fn intake(&mut self) {
-        self.next = Next::Lane;
-    }
-
-    pub(super) fn advance(&mut self, next: Option<indices::SlotIndex>) {
-        self.lane = next;
-        self.next = Next::Intake;
+    fn take(&mut self, cap: Capacity) -> Option<indices::SlotIndex> {
+        let lane = self.lane?;
+        self.lane = table::Capacity::from(cap).next(lane);
+        Some(lane)
     }
 }
 
@@ -81,52 +72,39 @@ impl State {
         matches!(self, Self::Draining(_))
     }
 
-    pub(super) fn plan(
+    pub(super) fn step<'d, I: data::StableOwner<'d> + 'd, ID: Identity + 'd>(
         &mut self,
-        queue: registry::Queue,
-        capacity: table::Capacity,
-    ) -> Option<Plan<'_>> {
-        let step = match self {
-            Self::Draining(cursor) => {
-                match (cursor.lane.filter(|lane| capacity.contains(*lane)), queue) {
-                    (None, registry::Queue::Empty) => {
-                        *self = Self::Done;
-                        return None;
-                    }
-                    (None, registry::Queue::Pending) => Step::Intake,
-                    (Some(_), registry::Queue::Pending) if matches!(cursor.next, Next::Intake) => {
-                        Step::Intake
-                    }
-                    (Some(lane), registry::Queue::Empty | registry::Queue::Pending) => {
-                        Step::Lane(lane)
-                    }
-                }
-            }
-            Self::Open | Self::Done => return None,
-        };
-        match (self, step) {
-            (Self::Draining(cursor), Step::Intake) => Some(Plan::Intake(cursor)),
-            (Self::Draining(cursor), Step::Lane(lane)) => {
-                Some(Plan::Lane(cursor, lane, capacity.next(lane)))
-            }
-            (Self::Open | Self::Done, _) => None,
-        }
-    }
-
-    pub(super) fn next_lane(&mut self, capacity: table::Capacity) -> Option<Primary> {
+        registry: &registry::Table<'d, I, ID>,
+        cap: Capacity,
+    ) -> Option<Step> {
         let Self::Draining(cursor) = self else {
             return None;
         };
-        match cursor.lane.filter(|lane| capacity.contains(*lane)) {
-            Some(lane) => {
-                cursor.lane = capacity.next(lane);
-                Some(Primary::Lane(lane))
-            }
+        if (matches!(cursor.next, Next::Intake) || cursor.lane.is_none())
+            && let registry::Rejection::Settled = registry.reject()
+        {
+            cursor.next = Next::Lane;
+            return Some(Step::Intake);
+        }
+        let Some(lane) = cursor.take(cap) else {
+            *self = Self::Done;
+            return None;
+        };
+        cursor.next = Next::Intake;
+        Some(Step::Lane(lane))
+    }
+
+    pub(super) fn next_lane(&mut self, cap: Capacity) -> Option<Primary> {
+        let Self::Draining(cursor) = self else {
+            return None;
+        };
+        Some(match cursor.take(cap) {
+            Some(lane) => Primary::Lane(lane),
             None => {
                 *self = Self::Done;
-                Some(Primary::Done)
+                Primary::Done
             }
-        }
+        })
     }
 }
 

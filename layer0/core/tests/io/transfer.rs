@@ -12,7 +12,7 @@ use crate::common::file::Offer as _;
 use std::{array, ops::ControlFlow};
 
 #[test]
-fn admission_bounds() {
+fn limit_bytes() {
     assert_eq!(Len::try_new(0), Ok(Len::ZERO));
     assert_eq!(Len::try_new(transfer::MAX_BYTES), Ok(Len::MAX));
     let excess = transfer::MAX_BYTES + 1;
@@ -29,7 +29,7 @@ fn admission_bounds() {
 }
 
 #[test]
-fn positive_sum_bounds() {
+fn bound_sum() {
     let one = transfer::NonZero::fixed::<1>();
     let max = transfer::NonZero::fixed_size::<{ transfer::MAX_BYTES }>();
     for length in [one, max] {
@@ -46,7 +46,7 @@ fn positive_sum_bounds() {
 }
 
 #[test]
-fn distinguishes_exhaustion() {
+fn exhaust_all() {
     let one = Len::fixed::<1>();
     let two = Len::fixed::<2>();
     assert_eq!(two.checked_sub(one), Some(one));
@@ -55,7 +55,7 @@ fn distinguishes_exhaustion() {
 }
 
 #[test]
-fn progress_keeps_bounds() {
+fn bound_steps() {
     let part = Len::fixed::<3>();
     let tail = Len::fixed::<4>();
     let excess = Len::fixed::<5>();
@@ -78,7 +78,7 @@ fn progress_keeps_bounds() {
 }
 
 #[test]
-fn prefix_limits() {
+fn cap_prefix() {
     let mut source = msg::Storage::default();
     let graph = source.message([b"ab", b"cdef"]);
     let mut target = msg::Storage::<1>::default();
@@ -97,7 +97,7 @@ fn prefix_limits() {
 }
 
 #[test]
-fn direct_prefix() {
+fn send_prefix() {
     let mut target = msg::Storage::<2>::default();
     let body = b"abc".as_slice();
     let mut prefix = target.prefix(Len::fixed::<3>());
@@ -114,7 +114,7 @@ fn direct_prefix() {
 }
 
 #[test]
-fn offset_keeps_owner() {
+fn keep_owner() {
     let mut input = msg::Storage::default();
     let cursors: [_; 7] = {
         let graph = input.message([b"", b"ab", b"", b"cdef", b""]);
@@ -148,7 +148,7 @@ fn offset_keeps_owner() {
 }
 
 #[test]
-fn contiguous_keeps_owner() {
+fn share_slice() {
     let mut input = msg::Storage::default();
     let bytes = b"ab";
     let view = input

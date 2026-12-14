@@ -116,12 +116,7 @@ impl<'d> Probe<'d> for State {
                 self.intercepted.hit();
                 Action::Hold
             }
-            Kind::RecvData(_)
-            | Kind::RecvEof(_)
-            | Kind::RecvCancelled(_)
-            | Kind::RecvExhausted(_)
-            | Kind::RecvStarved(_)
-            | Kind::RecvFailed(_) => Action::Forward(true),
+            Kind::RecvData(_) | Kind::RecvControl(_) => Action::Forward(true),
             _ => Action::Forward(false),
         }
     }

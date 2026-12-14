@@ -1,9 +1,6 @@
 pub mod reentry;
 
-use std::{
-    io::{self, Write as _},
-    num::NonZero,
-};
+use std::{io, num::NonZero};
 
 use rustls::Connection;
 
@@ -27,19 +24,13 @@ pub enum Error {
     Close(NonZero<usize>),
 }
 
-pub(crate) fn output(tls: &mut Connection) -> Result<Vec<u8>, Error> {
-    let mut wire = Vec::new();
+pub(crate) fn append(tls: &mut Connection, wire: &mut Vec<u8>) -> Result<(), Error> {
     while tls.wants_write() {
-        if tls.write_tls(&mut wire).map_err(Error::Io)? == 0 {
+        if tls.write_tls(wire).map_err(Error::Io)? == 0 {
             return Err(Error::WriteZero);
         }
     }
-    Ok(wire)
-}
-
-pub(super) fn seal(tls: &mut Connection, body: &[u8]) -> Result<Vec<u8>, Error> {
-    tls.writer().write_all(body).map_err(Error::Io)?;
-    output(tls)
+    Ok(())
 }
 
 pub(crate) fn input(tls: &mut Connection, mut input: &[u8]) -> Result<(), Error> {
@@ -53,7 +44,9 @@ pub(crate) fn input(tls: &mut Connection, mut input: &[u8]) -> Result<(), Error>
 }
 
 pub(crate) fn write(tls: &mut Connection, socket: &peer::Stream<'_>) -> Result<(), Error> {
-    socket.write_all(&output(tls)?).map_err(Error::Peer)
+    let mut wire = Vec::new();
+    append(tls, &mut wire)?;
+    socket.write_all(&wire).map_err(Error::Peer)
 }
 
 pub(crate) fn read(tls: &mut Connection, socket: &peer::Stream<'_>) -> Result<(), Error> {

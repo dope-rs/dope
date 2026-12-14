@@ -1,7 +1,7 @@
-use crate::reactor::retry::Context;
-use dope_sys::io::reactor::complete;
+use crate::{Count, reactor::retry::Context};
+use dope_sys::Errno;
 
-pub trait Complete<C: Context>: complete::Event<Key = C::Key> {
-    fn sent(key: C::Key, result: C::Outcome) -> Self;
-    fn connected(key: C::Key, result: C::Unit) -> Self;
+pub trait Complete<C: Context>: Sized {
+    fn sent(key: C::Key, result: Result<Count, Errno>) -> Self;
+    fn connected(key: C::Key, result: Result<(), Errno>) -> Self;
 }

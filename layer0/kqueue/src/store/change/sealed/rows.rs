@@ -1,6 +1,5 @@
 use std::{cell::Cell, iter};
 
-use crate::table::change;
 use dope_sys::table::change::Filter;
 use o3::{
     alloc,
@@ -98,8 +97,8 @@ impl Rows {
 
 pub struct Delete<'a>(pub(in crate::store::change) &'a mut Rows);
 
-impl change::Delete for Delete<'_> {
-    fn commit(self) {
+impl Delete<'_> {
+    pub fn commit(self) {
         let rows = self.0;
         rows.remove(rows.len());
         let mut count = 0;

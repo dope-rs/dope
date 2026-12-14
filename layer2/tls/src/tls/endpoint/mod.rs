@@ -5,18 +5,16 @@ use dope::manifold::network::wire;
 use dope::net;
 use o3::{
     base::marker::ThreadBound,
-    buffer::{pool, pool::owners},
+    buffer::pool,
     depot::capacity,
     mem::{self, quota},
 };
 use wire::{domain, open};
 
-use crate::error;
 use crate::tls::{self, client, output::sealed::Storage, receive::waiters, roles};
+use crate::{Span, error};
 
 pub mod layout;
-
-type Span<'a> = pool::Span<owners::Plain, pool::Borrowed<'a>>;
 
 pub trait ReceivePool: Sized {
     type Warm;

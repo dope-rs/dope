@@ -27,10 +27,11 @@ use o3::{depot::arena::slab::Vacancy, mem::slot};
 use socket::Prepared as _;
 
 use crate::common::{
+    UDP_CFG,
     driver::{Native as _, Rebind, Socket},
     wake::Seen,
 };
-use dope_test::setup::{profile, support::Targets as _};
+use dope_test::setup::support::Targets as _;
 
 use crate::common::driver::Quiesce as _;
 
@@ -65,11 +66,10 @@ fn wait_socket<'d, R: Report<Event = <Events as Report>::Event>>(
 }
 
 #[test]
-fn bind_admission() {
+fn bound_bind() {
     let held = net::TcpListener::bind(crate::common::LOCALHOST).expect("occupied address");
     let busy = socket::Inet::from(&held.local_addr().expect("bound address"));
-    let config = settings::Config::for_profile::<profile::Datagram<2, 8>>()
-        .with_files(settings::FileSlots::fixed::<0, 1>());
+    let config = UDP_CFG.with_files(settings::FileSlots::fixed::<0, 1>());
     Executor::audit(config, [crate::common::FRAMEWORK], |core, _: &mut (), _| {
         let driver = core.driver();
         let config = socket::Config::default();
@@ -106,10 +106,9 @@ fn bind_admission() {
 }
 
 #[test]
-fn rejects_foreign_creator() {
-    let config = settings::Config::for_profile::<profile::Datagram<2, 8>>();
+fn check_owner() {
     Executor::audit(
-        config,
+        UDP_CFG,
         [crate::common::FRAMEWORK, Route::ROUTE],
         |core, _: &mut (), _| {
             let driver = core.driver();
@@ -151,9 +150,8 @@ fn rejects_foreign_creator() {
 }
 
 #[test]
-fn drop_waits_for_result() {
-    let config = settings::Config::for_profile::<profile::Datagram<2, 8>>()
-        .with_files(settings::FileSlots::fixed::<15, 1>());
+fn wait_result() {
+    let config = UDP_CFG.with_files(settings::FileSlots::fixed::<15, 1>());
     Executor::audit(
         config,
         [crate::common::FRAMEWORK, Route::ROUTE],
@@ -184,11 +182,10 @@ fn drop_waits_for_result() {
 }
 
 #[test]
-fn retiring_waits_close() {
-    let config = settings::Config::for_profile::<profile::Datagram<2, 8>>();
+fn await_close() {
     for join in [false, true] {
         Executor::audit(
-            config,
+            UDP_CFG,
             [crate::common::FRAMEWORK, Route::ROUTE],
             |core, _: &mut (), _| {
                 let driver = core.driver();
@@ -237,10 +234,9 @@ fn retiring_waits_close() {
 }
 
 #[test]
-fn stale_creator_pins_slot() {
-    let config = settings::Config::for_profile::<profile::Datagram<2, 8>>();
+fn pin_stale() {
     Executor::audit(
-        config,
+        UDP_CFG,
         [crate::common::FRAMEWORK, Route::ROUTE],
         |core, _: &mut (), _| {
             let driver = core.driver();

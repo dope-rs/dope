@@ -23,7 +23,7 @@ impl<'a, T> Queue<'a, T> {
     }
 
     pub(crate) fn len(&self) -> bounded::raw::U32<0, { u32::MAX }> {
-        bounded::raw::U32::clamp(self.0.available as usize)
+        self.0.len::<false>()
     }
 
     pub fn pop(&mut self) -> Option<cqe::Cqe<T>> {
@@ -35,6 +35,6 @@ impl<'a, T> Queue<'a, T> {
     }
 
     pub fn available(&self) -> bounded::raw::U32<0, { u32::MAX }> {
-        bounded::raw::U32::clamp(self.0.observed() as usize)
+        self.0.len::<true>()
     }
 }

@@ -22,7 +22,7 @@ use {
 };
 
 #[test]
-fn credit_grants_source() {
+fn grant_src() {
     use dope_core::driver::{route::table::conn::Capacity, settings};
     use dope_manifold::{
         client::{attempt, conn::engine, side},

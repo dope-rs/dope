@@ -1,16 +1,12 @@
 use crate::assert_live;
 use crate::common::routes;
 use crate::common::suite::drive::WAIT;
-use dope::core::executor::Build as _;
 
 use crate::common::retry;
 
 use crate::common::{
     peer, recovery,
-    runtime::{
-        self,
-        pooled::{App, Peer},
-    },
+    runtime::{self, pooled::Peer},
     suite::peers::tls,
 };
 use dope::{
@@ -18,7 +14,7 @@ use dope::{
         driver::route::Id,
         executor::{
             drive::clock::{Bound, Span},
-            session,
+            session::PROPAGATE,
         },
     },
     runtime::shutdown,
@@ -40,13 +36,13 @@ use dope_quic::{
         receive, routing,
     },
 };
-use dope_test::harness::scenario::TIMEOUT;
+use dope_test::harness::{Executor, scenario::TIMEOUT};
 use std::{io::Read, num::NonZero, time::Duration};
 
 const PAYLOAD: &[u8] = b"one arena slot from FEC to kernel completion";
 
 #[test]
-fn slot_returns() {
+fn refund_slot() {
     let (signing, key) = peer::raw(0x39).expect("raw identity");
     let identity = signing.server().expect("server TLS");
     let params = param::Set::builder()
@@ -100,19 +96,10 @@ fn slot_returns() {
     let settings = retry::Events::settings(32, (srv_plan.as_ref(), cli_plan.as_ref()))
         .expect("driver configuration");
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()]);
-    let output = source
-        .try_build(settings, &mut Default::default())
-        .map_err(|e| format!("{:?}", e.kind()))
-        .expect("native driver creation")
-        .run(
-            (),
-            (&arena, &large),
-            |(arena, large),
-             _,
-             core,
-             [d0, d1]: &mut [_; 2],
-             seed|
-             -> Result<usize, runtime::Error> {
+    let output = Executor(source, settings)
+        .try_run(
+            &mut teardown,
+            |core, [d0, d1]: &mut [_; 2], seed| -> Result<usize, runtime::Error> {
                 let seeds = routes(seed);
                 let mut packet = large
                     .try_acquire(PAYLOAD.len())
@@ -132,174 +119,180 @@ fn slot_returns() {
                     (server, client, bound)
                 };
                 let remote = server.local_addr();
-                let driven = session::PROPAGATE.run(core, App { server, client }, TIMEOUT, |app| {
-                    let auth = tls::client(key).expect("client TLS");
-                    let handle = loop {
-                        let mut turn = app.turn(bound)?;
-                        if let Some((mut ends, step)) = turn.step() {
-                            let (Ok(_), Ok(_)) =
-                                (&ends.server.handler().handle, &ends.client.handler().handle)
-                            else {
-                                return Ok(());
-                            };
-                            let handle = ends
-                                .client
-                                .connect(
-                                    step.now(),
-                                    remote,
-                                    &auth,
-                                    cli_opts,
-                                    vec![0x42; dope_quic::runtime::routing::ENTROPY_LEN],
-                                )
-                                .expect("native client connection");
-                            drop(auth);
-                            turn.finish()?;
-                            break handle;
-                        }
-                        turn.wait(bound, WAIT)?;
-                    };
-                    loop {
-                        let mut turn = app.turn(bound)?;
-                        if let Some((mut ends, step)) = turn.step() {
-                            let (Ok(_), Ok(cli)) =
-                                (&ends.server.handler().handle, &ends.client.handler().handle)
-                            else {
-                                return Ok(());
-                            };
-                            if *cli == Some(handle) {
-                                let pointer = packet.payload().as_ptr();
-                                let Err(SendFailure::Admission(
-                                    packet,
-                                    Admission::Datagram(Error::Resident { required, maximum }),
-                                )) = ends.client.try_pooled(step.now(), handle, packet)
+                let driven =
+                    PROPAGATE.run(core, crate::NativePair { server, client }, TIMEOUT, |app| {
+                        let auth = tls::client(key).expect("client TLS");
+                        let handle = loop {
+                            let mut turn = app.turn(bound)?;
+                            if let Some((mut ends, step)) = turn.step() {
+                                let (Ok(_), Ok(_)) =
+                                    (&ends.server.handler().handle, &ends.client.handler().handle)
                                 else {
-                                    panic!("resident admission");
+                                    return Ok(());
                                 };
-                                assert_eq!((required.get(), maximum), (8192, 4096));
-                                assert_eq!(packet.payload().as_ptr(), pointer);
-                                assert_eq!(packet.payload(), PAYLOAD);
-                                drop(packet);
+                                let handle = ends
+                                    .client
+                                    .connect(
+                                        step.now(),
+                                        remote,
+                                        &auth,
+                                        cli_opts,
+                                        vec![0x42; dope_quic::runtime::routing::ENTROPY_LEN],
+                                    )
+                                    .expect("native client connection");
+                                drop(auth);
                                 turn.finish()?;
-                                break;
+                                break handle;
                             }
+                            turn.wait(bound, WAIT)?;
+                        };
+                        loop {
+                            let mut turn = app.turn(bound)?;
+                            if let Some((mut ends, step)) = turn.step() {
+                                let (Ok(_), Ok(cli)) =
+                                    (&ends.server.handler().handle, &ends.client.handler().handle)
+                                else {
+                                    return Ok(());
+                                };
+                                if *cli == Some(handle) {
+                                    let pointer = packet.payload().as_ptr();
+                                    let Err(SendFailure::Admission(
+                                        packet,
+                                        Admission::Datagram(Error::Resident { required, maximum }),
+                                    )) = ends.client.try_pooled(step.now(), handle, packet)
+                                    else {
+                                        panic!("resident admission");
+                                    };
+                                    assert_eq!((required.get(), maximum), (8192, 4096));
+                                    assert_eq!(packet.payload().as_ptr(), pointer);
+                                    assert_eq!(packet.payload(), PAYLOAD);
+                                    drop(packet);
+                                    turn.finish()?;
+                                    break;
+                                }
+                            }
+                            turn.wait(bound, WAIT)?;
                         }
-                        turn.wait(bound, WAIT)?;
-                    }
-                    let mut packet = loop {
-                        let mut turn = app.turn(bound)?;
-                        if let Some((mut ends, step)) = turn.step() {
-                            let (Ok(_), Ok(_)) =
-                                (&ends.server.handler().handle, &ends.client.handler().handle)
-                            else {
-                                return Ok(());
-                            };
-                            let now = step.now();
-                            let data =
-                                assert_live(ends.client.connections(now), handle, |mut conn| {
-                                    let mut data = None;
-                                    while let Some(event) = conn.receiver().poll_event() {
-                                        match event {
-                                            Item::Writable => {}
-                                            Item::Readable { id } => {
-                                                assert_eq!(id.id().get(), 3);
-                                                let (held, eof) = conn.receiver().hold_eof(id);
-                                                assert!(!eof);
-                                                if let Some(held) = held {
-                                                    assert!(
-                                                        data.replace(held.release(&mut conn))
-                                                            .is_none()
-                                                    );
+                        let mut packet = loop {
+                            let mut turn = app.turn(bound)?;
+                            if let Some((mut ends, step)) = turn.step() {
+                                let (Ok(_), Ok(_)) =
+                                    (&ends.server.handler().handle, &ends.client.handler().handle)
+                                else {
+                                    return Ok(());
+                                };
+                                let now = step.now();
+                                let data = assert_live(
+                                    ends.client.connections(now),
+                                    handle,
+                                    |mut conn| {
+                                        let mut data = None;
+                                        while let Some(event) = conn.receiver().poll_event() {
+                                            match event {
+                                                Item::Writable => {}
+                                                Item::Readable { id } => {
+                                                    assert_eq!(id.id().get(), 3);
+                                                    let (held, eof) = conn.receiver().hold_eof(id);
+                                                    assert!(!eof);
+                                                    if let Some(held) = held {
+                                                        assert!(
+                                                            data.replace(held.release(&mut conn))
+                                                                .is_none()
+                                                        );
+                                                    }
                                                 }
+                                                _ => panic!("one-byte stream event"),
                                             }
-                                            _ => panic!("one-byte stream event"),
                                         }
-                                    }
-                                    data
-                                });
-                            if let Some(data) = data {
-                                assert_eq!(data.as_slice(), b"x");
-                                let max = Arena::payload_max(1200, routing::CONNECTION_ID_LEN)
-                                    .expect("payload capacity");
-                                let mut packet = arena.try_acquire(max).expect("packet arena slot");
-                                let out = packet.payload_mut();
-                                let pointer = out.as_ptr();
-                                let mut input = PAYLOAD;
-                                let len = input.read(out).expect("packet read");
-                                packet.truncate(len);
-                                let Err(SendFailure::Full(packet)) =
-                                    ends.client.try_pooled(now, handle, packet)
-                                else {
-                                    panic!("pending receive credit");
-                                };
-                                assert_eq!(packet.payload().as_ptr(), pointer);
-                                assert_eq!(packet.payload(), PAYLOAD);
-                                drop(data);
-                                turn.finish()?;
-                                break packet;
+                                        data
+                                    },
+                                );
+                                if let Some(data) = data {
+                                    assert_eq!(data.as_slice(), b"x");
+                                    let max = Arena::payload_max(1200, routing::CONNECTION_ID_LEN)
+                                        .expect("payload capacity");
+                                    let mut packet =
+                                        arena.try_acquire(max).expect("packet arena slot");
+                                    let out = packet.payload_mut();
+                                    let pointer = out.as_ptr();
+                                    let mut input = PAYLOAD;
+                                    let len = input.read(out).expect("packet read");
+                                    packet.truncate(len);
+                                    let Err(SendFailure::Full(packet)) =
+                                        ends.client.try_pooled(now, handle, packet)
+                                    else {
+                                        panic!("pending receive credit");
+                                    };
+                                    assert_eq!(packet.payload().as_ptr(), pointer);
+                                    assert_eq!(packet.payload(), PAYLOAD);
+                                    drop(data);
+                                    turn.finish()?;
+                                    break packet;
+                                }
                             }
-                        }
-                        turn.wait(bound, WAIT)?;
-                    };
-                    loop {
-                        let mut turn = app.turn(bound)?;
-                        if let Some((mut ends, step)) = turn.step() {
-                            let (Ok(_), Ok(_)) =
-                                (&ends.server.handler().handle, &ends.client.handler().handle)
-                            else {
-                                return Ok(());
-                            };
-                            let now = step.now();
-                            let ready =
-                                assert_live(ends.client.connections(now), handle, |mut conn| {
-                                    match conn.receiver().poll_event() {
+                            turn.wait(bound, WAIT)?;
+                        };
+                        loop {
+                            let mut turn = app.turn(bound)?;
+                            if let Some((mut ends, step)) = turn.step() {
+                                let (Ok(_), Ok(_)) =
+                                    (&ends.server.handler().handle, &ends.client.handler().handle)
+                                else {
+                                    return Ok(());
+                                };
+                                let now = step.now();
+                                let ready = assert_live(
+                                    ends.client.connections(now),
+                                    handle,
+                                    |mut conn| match conn.receiver().poll_event() {
                                         Some(Item::Writable) => true,
                                         None => false,
                                         _ => panic!("pooled retry event"),
+                                    },
+                                );
+                                if ready {
+                                    match ends.client.try_pooled(now, handle, packet) {
+                                        Ok(()) => {
+                                            assert_eq!(arena.available(), 0);
+                                            turn.finish()?;
+                                            break;
+                                        }
+                                        Err(SendFailure::Full(returned)) => packet = returned,
+                                        _ => panic!("native pooled retry"),
                                     }
-                                });
-                            if ready {
-                                match ends.client.try_pooled(now, handle, packet) {
-                                    Ok(()) => {
-                                        assert_eq!(arena.available(), 0);
-                                        turn.finish()?;
-                                        break;
-                                    }
-                                    Err(SendFailure::Full(returned)) => packet = returned,
-                                    _ => panic!("native pooled retry"),
                                 }
                             }
+                            turn.wait(bound, WAIT)?;
                         }
-                        turn.wait(bound, WAIT)?;
-                    }
-                    loop {
-                        let mut turn = app.turn(bound)?;
-                        if let Some((mut ends, step)) = turn.step() {
-                            let (Ok(srv), Ok(_)) =
-                                (&ends.server.handler().handle, &ends.client.handler().handle)
-                            else {
-                                return Ok(());
-                            };
-                            let now = step.now();
-                            let handle = (*srv).expect("stream sender");
-                            if arena.available() == 1
-                                && let Some(data) =
-                                    ends.server.connections(now).run(handle, |access| {
-                                        access
-                                            .expect("datagram receiver")
-                                            .1
-                                            .packets()
-                                            .pop_datagram()
-                                    })
-                            {
-                                assert_eq!(data, PAYLOAD);
-                                turn.finish()?;
-                                break;
+                        loop {
+                            let mut turn = app.turn(bound)?;
+                            if let Some((mut ends, step)) = turn.step() {
+                                let (Ok(srv), Ok(_)) =
+                                    (&ends.server.handler().handle, &ends.client.handler().handle)
+                                else {
+                                    return Ok(());
+                                };
+                                let now = step.now();
+                                let handle = (*srv).expect("stream sender");
+                                if arena.available() == 1
+                                    && let Some(data) =
+                                        ends.server.connections(now).run(handle, |access| {
+                                            access
+                                                .expect("datagram receiver")
+                                                .1
+                                                .packets()
+                                                .pop_datagram()
+                                        })
+                                {
+                                    assert_eq!(data, PAYLOAD);
+                                    turn.finish()?;
+                                    break;
+                                }
                             }
+                            turn.wait(bound, WAIT)?;
                         }
-                        turn.wait(bound, WAIT)?;
-                    }
-                    recovery::Teardown::try_finish(app, stop)
-                });
+                        recovery::Teardown::try_finish(app, stop)
+                    });
                 let _ = srv_peer.handle?;
                 let _ = cli_peer.handle?;
                 driven
@@ -308,10 +301,8 @@ fn slot_returns() {
                 assert_eq!(large.available(), 1);
                 Ok(arena.available())
             },
-            &mut teardown,
         )
-        .map_err(|e| format!("{:?}", e.cause()))
-        .expect("driver retirement");
+        .expect("native driver creation and retirement");
     teardown
         .verify()
         .expect("both endpoint receives retire exactly once");

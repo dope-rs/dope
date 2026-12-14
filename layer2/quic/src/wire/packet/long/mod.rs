@@ -37,11 +37,13 @@ impl<'wire, const ZERO_RTT: bool> Plain<'wire, ZERO_RTT> {
         } else {
             Type::Handshake
         };
-        let layout = Prefix::decode(input)?.ensure(kind)?.plain()?.complete()?;
+        let prefix = Prefix::decode(input)?.ensure(kind)?;
+        let layout = prefix.plain()?.complete(input.len())?;
+        let ids = Ids::new(input, layout.proof.ids);
         Ok(Self {
             version: super::QUIC_V1,
-            dcid: layout.ids.dcid(),
-            scid: layout.ids.scid(),
+            dcid: ids.dcid(),
+            scid: ids.scid(),
             length: layout.length,
         })
     }
@@ -118,19 +120,17 @@ pub(crate) const fn is_initial_size(len: usize) -> bool {
 
 struct Route {
     start: usize,
-    ids: sealed::Ends,
+    proof: Proof,
     token: ops::Range<usize>,
-    pn_offset: NonZero<usize>,
     len: NonZero<usize>,
 }
 
 impl Route {
-    fn new(read: Layout<'_, ops::Range<usize>>, start: usize) -> Self {
+    fn new(read: Layout<ops::Range<usize>>, start: usize) -> Self {
         Self {
             start,
-            ids: read.ids.ends(),
+            proof: read.proof,
             token: start + read.token.start..start + read.token.end,
-            pn_offset: read.pn_offset,
             len: read.packet_len,
         }
     }
@@ -141,18 +141,18 @@ impl Route {
         dcid: cid::Ref<'_>,
     ) -> Result<Option<Self>, decode::Error> {
         while start < input.len() {
-            let prefix = Prefix::decode(&input[start..])?;
-            let same = prefix.ids.dcid() == dcid;
+            let packet = &input[start..];
+            let prefix = Prefix::decode(packet)?;
             match prefix.kind {
                 Type::Initial => {
-                    let read = prefix.initial()?.complete()?;
-                    if same {
+                    let read = prefix.initial()?.complete(packet.len())?;
+                    if Ids::new(packet, read.proof.ids).dcid() == dcid {
                         return Ok(Some(Self::new(read, start)));
                     }
                     start += read.packet_len.get();
                 }
                 Type::ZeroRtt | Type::Handshake => {
-                    start += prefix.plain()?.complete()?.packet_len.get();
+                    start += prefix.plain()?.complete(packet.len())?.packet_len.get();
                 }
                 Type::Retry => break,
             }
@@ -181,10 +181,10 @@ impl<P: buffer::raw::Source> Admission<P> {
             let prefix = Prefix::decode(input)?;
             let first = prefix.first;
             match prefix.kind {
-                Type::Initial => Route::new(prefix.initial()?.complete()?, 0),
+                Type::Initial => Route::new(prefix.initial()?.complete(input.len())?, 0),
                 Type::ZeroRtt | Type::Handshake => {
-                    let dcid = prefix.ids.dcid();
-                    let next = prefix.plain()?.complete()?.packet_len.get();
+                    let dcid = Ids::new(input, prefix.ids).dcid();
+                    let next = prefix.plain()?.complete(input.len())?.packet_len.get();
                     Route::next(input, next, dcid)?.ok_or(decode::Error::Type { first })?
                 }
                 Type::Retry => return Err(decode::Error::Type { first }),
@@ -198,7 +198,7 @@ impl<P: AsRef<[u8]>> Admission<P> {
     fn ids(&self) -> Ids<'_> {
         Ids::new(
             &self.packet.as_ref()[self.route.start..self.route.token.start],
-            self.route.ids,
+            self.route.proof.ids,
         )
     }
 
@@ -229,14 +229,8 @@ impl<P: buffer::raw::Mutable> Admission<P> {
             let start = self.route.start;
             let len = self.route.len.saturating_add(start);
             let packet = &mut self.packet.as_mut()[start..len.get()];
-            let plain = Protected::<kind::Initial, _>::new(
-                packet,
-                Proof {
-                    ids: self.route.ids,
-                    pn_offset: self.route.pn_offset,
-                },
-            )
-            .decrypt(key, 0);
+            let plain =
+                Protected::<kind::Initial, _>::new(packet, self.route.proof).decrypt(key, 0);
             let error = match plain {
                 Ok(plain) => {
                     let (number, opened) = plain.into_bound();

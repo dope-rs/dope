@@ -2,22 +2,18 @@ use std::mem;
 
 use dope_sys::{
     io::{Close as _, Retry},
-    memory::{
-        Receive,
-        buffer::canary::{Failure, Storage},
-    },
+    memory::{Receive, buffer::canary::Failure},
     probe::receive::{self, Corrupt, Mode},
     ring::cqe::flags::Buffer,
 };
-use dope_uring::reactor::buffers::{self, probe::Canary};
+use dope_uring::reactor::buffers::{self, cleanup::Pending, probe::Canary};
 use o3::{base::num::bounded, buffer::bytes::bounded::MAX};
 
 type Len = bounded::raw::U32<0, { MAX as u32 }>;
-type Mappings = <<Canary<Receive> as Storage>::State as Retry>::Owner;
 
 #[test]
-fn completion_retains_slot() {
-    let mut owner = Canary::try_with(Receive::fixed::<3, 16>()).expect("populated ring");
+fn keeps_slot() {
+    let mut owner = Canary::try_new(Receive::fixed::<3, 16>()).expect("populated ring");
     let invalid = Buffer(3);
     assert_eq!(owner.select(invalid).err(), Some(invalid));
     let slot = owner.select(Buffer(0)).expect("selected slot");
@@ -28,13 +24,13 @@ fn completion_retains_slot() {
     assert_eq!((actual.get(), capacity.get()), (17, 16));
     assert_eq!(slot.bytes(Len::exact::<4>()).expect("live prefix"), &[0; 4]);
     slot.release();
-    assert!(Mappings::from(owner).try_close().is_ok());
+    assert!(Pending::from(owner).try_close().is_ok());
 }
 
 #[test]
-fn canary_returns_slot() {
-    assert_eq!(mem::size_of::<Canary<Receive>>(), 64);
-    let mut canary = Canary::<Receive>::new().expect("canary");
+fn free_slot() {
+    assert_eq!(mem::size_of::<Canary>(), 64);
+    let mut canary = Canary::try_new(Receive::PROBE).expect("canary");
     let invalid = Buffer(2);
     let result = canary.inspect(invalid, Len::exact::<0>(), Mode::Data, &[]);
     assert!(matches!(result, Err(Failure::Index(index)) if index == invalid));
@@ -55,37 +51,32 @@ fn canary_returns_slot() {
             .inspect(Buffer(0), Len::exact::<4>(), Mode::Data, &[0; 4])
             .is_ok()
     );
-    assert!(Mappings::from(canary).try_close().is_ok());
+    assert!(Pending::from(canary).try_close().is_ok());
 }
 
 #[test]
-fn metadata_population() {
+fn populate_map() {
     use dope::runtime::process;
-    use dope_sys::memory::{
-        Error,
-        buffer::provided::{Context as _, Failure as _, Open as _, Producer as _},
-    };
+    use dope_sys::memory::Error;
     use dope_sys::thread::Join;
 
     use crate::common::{cleanup::schedule::Failure, ring::seccomp::Filter};
 
-    type Context = buffers::Context<Receive>;
-    type Producer = buffers::Producer<Receive>;
+    use buffers::Context;
 
     Join::scope(
         || {
-            let context = Context::new(Receive::fixed::<2, 16>()).expect("payload population");
+            let context = Context::try_new(Receive::fixed::<2, 16>()).expect("payload population");
             Filter::Populate
                 .install()
                 .expect("thread-local population filter");
             for (context, expected) in [(Some(context), 32), (None, 48)] {
                 let (reported, failures) = Failure::try_inject(|| {
                     let failure = match context {
-                        Some(context) => Producer::new(&context)
+                        Some(context) => Canary::try_from(context)
                             .err()
-                            .expect("metadata population failure")
-                            .close(context),
-                        None => Context::new(Receive::fixed::<3, 16>())
+                            .expect("metadata population failure"),
+                        None => Context::try_new(Receive::fixed::<3, 16>())
                             .err()
                             .expect("payload population failure"),
                     };

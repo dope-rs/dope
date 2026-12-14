@@ -13,15 +13,10 @@ use o3::{
     buffer::{self, pool::borrowed::Frozen},
     mem::{quota, slot},
 };
-use std::{marker, net, pin};
+use std::{marker, net, num::NonZero, pin};
 
 use crate::{
-    conn::{
-        id,
-        life::{options, tls::clients},
-        wire::ingress::events,
-    },
-    errors,
+    conn::{id, wire::ingress::events},
     proto::{cid, datagram::Size},
     runtime::{
         endpoint::{self, Host, Interest, Schedule, Transport, owner, sealed::Pending},
@@ -34,7 +29,6 @@ use crate::{
         receive::Storage,
     },
     stream::{self, release},
-    wire::packet::cid::Id,
 };
 pub(in crate::runtime::endpoint) mod buffers;
 mod sealed;
@@ -72,22 +66,6 @@ where
     B: Storage<'d>,
     Q: buffer::Residency + buffer::raw::Source,
 {
-    pub(in crate::runtime::endpoint) fn connect<'auth, M>(
-        &self,
-        mux: pin::Pin<&mut router::Router<'d, H, ID, B, M>>,
-        now: clock::Moment<'d>,
-        peer: net::SocketAddr,
-        auth: impl auth::Admit<M::Session, Authority = &'auth clients::Authority>,
-        config: &mut options::Options,
-        dcid: Id,
-    ) -> Result<id::Handle<id::Driver<'d>, ID>, errors::Connect>
-    where
-        M: auth::Mode<'d, ID, Identity = id::Driver<'d>>,
-    {
-        config.cap_udp(self.packet);
-        mux.open(now, peer, auth, config, dcid)
-    }
-
     pub(super) fn has_output(&self, pending: &Pending) -> bool {
         (self.pooled.is_some() || !pending.is_empty()) && self.flush.is_open()
     }
@@ -168,7 +146,7 @@ where
         if let Either::Left(packet) = send::Payload::take(done).into_inner() {
             let state = mux.as_mut().project().state;
             if gso_fail && let Either::Right(Either::Left(batch)) = &packet {
-                let entries = &mut state.table.registry.entries;
+                let entries = &mut state.table.entries;
                 for (position, epoch, path) in batch.records() {
                     if let Some((current, slot)) = entries.get_mut(position.into())
                         && current == epoch
@@ -269,19 +247,18 @@ where
             return quota::Admission::Exhausted;
         };
         let error = 'send: {
-            let Some(credit) = quantum.credit() else {
-                return quota::Admission::Item(true);
-            };
             let owner;
             let addr;
             let bytes;
             let shape;
-            let grant;
-            match source {
+            let grant = match source {
                 Either::Left((pending, interest)) => {
-                    grant = credit.one();
-                    addr = pending.get().0;
-                    bytes = pending.get().1.as_ref().len();
+                    let Some(reserved) = quantum.try_reserve(NonZero::<usize>::MIN) else {
+                        return quota::Admission::Item(true);
+                    };
+                    let (target, buffer) = pending.get();
+                    addr = *target;
+                    bytes = buffer.as_ref().len();
                     shape = handler::Shape::Plain;
                     owner = match socket.as_mut().sender_mut().queue_slot(pending) {
                         Ok(owner) => owner,
@@ -296,14 +273,14 @@ where
                     {
                         H::Writable::exchange(state, writable::Receipt::Ready);
                     }
+                    reserved
                 }
                 Either::Right(front) => {
                     let (flight, target) = front.get();
                     let count = flight.packet_count().into();
-                    let Some(reserved) = credit.try_reserve(count) else {
+                    let Some(reserved) = quantum.try_reserve(count) else {
                         return quota::Admission::Item(true);
                     };
-                    grant = reserved;
                     addr = target.addr;
                     bytes = flight.as_ref().len();
                     shape = match flight.segment_size() {
@@ -318,8 +295,9 @@ where
                         Err(rejected) => break 'send rejected,
                     };
                     outgoing.pending.consume(count, bytes);
+                    reserved
                 }
-            }
+            };
             if let Some(observer) = H::observer(this.handler.as_mut(), handler::Interest::Queued) {
                 observer.observe(SocketEvent::Accepted(
                     this.state.domain(),

@@ -18,7 +18,7 @@ use crate::common::{
 };
 
 #[test]
-fn sparse_admitted_turns() -> Result<(), String> {
+fn run_sparse() -> Result<(), String> {
     Executor((), native::CONFIG).try_run(&mut native::Report, |session, s: &mut Samples<4>, _| {
         let app = Branch {
             first: Branch {
@@ -53,7 +53,7 @@ fn sparse_admitted_turns() -> Result<(), String> {
 }
 
 #[test]
-fn coordinated_progress() -> Result<(), String> {
+fn share_turns() -> Result<(), String> {
     Executor((), native::CONFIG).try_run(&mut native::Report, |session, s: &mut Samples<2>, _| {
         let app = Head::<_, true> {
             tree: s.child::<true>(1),
@@ -73,7 +73,7 @@ fn coordinated_progress() -> Result<(), String> {
 }
 
 #[test]
-fn refunded_coord_resumes() -> Result<(), String> {
+fn retry_refund() -> Result<(), String> {
     Executor((), native::CONFIG).try_run(&mut native::Report, |session, s: &mut Samples<1>, _| {
         let observed = Deferred::default();
         let app = Limited {
@@ -92,7 +92,7 @@ fn refunded_coord_resumes() -> Result<(), String> {
 }
 
 #[test]
-fn idle_and_absent_trees() -> Result<(), String> {
+fn skip_idle() -> Result<(), String> {
     Executor((), native::CONFIG).try_run(
         &mut native::Report,
         |session, samples: &mut (Samples<130>, Samples<129>, Samples<256>), _| {
@@ -130,7 +130,7 @@ fn idle_and_absent_trees() -> Result<(), String> {
 }
 
 #[test]
-fn reject_live_limit() -> Result<(), String> {
+fn reject_full() -> Result<(), String> {
     Executor((), native::CONFIG).try_run(&mut native::Report, |session, s: &mut Samples<1>, _| {
         let drops = Cell::new(0);
         let entered = Cell::new(false);
@@ -162,7 +162,7 @@ fn reject_live_limit() -> Result<(), String> {
 }
 
 #[test]
-fn native_coord_share() -> Result<(), String> {
+fn share_native() -> Result<(), String> {
     Executor((), native::CONFIG).try_run(&mut native::Report, |session, s: &mut Samples<2>, _| {
         let app = Branch {
             first: Eager::<0, true>::new(s.record(0)),

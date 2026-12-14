@@ -37,7 +37,7 @@ use crate::common::network::rounds::{
 };
 
 #[test]
-fn retained_receive() {
+fn hold_recv() {
     const CASES: [(Capacity, Option<Receive>, &[u8]); 4] = [
         (Capacity::fixed::<MAX_CONN>(), None, b"PONG-gated"),
         (

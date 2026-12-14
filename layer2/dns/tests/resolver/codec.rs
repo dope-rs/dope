@@ -1,7 +1,7 @@
 use dope_dns::{Error, Prefix};
 
 #[test]
-fn keeps_frame_lengths() {
+fn keep_lens() {
     assert_eq!(Prefix::required(&[0, 3, 7, 8, 9]).get(), 5);
     assert_eq!(Prefix::required(&[0xff, 0xff]).get(), 65_537);
     for (wire, required) in [(&[0][..], 2), (&[0, 3, 7][..], 5)] {

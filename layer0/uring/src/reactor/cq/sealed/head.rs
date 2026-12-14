@@ -1,36 +1,25 @@
-use std::{marker, num};
-
 use dope_sys::{io::reactor::complete, ring::cqe};
 
-use crate::{Observed, reactor::cq::State};
+use o3::depot::queue::ring;
+
+use crate::{Observed, reactor::cq::sealed::Cursor};
 
 pub struct Head<'a, T> {
-    pub(super) state: &'a mut State,
-    pub(super) ready: num::NonZero<u32>,
-    pub(super) token: marker::PhantomData<fn(T) -> T>,
+    pub(super) slot: ring::raw::Peek<'a, Cursor, cqe::Cqe<T>>,
+    pub(super) tail: u32,
 }
 
-impl<'a, T> Head<'a, T> {
-    pub(super) fn read(&self) -> cqe::Cqe<T> {
-        let offset = (self.state.local_head & self.state.mask) as usize;
-        // SAFETY: the acquired nonzero count and exclusive loan keep this CQE initialized.
-        unsafe { self.state.entries.cast::<cqe::Cqe<T>>().add(offset).read() }
-    }
-
-    pub(super) fn advance(self) -> &'a State {
-        self.state.local_head = self.state.local_head.wrapping_add(1);
-        self.state.available = self.ready.get() - 1;
-        self.state
-    }
-
+impl<T> Head<'_, T> {
     pub fn parts(&self) -> Observed<T>
     where
         T: complete::Token,
     {
-        self.read().into_parts()
+        self.slot.read().into_parts()
     }
 
     pub fn commit(self) {
-        self.advance().publish();
+        let plane = self.slot.advance();
+        plane.state.snapshot = self.tail;
+        Cursor::publish(plane);
     }
 }

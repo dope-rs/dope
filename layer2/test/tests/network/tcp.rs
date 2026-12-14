@@ -14,7 +14,7 @@ use dope_test::harness::{
 use dope_test::reclaim::Events;
 
 #[test]
-fn cancel_precedes_ready() {
+fn cancel_first() {
     for nowait in [false, true] {
         AcceptScript::with(
             move |listener| {
@@ -50,7 +50,7 @@ fn cancel_precedes_ready() {
 }
 
 #[test]
-fn native_is_not_cancelled() {
+fn read_native() {
     Deadline::with(Duration::from_secs(5), |_| {
         TcpScript::with(
             |stream| {
@@ -94,7 +94,7 @@ fn native_is_not_cancelled() {
 }
 
 #[test]
-fn standalone_accept_peek() {
+fn peek_accept() {
     let listener = TcpAcceptor::bind((net::Ipv4Addr::LOCALHOST, 0).into()).expect("bind");
     assert!(listener.try_accept().expect("empty listener").is_none());
     let client = Peer::at(listener.local_addr().expect("address"))

@@ -34,7 +34,7 @@ use crate::common::scenario::case::Connector;
 const BASELINE: settings::Config = settings::Config::for_profile::<Balanced>();
 
 #[test]
-fn side_request() {
+fn send_side() {
     run::<false>();
     run::<true>();
 }
@@ -47,7 +47,7 @@ fn check_cancel(side: &Stream<'_>) {
 }
 
 #[test]
-fn startup_hides_target() {
+fn hide_target() {
     let joining = LocalGate::new();
     let sending = LocalGate::new();
     let closing = LocalGate::new();
@@ -91,7 +91,7 @@ fn startup_hides_target() {
 }
 
 #[test]
-fn empty_keeps_quota() {
+fn keep_quota() {
     let server = TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("bind peers");
     let ready = LocalGate::new();
     let events = Trace::new();
@@ -143,7 +143,7 @@ fn empty_keeps_quota() {
 }
 
 #[test]
-fn finish_settles_queue() {
+fn drain_queue() {
     use dope_core::executor::drive;
     use std::task::Poll;
 
@@ -203,7 +203,7 @@ fn finish_settles_queue() {
 }
 
 #[test]
-fn cancel_bounds_retry() {
+fn cap_retry() {
     if consts::OS != "linux" {
         return;
     }

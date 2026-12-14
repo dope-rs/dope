@@ -3,7 +3,7 @@ use crate::common::suite::drive::{Step, WAIT, once, until, wait_for};
 use crate::common::{
     peer, recovery,
     retry::{BIND, ENDPOINT, Events},
-    runtime::reap::{self, Pair},
+    runtime::reap,
     suite::peers::tls,
 };
 use dope::core::{
@@ -29,7 +29,7 @@ use o3::buffer::storage;
 use std::time::Duration;
 
 #[test]
-fn reap_precedes_reuse() {
+fn reap_first() {
     for idle_ms in [50u64, 100, 30_000] {
         let (signing, public) = peer::raw(0x39).expect("identity");
         let params = param::Set::builder()
@@ -74,7 +74,7 @@ fn reap_precedes_reuse() {
                 };
                 let remote = server.local_addr();
                 PROPAGATE
-                    .run(core, Pair { server, client }, TIMEOUT, |app| {
+                    .run(core, crate::NativePair { server, client }, TIMEOUT, |app| {
                         let handle = once(app, bound, WAIT, |Step(mut peers, step)| {
                             peers
                                 .client

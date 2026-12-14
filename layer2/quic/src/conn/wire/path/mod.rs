@@ -12,11 +12,12 @@ pub(crate) mod reset;
 pub(crate) mod setup;
 pub(crate) mod view;
 
-use crate::conn;
+use crate::conn::{self, life::options};
 use crate::proto::path::Peer;
 use crate::proto::recovery::numbers;
 use crate::runtime::mux::auth::Boundary;
 use crate::runtime::mux::router::routing::issuer;
+use crate::security::secrets;
 use crate::wire::frame::decode;
 use crate::wire::packet::{cid, header};
 use crate::wire::stream::Initiator;
@@ -96,19 +97,19 @@ pub(in crate::conn) enum Migration {
 pub(in crate::conn) struct Intent(header::Number);
 
 impl State {
-    pub(in crate::conn) fn bind(setup: setup::Setup<'_>) -> (Self, Initiator) {
-        let setup::Setup {
-            identities:
-                setup::Identities {
-                    local_cid: local,
-                    original_dcid: original,
-                    peer_cid: peer,
-                    peer_first_scid: first,
-                },
-            tokens,
-            stateless_reset_secret: reset,
-            options,
-        } = setup;
+    pub(in crate::conn) fn bind(
+        ids: setup::Identities,
+        tokens: Tokens,
+        reset: Option<secrets::Reset>,
+        cfg: &options::Transport,
+    ) -> (Self, Initiator) {
+        let setup::Identities {
+            local_cid: local,
+            original_dcid: original,
+            peer_cid: peer,
+            peer_first_scid: first,
+        } = ids;
+        let options = cfg.params().identity();
         let side = match tokens {
             Tokens::Client { .. } => Initiator::Client,
             Tokens::Server(_) => Initiator::Server,

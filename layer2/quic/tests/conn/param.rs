@@ -1,4 +1,4 @@
-use crate::common::suite::drive::{Step, WAIT, until};
+use crate::common::suite::drive::{Step, WAIT, try_deadline, until};
 use crate::common::{
     protocol,
     recovery::Teardown,
@@ -27,7 +27,7 @@ use o3::depot::array::sorted;
 use std::{sync::Arc, time::Duration};
 
 #[test]
-fn role_fields_no_alloc() {
+fn encode_roles() {
     let [local, original, retry] =
         [0x11, 0x22, 0x33].map(|byte| cid::Id::try_from([byte; 20]).expect("maximum-length CID"));
     let token = [0x44; 16];
@@ -65,7 +65,7 @@ fn role_fields_no_alloc() {
 }
 
 #[test]
-fn options_no_alloc() {
+fn set_opts() {
     let span = Tracker::begin();
     let mut input = options::Config::default();
     input.dgrams.pending = 8;
@@ -75,7 +75,7 @@ fn options_no_alloc() {
 }
 
 #[test]
-fn counts_distinct_ids() {
+fn count_ids() {
     let mut wire = Vec::new();
     for index in 0..=param::Codec::MAX_COUNT {
         let id = VarInt::new(31 * index as u64 + 27).expect("reserved ID");
@@ -110,7 +110,7 @@ fn counts_distinct_ids() {
 }
 
 #[test]
-fn reports_wire_errors() {
+fn fail_wire() {
     for (wire, expected) in [
         (
             &[0x40][..],
@@ -158,7 +158,7 @@ fn reports_wire_errors() {
 }
 
 #[test]
-fn stream_count_bounds() {
+fn cap_strms() {
     let limit = 1_u64 << 60;
     for (id, counts) in [(8, (limit, 0)), (9, (0, limit))] {
         let mut wire = [id, 8, 0xd0, 0, 0, 0, 0, 0, 0, 0];
@@ -181,7 +181,7 @@ fn stream_count_bounds() {
 }
 
 #[test]
-fn preferred_address_length() {
+fn size_addr() {
     let length = |actual, minimum, maximum| param::Error::Length {
         id: 0x0d,
         actual,
@@ -214,7 +214,7 @@ fn preferred_address_length() {
 }
 
 #[test]
-fn preferred_server_only() {
+fn limit_server() {
     let (client, config, _) = protocol::configs::<0x65, 8>().expect("TLS");
     let id = cid::Id::try_from(packet::CID).expect("connection ID");
     let params = param::Set::default();
@@ -239,12 +239,8 @@ fn preferred_server_only() {
     socket.nonblock(true);
     Teardown::new([Id::fixed::<0>()])
         .try_drive(settings, |core, stop, [d0], seeds| {
-            let deadline = core
-                .driver_ref()
-                .clock()
-                .now()
-                .try_add(Duration::from_secs(2))
-                .expect("deadline");
+            let deadline =
+                try_deadline(core.driver_ref(), Duration::from_secs(2)).expect("deadline");
             let endpoint = plan
                 .bind(Auth::default(), core.driver(), seeds.0, d0)
                 .expect("endpoint");

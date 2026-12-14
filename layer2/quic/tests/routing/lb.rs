@@ -4,7 +4,7 @@ use dope_quic::runtime::routing::{
 };
 
 #[test]
-fn single_pass_vector() {
+fn match_vec() {
     let config = Config::try_from(6).expect("last config");
     let key = Key::new(
         config,
@@ -29,7 +29,7 @@ fn single_pass_vector() {
 }
 
 #[test]
-fn retained_config() {
+fn keep_cfg() {
     let old = Config::try_from(0).expect("old config");
     let current = Config::try_from(5).expect("current config");
     let prior = Cipher::try_new(&Key::new(old, [1; 16])).expect("prior");
@@ -49,7 +49,7 @@ fn retained_config() {
 }
 
 #[test]
-fn refuses_wide_server_id() {
+fn deny_wide_id() {
     assert_eq!(Config::try_from(7), Err(7));
     let config = Config::try_from(0).expect("config");
     let key = Key::new(

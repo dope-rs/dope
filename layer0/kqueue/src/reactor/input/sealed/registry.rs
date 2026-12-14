@@ -1,13 +1,10 @@
 use crate::{
-    reactor::read,
-    table::{
-        Files as _,
-        change::{self, Id as _, Interest as _},
-        registry::{self, Entry as _, Occupied as _, Query},
-    },
+    reactor::{read, watch::Poll},
+    table::change,
 };
 use dope_sys::{
     Errno,
+    io::reactor::ready,
     table::{change::Index, registry::Failure},
 };
 use o3::{
@@ -16,7 +13,7 @@ use o3::{
         capacity::Full,
         map::{
             self, Plan,
-            keyed::{Dense, Probe, linked, pool::Owner as _},
+            keyed::{self, Dense, Probe, linked, pool::Owner as _},
         },
         queue::indexed::fifo,
     },
@@ -24,75 +21,115 @@ use o3::{
 use std::{num::NonZero, os::fd};
 
 use crate::{
-    reactor::input::{Key, sealed::Slot},
-    store::{hash, table::Files},
+    Held, Links, Table,
+    reactor::input::{File, Request},
+    store::{
+        hash,
+        record::{Echo, Fd, Row},
+        table::Files,
+    },
 };
 
-type Links = Box<[Option<linked::Link>]>;
-type Table<C> = linked::Table<Dense<Slot<C>>, Links, (), 1>;
-type Row<'a, C> = linked::Occupied<'a, Dense<Slot<C>>, Links, (), 1>;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Key {
+    pub(in crate::reactor::input) key: usize,
+    pub(in crate::reactor::input) kind: Kind,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Kind<A = (), D = ()> {
+    Accept(A),
+    Recv,
+    Message(D),
+}
+
+impl<A, D> Kind<A, D> {
+    pub(in crate::reactor::input) fn tag(&self) -> Kind {
+        match self {
+            Self::Accept(_) => Kind::Accept(()),
+            Self::Recv => Kind::Recv,
+            Self::Message(_) => Kind::Message(()),
+        }
+    }
+}
+
+type Slot<C> = Row<
+    <C as read::Context>::Key,
+    <<C as read::Context>::Slots as change::Slots>::Physical,
+    Request<C>,
+>;
+
+impl<K: Copy + Into<usize>, S: Copy + Eq + Into<u32>, A, D> Row<K, S, Kind<A, D>> {
+    pub fn id(&self) -> Key {
+        Key {
+            key: self.key.into(),
+            kind: self.kind.tag(),
+        }
+    }
+
+    pub(super) fn index(&self) -> u32 {
+        self.file.slot().into()
+    }
+
+    pub fn family(&self) -> read::Family {
+        match &self.kind {
+            Kind::Accept(_) => read::Family::Accept,
+            Kind::Recv | Kind::Message(_) => read::Family::Recv,
+        }
+    }
+}
+
+impl<K: Copy + Into<usize>, S: Copy, A: Copy, D: Copy> Probe<Self> for Row<K, S, Kind<A, D>> {
+    fn hash(self) -> u64 {
+        hash(self.key.into())
+    }
+    fn same(self, item: &Self) -> Option<&Self> {
+        (Into::<usize>::into(item.key) == self.key.into()).then_some(item)
+    }
+}
+
+impl<K: Copy + Into<usize>, S: Copy, A: Copy, D: Copy> keyed::Key<Self> for Row<K, S, Kind<A, D>> {
+    type Rest = ();
+    fn make(self, (): ()) -> Self {
+        self
+    }
+}
+
 type Resume = fifo::raw::Store<Key, (), 2, ()>;
 
 pub struct Reads<C: read::Context> {
-    table: Table<C>,
+    table: Table<Slot<C>>,
     resume: Resume,
 }
 
-#[derive(Clone, Copy)]
-struct Exact(Key);
+pub enum Query<K> {
+    Exact(Key),
+    Echo(K),
+}
 
-#[derive(Clone, Copy)]
-struct Echo<K>(K);
-
-#[derive(Clone, Copy)]
-struct Fd(fd::RawFd);
+impl<K: Copy + Into<usize>, S: Copy + Eq + Into<u32>, A, D> Probe<Row<K, S, Kind<A, D>>> for Key {
+    fn hash(self) -> u64 {
+        hash(self.key)
+    }
+    fn same(self, item: &Row<K, S, Kind<A, D>>) -> Option<&Row<K, S, Kind<A, D>>> {
+        (item.id() == self).then_some(item)
+    }
+}
 
 pub struct Vacancy<'a, C: read::Context> {
     slot: linked::Vacant<'a, Dense<Slot<C>>, Links, Slot<C>, (), 1>,
 }
 
-impl<C: read::Context> Probe<Slot<C>> for Exact {
-    fn hash(self) -> u64 {
-        hash(Slot::<C>::key(self.0))
-    }
-
-    fn same(self, item: &Slot<C>) -> Option<&Slot<C>> {
-        (item.id() == self.0).then_some(item)
-    }
-}
-
-impl<C: read::Context> Probe<Slot<C>> for Echo<C::Key> {
-    fn hash(self) -> u64 {
-        hash(self.0.into())
-    }
-
-    fn same(self, item: &Slot<C>) -> Option<&Slot<C>> {
-        (item.echo() == self.0).then_some(item)
-    }
-}
-
-impl<C: read::Context> Probe<Slot<C>, 1> for Fd {
-    fn hash(self) -> u64 {
-        hash(self.0 as usize)
-    }
-
-    fn same(self, item: &Slot<C>) -> Option<&Slot<C>> {
-        (item.file().fd() == self.0).then_some(item)
-    }
-}
-
-impl<C: read::Context> registry::Vacancy for Vacancy<'_, C> {
-    type Echo = C::Key;
-
-    fn insert(self) -> C::Key {
-        let echo = self.slot.key().echo();
+impl<C: read::Context> Vacancy<'_, C> {
+    pub fn insert(self) -> C::Key {
+        let echo = self.slot.key().key;
         self.slot.insert(());
         echo
     }
 }
 
 pub struct Occupied<'a, C: read::Context> {
-    slot: Row<'a, C>,
+    slot: Held<'a, Slot<C>>,
     resume: &'a Resume,
 }
 
@@ -119,16 +156,15 @@ impl<C: read::Context> Reads<C> {
         Ok(Vacancy { slot: vacant })
     }
 
-    pub fn occupied(&mut self, key: C::Key) -> Option<Occupied<'_, C>> {
+    pub fn occupied(&mut self, query: Query<C::Key>) -> Option<Occupied<'_, C>> {
+        let slot = match query {
+            Query::Exact(id) => self.table.occupied(id)?,
+            Query::Echo(echo) => self.table.occupied(Echo(echo))?,
+        };
         Some(Occupied {
-            slot: self.table.occupied(Echo(key))?,
+            slot,
             resume: &self.resume,
         })
-    }
-
-    pub fn take(&mut self, id: Key) -> Option<Slot<C>> {
-        let slot = self.table.occupied(Exact(id))?;
-        Some(remove(slot.into_inner(), &self.resume))
     }
 
     pub fn remove_fd(
@@ -136,15 +172,18 @@ impl<C: read::Context> Reads<C> {
         raw: fd::RawFd,
         owner: &mut Files<C::Slots>,
     ) -> Result<Option<C::Key>, Index<<C::Slots as change::Slots>::Index>> {
-        let Some(slot) = by_fd(&mut self.table, raw) else {
+        let Some(slot) = self.table.get(Fd(raw)) else {
             return Ok(None);
         };
-        let interest = owner.read(slot.get().file())?;
-        let slot = remove(slot.into_inner(), &self.resume);
+        let Some(held) = self.occupied(Query::Exact(slot.id())) else {
+            return Ok(None);
+        };
+        let interest = owner.tracked::<{ libc::EVFILT_READ }>(held.get().file)?;
+        let slot = held.remove();
         if let Some(file) = interest {
             file.discard();
         }
-        Ok(Some(slot.echo()))
+        Ok(Some(slot.key))
     }
 
     pub(crate) fn next(&mut self, free: bool) -> Option<Key> {
@@ -158,44 +197,21 @@ impl<C: read::Context> Reads<C> {
         !self.resume.queue::<0>().is_empty() || free && !self.resume.queue::<1>().is_empty()
     }
 
-    pub fn files(&self) -> impl Iterator<Item = <Slot<C> as registry::Entry>::File> {
+    pub fn files(&self) -> impl Iterator<Item = File<C>> {
         self.table.pool().rows().iter().map(Slot::<C>::file)
     }
-}
 
-impl<C: read::Context> Reads<C> {
     pub(crate) fn has_fd(&self, raw: fd::RawFd) -> bool {
         self.table.get(Fd(raw)).is_some()
     }
-
-    pub fn get(&self, query: Query<Slot<C>>) -> Option<&Slot<C>> {
-        match query {
-            Query::Exact(id) => self.table.get(Exact(id)),
-            Query::Echo(echo) => self.table.get(Echo(echo)),
-        }
-    }
-
-    pub(crate) fn enqueue<const Q: usize>(&self, index: u32, id: Key) {
-        if let Some(entry) = self.resume.get(index as usize)
-            && !entry.is_linked::<0>()
-            && !entry.is_linked::<1>()
-        {
-            entry.push::<Q>(id);
-        }
-    }
-}
-
-fn by_fd<C: read::Context>(table: &mut Table<C>, raw: fd::RawFd) -> Option<Row<'_, C>> {
-    let id = table.get(Fd(raw))?.id();
-    table.occupied(Exact(id))
 }
 
 pub(crate) fn cancel<C: read::Context, E: read::Complete<Key = C::Key>>(
     reads: &mut Reads<C>,
 ) -> Option<E> {
     let last = NonZero::new(reads.table.pool().rows().len() as u32)?;
-    let slot = remove(reads.table.held(last)?.into_inner(), &reads.resume);
-    Some(super::fail(slot.echo(), slot.family(), Errno::CANCELED))
+    let slot = remove::<C>(reads.table.held(last)?.into_inner(), &reads.resume);
+    Some(super::fail(slot.key, slot.family(), Errno::CANCELED))
 }
 
 fn remove<C: read::Context>(slot: Slot<C>, resume: &Resume) -> Slot<C> {
@@ -215,22 +231,53 @@ impl<C: read::Context> Occupied<'_, C> {
         self,
         files: &mut Files<C::Slots>,
     ) -> Result<(), Index<<C::Slots as change::Slots>::Index>> {
-        if let Some(interest) = files.read(self.get().file())? {
+        if let Some(interest) = files.tracked::<{ libc::EVFILT_READ }>(self.get().file())? {
             interest.delete();
         }
         self.remove();
         Ok(())
     }
-}
 
-impl<C: read::Context> registry::Occupied for Occupied<'_, C> {
-    type Entry = Slot<C>;
-
-    fn get(&self) -> &Slot<C> {
+    pub fn get(&self) -> &Slot<C> {
         self.slot.get()
     }
 
-    fn remove(self) -> Slot<C> {
-        remove(self.slot.into_inner(), self.resume)
+    pub fn remove(self) -> Slot<C> {
+        remove::<C>(self.slot.into_inner(), self.resume)
+    }
+
+    pub(super) fn enqueue<const Q: usize>(&self) {
+        let slot = self.get();
+        if let Some(entry) = self.resume.get(slot.index() as usize)
+            && !entry.is_linked::<0>()
+            && !entry.is_linked::<1>()
+        {
+            entry.push::<Q>(slot.id());
+        }
+    }
+
+    pub fn socket<'a, F>(
+        &self,
+        files: &'a Files<C::Slots>,
+        poll: &mut Poll<C::Slots, F>,
+    ) -> Option<&'a crate::sockets::Handle>
+    where
+        F: ready::Failure<
+                Operation = (),
+                Index = <C::Slots as change::Slots>::Index,
+                Missing = <C::Slots as crate::table::Slots>::Missing,
+            >,
+    {
+        if poll.is_failed() {
+            return None;
+        }
+        let slot = self.get();
+        match files.try_socket(slot.file) {
+            Ok(file) => Some(file),
+            Err(cause) => {
+                poll.fail(F::missing((), cause));
+                None
+            }
+        }
     }
 }

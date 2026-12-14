@@ -6,7 +6,7 @@ use dope_test::harness::peer::{
 };
 
 #[test]
-fn receives_after_close() {
+fn read_closed() {
     Script::with(
         |socket| {
             for _ in 0..2 {
@@ -19,7 +19,7 @@ fn receives_after_close() {
 }
 
 #[test]
-fn datagram_timeout() {
+fn time_out() {
     let sender = Socket::bind((Ipv4Addr::LOCALHOST, 0).into()).expect("sender");
     let receiver = Socket::bind((Ipv4Addr::LOCALHOST, 0).into()).expect("receiver");
     let address = receiver.local_addr().expect("destination");

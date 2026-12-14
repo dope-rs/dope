@@ -1,8 +1,8 @@
 use crate::common::{
-    peer,
+    ClientRoot, peer,
     retry::{BIND, ENDPOINT, Events},
     routes,
-    runtime::forced::{App, Observed, PAYLOAD},
+    runtime::forced::{Observed, PAYLOAD},
     suite::{
         drive::{Step, once},
         peers::tls,
@@ -34,7 +34,7 @@ use dope_test::{
 use std::time::Duration;
 
 #[test]
-fn forced_finish_reclaims() {
+fn free_payload() {
     let (signing, public) = peer::raw(0x37).expect("identity");
     let params = param::Set::builder()
         .idle_ms(30_000)
@@ -62,27 +62,30 @@ fn forced_finish_reclaims() {
             let mut cli = Observed::default();
             let driver = core.driver();
             let server = server.bind(&mut srv, driver, seeds.0, d0).expect("server");
-            let client = client.bind(&mut cli, driver, seeds.1, d1).expect("client");
+            let client = client
+                .bind::<_, crate::owner::Owned>(&mut cli, driver, seeds.1, d1)
+                .expect("client");
             let remote = server.local_addr();
             let bound: Bound<Span> = TIMEOUT.into();
-            let outcome = PROPAGATE.run(core, App { server, client }, Duration::ZERO, |app| {
-                once(app, bound, Duration::ZERO, |Step(mut peers, step)| {
-                    peers
-                        .client
-                        .connect(step.now(), remote, &auth, params, vec![0x37; 8])
-                        .expect("connect");
-                })?;
-                loop {
-                    app.turn(bound)?.wait(bound, Duration::ZERO)?;
-                    let peers = app.inspect();
-                    let server = peers.server.handler();
-                    let client = peers.client.handler();
-                    if server.is_drained() && client.is_drained() {
-                        assert!(server.sent && client.sent, "both native send paths ran");
-                        break Ok::<(), drive::Error>(());
+            let outcome =
+                PROPAGATE.run(core, ClientRoot { server, client }, Duration::ZERO, |app| {
+                    once(app, bound, Duration::ZERO, |Step(mut peers, step)| {
+                        peers
+                            .client
+                            .connect(step.now(), remote, &auth, params, vec![0x37; 8])
+                            .expect("connect");
+                    })?;
+                    loop {
+                        app.turn(bound)?.wait(bound, Duration::ZERO)?;
+                        let peers = app.inspect();
+                        let server = peers.server.handler();
+                        let client = peers.client.handler();
+                        if server.is_drained() && client.is_drained() {
+                            assert!(server.sent && client.sent, "both native send paths ran");
+                            break Ok::<(), drive::Error>(());
+                        }
                     }
-                }
-            });
+                });
             assert!(srv.unexpected.is_none(), "{:?}", srv.unexpected);
             assert!(cli.unexpected.is_none(), "{:?}", cli.unexpected);
             assert!(

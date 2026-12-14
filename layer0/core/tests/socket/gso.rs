@@ -7,7 +7,7 @@ use o3::{
 };
 
 #[test]
-fn batch_publication() {
+fn publish_all() {
     let Some(limits) = GSO_LIMITS else {
         return;
     };

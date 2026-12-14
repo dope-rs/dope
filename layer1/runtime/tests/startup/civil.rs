@@ -6,7 +6,7 @@ use dope_test::setup::Clock;
 use o3::base::time::{Offset, Shift, Unix};
 
 #[test]
-fn anchor_projects_elapsed() {
+fn add_elapsed() {
     Clock::run(|scope| {
         let origin = scope.now();
         let raw = origin.into_raw();

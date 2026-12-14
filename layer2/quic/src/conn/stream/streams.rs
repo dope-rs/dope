@@ -10,12 +10,7 @@ use crate::conn::stream::state::{
     transmit::queue,
 };
 use crate::conn::stream::{Build, Capacities, Error, Event, resident};
-use crate::conn::{
-    self,
-    life::options,
-    life::options::capacity::{Capacity, Stream},
-    output::control,
-};
+use crate::conn::{self, life::options, output::control};
 use crate::{
     errors,
     proto::param,
@@ -58,10 +53,10 @@ impl<B: stream::Recv> Streams<'_, B> {
 
     pub(in crate::conn) fn try_new(
         local: Initiator,
-        journal: Capacity<Stream>,
-        flow: options::Flow<'_>,
-        limits: options::Limits,
+        input: &options::Options,
     ) -> Result<Self, Build> {
+        let limits = &input.streams;
+        let flow = input.params().flow();
         let meta = credits::Meta::try_new().map_err(Build::Origin)?;
         let Capacities {
             resident,
@@ -70,7 +65,7 @@ impl<B: stream::Recv> Streams<'_, B> {
             closed,
         } = limits.capacities();
         let [bidi_cap, uni_cap] = limits.local();
-        let send_map = queue::Map::try_new(&limits, send)?;
+        let send_map = queue::Map::try_new(limits, send)?;
         let recv_map =
             map::Map::try_new(receive, limits.recv_parts(), meta).map_err(Build::Receive)?;
         let closed = closed::Set::try_new(closed).map_err(Build::Closed)?;
@@ -84,7 +79,7 @@ impl<B: stream::Recv> Streams<'_, B> {
                         .try_vec(conn::STREAM_SCHEDULE_CAPACITY)
                         .map_err(Build::Schedule)?,
                     send_map,
-                    journal,
+                    input.journals.stream,
                 ),
                 receive: receive::State {
                     map: recv_map,
@@ -183,14 +178,15 @@ impl<B: stream::Recv> Streams<'_, B> {
         }
     }
 
-    pub(in crate::conn) fn validate(
-        &self,
-        id: Id,
-        access: Access,
-        ready: bool,
-    ) -> Result<(), Error> {
+    fn try_send(&self, id: Id, ready: bool) -> Result<streams::Relative, Error> {
         let stream = streams::Relative::new(id, self.local());
-        access.validate::<true>(stream, &self.local_initiated, &self.peer_initiated, ready)
+        Access::Send.validate::<true>(
+            stream,
+            &self.local_initiated,
+            &self.peer_initiated,
+            ready,
+        )?;
+        Ok(stream)
     }
 
     pub(in crate::conn) fn send_bytes(
@@ -200,14 +196,13 @@ impl<B: stream::Recv> Streams<'_, B> {
         params: Option<&param::Set>,
         ready: bool,
     ) -> Result<(), Error> {
-        self.validate(id, Access::Send, ready)?;
+        let stream = self.try_send(id, ready)?;
         if data.is_empty() {
             return Ok(());
         }
-        if self.is_send_done(id) {
+        if self.closed.is_send_done(stream) {
             return Err(Error::Discarded(admit::Cause::PeerRetired));
         }
-        let stream = streams::Relative::new(id, self.state.local());
         let state = &mut self.state;
         let (registry, transmit) = (&mut state.resident, &mut state.transmit);
         transmit.map.copy(id, data, params, stream, registry)
@@ -220,12 +215,10 @@ impl<B: stream::Recv> Streams<'_, B> {
         ready: bool,
     ) -> Result<(), resident::Error> {
         let id = local.id();
-        self.validate(id, Access::Send, ready)
-            .map_err(resident::Error::Stream)?;
-        if self.is_send_done(id) {
+        let stream = self.try_send(id, ready).map_err(resident::Error::Stream)?;
+        if self.closed.is_send_done(stream) {
             return Ok(());
         }
-        let stream = streams::Relative::new(id, self.state.local());
         let state = &mut self.state;
         let (registry, transmit) = (&mut state.resident, &mut state.transmit);
         let row = local.select(registry)?;
@@ -245,11 +238,10 @@ impl<B: stream::Recv> Streams<'_, B> {
         params: Option<&param::Set>,
         ready: bool,
     ) -> Result<(), Error> {
-        self.validate(id, Access::Send, ready)?;
-        if self.is_send_done(id) {
+        let stream = self.try_send(id, ready)?;
+        if self.closed.is_send_done(stream) {
             return Ok(());
         }
-        let stream = streams::Relative::new(id, self.state.local());
         let state = &mut self.state;
         if let Some((_, mut occupied)) =
             state
@@ -284,7 +276,6 @@ impl<B: stream::Recv> Streams<'_, B> {
         if !closed::Half::try_receive(id, role).is_some_and(|half| closed.contains(half)) {
             receive
                 .map
-                .parts()
                 .bind(id, row.claim(id))
                 .ok_or(Error::Capacity)?
                 .stop(control, error);
@@ -340,9 +331,8 @@ impl<'d, B: stream::Recv> Streams<'d, B> {
         control: &mut control::State,
     ) -> Result<(), T::Error> {
         let id = target.into();
-        self.validate(id, Access::Send, ready)?;
-        if !self.is_send_done(id) {
-            let stream = streams::Relative::new(id, self.local());
+        let stream = self.try_send(id, ready)?;
+        if !self.closed.is_send_done(stream) {
             let Streams { state, events } = self;
             let transmit = &mut state.transmit;
             let row = target.select(&mut state.resident)?;

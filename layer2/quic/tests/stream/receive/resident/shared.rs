@@ -21,7 +21,7 @@ use dope_quic::{
 use std::time::Duration;
 
 #[test]
-fn shares_one_resident() {
+fn share_slot() {
     let code = Some(Code::from_u8(7));
     let data: &[u8] = &[0x0a, 0, 1, bytes::RESIDENT_DATA[0]];
     let credit = bytes::RESIDENT_CREDIT;
@@ -96,7 +96,7 @@ fn shares_one_resident() {
 }
 
 #[test]
-fn waits_for_event_release() {
+fn await_ev() {
     let params = param::Set::builder()
         .initial_data(4)
         .stream_uni(1)

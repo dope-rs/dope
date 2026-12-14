@@ -30,7 +30,7 @@ use dope_fiber::{
 use dope_test::harness::{Executor, scenario::TIMEOUT};
 
 #[test]
-fn timer_budget() {
+fn bound_timer() {
     const SECOND: Duration = Duration::from_secs(1);
     const MINUTE: Duration = Duration::from_secs(60);
     let config = Config::for_profile::<Throughput>();

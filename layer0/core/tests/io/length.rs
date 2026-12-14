@@ -1,7 +1,7 @@
 use dope_core::io::fs;
 
 #[test]
-fn signed_limits() {
+fn check_signed() {
     assert!(fs::Len::try_from(i64::MIN).is_err());
     assert_eq!(
         fs::Len::try_from(i64::MAX),

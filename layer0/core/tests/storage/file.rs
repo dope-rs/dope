@@ -4,7 +4,7 @@ use dope_core::dope_sys::io::reactor::{
 };
 use dope_core::executor::root::Runner as _;
 
-use crate::common::{DATAGRAM, LOCALHOST, contract::reclaim::Canceled};
+use crate::common::{DATAGRAM, LOCALHOST, UDP_CFG, contract::reclaim::Canceled};
 use dope_core::io::{fd::handles::Descriptor, socket::install::Install};
 
 use crate::common::{
@@ -30,15 +30,11 @@ use dope_test::{
     reclaim::{Matches as _, Reports},
 };
 
-use dope_test::setup::{
-    profile,
-    support::{ROUTE, Targets as _},
-};
+use dope_test::setup::support::{ROUTE, Targets as _};
 
 #[test]
-fn reuses_odd_tail() {
-    let config = settings::Config::for_profile::<profile::Datagram<2, 8>>()
-        .with_files(settings::FileSlots::fixed::<0, 3>());
+fn reuse_tail() {
+    let config = UDP_CFG.with_files(settings::FileSlots::fixed::<0, 3>());
     Executor::audit(config, [crate::common::FRAMEWORK], |core, _: &mut (), _| {
         let [first, second, last] = array::from_fn(|_| {
             Install::bind_udp(core.driver(), LOCALHOST, DATAGRAM)
@@ -58,13 +54,12 @@ fn reuses_odd_tail() {
 }
 
 #[test]
-fn stale_ready_is_inert() {
+fn ignore_stale() {
     use crate::common::{file::Activated, wake::Seen};
     use dope_core::{executor::session, io::socket::raw::Endpoint as _};
     use std::cell::Cell;
 
-    let config = settings::Config::for_profile::<profile::Datagram<2, 8>>()
-        .with_files(settings::FileSlots::fixed::<0, 1>());
+    let config = UDP_CFG.with_files(settings::FileSlots::fixed::<0, 1>());
     Executor::audit(config, [crate::common::FRAMEWORK], |core, _: &mut (), _| {
         let site = core.driver().driver_ref();
         let old = site.tuned_target::<KeyTag<ROUTE>>(SlotIndex::ZERO);
@@ -114,9 +109,8 @@ fn stale_ready_is_inert() {
 }
 
 #[test]
-fn drop_reclaims_slot() {
-    let config = settings::Config::for_profile::<profile::Datagram<2, 8>>()
-        .with_files(settings::FileSlots::fixed::<0, 1>());
+fn free_on_drop() {
+    let config = UDP_CFG.with_files(settings::FileSlots::fixed::<0, 1>());
     Executor::audit(config, [crate::common::FRAMEWORK], |core, _: &mut (), _| {
         let slot = {
             let (first, _) =
@@ -132,7 +126,7 @@ fn drop_reclaims_slot() {
 }
 
 #[test]
-fn close_retires_generation() {
+fn retire_epoch() {
     use crate::common::file::{Identity, Opens};
     use dope_core::io::{
         fs::{
@@ -151,8 +145,7 @@ fn close_retires_generation() {
         dir.confine_name(name).expect("confined name"),
         Options::new(Access::ReadWrite).creation(Creation::Exclusive),
     );
-    let config = settings::Config::for_profile::<profile::Datagram<2, 8>>()
-        .with_files(settings::FileSlots::fixed::<0, 1>());
+    let config = UDP_CFG.with_files(settings::FileSlots::fixed::<0, 1>());
     let mut reports = Reports::new(config, [crate::common::FRAMEWORK]);
 
     Executor((), config)
@@ -257,7 +250,7 @@ fn close_retires_generation() {
 }
 
 #[test]
-fn kqueue_defers_work() {
+fn defer_kq() {
     const REGISTRATIONS: usize = schedule::LIMIT + 1;
     let config = settings::Config::default()
         .with_files(settings::FileSlots::fixed::<0, { REGISTRATIONS as u32 }>());

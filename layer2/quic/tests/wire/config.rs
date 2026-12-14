@@ -8,7 +8,7 @@ use dope_quic::{
 };
 
 #[test]
-fn param_bounds() {
+fn bound_param() {
     for (draft, id, value, minimum, maximum) in [
         (
             param::Set::builder().udp_max(1199),
@@ -37,7 +37,7 @@ fn rejection<T>(result: Result<T, options::Invalid>) -> (Field, u64, u64, u64) {
 }
 
 #[test]
-fn invalid_options() {
+fn deny_opts() {
     let max = usize::MAX as u64;
     for case @ (field, value, ..) in [
         (Field::Pmtu, 1199, 1200, 65_527),
@@ -72,7 +72,7 @@ fn invalid_options() {
 }
 
 #[test]
-fn parameter_limits() {
+fn cap_peer() {
     let limit = 1 << 30;
     for (draft, expected) in [
         (
@@ -108,7 +108,7 @@ fn parameter_limits() {
 }
 
 #[test]
-fn journal_bounds() {
+fn size_journal() {
     fn check<R: capacity::Role>(field: Field, min: usize) {
         for value in [min - 1, 65_536] {
             assert_eq!(

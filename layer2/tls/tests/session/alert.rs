@@ -1,5 +1,4 @@
 use dope_fiber::session::Drive as _;
-use dope_test::reclaim::Reports;
 use rustls::ClientConnection;
 
 use crate::common::state::{self, keys::Kind};
@@ -18,7 +17,7 @@ use rustls::{AlertDescription, Error};
 use std::sync::Arc;
 
 #[test]
-fn endpoint_reports_cause() {
+fn show_cause() {
     for kind in [Kind::Raw, Kind::X509] {
         let (client, config) = kind.configs().expect("certificate configs");
         TcpScript::with(move |stream| Kind::serve(config, stream), |server| {
@@ -27,8 +26,7 @@ fn endpoint_reports_cause() {
         let plan =
             Plan::<Tcp, Tls<ClientConnection>>::try_new(Capacity::fixed::<1>()).expect("client plan");
         let config = Needs::from_tree(&plan).expect("client needs").resolve::<Balanced>().expect("client configuration");
-        let mut reports = Reports::<_>::new(config, [Id::fixed::<0>()]);
-        Executor((),config.with_queues(state::QUEUES)).try_run(&mut reports, |core, _: &mut (), seed| {
+        Executor::audit(config.with_queues(state::QUEUES), [Id::fixed::<0>()], |core, _: &mut (), seed| {
                 let route = seed.split().1.split().1.rank::<0>();
                 let Ok(wire) = plan.wire_domain().bind(end);
                 let store = plan.try_build(core.driver().storage()).expect("client storage");
@@ -49,8 +47,7 @@ fn endpoint_reports_cause() {
                         assert!(result.is_ok(), "TLS failure observation must finish within the bounded driver scope");
                 });
                 assert!(result.is_ok(), "TLS machine must retire all connection owners");
-            }).expect("TLS route must finish cleanly");
-        reports.assert_empty();
+        });
         let cause = server.finish().expect("peer joined").expect("certificate peer");
         let expected = match kind {
             Kind::Raw => AlertDescription::AccessDenied,

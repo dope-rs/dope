@@ -9,7 +9,7 @@ use dope::net::tcp::Tcp;
 use dope_fiber::net::{client, read, server};
 
 #[test]
-fn capacity_before_build() {
+fn cap_build() {
     let max = Capacity::try_from(SLOT_MASK as usize).expect("maximum route capacity");
     let listen = server::Plan::new(max);
     let dial = client::Plan::<Tcp, Identity>::new(max, Identity);
@@ -18,7 +18,7 @@ fn capacity_before_build() {
 }
 
 #[test]
-fn reserve_each_connection() {
+fn reserve_each() {
     let config = read::Config {
         slots: NonZero::<u32>::MIN,
         chunks: NonZero::<u32>::MIN,

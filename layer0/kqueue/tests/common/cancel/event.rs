@@ -13,17 +13,8 @@ pub struct Event {
     pub more: bool,
 }
 
-impl complete::Event for Event {
-    type Key = NonZeroUsize;
-    fn token(&self) -> Option<NonZeroUsize> {
-        Some(self.key)
-    }
-    fn is_terminal(&self) -> bool {
-        !self.more
-    }
-}
-
 impl read::Complete for Event {
+    type Key = NonZeroUsize;
     type Accepted = Infallible;
     type Flow = bool;
 

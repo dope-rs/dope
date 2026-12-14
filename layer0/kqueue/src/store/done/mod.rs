@@ -4,9 +4,14 @@ mod vacancy;
 
 pub use queue::Queue;
 pub(crate) use sealed::batch::Batch;
-pub(crate) use vacancy::Vacancy;
+pub use vacancy::Vacancy;
 
-struct Entry<E> {
-    event: E,
+pub trait Event {
+    type Key: Copy + Eq;
+    fn token(&self) -> Option<Self::Key>;
+}
+
+pub struct Entry<E> {
+    pub event: E,
     suppressed: bool,
 }

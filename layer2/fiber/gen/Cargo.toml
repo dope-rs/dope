@@ -2,7 +2,7 @@
 name = "dope-fiber-gen"
 edition.workspace = true
 rust-version.workspace = true
-version = "0.79.1"
+version = "0.80.0"
 description = "Procedural macros for dope"
 repository.workspace = true
 readme.workspace = true

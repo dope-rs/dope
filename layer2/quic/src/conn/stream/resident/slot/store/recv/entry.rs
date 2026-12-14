@@ -1,7 +1,8 @@
 use std::{mem, ops};
 
-use crate::conn::stream::resident::slot;
+use crate::conn::stream::event::queue::readable;
 use crate::conn::stream::resident::slot::store::recv;
+use crate::conn::stream::resident::slot::{self, plane};
 use crate::stream;
 use o3::depot::queue::indexed::keyed;
 use recv::map;
@@ -12,6 +13,9 @@ pub(in crate::conn) struct Entry<B: stream::Recv> {
 }
 
 impl<B: stream::Recv> slot::Reusable for Entry<B> {
+    type Side = map::Side;
+    type Auxiliary = Option<readable::Handle>;
+    type Plane = plane::HeadOnly;
     type Layout = keyed::Parts<map::Node<B>, <B::Ready as map::Queue<B>>::Lane>;
     type Init = ();
 

@@ -22,7 +22,7 @@ use dope_quic::{
 use dope_test::harness::scenario::TIMEOUT;
 
 #[test]
-fn reports_send_failure() -> Result<(), &'static str> {
+fn fail_send() -> Result<(), &'static str> {
     let (_, public) = peer::raw(0x2d).expect("raw identity");
     let dest = net::SocketAddr::from((net::Ipv6Addr::LOCALHOST, 9));
     let native = net::UdpSocket::bind(BIND)

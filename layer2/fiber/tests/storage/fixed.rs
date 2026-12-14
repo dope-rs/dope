@@ -16,7 +16,7 @@ use o3::{
 };
 
 #[test]
-fn direct_capacity() {
+fn bound_slab() {
     capacity::<slab::Heap>();
     capacity::<slab::Lazy>();
 }
@@ -59,7 +59,7 @@ where
 }
 
 #[test]
-fn releases_partial() {
+fn drop_partial() {
     let owners = owner::Capacity::new(NonZero::<u32>::MIN);
     for after in [0, 1] {
         let (result, activity) = Tracker::activity(|| {

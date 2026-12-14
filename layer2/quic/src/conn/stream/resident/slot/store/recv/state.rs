@@ -3,11 +3,16 @@ use std::mem;
 use crate::conn::output::control::{self, kind};
 use crate::conn::stream::resident::slot::store::recv::map::{self, views::Write};
 use crate::conn::stream::state::receive::credits;
+use crate::errors::Code;
 use crate::stream;
 use crate::wire::{frame, ranges::plan, varint};
 use control::owner;
 
-const CREDIT_DIRTY: u8 = 1;
+pub(super) enum Signal {
+    Limit(Option<owner::Key<kind::StreamLimit>>),
+    Stop(Code),
+    Stopped(owner::Key<kind::StopSending>),
+}
 
 enum Phase {
     Open,
@@ -20,9 +25,7 @@ pub(in crate::conn) struct State {
     highest_offset: u64,
     phase: Phase,
     pub(in crate::conn) credit: credits::Window,
-    pub(in crate::conn::stream::resident::slot::store::recv) control_flags: u8,
-    pub(in crate::conn) max_stream_data: Option<owner::Key<kind::StreamLimit>>,
-    pub(in crate::conn) stop_sending: owner::Signal,
+    pub(super) signal: Signal,
 }
 
 impl State {
@@ -32,9 +35,7 @@ impl State {
             highest_offset: 0,
             phase: Phase::Open,
             credit: credits::Window::new(),
-            control_flags: 0,
-            max_stream_data: None,
-            stop_sending: owner::Signal::new(),
+            signal: Signal::Limit(None),
         }
     }
 
@@ -92,26 +93,12 @@ impl State {
         self.record(record.end(offset), boundary);
     }
 
-    pub(in crate::conn) fn mark_credit(&mut self) {
-        self.control_flags |= CREDIT_DIRTY;
-    }
-
-    pub(in crate::conn) fn clear_credit(&mut self) {
-        self.control_flags &= !CREDIT_DIRTY;
-    }
-
-    pub(in crate::conn) fn has_credit(&self) -> bool {
-        self.control_flags & CREDIT_DIRTY != 0
-    }
-
-    pub(in crate::conn) fn has_deferred(&self) -> bool {
-        self.has_credit() || self.stop_sending.is_deferred()
-    }
-
-    pub(in crate::conn) fn retire(&mut self, ctrl: &mut control::State) {
-        ctrl.storage.remove(&mut self.max_stream_data);
-        ctrl.storage.clear(&mut self.stop_sending);
-        self.control_flags = 0;
+    pub(super) fn replace(&mut self, ctrl: &mut control::State, signal: Signal) {
+        match mem::replace(&mut self.signal, signal) {
+            Signal::Limit(mut key) => ctrl.storage.remove(&mut key),
+            Signal::Stopped(key) => ctrl.storage.remove(&mut Some(key)),
+            Signal::Stop(_) => {}
+        }
     }
 }
 
@@ -131,4 +118,5 @@ pub(super) fn read_buffer<B: stream::Recv>(mut view: Write<'_, B>) -> Option<(B,
     Some((bytes, count))
 }
 
+const _: () = assert!(mem::size_of::<Signal>() == 2 * mem::size_of::<u64>());
 const _: () = assert!(mem::size_of::<State>() == 7 * mem::size_of::<u64>());

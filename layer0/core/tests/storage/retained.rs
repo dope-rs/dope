@@ -23,7 +23,7 @@ fn take_once(ready: &ready::Slot<'_, KeyTag<0>>) {
 }
 
 #[test]
-fn credit_readiness() {
+fn wake_credit() {
     Executor((), settings::Config::default())
         .try_clean(|core, _: &mut (), _| {
             let site = core.driver().driver_ref();

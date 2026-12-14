@@ -1,19 +1,16 @@
 use crate::{
-    Fault, Observed, Token,
+    Fault, Observed, Reported, Token,
     driver::{
-        Invariant,
+        life::Lifecycle,
         retained::flight::{self, Complete},
-        route::{Control, Route, indices::SlotIndex},
+        route::{Control, Erased, indices::SlotIndex},
     },
     io::{
-        event::{
-            Dispatch, Entry, Kind,
-            net::{accept, socket},
-        },
+        event::{Dispatch, Entry, Kind, net::accept},
         fd::{access::Access, domain::Creation, handles::Accepted},
         transfer::Len,
     },
-    ring::{Decoded, Engine, Grant, Terminal, Violation, parts::Parts, sealed::owned, tuning},
+    ring::{Decoded, Grant, Terminal, Violation, parts::Parts, sealed::owned, tuning},
 };
 use dope_sys::{
     Errno,
@@ -21,7 +18,7 @@ use dope_sys::{
     io::{
         reactor::{
             complete::{Decode, Dequeued, flags::Flow},
-            event::{Connect, fault, kind, kind::Native},
+            event::{Reclaimed, Report, fault, kind, kind::Native},
         },
         socket::Create,
     },
@@ -29,20 +26,22 @@ use dope_sys::{
         flags::Flags,
         outcome::{Outcome, Returned},
     },
-    table::token::Codec as _,
 };
-use o3::{buffer::storage::provided, mem::slot};
+use o3::mem::slot;
 use std::os::fd::OwnedFd;
 
 pub(crate) mod actions;
 pub(super) mod reclaim;
-use actions::Selection;
+use actions::{Action, Notice, Selection};
 
 type ByteEntry<'d, K> = Entry<'d, K, Result<Len, Errno>>;
 
+type Output<'event, 'd> = Option<slot::Vacant<'event, Kind<'d>>>;
+type Extra = Option<Dequeued<<crate::Ring as Port<Token>>::Extra>>;
+
 pub(super) struct Packet {
     pub(super) parts: Parts,
-    local: Option<Dequeued<<crate::Ring as Port<Token>>::Extra>>,
+    local: Extra,
 }
 
 pub(super) struct Opened(Outcome);
@@ -53,46 +52,15 @@ impl Opened {
     }
 }
 
-pub(super) struct Rejected<'p, 'd> {
-    packet: slot::Occupied<'p, Packet>,
-    key: flight::Echo,
-    _driver: Invariant<'d>,
-}
-
-impl<'d> Rejected<'_, 'd> {
-    pub(super) fn key(&self) -> flight::Echo {
-        self.key
-    }
-
-    pub(super) fn producer(&self) -> Option<Native> {
-        self.packet.parts.raw.token.producer()
-    }
-
-    pub(super) fn flow(&self) -> Flow {
-        self.packet.parts.flow()
-    }
-
-    pub(super) fn opened(mut self) -> Decoded<OwnedFd> {
-        self.packet.get_mut().opened()
-    }
-
-    pub(super) fn accepting(
-        mut self,
-        fds: &Access<'d>,
-    ) -> Result<Result<Accepted, accept::Failure>, Violation> {
-        self.packet.get_mut().accepting(fds)
-    }
-}
-
-pub(crate) struct Bound<'p, 'd, K = (Native, Route)> {
-    packet: slot::Occupied<'p, Packet>,
+struct Bound<'d, K = Native> {
+    packet: Packet,
     flight: Complete<'d>,
     target: K,
 }
 
-impl<'d> Bound<'_, 'd, kind::Witness<kind::Open>> {
+impl<'d> Bound<'d, kind::Witness<kind::Open>> {
     fn opened(mut self) -> Result<(Complete<'d>, Flow, Result<OwnedFd, Errno>), Fault> {
-        let file = match self.packet.get_mut().opened() {
+        let file = match self.packet.opened() {
             Ok(value) => value,
             Err(cause) => return Err(self.packet.parts.reject_bound(self.flight, cause)),
         };
@@ -100,220 +68,82 @@ impl<'d> Bound<'_, 'd, kind::Witness<kind::Open>> {
     }
 }
 
-pub(super) struct Removed<'event>(slot::Occupied<'event, Packet>);
-
-impl Removed<'_> {
-    pub(super) fn is_reclaim(&self) -> bool {
-        matches!(self.0.local, Some(Dequeued::Reclaim(_)))
-    }
-}
-
 impl Packet {
-    pub(super) fn next<'event>(
-        output: slot::Vacant<'event, Self>,
-        backend: &mut Engine,
-    ) -> Result<Option<Option<Removed<'event>>>, crate::Reject> {
-        let (ring, tuning, auth) = backend.split();
-        let tune = match tuning.next(ring.submission())? {
-            Some(tuning::Ready::Cancelled(tune)) => tune,
+    pub(super) fn poll<'event, 'd: 'event, const RESUME: bool>(
+        life: &mut Lifecycle<'d, impl Report<Event = Reported>>,
+        output: impl Into<Output<'event, 'd>>,
+    ) -> Result<Action<'event, 'd>, crate::Reject> {
+        let (ring, tuning, auth) = life.local.backend.split();
+        Ok(match tuning.next(ring.submission())? {
             Some(tuning::Ready::Submit(vacant, entry, tune)) => {
                 let grant = Grant(vacant, Token::tuning(tune), entry);
                 admit::Service::defer(auth.issue(grant));
-                return Ok(Some(None));
+                Action::Control(Notice::Settled)
             }
-            None => return Ok(Self::queued(output, backend).map(Some)),
-        };
-        let raw = Observed::new(
-            Token::tuning(tune),
-            Outcome::from_error(Errno::CANCELED),
-            Flags::new(0),
-        );
-        Ok(Some(Some(Removed(output.insert(Self {
-            parts: Parts { raw },
-            local: None,
-        })))))
-    }
-
-    pub(super) fn queued<'event>(
-        output: slot::Vacant<'event, Self>,
-        backend: &mut Engine,
-    ) -> Option<Removed<'event>> {
-        let receipt = backend.ring.pop()?;
-        Some(Removed(output.insert(Self {
-            parts: Parts {
-                raw: receipt.raw.into_parts(),
-            },
-            local: receipt.local,
-        })))
-    }
-}
-
-impl<'d> Bound<'_, 'd> {
-    pub(crate) fn route(&self) -> Route {
-        self.target.1
-    }
-
-    pub(crate) fn resolve<'event>(
-        self,
-        selected: &mut Selection<'d>,
-        fds: &Access<'d>,
-        output: slot::Vacant<'event, Kind<'d>>,
-    ) -> Result<slot::Occupied<'event, Kind<'d>>, Fault> {
-        let Self {
-            mut packet,
-            flight,
-            target: (kind, _),
-        } = self;
-        Ok(match kind.into() {
-            kind::Shape::Socket(proof) => {
-                let creation = match fds.creation(flight.target(proof)) {
-                    Some(creation) => creation,
-                    None => return Err(packet.parts.reject_bound(flight, fault::Violation::Slot)),
-                };
-                let outcome = match packet.get_mut().created(&creation) {
-                    Ok(outcome) => outcome,
-                    Err(cause) => {
-                        fds.fail_create(creation);
-                        return Err(packet.parts.reject_bound(flight, cause));
-                    }
-                };
-                let entry = Entry::new(flight, proof, Flow::Last);
-                let value = match outcome {
-                    Ok(()) => fds.created(creation),
-                    Err(errno) => {
-                        fds.fail_create(creation);
-                        Err(socket::Failure::from(errno))
-                    }
-                };
-                output.insert(Kind::Socket(entry.with_value(value)))
-            }
-            kind::Shape::Open(proof) => {
-                let (flight, flow, value) = Bound {
-                    packet,
-                    flight,
-                    target: proof,
-                }
-                .opened()?;
-                let entry = Entry::new(flight, proof, flow);
-                output.insert(Kind::Open(entry.with_value(value)))
-            }
-            kind::Shape::Accept(proof) => {
-                let value = match packet.get_mut().accepting(fds) {
-                    Ok(value) => value,
-                    Err(cause) => return Err(packet.parts.reject_bound(flight, cause)),
-                };
-                Kind::accepted(flight, proof, packet.parts.flow(), value, fds, output)
-            }
-            kind::Shape::Recv(proof) => {
-                let flow = packet.parts.flow();
-                let outcome = match packet.parts.raw.outcome.decode() {
-                    Decode::Value(value) if value.get() != 0 => {
-                        let len = Len::from(value);
-                        let driver = fds.as_ref();
-                        let Some(buffer) = selected.0.take() else {
-                            let owners = driver.owners();
-                            let cause = if owners.is_full() {
-                                fault::Violation::Provided(provided::raw::Full {
-                                    capacity: owners.capacity(),
-                                })
-                            } else {
-                                fault::Violation::Buffer
-                            };
-                            return Err(packet.parts.reject_bound(flight, cause));
-                        };
-                        return match Entry::received(flight, proof, flow, buffer, output) {
-                            Ok(output) => Ok(output),
-                            Err((flight, buffer, _)) => {
-                                selected.0 = Some(buffer);
-                                Err(packet.parts.reject_bound(
-                                    flight,
-                                    fault::Violation::BufferLength {
-                                        actual: len,
-                                        capacity: driver.layout().buffer_len(),
-                                    },
-                                ))
-                            }
-                        };
-                    }
-                    Decode::Value(_) if selected.0.is_none() => Ok(()),
-                    Decode::Value(value) => {
-                        return Err(packet.parts.reject_bound(
-                            flight,
-                            fault::Violation::Outcome(Returned::value(value)),
-                        ));
-                    }
-                    Decode::Error(errno) => {
-                        if selected.0.is_some() {
-                            return Err(packet
-                                .parts
-                                .reject_bound(flight, fault::Violation::Buffer));
-                        }
-                        Err(errno)
-                    }
-                    Decode::Invalid(invalid) => {
-                        return Err(packet.parts.reject_bound(
-                            flight,
-                            fault::Violation::Outcome(Returned::invalid(invalid)),
-                        ));
-                    }
-                };
-                Kind::control(flight, proof, flow, outcome, fds.as_ref(), output)
-            }
-            kind::Shape::Send(proof) => match packet.parts.bytes() {
-                Ok(value) => {
-                    let entry = Entry::new(flight, proof, Flow::Last);
-                    output.insert(Kind::Send(entry.with_value(value)))
-                }
-                Err(cause) => return Err(packet.parts.reject_bound(flight, cause)),
-            },
-            kind::Shape::SendOwned(proof) => {
-                let value = match packet.parts.bytes() {
-                    Ok(value) => value,
-                    Err(cause) => return Err(packet.parts.reject_bound(flight, cause)),
-                };
-                output.insert(Kind::SendOwned(flight.owned(proof, value)))
-            }
-            kind::Shape::Write(proof) => output.insert(Kind::Write(packet.bytes(flight, proof)?)),
-            kind::Shape::Read(proof) => output.insert(Kind::Read(packet.bytes(flight, proof)?)),
-            kind::Shape::Connect(proof) => {
-                let value = match packet.parts.unit() {
-                    Ok(value) => value,
-                    Err(cause) => return Err(packet.parts.reject_bound(flight, cause)),
-                };
-                let entry = Entry::new(flight, proof, Flow::Last);
-                output.insert(Kind::Connect(
-                    entry.with_value(value.map_err(Connect::Connect)),
-                ))
-            }
-            kind::Shape::Poll(proof) => {
-                let value = match packet.parts.poll() {
-                    Ok(value) => value,
-                    Err(cause) => return Err(packet.parts.reject_bound(flight, cause)),
-                };
-                let entry = Entry::new(flight, proof, Flow::Last);
-                output.insert(Kind::Poll(entry.with_value(value)))
-            }
-            kind::Shape::Sync(proof) => {
-                let value = match packet.parts.unit() {
-                    Ok(value) => value,
-                    Err(cause) => return Err(packet.parts.reject_bound(flight, cause)),
-                };
-                let entry = Entry::new(flight, proof, Flow::Last);
-                output.insert(Kind::Sync(entry.with_value(value)))
-            }
-            kind::Shape::Tuning(proof) => {
-                let value = match packet.parts.unit() {
-                    Ok(value) => value,
-                    Err(cause) => return Err(packet.parts.reject_bound(flight, cause)),
-                };
-                let entry = Entry::new(flight, proof, Flow::Last);
-                output.insert(Kind::Tuning(entry.with_value(value)))
-            }
+            Some(tuning::Ready::Cancelled(tune)) => Self::resolve::<RESUME>(
+                life,
+                output,
+                Token::tuning(tune),
+                Outcome::from_error(Errno::CANCELED),
+                Flags::new(0),
+                None,
+            ),
+            None => Self::queued::<RESUME>(life, output),
         })
     }
-}
 
-impl Packet {
+    pub(super) fn queued<'event, 'd: 'event, const RESUME: bool>(
+        life: &mut Lifecycle<'d, impl Report<Event = Reported>>,
+        output: impl Into<Output<'event, 'd>>,
+    ) -> Action<'event, 'd> {
+        let Some(receipt) = life.local.backend.ring.pop() else {
+            return Action::Control(Notice::Empty);
+        };
+        let Observed {
+            token,
+            outcome,
+            flags,
+        } = receipt.raw.into_parts();
+        Self::resolve::<RESUME>(life, output, token, outcome, flags, receipt.local)
+    }
+
+    fn resolve<'event, 'd: 'event, const RESUME: bool>(
+        life: &mut Lifecycle<'d, impl Report<Event = Reported>>,
+        output: impl Into<Output<'event, 'd>>,
+        token: Token,
+        outcome: Outcome,
+        flags: Flags,
+        local: Extra,
+    ) -> Action<'event, 'd> {
+        let raw = Observed::new(token, outcome, flags);
+        let packet = Self {
+            parts: Parts { raw },
+            local,
+        };
+        let mut selected = Selection::default();
+        match selected.route::<RESUME>(packet, life, output) {
+            Ok(action) => action,
+            Err(cause) => {
+                selected.release(life.local.backend, &life.local.driver);
+                life.report.report(Reclaimed::Fault(cause));
+                Action::Control(Notice::Settled)
+            }
+        }
+    }
+
+    fn entry<'d, K: kind::Flight, V>(
+        &self,
+        flight: Complete<'d>,
+        proof: kind::Witness<K>,
+        decoded: Result<V, Violation>,
+    ) -> Result<Entry<'d, K, V>, Fault> {
+        let value = match decoded {
+            Ok(value) => value,
+            Err(cause) => return Err(self.parts.reject_bound(flight, cause)),
+        };
+        Ok(Entry::new(flight, proof, Flow::Last).with_value(value))
+    }
+
     fn bytes<'d, K: kind::Flight>(
         &self,
         flight: Complete<'d>,
@@ -342,7 +172,22 @@ impl Packet {
         }
     }
 
-    pub(super) fn created(&mut self, creation: &Creation) -> Result<Result<(), Create>, Violation> {
+    fn socket<'d>(
+        &mut self,
+        fds: &Access<'d>,
+        target: Erased<'d, kind::Socket>,
+    ) -> Result<(Creation, Result<(), Create>), Violation> {
+        let creation = fds.creation(target).ok_or(fault::Violation::Slot)?;
+        match self.created(&creation) {
+            Ok(outcome) => Ok((creation, outcome)),
+            Err(cause) => {
+                fds.fail_create(creation);
+                Err(cause)
+            }
+        }
+    }
+
+    fn created(&mut self, creation: &Creation) -> Result<Result<(), Create>, Violation> {
         use dope_sys::table::Install;
         match self.local() {
             None | Some(Local::Packet) => Ok(self.parts.unit()?.map_err(Create::socket)),

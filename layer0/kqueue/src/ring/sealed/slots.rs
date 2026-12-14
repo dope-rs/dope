@@ -5,13 +5,12 @@ use crate::{
     table::{self, change},
 };
 use dope_sys::{Errno, io::reactor::complete::flags::Flow};
-use o3::{base::num::bounded, buffer::bytes::bounded::MAX};
+use o3::base::num::bounded;
 
 use crate::ring::Slot;
 
 const LIMIT: u32 = 1 << 24;
 type Bound = bounded::raw::U32<1, LIMIT>;
-type Length = bounded::raw::U32<0, { MAX as u32 }>;
 
 type Capacity = bounded::raw::U32<0, LIMIT>;
 
@@ -95,30 +94,10 @@ impl read::Context for Slots {
     type Datagram = crate::sealed::Datagram;
     type Peer = crate::sealed::Peer;
     type Flow = Flow;
-    type Operation = ();
-
-    const ACCEPT: () = ();
-    const RECV: () = ();
-    const MESSAGE: () = ();
 }
 
 impl retry::Context for Slots {
     type Slots = Self;
     type Key = usize;
-    type Operation = ();
     type Hold = ();
-    type Extent = ();
-    type Outcome = Result<Length, Errno>;
-    type Unit = Result<(), Errno>;
-
-    const SEND: () = ();
-    const CONNECT: () = ();
-
-    fn sent(result: Result<Length, Errno>) -> Self::Outcome {
-        result
-    }
-
-    fn connected(result: Result<(), Errno>) -> Self::Unit {
-        result
-    }
 }

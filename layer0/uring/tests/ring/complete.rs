@@ -14,7 +14,7 @@ use dope_sys::{
         reactor::{
             Full,
             complete::{Decode, Parts, flags},
-            submit::{self, Control as _, Poll as _},
+            submit::Control as _,
         },
     },
     probe,
@@ -33,7 +33,6 @@ use crate::common::{
 };
 
 type Checked = ring::Outcome<u64, u8>;
-type Poll<'a, T> = <Backend as submit::Control>::Poll<'a, T>;
 
 fn completion(ring: &mut ring::Ring<u64>, timeout: &Timeout) -> Parts<u64, Outcome, Flags> {
     ring.enter()
@@ -47,18 +46,18 @@ fn completion(ring: &mut ring::Ring<u64>, timeout: &Timeout) -> Parts<u64, Outco
 }
 
 #[test]
-fn cancel_all_accepts_count() {
+fn count_cancel() {
     use std::os::{fd::AsFd as _, unix::net::UnixStream};
 
     const TOKEN: u64 = 0xfeed_cafe;
 
     let mut ring = try_create::<u64, 2, 4>(false).expect("ring fixture");
     let (reader, _writer) = UnixStream::pair().expect("unix stream pair");
-    let poll = Poll::new(
-        register::Source::new(reader.as_fd(), register::Interest::Readable),
-        TOKEN,
-    );
-    ring.sq().try_one().expect("poll capacity").poll(&poll);
+    let source = register::Source::new(reader.as_fd(), register::Interest::Readable);
+    ring.sq()
+        .try_one()
+        .expect("poll capacity")
+        .poll::<false>(source, TOKEN);
     ring.enter().try_submit().expect("poll submission");
     ring.registry()
         .cancel_all()
@@ -80,7 +79,7 @@ fn cancel_all_accepts_count() {
 }
 
 #[test]
-fn multishot_keeps_tail() {
+fn keep_tail() {
     use std::{
         io::{Read as _, Write as _},
         os::{fd::AsFd as _, unix::net::UnixStream},
@@ -91,8 +90,11 @@ fn multishot_keeps_tail() {
 
     let mut ring = try_create::<u64, 4, 8>(true).expect("ring fixture");
     let (mut reader, mut writer) = UnixStream::pair().expect("unix stream pair");
-    let poll = Poll::multi(reader.as_fd(), TOKEN);
-    ring.sq().try_one().expect("poll capacity").poll(&poll);
+    let source = register::Source::new(reader.as_fd(), register::Interest::Readable);
+    ring.sq()
+        .try_one()
+        .expect("poll capacity")
+        .poll::<true>(source, TOKEN);
     let timeout = Timeout::try_from(WAIT).expect("poll timeout");
 
     for shot in 0..SHOTS {
@@ -125,7 +127,7 @@ fn multishot_keeps_tail() {
 }
 
 #[test]
-fn batches_wrap() {
+fn wrap_batch() {
     let mut ring = try_create::<u64, CAPACITY, { CAPACITY * 2 }>(true).expect("ring fixture");
     let files = bounded::raw::U32::<1, { u32::MAX }>::exact::<16>();
     let range = bounded::raw::U32::<1, { u32::MAX }>::exact::<8>();
@@ -181,7 +183,7 @@ fn batches_wrap() {
 }
 
 #[test]
-fn commit_tracks_tail() {
+fn track_tail() {
     const TOKEN: u64 = 0xc011_1701;
 
     let mut ring = try_create::<u64, 2, 4>(false).expect("ring fixture");
@@ -214,7 +216,7 @@ fn commit_tracks_tail() {
 }
 
 #[test]
-fn large_backing_reopens() {
+fn reopen_large() {
     let timeout = Timeout::try_from(WAIT).expect("reopen timeout");
     for sequence in 0..8 {
         let mut ring = try_create::<u64, 8192, 65536>(false).expect("large backing");
@@ -230,7 +232,7 @@ fn large_backing_reopens() {
 }
 
 #[test]
-fn inspection_retains_head() {
+fn keep_head() {
     let mut ring = try_create::<u64, 1, 2>(false).expect("ring fixture");
     let timeout = Timeout::try_from(WAIT).expect("inspection timeout");
     for token in 0..16 {
@@ -268,7 +270,7 @@ fn inspection_retains_head() {
 }
 
 #[test]
-fn late_cancel() {
+fn cancel_late() {
     use std::time::Instant;
 
     let mut ring = try_create::<u64, 1, 2>(false).expect("ring fixture");
@@ -345,7 +347,7 @@ fn admit_faults() {
 }
 
 #[test]
-fn denied_setup() {
+fn deny_setup() {
     use dope_sys::{memory::Cleanup as _, ring::prepare::inspect::Unsupported};
 
     use crate::common::cleanup::{backend::Owner, schedule::Failure};
@@ -385,13 +387,13 @@ fn denied_setup() {
 }
 
 #[test]
-fn keeps_tcp_after_denial() {
+fn keeps_tcp() {
     use crate::common::cleanup::{Host, backend::Owner};
     use dope::core::driver::result::poll::Cause;
     use dope_sys::{
         engine::{Port as _, Publish as _},
         io::socket::{accept::Batch as _, addr},
-        table::token::{Codec as _, Encoded},
+        table::token::Encoded,
     };
     use std::{
         io::{Read as _, Write as _},
@@ -419,10 +421,10 @@ fn keeps_tcp_after_denial() {
                 let batch = Backend::batch().expect("batch accept");
                 let token = Encoded::<Host>::flight(NonZeroU64::MIN);
                 let slot = owner.ring.submission().try_one().expect("listener poll");
-                slot.poll(&Poll::new(
+                slot.poll::<false>(
                     register::Source::new(listener.as_fd(), register::Interest::Readable),
                     token,
-                ));
+                );
                 owner.ring.try_wait(Some(timeout)).expect("poll listener");
                 owner.ring.snapshot();
                 let ready = owner.ring.pop().expect("listener ready").raw.into_parts();

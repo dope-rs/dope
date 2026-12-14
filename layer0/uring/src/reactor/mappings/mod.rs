@@ -89,10 +89,6 @@ impl<T> Buffer<T> {
         self.ptr.as_ptr()
     }
 
-    pub(crate) fn as_mut_ptr(&mut self) -> *mut T {
-        self.ptr.as_ptr()
-    }
-
     pub(super) fn into_region(self) -> Region {
         let Self { ptr, bytes, thread } = self;
         Region {

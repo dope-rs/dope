@@ -1,35 +1,30 @@
+use dope_sys::io::reactor::submit::Slot;
 use std::convert::Infallible;
 
 use dope_sys::{
     engine::{admit, register},
-    io::{
-        reactor::{complete, submit::Poll as _},
-        socket,
-    },
+    io::{reactor::complete, socket},
 };
 
-use crate::{
-    driver::poll::Poll,
-    reactor::{op::sockets, sq},
-};
+use crate::reactor::{op::sockets, sq};
 
 impl<T: complete::Token> admit::Service<T> for sq::Vacancy<'_, T> {
-    type Slot = sq::Fixed;
     type Reject = Infallible;
 
     fn cancel<const ALL: bool>(self, target: T, complete: T) -> Result<(), Self::Reject> {
-        self.0.entry().cancel::<ALL, _>(target, complete);
-        self.0.advance();
+        let mut slot = sq::State::edit(self);
+        slot.get_mut().cancel::<ALL, _>(target, complete);
+        slot.advance();
         Ok(())
     }
 
     fn arm(issued: admit::Issued<Self, T, register::Source<'_>>) -> Result<(), dope_sys::Errno> {
         let (vacancy, token, source) = issued.into_parts();
-        vacancy.poll(&Poll::new(source, token));
+        vacancy.poll::<false>(source, token);
         Ok(())
     }
 
-    fn defer(issued: admit::Issued<Self, T, socket::Deferred<sq::Fixed>>) {
+    fn defer(issued: admit::Issued<Self, T, socket::Deferred<Slot>>) {
         let (vacancy, token, deferred) = issued.into_parts();
         let (slot, address, length) = deferred.parts();
         let mut entry = sq::Entry::new(sockets::CONNECT, sq::Descriptor::Fixed(slot));

@@ -10,83 +10,80 @@ use crate::common::driver::FIRST;
 use dope_test::setup::{profile, support::Targets as _};
 
 #[test]
-fn drain_carries_admission() {
+fn keeps_permit() {
     use dope_core::driver::schedule::ready::node::pool;
     use o3::mem::Lease;
     use std::num::NonZero;
 
-    Executor(
-        (),
-        settings::Config::for_profile::<profile::Datagram<2, 8>>(),
-    )
-    .try_clean(|core, _: &mut (), _| {
-        let driver = core.driver().driver_ref();
-        let slot = driver
-            .ready()
-            .make_slot(driver.target())
-            .expect("root slot");
-        let parent = node::Parent::from(slot.target());
-        let root = pool::Root::try_new(parent).expect("live root");
-        let pool = pool::Chain::try_take(parent, NonZero::<usize>::MIN).expect("one node");
-        let ready = topology::Endpoint::try_new(parent).expect("endpoint");
-        let child = pool.try_admit(root).expect("first").bind(&ready, FIRST);
-        let wake = pool.target(&child);
-        wake.wake();
-        let (_, _, schedule) = core.split();
-        {
-            let turn = schedule.begin();
-            let work = turn.turn().app();
-            let mut drain = ready.drain().expect("ready drain");
-            let app::Next::Item(_, _permit) = drain.next(work) else {
-                panic!("admission");
-            };
-            assert_eq!(work.remaining(), schedule::LIMIT - 1);
-            assert!(matches!(drain.next(work), app::Next::Empty));
-            assert_eq!(work.remaining(), schedule::LIMIT - 1);
-            drop(drain);
+    Executor((), crate::common::UDP_CFG)
+        .try_clean(|core, _: &mut (), _| {
+            let driver = core.driver().driver_ref();
+            let slot = driver
+                .ready()
+                .make_slot(driver.target())
+                .expect("root slot");
+            let parent = node::Parent::from(slot.target());
+            let root = pool::Root::try_new(parent).expect("live root");
+            let pool = pool::Chain::try_take(parent, NonZero::<usize>::MIN).expect("one node");
+            let ready = topology::Endpoint::try_new(parent).expect("endpoint");
+            let child = pool.try_admit(root).expect("first").bind(&ready, FIRST);
+            let wake = pool.target(&child);
             wake.wake();
-            let _share = work.share::<{ schedule::LIMIT }>();
-            assert!(work.permit().is_some());
-            let mut drain = ready.drain().expect("next drain");
-            assert!(matches!(drain.next(work), app::Next::Exhausted(_)));
-        }
-        {
-            let turn = schedule.begin();
-            let mut drain = ready.drain().expect("retained candidate");
-            let app::Next::Item(_, _permit) = drain.next(turn.turn().app()) else {
-                panic!("retained admission");
+            let (_, _, schedule) = core.split();
+            {
+                let turn = schedule.begin();
+                let work = turn.turn().app();
+                let mut drain = ready.drain().expect("ready drain");
+                let app::Next::Item(_, _permit) = drain.next(work) else {
+                    panic!("admission");
+                };
+                assert_eq!(work.remaining(), schedule::LIMIT - 1);
+                assert!(matches!(drain.next(work), app::Next::Empty));
+                assert_eq!(work.remaining(), schedule::LIMIT - 1);
+                drop(drain);
+                wake.wake();
+                let _share = work.share::<{ schedule::LIMIT }>();
+                assert!(work.permit().is_some());
+                let mut drain = ready.drain().expect("next drain");
+                assert!(matches!(drain.next(work), app::Next::Exhausted(_)));
+            }
+            {
+                let turn = schedule.begin();
+                let mut drain = ready.drain().expect("retained candidate");
+                let app::Next::Item(_, _permit) = drain.next(turn.turn().app()) else {
+                    panic!("retained admission");
+                };
+            }
+            wake.wake();
+            let mut drain = ready.drain().expect("ready drain");
+            assert!(ready.drain().is_none());
+            let full = || {
+                assert!(matches!(
+                    pool.try_admit(root),
+                    Err(node::Error::Capacity { available: 0, .. })
+                ));
             };
-        }
-        wake.wake();
-        let mut drain = ready.drain().expect("ready drain");
-        assert!(ready.drain().is_none());
-        let full = || {
-            assert!(matches!(
-                pool.try_admit(root),
-                Err(node::Error::Capacity { available: 0, .. })
+            full();
+            let credit = Lease::new(&pool, ready.detach(child).expect("reusable child"));
+            assert!(drain.pop().is_none());
+            full();
+            drop(credit);
+            let next = pool
+                .try_admit(root)
+                .expect("restored child")
+                .bind(&ready, FIRST);
+            drop(Lease::new(
+                &pool,
+                ready.detach(next).expect("reusable child"),
             ));
-        };
-        full();
-        let credit = Lease::new(&pool, ready.detach(child).expect("reusable child"));
-        assert!(drain.pop().is_none());
-        full();
-        drop(credit);
-        let next = pool
-            .try_admit(root)
-            .expect("restored child")
-            .bind(&ready, FIRST);
-        drop(Lease::new(
-            &pool,
-            ready.detach(next).expect("reusable child"),
-        ));
-        assert!(pool.try_admit(root).is_ok());
-        assert!(ready.is_empty());
-    })
-    .expect("native retirement");
+            assert!(pool.try_admit(root).is_ok());
+            assert!(ready.is_empty());
+        })
+        .expect("native retirement");
 }
 
 #[test]
-fn stream_root_wakes_once() {
+fn wake_once() {
     use crate::common::wake::{Action, Ready};
     use dope_core::{
         driver::{

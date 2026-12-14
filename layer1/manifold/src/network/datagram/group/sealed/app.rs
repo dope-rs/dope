@@ -42,11 +42,7 @@ unsafe impl<'d, ID: Identity, H: Handler<'d, ID>> executor::raw::App<'d> for App
         let sockets = this.sockets.as_mut();
         let received = match event.select() {
             Selected::RecvData(member) => sockets.receive(member, driver)?,
-            Selected::RecvEof(member) => sockets.receive(member, driver)?,
-            Selected::RecvCancelled(member) => sockets.receive(member, driver)?,
-            Selected::RecvExhausted(member) => sockets.receive(member, driver)?,
-            Selected::RecvStarved(member) => sockets.receive(member, driver)?,
-            Selected::RecvFailed(member) => sockets.receive(member, driver)?,
+            Selected::RecvControl(member) => sockets.receive(member, driver)?,
             Selected::SendOwned(member) => {
                 if let Some(outcome) = sockets.sender_mut().complete(member)? {
                     this.handler.sent(outcome);

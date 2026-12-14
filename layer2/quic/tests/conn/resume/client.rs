@@ -130,7 +130,7 @@ fn replay_credit(
 }
 
 #[test]
-fn early_credit_and_output() {
+fn send_early() {
     use Input::{Flight, Parameters, Retry, Select};
     use Policy::{Alpn, Identity, Name, Same, Verifier};
     let wire = [

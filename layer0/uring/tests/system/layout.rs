@@ -11,7 +11,7 @@ use dope_uring::Backend;
 use dope_uring::reactor::ring::enter::Timeout;
 
 #[test]
-fn cpu_bounds() {
+fn bound_cpu() {
     use dope_sys::thread::Thread as _;
 
     let expected: Vec<_> = Backend::current().expect("available CPUs").collect();
@@ -38,7 +38,7 @@ fn cpu_bounds() {
 }
 
 #[test]
-fn timeout_bounds() {
+fn limit_wait() {
     let result = Timeout::try_from(Duration::new(1, 999_999_999));
     assert!(result.is_ok());
     let edge = Duration::new(i64::MAX as u64, 999_999_999);
@@ -52,7 +52,7 @@ fn timeout_bounds() {
 }
 
 #[test]
-fn metadata_checks_result() {
+fn read_statx() {
     use std::os::fd::AsRawFd as _;
 
     let file = fs::File::open(".").expect("package directory");
@@ -88,7 +88,7 @@ fn metadata_checks_result() {
 }
 
 #[test]
-fn unix_abstract_extent() {
+fn size_name() {
     let offset = mem::offset_of!(libc::sockaddr_un, sun_path);
     let maximum = mem::size_of::<libc::sockaddr_un>() - offset - 1;
     let mut bytes = [b'n'; mem::size_of::<libc::sockaddr_un>()];

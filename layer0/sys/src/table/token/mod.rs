@@ -1,22 +1,15 @@
 use std::{marker, num};
 
 use crate::io::reactor::{complete, event::kind::Native};
-use frame::Decode as _;
 use o3::base::num::bounded;
 
-mod close;
-mod codec;
 mod context;
 mod decoded;
 pub mod frame;
 pub mod host;
-mod tuning;
 
-pub use close::Close;
-pub use codec::Codec;
 pub use context::Context;
 pub use decoded::Decoded;
-pub use tuning::Tuning;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(transparent)]
@@ -60,42 +53,35 @@ impl<C: host::Context> Encoded<C> {
             _ => None,
         }
     }
-}
 
-impl<C: host::Context> Codec for Encoded<C> {
-    type Context = C;
-    type Close<'d> = Closing<'d, C>;
-    type Tuning = Tune<C::Slot>;
-    type Frame = Frame<C>;
-
-    fn close(control: Self::Close<'_>) -> Self {
-        Self(control.raw(), marker::PhantomData)
+    pub fn close(control: Closing<'_, C>) -> Self {
+        Self(pack(control.0), marker::PhantomData)
     }
 
-    fn flight(key: C::Key) -> Self {
+    pub fn flight(key: C::Key) -> Self {
         Self(key.into(), marker::PhantomData)
     }
 
-    fn prepare() -> Self {
+    pub fn prepare() -> Self {
         let raw: num::NonZero<u64> = C::control(PREP, C::ZERO).into();
         Self(raw.get(), marker::PhantomData)
     }
 
-    fn shutdown() -> Self {
+    pub fn shutdown() -> Self {
         let raw: num::NonZero<u64> = C::SHUTDOWN.into();
         Self(raw.get(), marker::PhantomData)
     }
 
-    fn tuning(control: Self::Tuning) -> Self {
+    pub fn tuning(control: Tune<C::Slot>) -> Self {
         let raw: num::NonZero<u64> = C::control(TUNING, control.slot()).into();
         Self(raw.get(), marker::PhantomData)
     }
 
-    fn cancel_key(key: C::Key) -> Self {
+    pub fn cancel_key(key: C::Key) -> Self {
         Self((250_u64 << SHIFT) | key.into(), marker::PhantomData)
     }
 
-    fn cancel_tune(control: Self::Tuning) -> Self {
+    pub fn cancel_tune(control: Tune<C::Slot>) -> Self {
         let slot: num::NonZero<u32> = control.slot().into();
         Self(
             (249_u64 << SHIFT) | u64::from(slot.get() - 1),
@@ -103,11 +89,11 @@ impl<C: host::Context> Codec for Encoded<C> {
         )
     }
 
-    fn closed(self) -> Option<C::Returned> {
-        Closing::<C>::decode(self.0)
+    pub fn closed(self) -> Option<C::Returned> {
+        unpack(self.0).map(C::Returned::from)
     }
 
-    fn cancel(cancel: host::Cancel<C::Key, Self::Tuning>) -> Self {
+    pub fn cancel(cancel: host::Cancel<C::Key, Tune<C::Slot>>) -> Self {
         use host::Cancel;
         match cancel {
             Cancel::Flight(key) => Self::cancel_key(key),
@@ -115,7 +101,7 @@ impl<C: host::Context> Codec for Encoded<C> {
         }
     }
 
-    fn decode(self) -> Decoded<C::Key, C::Returned, Self::Frame, Self::Tuning> {
+    pub fn classify(self) -> Decoded<C> {
         if let Some(returned) = self.closed() {
             return Decoded::Close(returned);
         }
@@ -158,24 +144,14 @@ type Invariant<'d, C> = marker::PhantomData<fn(&'d (), C) -> (&'d (), C)>;
 #[repr(transparent)]
 pub struct Closing<'d, C>(u64, Invariant<'d, C>);
 
-impl<'d, C: host::Context> Close<'d> for Closing<'d, C> {
-    type Context = C;
-
-    fn new(close: &C::Close<'d>) -> Self {
+impl<'d, C: host::Context> Closing<'d, C> {
+    pub fn new(close: &C::Close<'d>) -> Self {
         Self(*close.as_ref(), marker::PhantomData)
     }
 
-    fn retire(retire: &C::Retire<'d>) -> Self {
+    pub fn retire(retire: &C::Retire<'d>) -> Self {
         use host::Retire as _;
         Self(retire.echo(), marker::PhantomData)
-    }
-
-    fn decode(raw: u64) -> Option<C::Returned> {
-        unpack(raw).map(C::Returned::from)
-    }
-
-    fn raw(self) -> u64 {
-        pack(self.0)
     }
 }
 
@@ -213,15 +189,12 @@ const _: () = {
 #[repr(transparent)]
 pub struct Frame<C: Context>(C::Control);
 
-impl<C: Context> frame::Decode for Frame<C> {
-    type Context = C;
-    type Tuning = Tune<C::Slot>;
-
-    fn from_raw(raw: u64) -> Result<Self, u64> {
+impl<C: Context> Frame<C> {
+    pub fn from_raw(raw: u64) -> Result<Self, u64> {
         Ok(Self(C::Control::try_from(raw)?))
     }
 
-    fn decode(self) -> frame::Control<Self::Tuning> {
+    pub fn decode(self) -> frame::Control<Tune<C::Slot>> {
         if self.0 == C::SHUTDOWN {
             return frame::Control::Shutdown;
         }
@@ -236,7 +209,7 @@ impl<C: Context> frame::Decode for Frame<C> {
         frame::Control::Unknown
     }
 
-    fn control(self) -> C::Control {
+    pub fn control(self) -> C::Control {
         self.0
     }
 }
@@ -245,14 +218,12 @@ impl<C: Context> frame::Decode for Frame<C> {
 #[repr(transparent)]
 pub struct Tune<S>(S);
 
-impl<S: Copy + Eq> Tuning for Tune<S> {
-    type Slot = S;
-
-    fn new(slot: S) -> Self {
+impl<S: Copy + Eq> Tune<S> {
+    pub const fn new(slot: S) -> Self {
         Self(slot)
     }
 
-    fn slot(self) -> S {
+    pub fn slot(self) -> S {
         self.0
     }
 }

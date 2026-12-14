@@ -97,7 +97,7 @@ impl<'d, R, E, I: identity::Identity> Table<'d, R, E, I> {
             (chunk.is_some(), empty)
         };
         if removed {
-            if !empty || entry.requests.presence() == entry::Presence::Present {
+            if !empty || entry.requests.is_pending(false) {
                 return ControlFlow::Continue(());
             }
         } else {
@@ -133,12 +133,9 @@ impl<'d, R, E, I: identity::Identity> Table<'d, R, E, I> {
             || entry.member.is_linked::<true>()
             || entry.member.is_linked::<false>()
             || !entry.member.is_empty()
+            || entry.requests.is_pending(false)
         {
             return Activation::Rejected;
-        }
-        match entry.requests.presence() {
-            entry::Presence::Present => return Activation::Rejected,
-            entry::Presence::Absent => {}
         }
         if state::Change::Retained == entry.state.activate() {
             return Activation::Rejected;

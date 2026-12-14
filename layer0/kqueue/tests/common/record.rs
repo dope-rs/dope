@@ -1,6 +1,6 @@
 use std::{cell::Cell, num::NonZero};
 
-use dope_sys::io::reactor::complete;
+use dope_kqueue::store::done;
 
 pub struct Record<'a> {
     pub key: Option<NonZero<u8>>,
@@ -9,15 +9,20 @@ pub struct Record<'a> {
     pub retired: &'a Cell<u8>,
 }
 
-impl complete::Event for Record<'_> {
+impl done::Event for Record<'_> {
     type Key = NonZero<u8>;
 
     fn token(&self) -> Option<Self::Key> {
         self.key
     }
+}
 
-    fn is_terminal(&self) -> bool {
-        self.terminal
+impl Record<'_> {
+    pub fn is_terminal(queue: &done::Queue<Record<'_>>, key: NonZero<u8>) -> bool {
+        queue
+            .entries()
+            .into_iter()
+            .any(|row| row.event.key == Some(key) && row.event.terminal)
     }
 }
 

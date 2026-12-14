@@ -1,4 +1,4 @@
-use dope_test::{harness::Executor, turn::Harness};
+use dope_test::turn::Harness;
 use o3::{base::Either, mem::slot};
 use std::{
     cell::Cell,
@@ -9,12 +9,11 @@ use std::{
     task::Poll,
 };
 
+use crate::common::runtime::profile::THROUGHPUT;
 use dope::core::driver::{
     self,
     schedule::{self, app::PollResult},
-    settings::Config,
 };
-use dope::manifold::timing::Throughput;
 use dope_fiber::task::{
     Fiber, Join, PollFn, Race, Ready, Task,
     context::{Child, Context},
@@ -76,8 +75,8 @@ fn poll_twice<'d, F>(
 }
 
 #[test]
-fn awaits_share_ceiling() {
-    Executor((), Config::for_profile::<Throughput>())
+fn bound_await() {
+    THROUGHPUT
         .try_clean::<()>(|session, (), _| {
             let (_, context, control) = session.split();
             let turn = control.begin();
@@ -132,8 +131,8 @@ fn awaits_share_ceiling() {
 }
 
 #[test]
-fn last_credit_admits() {
-    Executor((), Config::for_profile::<Throughput>())
+fn spend_last() {
+    THROUGHPUT
         .try_clean::<()>(|session, (), _| {
             let (_, context, control) = session.split();
             let driver = context.context();
@@ -176,8 +175,8 @@ fn last_credit_admits() {
 }
 
 #[test]
-fn owned_retains_state() {
-    Executor((), Config::for_profile::<Throughput>())
+fn keep_state() {
+    THROUGHPUT
         .try_clean::<()>(|session, (), _| {
             let (_, context, control) = session.split();
             let driver = context.context();
@@ -219,8 +218,8 @@ fn owned_retains_state() {
 }
 
 #[test]
-fn selected_children_retire() {
-    Executor((), Config::for_profile::<Throughput>())
+fn retire_picks() {
+    THROUGHPUT
         .try_clean::<()>(|session, (), _| {
             let (_, context, control) = session.split();
             let turn = control.begin();
@@ -276,8 +275,8 @@ fn selected_children_retire() {
 }
 
 #[test]
-fn stream_retires_once() {
-    Executor((), Config::for_profile::<Throughput>())
+fn drop_once() {
+    THROUGHPUT
         .try_clean::<()>(|session, (), _| {
             let (_, context, control) = session.split();
             let turn = control.begin();
@@ -317,8 +316,8 @@ fn stream_retires_once() {
 }
 
 #[test]
-fn nested_completion() {
-    Executor((), Config::for_profile::<Throughput>())
+fn nest_ready() {
+    THROUGHPUT
         .try_clean::<()>(|session, (), _| {
             let (_, context, control) = session.split();
             let turn = control.begin();
@@ -363,11 +362,11 @@ fn nested_completion() {
 }
 
 #[test]
-fn pending_order() {
+fn poll_in_turn() {
     for (join, expected) in [(false, (2, 1)), (true, (1, 2))] {
         let left = Cell::new(0);
         let right = Cell::new(0);
-        Executor((), Config::for_profile::<Throughput>())
+        THROUGHPUT
             .try_clean::<()>(|session, (), _| {
                 let (_, context, control) = session.split();
                 let turn = control.begin();
@@ -392,8 +391,8 @@ fn pending_order() {
 }
 
 #[test]
-fn race_resumes_skipped() {
-    Executor((), Config::for_profile::<Throughput>())
+fn resume_race() {
+    THROUGHPUT
         .try_clean::<()>(|scope, (), _| {
             {
                 let (_, context, control) = scope.split();
@@ -437,14 +436,14 @@ fn race_resumes_skipped() {
 }
 
 #[test]
-fn nested_race_restores() {
+fn restore_race() {
     let recv = Cell::new(0);
     let tick = Cell::new(0);
     let back = Cell::new(0);
     let ready = Cell::new(None);
     let pending = Cell::new(None::<usize>);
 
-    Executor((), Config::for_profile::<Throughput>())
+    THROUGHPUT
         .try_clean::<()>(|session, (), _| {
             let (_, context, control) = session.split();
             let turn = control.begin();
@@ -487,8 +486,8 @@ fn nested_race_restores() {
 }
 
 #[test]
-fn join_retains_completion() {
-    Executor((), Config::for_profile::<Throughput>())
+fn keep_join() {
+    THROUGHPUT
         .try_clean::<()>(|session, (), _| {
             let (_, context, control) = session.split();
             let turn = control.begin();

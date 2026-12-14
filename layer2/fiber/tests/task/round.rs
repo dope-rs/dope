@@ -1,10 +1,8 @@
-use dope::{
-    core::{driver::settings::Config, executor::session::PROPAGATE},
-    manifold::timing::Throughput,
-};
+use crate::common::runtime::profile::THROUGHPUT;
+use dope::core::executor::session::PROPAGATE;
 use dope_fiber::session::Drive as _;
 use dope_fiber::task::wait::Slot;
-use dope_test::harness::{Executor, scenario};
+use dope_test::harness::scenario;
 
 use core::array;
 use std::cell::Cell;
@@ -16,9 +14,9 @@ use crate::common::schedule::batches::*;
 
 #[test]
 #[deny(unsafe_code)]
-fn preserves_ready_round() {
+fn keep_ready() {
     const WIDTH: usize = 512;
-    Executor((), Config::for_profile::<Throughput>())
+    THROUGHPUT
         .try_clean::<()>(|session, (), _| {
             for first in [WIDTH / 2 - 1, WIDTH / 2] {
                 let polls = [const { Cell::new(Some(0)) }; WIDTH];
@@ -55,8 +53,8 @@ fn preserves_ready_round() {
 
 #[test]
 #[deny(unsafe_code)]
-fn preserves_parked_child() {
-    Executor((), Config::for_profile::<Throughput>())
+fn keep_parked() {
+    THROUGHPUT
         .try_clean::<()>(|session, (), _| {
             let slot = Slot::new();
             let ready = Cell::new(false);

@@ -4,7 +4,7 @@ use crate::{
     wire::stream::Id,
 };
 use o3::{alloc, base::cell::region, depot::map::keyed::spool::sparse, mem::credit};
-use resident::slot::{self, plane, store, store::recv::map};
+use resident::slot::{self, store, store::recv::map};
 use state::{
     resident::{node, table},
     streams::closed,
@@ -129,5 +129,5 @@ const _: () = assert!(mem::size_of::<Event>() == 3 * mem::size_of::<u64>());
 const _: () = assert!(mem::size_of::<BoundEvent<'static>>() == 4 * mem::size_of::<u64>());
 const _: () = assert!(mem::size_of::<Capacities>() == 4 * mem::size_of::<u32>());
 
-type Core = store::Pool<queue::Side, queue::Entry, (), plane::RoundRobin>;
-type Slot<'a> = store::Occupied<'a, queue::Side, queue::Entry, (), plane::RoundRobin>;
+type Core = store::Pool<queue::Entry>;
+type Slot<'a> = store::Occupied<'a, queue::Entry>;

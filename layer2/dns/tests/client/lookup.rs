@@ -41,7 +41,7 @@ use crate::common::{
 type Answer = Result<Option<SocketAddr>, Error<error::Completion<1>>>;
 
 #[test]
-fn reclaims_live_lane() {
+fn reclaim_lane() {
     let server = Peer::new(FILTER, 2).expect("two-lane peer");
     let servers = config::Servers::try_new([server.addr]).expect("configured DNS peer");
     let (lookup, worker) = Join::scope(server, STACK, |worker| {
@@ -56,7 +56,7 @@ fn reclaims_live_lane() {
 }
 
 #[test]
-fn reports_receive_errors() {
+fn report_read() {
     use dope::core::io::datagram::Cause;
 
     let receive = settings::Config::for_profile::<Balanced>().receive();
@@ -95,7 +95,7 @@ fn reports_receive_errors() {
 }
 
 #[test]
-fn response_scenarios() {
+fn parse_reply() {
     let label = Err(Kind::Malformed(Malformed::Packet(Packet::Label {
         offset: 13,
         value: b'a',
@@ -237,7 +237,7 @@ fn response(target: &str, mode: Mode<'_>, rounds: usize, tries: u8, want: Result
 }
 
 #[test]
-fn retries_bad_cookie_once() {
+fn retry_cookie() {
     for (mode, bind) in [
         (Cookie::Bad, [127, 0, 0, 1]),
         (Cookie::Renew, [127, 0, 0, 1]),
@@ -260,7 +260,7 @@ fn retries_bad_cookie_once() {
 }
 
 #[test]
-fn bounds_alias_deadline() {
+fn bound_alias() {
     let delay = Duration::from_millis(35);
     let server = (Peer::new(Mode::Delay(delay), 3)).expect("DNS fixture server must start");
     let servers =
@@ -290,7 +290,7 @@ fn bounds_alias_deadline() {
 }
 
 #[test]
-fn kernel_failures() {
+fn retry_kernel() {
     let bad = SocketAddr::from(([255, 255, 255, 255], 53));
     let limit = Duration::from_secs(2);
     let start = Instant::now();
@@ -335,7 +335,7 @@ fn kernel_failures() {
 }
 
 #[test]
-fn cycles_servers() {
+fn rotate_peers() {
     for count in 1..=4 {
         let server = Peer::new(Mode::Refused, 3).expect("start cyclic resolver fixture");
         let addrs = iter::once(server.addr)
@@ -355,7 +355,7 @@ fn cycles_servers() {
 }
 
 #[test]
-fn fills_maximum_query() {
+fn fill_query() {
     let target = format!(
         "{}.{}.{}.{}:443",
         "a".repeat(63),

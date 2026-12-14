@@ -7,11 +7,7 @@ use crate::{
             event::{self, ParkError},
             pool::recv::{delivery, input, storage::tail},
         },
-        listener::{
-            self, handler,
-            runtime::policies::Budget,
-            writer::{self, phase},
-        },
+        listener::{self, handler, runtime::policies::Budget, writer::phase},
         wire::{
             self,
             receive::{self, Policy as _, mode, reserve},
@@ -76,7 +72,7 @@ pub(in crate::network::listener) trait Input<W: wire::Spec>:
         let input = match input {
             Ok(input) => input,
             Err(cause) => {
-                let _ = writer::received::<ID, A>(resident, recv, Err(cause), call, egress, driver);
+                let _ = phase::disposition((resident, recv), cause, call, egress, driver);
                 return;
             }
         };

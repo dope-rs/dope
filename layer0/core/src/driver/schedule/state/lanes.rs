@@ -7,14 +7,9 @@ use o3::mem::{
 
 use crate::driver::schedule::Domain;
 
-pub(in crate::driver::schedule) fn share<const N: usize>(total: usize, rank: usize) -> usize {
+pub(in crate::driver::schedule) fn share<const N: usize>(total: usize) -> usize {
     const { assert!(N != 0) };
-    let allowed = if total < N {
-        usize::from(rank < total)
-    } else {
-        total.div_ceil(N)
-    };
-    total - allowed
+    total - total.div_ceil(N)
 }
 
 pub(in crate::driver::schedule) fn split<'turn, 'd, Lane>(

@@ -1,9 +1,9 @@
 use crate::{
-    output::{self, pending::Pending, state},
+    output::{self, state},
     reactor::{
         input::{
-            self, sealed,
-            sealed::registry::{Reads, cancel},
+            self,
+            sealed::registry::{Query, Reads, cancel},
         },
         watch::Poll,
     },
@@ -12,18 +12,15 @@ use crate::{
         sealed::slots::{Layout, Slots},
     },
     sockets::Handle,
-    store::{buffer::ReceivePool, change::Changes, table::Files},
+    store::{
+        buffer::ReceivePool,
+        change::{Changes, Id, Tail},
+        table::Files,
+    },
 };
 use crate::{
-    reactor::{
-        ready::{Poll as _, store::Create},
-        retry::{self, State as _},
-    },
-    table::{
-        Files as _,
-        change::{self, Changes as _, Delete as _},
-        registry,
-    },
+    reactor::{ready::store::Create, retry},
+    table::change,
 };
 use dope_sys::{
     engine::{register::Interest, ring::config::Build},
@@ -31,39 +28,34 @@ use dope_sys::{
         reactor::{complete, ready::Fault},
         socket,
     },
-    memory::buffer,
+    memory::Receive,
     table::change::Filter,
 };
 use o3::buffer::storage::provided::native;
 use o3::depot::{index::set, map::Plan};
 use std::mem;
 type Watch = Poll<Slots, Fault>;
-pub(crate) struct State<T, L> {
-    pub(crate) retries: state::State<Pending<Slots>>,
+pub(crate) struct State<T> {
+    pub(crate) retries: state::State<Slots>,
     pub(crate) files: Files<Slots>,
     pub(crate) poll: Watch,
     pub(crate) reads: Reads<Slots>,
-    pub(crate) recv: ReceivePool<L>,
+    pub(crate) recv: ReceivePool,
     pub(crate) source: Option<(T, Interest)>,
     pub(crate) stopping: bool,
 }
 
-impl<T: complete::Token, L: buffer::Receive> State<T, L> {
-    pub(crate) fn try_new(config: Build<L>) -> Result<(Self, (native::raw::Address, L)), Create> {
+impl<T: complete::Token> State<T> {
+    pub(crate) fn try_new(
+        config: Build,
+    ) -> Result<(Self, (native::raw::Address, Receive)), Create> {
         const {
             let word = mem::size_of::<usize>();
+            assert!(mem::size_of::<socket::Pending<<Slots as retry::Context>::Hold>>() == 2 * word);
             assert!(
-                mem::size_of::<
-                    socket::Pending<
-                        <Slots as retry::Context>::Extent,
-                        <Slots as retry::Context>::Hold,
-                    >,
-                >() == 2 * word
+                mem::size_of::<Id<<Slots as change::Slots>::Physical>>() == mem::size_of::<u64>()
             );
-            assert!(
-                mem::size_of::<<Changes<Slots> as change::Changes>::Id>() == mem::size_of::<u64>()
-            );
-            assert!(mem::size_of::<<Changes<Slots> as change::Changes>::Tail<'_>>() == word);
+            assert!(mem::size_of::<Tail<'_, Slots>>() == word);
             assert!(
                 mem::size_of::<Files<Slots>>()
                     == mem::size_of::<(
@@ -120,7 +112,7 @@ impl<T: complete::Token, L: buffer::Receive> State<T, L> {
     }
 
     pub(crate) fn cancel(&mut self, key: usize) -> Result<bool, Fault> {
-        if let Some(owner) = self.reads.occupied(key) {
+        if let Some(owner) = self.reads.occupied(Query::Echo(key)) {
             owner.cancel(&mut self.files)?;
             return Ok(true);
         }
@@ -131,19 +123,11 @@ impl<T: complete::Token, L: buffer::Receive> State<T, L> {
         Ok(false)
     }
 
-    pub(crate) fn read(&mut self) -> input::Arm<'_, Slots, Event<T>, Watch> {
+    pub(crate) fn read(&mut self) -> input::Arm<'_, Slots, Event<T>, Fault> {
         input::Arm::new(&mut self.files, &mut self.reads, &mut self.poll)
     }
 
-    pub(crate) fn write(&mut self) -> output::Retry<'_, Slots, Event<T>, Watch> {
+    pub(crate) fn write(&mut self) -> output::Retry<'_, Slots, Event<T>, Fault> {
         output::Retry::new(&mut self.files, &mut self.retries, &mut self.poll)
-    }
-
-    pub(crate) fn poll(
-        &mut self,
-        query: registry::Query<sealed::Slot<Slots>>,
-    ) -> Option<sealed::Poll<'_, T, L>> {
-        let arm = input::Arm::new(&mut self.files, &mut self.reads, &mut self.poll);
-        sealed::Poll::new(arm, &mut self.recv, query)
     }
 }

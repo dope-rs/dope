@@ -20,8 +20,7 @@ use dope_sys::{
         pipe,
         socket::{accept, addr},
     },
-    kernel,
-    memory::{self, buffer},
+    kernel, memory,
 };
 
 use crate::{Backend, sockets::Handle, store::buffer::ReceivePool};
@@ -83,7 +82,7 @@ impl Peer {
 pub(crate) struct Datagram(());
 
 impl Datagram {
-    pub(crate) fn admit<L: buffer::Layout>(pool: &ReceivePool<L>) -> Option<Self> {
+    pub(crate) fn admit(pool: &ReceivePool) -> Option<Self> {
         (pool.capacity() >= memory::Receive::CANARY).then_some(Self(()))
     }
 }

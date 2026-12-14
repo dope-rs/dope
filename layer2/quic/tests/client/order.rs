@@ -1,4 +1,5 @@
 use crate::common::peer::udp;
+use crate::common::suite::drive::try_deadline;
 use std::{array, mem, sync::Arc, time::Duration};
 
 use crate::common::{
@@ -38,7 +39,7 @@ use dope_test::harness::{
 };
 
 #[test]
-fn connects_before_stream() {
+fn dial_first() {
     let (signing, public) = peer::raw(0x7d).expect("raw identity");
     let server = Arc::new(signing.server().expect("server TLS"));
     let params = param::Set::builder()
@@ -69,11 +70,7 @@ fn connects_before_stream() {
         .try_drive(settings, |core, stop, [d1], seeds| {
             let (client, timeout) = {
                 let driver = core.driver();
-                let timeout = driver
-                    .driver_ref()
-                    .clock()
-                    .now()
-                    .try_add(Duration::from_secs(2))
+                let timeout = try_deadline(driver.driver_ref(), Duration::from_secs(2))
                     .expect("test deadline");
                 let paths = peers
                     .iter()

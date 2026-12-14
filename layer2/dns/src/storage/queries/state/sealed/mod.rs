@@ -8,7 +8,9 @@ pub(in crate::storage::queries) use active::Active;
 use crate::{
     lookup::error,
     storage::queries::{
-        Entry, ledger, state,
+        Entry, ledger,
+        ledger::waiting::{Action, Waiting},
+        state,
         state::{Branch, Request},
         tx,
     },
@@ -67,12 +69,12 @@ impl<'s, F, const N: usize> Row<'s, F, N> {
     pub(in crate::storage::queries) fn advance(
         &mut self,
         reg: &mut ledger::Registry<'s>,
-        step: impl FnOnce(
-            Active<'_, 's>,
-            &mut mem::raw::Storage<tx::Lease<'s>>,
-            &mut tx::Table<'s>,
-        ) -> Option<Branch<(), F, N>>,
-    ) -> Progress {
+        hard: time::Instant,
+        step: impl Action,
+    ) -> Progress
+    where
+        F: state::Select,
+    {
         let Branch::Active(request) = &mut self.value else {
             return Progress::Active;
         };
@@ -80,7 +82,12 @@ impl<'s, F, const N: usize> Row<'s, F, N> {
             request,
             live: &mut reg.live,
         };
-        let Some(next) = step(active, &mut self.transaction, &mut reg.ids) else {
+        let Some(next) = step.apply::<F, N>(Waiting {
+            active,
+            phase: &mut self.transaction,
+            ids: &mut reg.ids,
+            hard,
+        }) else {
             return Progress::Active;
         };
         let end = match next {
@@ -103,17 +110,44 @@ impl<'s, F, const N: usize> Row<'s, F, N> {
         hard: time::Instant,
         retry: state::Retry,
         reg: &mut ledger::Registry<'s>,
-    ) {
-        let entry = self.entry;
-        self.advance(reg, |active, grant, ids| {
-            if active.request.deadline > now {
-                return None;
-            }
-            match grant.occupied() {
-                Some(grant) => ids.release(grant.take().0),
-                None => entry.clear(ledger::Pending::id(active.request.stream())),
-            }
-            Some(active.failed(retry, hard, now, error::Kind::Timeout))
-        });
+    ) where
+        F: state::Select,
+    {
+        self.advance(
+            reg,
+            hard,
+            Expire {
+                entry: self.entry,
+                now,
+                retry,
+            },
+        );
+    }
+}
+
+struct Expire<'s> {
+    entry: Entry<'s>,
+    now: time::Instant,
+    retry: state::Retry,
+}
+
+impl Action for Expire<'_> {
+    fn apply<F: state::Select, const N: usize>(
+        self,
+        wait: Waiting<'_, '_>,
+    ) -> Option<Branch<(), F, N>> {
+        if wait.active.request.deadline > self.now {
+            return None;
+        }
+        match wait.phase.occupied() {
+            Some(grant) => wait.ids.release(grant.take().0),
+            None => self
+                .entry
+                .clear(ledger::Pending::id(wait.active.request.stream())),
+        }
+        Some(
+            wait.active
+                .failed(self.retry, wait.hard, self.now, error::Kind::Timeout),
+        )
     }
 }

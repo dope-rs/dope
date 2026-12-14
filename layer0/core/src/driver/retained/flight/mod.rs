@@ -141,7 +141,7 @@ pub struct Capacity(usize);
 
 /// Typed flight-group requirements retained until their shared preparation.
 pub struct Need<Tags, const GROUPS: usize = 1, B = ()> {
-    caps: [Capacity; GROUPS],
+    caps: [usize; GROUPS],
     tags: marker::PhantomData<(Tags, B)>,
 }
 
@@ -193,40 +193,26 @@ impl Capacity {
         let capacity = capacity.count().get();
         Self(if capacity < MAX { capacity } else { MAX })
     }
-
-    pub(crate) const fn get(self) -> usize {
-        self.0
-    }
 }
 
 impl<Tag: route::Tag> Need<Tag> {
     pub const fn new(cap: Capacity) -> Self {
         Self {
-            caps: [cap],
+            caps: [cap.0],
             tags: marker::PhantomData,
         }
     }
-}
 
-impl<Tag: route::Tag> Need<Tag> {
     pub fn with_tail<B>(self) -> Need<Tag, 1, B> {
         Need {
             caps: self.caps,
             tags: marker::PhantomData,
         }
     }
-}
 
-impl<A: route::Tag> Need<A> {
-    pub fn pair<C: route::Tag, B>(self, other: Need<C, 1, B>) -> Need<(A, C), 2, B> {
-        let Self {
-            caps: [first],
-            tags: marker::PhantomData,
-        } = self;
-        let Need {
-            caps: [second],
-            tags: marker::PhantomData,
-        } = other;
+    pub fn pair<C: route::Tag, B>(self, other: Need<C, 1, B>) -> Need<(Tag, C), 2, B> {
+        let [first] = self.caps;
+        let [second] = other.caps;
         Need {
             caps: [first, second],
             tags: marker::PhantomData,
@@ -236,24 +222,12 @@ impl<A: route::Tag> Need<A> {
 
 impl<A: route::Tag, B: route::Tag> Need<(A, B), 2> {
     pub fn push<C: route::Tag>(self, other: Need<C>) -> Need<(A, B, C), 3> {
-        let Self {
-            caps: [first, second],
-            tags: marker::PhantomData,
-        } = self;
-        let Need {
-            caps: [third],
-            tags: marker::PhantomData,
-        } = other;
+        let [first, second] = self.caps;
+        let [third] = other.caps;
         Need {
             caps: [first, second, third],
             tags: marker::PhantomData,
         }
-    }
-}
-
-impl<Tags, const GROUPS: usize, B> Need<Tags, GROUPS, B> {
-    const fn into_caps(self) -> [Capacity; GROUPS] {
-        self.caps
     }
 }
 

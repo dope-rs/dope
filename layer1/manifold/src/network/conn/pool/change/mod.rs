@@ -29,15 +29,18 @@ use dope_core::{
         self,
         life::{self, finish::Finish},
         retained::flight,
-        route::{
-            self, Identity, lease,
-            table::{self, conn},
-        },
+        route::{self, Identity, lease, table::conn},
     },
 };
 use dope_net::{ConfigError, Resource};
 use o3::{
-    depot::arena::{pool::recycle, slab::sibling},
+    depot::{
+        arena::{
+            pool::recycle,
+            slab::{external, sibling},
+        },
+        capacity::Count,
+    },
     mem::slot,
 };
 
@@ -135,7 +138,9 @@ impl<'d, ID: Identity, B, K: Copy, const IOV: usize, D: demand::Mode, O>
         R: Prepare<'w, 'd, ID, W>,
     {
         let capacity = self.capacity;
-        let slab = table::Slab::try_new(capacity.into()).map_err(Resource::Allocation)?;
+        let slab = sibling::Table::new(
+            external::Exclusive::try_new(capacity.entries()).map_err(Resource::Allocation)?,
+        );
         let tail = pool::Tail::<'w, 'd, ID, W, M>::try_new(capacity)?;
         let receive = driver.receive();
         let runtime = end.try_runtime(domain::Limits {
@@ -164,7 +169,7 @@ impl<'d, ID: Identity, B, K: Copy, const IOV: usize, D: demand::Mode, O>
     }
 }
 
-type Paired<'w, 'd, ID, W, S, M, B, K, D, O, C, N, X> = table::Slab<
+type Paired<'w, 'd, ID, W, S, M, B, K, D, O, C, N, X> = pool::Slab<
     Row<'w, 'd, ID, W, S, N>,
     ID,
     (
@@ -217,7 +222,7 @@ where
     K: Copy,
     D: demand::Mode,
 {
-    pub(crate) fn capacity(&self) -> table::Capacity {
+    pub(crate) fn capacity(&self) -> Count {
         self.slab.capacity()
     }
 
@@ -235,7 +240,7 @@ where
                 keys: pool::Keyspace::new(driver.targets()),
                 driver,
                 flights,
-                slab: tail::Table { slab },
+                slab: tail::Table { rows: slab },
                 egress: storage::Storage::bind(driver, columns, self.flights.bind(stock)),
                 runtime: self.runtime,
                 pending: Queue::new(pending),

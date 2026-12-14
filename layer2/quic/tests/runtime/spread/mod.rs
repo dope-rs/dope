@@ -463,7 +463,7 @@ fn settled(marks: &mut Checkpoints, expected: [usize; 4]) {
 }
 
 #[test]
-fn redirects_in_turn() {
+fn rotate_turn() {
     let Some(shards) = spread(PLAIN, |server, shards| {
         for warm in 0..4_u8 {
             let client = socket();
@@ -547,7 +547,7 @@ fn redirects_in_turn() {
 }
 
 #[test]
-fn repeats_split_hello() {
+fn repeat_hello() {
     spread(PLAIN, |server, shards| {
         let scid = [0x61; 8];
         let original = [0x71; 8];
@@ -591,7 +591,7 @@ fn repeats_split_hello() {
 }
 
 #[test]
-fn expires_retry_memo() {
+fn expire_memo() {
     spread(PLAIN, |server, _| {
         let original = [0x72; 8];
         let scid = [0x62; 8];
@@ -618,7 +618,7 @@ fn expires_retry_memo() {
 }
 
 #[test]
-fn direct_accepts_first() {
+fn admit_direct() {
     let Some(workers) = routed(routing::Direct) else {
         return;
     };
@@ -652,7 +652,7 @@ fn addressed(server: SocketAddr) {
 }
 
 #[test]
-fn worker_loss_with_flight() {
+fn lose_wrk() {
     use crate::common::suite::peers::{cid, packet};
     use dope_test::harness::scenario::run;
     use routing::Socket as _;
@@ -698,7 +698,7 @@ fn worker_loss_with_flight() {
 }
 
 #[test]
-fn redirects_when_full() {
+fn reroute_full() {
     spread(Setup { rows: 1, ..PLAIN }, |server, shards| {
         let held: Vec<_> = (0..4_u8)
             .map(|index| {
@@ -724,7 +724,7 @@ fn redirects_when_full() {
 }
 
 #[test]
-fn honors_address_tokens() {
+fn honor_peer() {
     const ADDRESS: [u8; 32] = [0x7d; 32];
     let setup = Setup {
         tokens: Tokens::Address(ADDRESS),
@@ -765,7 +765,7 @@ fn honors_address_tokens() {
 }
 
 #[test]
-fn honors_plain_tokens() {
+fn honor_plain() {
     const ADDRESS: [u8; 32] = [0x7e; 32];
     let setup = Setup {
         rows: 3,
@@ -795,7 +795,7 @@ fn honors_plain_tokens() {
 }
 
 #[test]
-fn honors_pinned_shard() {
+fn pin_shard() {
     spread(PLAIN, |server, shards| {
         for entropy in [0xe0, 0xe1_u8] {
             let mut pinned = [entropy; routing::CONNECTION_ID_LEN];
@@ -813,7 +813,7 @@ fn honors_pinned_shard() {
 }
 
 #[test]
-fn refusals_keep_turn() {
+fn keep_turn() {
     const ADDRESS: [u8; 32] = [0x7f; 32];
     let setup = Setup {
         tokens: Tokens::Address(ADDRESS),
@@ -843,7 +843,7 @@ fn refusals_keep_turn() {
 }
 
 #[test]
-fn admits_behind_early_data() {
+fn admit_late() {
     spread(PLAIN, |server, shards| {
         let client = socket();
         let scid = [0x41; 8];
@@ -864,7 +864,7 @@ fn admits_behind_early_data() {
 }
 
 #[test]
-fn handshakes_balance() {
+fn balance_tls() {
     let Some(shards) = spread(PLAIN, |server, _| {
         let (_, key) = peer::raw(SEED).expect("server identity");
         let dial = client::Plan::<1>::new(

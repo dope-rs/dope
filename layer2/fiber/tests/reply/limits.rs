@@ -7,7 +7,7 @@ use dope_fiber::reply::{
 use crate::common::storage::replies::support::{capacity, limit};
 
 #[test]
-fn rejects_invalid_limits() {
+fn deny_layout() {
     let caps = capacity(2, 2, 2, 4, 4);
     assert_eq!(
         Layout::bounded(caps).expect("bounded layout").limit(),
@@ -64,7 +64,7 @@ fn rejects_invalid_limits() {
 }
 
 #[test]
-fn rejects_live_pressure() {
+fn deny_load() {
     use dope_fiber::reply::{
         recv,
         store::{Arena, LaneIndex, Push},

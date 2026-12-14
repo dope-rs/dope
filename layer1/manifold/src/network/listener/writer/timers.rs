@@ -27,7 +27,7 @@ type Entry<'a, 'd, ID> = pool::TimerEntry<'a, 'd, ID, Kind, Lane<'d>>;
 
 pub(in crate::network::listener) enum Event<'d, ID: Identity> {
     Updated,
-    Expired(pool::Parsed<'d, ID>, Kind),
+    Expired(route::Target<'d, ID>, Kind),
 }
 
 #[derive(Clone, Copy, Default)]

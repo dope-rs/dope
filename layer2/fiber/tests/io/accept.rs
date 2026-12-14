@@ -30,7 +30,7 @@ use crate::common::{
 };
 
 #[test]
-fn accept_exhaustion() {
+fn exhaust_pool() {
     use common::network::accept::Error;
     use dope::core::{Errno, io::socket::option::Period};
     use dope_test::turn::{self, Reach as _};
@@ -183,7 +183,7 @@ fn accept_exhaustion() {
 }
 
 #[test]
-fn completion_failure() {
+fn fail_accept() {
     use std::{net::SocketAddr, os::fd::AsFd as _};
 
     use dope::manifold::network::listener::AcceptError;

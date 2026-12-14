@@ -9,7 +9,7 @@ use dope_core::driver::schedule::ready::{
 use dope_test::harness::Executor;
 
 #[test]
-fn reuse_is_bounded() {
+fn limit_reuse() {
     Executor((), settings::Config::default())
         .try_clean(|core, _: &mut (), _| {
             let (_, life, schedule) = core.split();

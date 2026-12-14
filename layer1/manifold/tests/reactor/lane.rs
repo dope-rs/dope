@@ -12,7 +12,7 @@ use {
     std::{cell::Cell, mem, num::NonZero},
 };
 #[test]
-fn arena_keeps_lane_count() {
+fn bound_lanes() {
     let actual = NonZero::<usize>::MIN.saturating_add(u32::MAX as usize - 1);
     assert_eq!(lane::Count::MAXIMUM, actual.get() - 1);
     assert!(matches!(
@@ -22,7 +22,7 @@ fn arena_keeps_lane_count() {
 }
 
 #[test]
-fn drops_before_reuse() {
+fn drop_first() {
     let drops = &Cell::new(Some(0));
     region::Seed::scope(&mut (), |seed, ()| {
         let mut token = seed.token();

@@ -7,7 +7,6 @@ use o3::depot::{capacity, queue::pool};
 use std::mem::size_of;
 use std::num;
 pub(in crate::net) mod entry;
-pub(crate) mod result;
 mod state;
 pub(crate) mod table;
 

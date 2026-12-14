@@ -7,7 +7,7 @@ use crate::store::change::Changes;
 
 #[must_use = "a successful kqueue submission must commit its changelist"]
 #[repr(transparent)]
-pub struct Tail<'a, S: change::Slots>(pub(super) &'a mut Changes<S>);
+pub struct Tail<'a, S: change::Slots, const SPLIT: bool = false>(pub(super) &'a mut Changes<S>);
 
 /// A subslice retaining its original bounded changelist borrow.
 pub(crate) struct Batch<'a, S: change::Slots> {
@@ -17,23 +17,19 @@ pub(crate) struct Batch<'a, S: change::Slots> {
 
 impl<S: change::Slots> Tail<'_, S> {
     pub(crate) fn changes(&mut self) -> Batch<'_, S> {
-        Batch::new(&mut self.0.staged)
+        Batch::new(self.as_mut_slice())
     }
 
+    pub fn as_mut_slice(&mut self) -> &mut [libc::kevent] {
+        &mut self.0.staged
+    }
+}
+
+impl<S: change::Slots> Tail<'_, S, true> {
     /// There is at most one staged change per descriptor/filter. Partitioning
     /// those independent changes preserves the original membership commit proof.
     pub(crate) fn split(&mut self) -> (Batch<'_, S>, Batch<'_, S>) {
-        let staged = self.0.staged.as_mut_slice();
-        let mut deletes = 0;
-        for index in self.0.first_delete..staged.len() {
-            if staged[index].flags & libc::EV_DELETE != 0 {
-                if index != deletes {
-                    staged.swap(index, deletes);
-                }
-                deletes += 1;
-            }
-        }
-        let (deletes, updates) = staged.split_at_mut(deletes);
+        let (deletes, updates) = self.0.staged.split_at_mut(self.0.deletes);
         (Batch::new(deletes), Batch::new(updates))
     }
 }
@@ -56,13 +52,8 @@ impl<'a, S: change::Slots> Batch<'a, S> {
     }
 }
 
-impl<S: change::Slots> change::Tail for Tail<'_, S> {
-    fn as_mut_slice(&mut self) -> &mut [libc::kevent] {
-        self.0.first_delete = 0;
-        &mut self.0.staged
-    }
-
-    fn commit(self) {
+impl<S: change::Slots, const SPLIT: bool> Tail<'_, S, SPLIT> {
+    pub fn commit(self) {
         self.0.rows.remove(self.0.staged.len());
     }
 }

@@ -13,9 +13,7 @@ use dope_sys::{
         reactor::{complete, submit},
         socket::{self, accept, gso, option, option::fast, record},
     },
-    kernel,
-    memory::buffer,
-    probe,
+    kernel, probe,
     probe::{Probe, receive, session},
     ring::{
         cqe::{
@@ -27,7 +25,11 @@ use dope_sys::{
     },
     table::permit,
 };
-use o3::{base::marker::ThreadBound, buffer::storage, mem::Rejected};
+use o3::{
+    base::{marker::ThreadBound, num::bounded},
+    buffer::{bytes::bounded::MAX, storage},
+    mem::Rejected,
+};
 use reactor::{
     register::{Register, Sentinel},
     ring::{Ring, teardown::Resources, wait::Released},
@@ -35,7 +37,6 @@ use reactor::{
 };
 
 use crate::{
-    driver::poll::Poll,
     reactor::{buffers::cleanup::Cleanup, cq, op, types},
     sealed::WatchPath,
     sockets::Control,
@@ -44,8 +45,6 @@ use crate::{
 
 pub mod bpf;
 pub mod reactor;
-
-mod driver;
 
 mod error;
 mod system;
@@ -133,19 +132,20 @@ type Primary = create::Primary<
 type Fault<T> = create::Failure<map::Storage<kernel::Errno<error::Unmap>>, ProbeFault<T>>;
 
 type Removed = probe::Removed<Probe, Update>;
-type SetupError<'p, T, L, P> =
-    engine::Rejected<'p, P, (Removed, sq::Fixed), Resources<T, L, P>, Released<T, L, Removed>>;
+type Length = bounded::raw::U32<0, { MAX as u32 }>;
+type SetupError<'p, T, P> =
+    engine::Rejected<'p, P, (Removed, submit::Slot), Resources<T, P>, Released<T, Removed>>;
 type Unsupported = inspect::Unsupported<op::Code, kernel::Errno<error::Register<8>>>;
 type ProbeFault<T> = probe::Cause<Probe, Observed<T>, kernel::Errno<error::Enter>>;
 type Setup =
     session::Primary<kernel::Errno<error::Register<22>>, kernel::Errno<error::Register<23>>>;
-type Inspected<T, L> = session::Checked<
+type Inspected<T> = session::Checked<
     Probe,
     Observed<T>,
     kernel::Errno<error::Enter>,
     Buffer,
-    <<L as buffer::Receive>::Extent as buffer::Extent>::Length,
-    <<L as buffer::Receive>::Extent as buffer::Extent>::Capacity,
+    Length,
+    num::NonZero<u32>,
     receive::Failure<cq::Capacity, cq::Length>,
 >;
 
@@ -161,9 +161,4 @@ type Admission = prepare::Rejection<
 >;
 
 type Update = kernel::Errno<error::Register<6>>;
-type Refused<T, L> = error::Primary<
-    Probe,
-    Observed<T>,
-    <<L as buffer::Receive>::Extent as buffer::Extent>::Length,
-    <<L as buffer::Receive>::Extent as buffer::Extent>::Capacity,
->;
+type Refused<T> = error::Primary<Probe, Observed<T>, Length, num::NonZero<u32>>;

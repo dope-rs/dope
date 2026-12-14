@@ -16,7 +16,7 @@ use dope_quic::{
 use std::time::Duration;
 
 #[test]
-fn fin_before_prefix() {
+fn end_early() {
     relay::Events::try_run::<receive::Copied>(
         stream_options().expect("single gap slot"),
         Duration::from_secs(5),
@@ -36,12 +36,12 @@ fn fin_before_prefix() {
                 assert!(endpoint.handler().diagnostics.is_none());
                 assert_live(endpoint.connections(step.now()), handle, |mut conn| {
                     let stream = conn.registry().resolve_recv(id).expect("receive direction");
-                    let Some(bytes) = conn.receiver().recv(stream, ()) else {
+                    let (Some(bytes), eof) = conn.receiver().recv_eof(stream) else {
                         return false;
                     };
                     assert_eq!(bytes, b"abcdef");
-                    assert!(conn.registry().is_recv_eof(stream));
-                    assert!(conn.receiver().recv(stream, ()).is_none());
+                    assert!(eof);
+                    assert!(matches!(conn.receiver().recv_eof(stream), (None, true)));
                     true
                 })
             })
@@ -52,7 +52,7 @@ fn fin_before_prefix() {
 }
 
 #[test]
-fn reuses_full_indices() {
+fn reuse_full() {
     let params = param::Set::builder()
         .initial_data(4096)
         .stream_uni(2048)

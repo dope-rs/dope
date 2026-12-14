@@ -17,7 +17,7 @@ use {
 
 use o3::base::num::Epoch;
 #[test]
-fn settles_queue_and_flight() {
+fn settle_all() {
     for mode in [Mode::Queue, Mode::Flight] {
         let receiver =
             net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0)).expect("receiver bind failed");

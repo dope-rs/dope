@@ -37,7 +37,7 @@ use o3::{
 use crate::common::{
     contract::codec::{self, errors},
     manifold::client::{
-        Configure as _, Report,
+        Report, configured,
         finish::close::{
             Epoch,
             members::{Address, Net},
@@ -50,7 +50,7 @@ use crate::common::{
 };
 
 #[test]
-fn due_backoff_progresses() {
+fn retry_on_due() {
     use crate::common::manifold::{
         client::backoff::{Exhausted, Injection},
         root::Root,
@@ -64,7 +64,7 @@ fn due_backoff_progresses() {
     let backoff = Duration::from_millis(100);
     let plan = Plan::<KeyTag<0>, 2>::new(2, Spec::new(backoff, backoff).expect("retry bounds"))
         .expect("two connections");
-    let runtime = plan.configured().expect("client layout");
+    let runtime = configured(&plan).expect("client layout");
     let mut reports = Reports::<_>::new(runtime, [Id::fixed::<0>()]);
     let result = Executor((), runtime)
         .try_run(&mut reports, |session, domains, seed| {
@@ -130,7 +130,7 @@ fn due_backoff_progresses() {
 }
 
 #[test]
-fn stale_epoch_is_ignored() {
+fn ignore_stale() {
     const BACKOFF: Duration = Duration::from_secs(3);
 
     let server = TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("bind health endpoint");
@@ -191,7 +191,7 @@ fn stale_epoch_is_ignored() {
 }
 
 #[test]
-fn next_endpoint_connects() {
+fn advance_peer() {
     let bad = {
         let refused = TcpListener::bind("127.0.0.1:0").expect("reserve refused address");
         refused.local_addr().expect("read refused address")
@@ -204,7 +204,7 @@ fn next_endpoint_connects() {
     )
     .expect("connector capacity");
 
-    let config = plan.configured().expect("configure executor");
+    let config = configured(&plan).expect("configure executor");
     Executor::audit(config, [Id::fixed::<0>()], |runtime, domains, seed| {
         let target = Session::new(codec::Outbound);
         let log = target.log.clone();
@@ -242,7 +242,7 @@ fn next_endpoint_connects() {
 
 /// Successful connections and neutral lifetime rotations preserve endpoint selection order.
 #[test]
-fn recovery_keeps_turn() {
+fn keep_turn() {
     let servers =
         [(); 2].map(|()| TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("bind endpoint"));
     let addrs = servers
@@ -255,7 +255,7 @@ fn recovery_keeps_turn() {
     )
     .expect("two connections")
     .with_ttl(Positive::from_millis::<100>());
-    let config = plan.configured().expect("round robin resources");
+    let config = configured(&plan).expect("round robin resources");
     Executor::audit(config, [Id::fixed::<0>()], |runtime, domains, seed| {
         let target = Session::new(codec::Outbound);
         let log = target.log.clone();

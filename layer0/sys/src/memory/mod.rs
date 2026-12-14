@@ -11,31 +11,23 @@ pub mod buffer;
 mod cleanup;
 mod error;
 mod failure;
-mod sealed;
 pub use cleanup::Cleanup;
 pub use error::Error;
 pub use failure::Failure;
-pub(in crate::memory) use sealed::Sealed;
 
 /// The immutable layout retained by a native receive projection.
 pub trait Context {
-    type Layout: buffer::Layout;
-
-    fn layout(&self) -> Self::Layout;
+    fn layout(&self) -> Receive;
 }
 
-impl<L: buffer::Layout> Context for (native::raw::Address, L) {
-    type Layout = L;
-
-    fn layout(&self) -> L {
+impl Context for (native::raw::Address, Receive) {
+    fn layout(&self) -> Receive {
         self.1
     }
 }
 
-impl<L: buffer::Layout> Context for native::raw::Mapped<L> {
-    type Layout = L;
-
-    fn layout(&self) -> L {
+impl Context for native::raw::Mapped<Receive> {
+    fn layout(&self) -> Receive {
         *self.geometry()
     }
 }
@@ -79,6 +71,8 @@ impl Receive {
     pub const HEADER: usize = Self::PREFIX + addr::CAPACITY;
     pub const CANARY: NonZero<u32> = Width::fixed::<{ Self::HEADER + 1 }>().nonzero();
 
+    pub const PROBE: Self = Self::fixed::<2, { Self::CANARY.get() }>();
+
     pub const fn fixed<const COUNT: u16, const BYTES: u32>() -> Self {
         Self {
             slots: Entries::fixed::<COUNT>(),
@@ -99,18 +93,4 @@ impl native::raw::Geometry for Receive {
     fn width(self) -> Width {
         self.width
     }
-}
-
-impl buffer::Layout for Receive {}
-
-impl buffer::Receive for Receive {
-    type Extent = ();
-
-    fn limit(self) -> NonZero<u32> {
-        self.width.nonzero()
-    }
-}
-
-impl buffer::Canary for Receive {
-    const LAYOUT: Self = Self::fixed::<2, { Self::CANARY.get() }>();
 }

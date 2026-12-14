@@ -17,11 +17,7 @@ pub mod unix;
 use std::borrow::Borrow;
 
 use dope_core::{
-    driver::{
-        self,
-        retained::flight,
-        route::table::{self, bounds},
-    },
+    driver::{self, retained::flight, route::table::bounds},
     io::{
         fd::handles,
         socket::{
@@ -58,10 +54,6 @@ pub enum Resource {
 pub enum ConfigError {
     ReceiveLayout(pool::Error),
     ReceiveWidth(depot::Bounds),
-    PhysicalBelowLogical {
-        logical: table::Capacity,
-        physical: table::Capacity,
-    },
     RouteSegment(bounds::SegmentError),
     FlightCapacity(flight::ScaleError),
 }

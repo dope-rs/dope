@@ -19,22 +19,17 @@ use dope_sys::{
     table::registry,
 };
 
-use dope_test::{
-    harness::Executor,
-    reclaim::Reports,
-    setup::{profile, support::Targets as _},
-};
+use dope_test::{harness::Executor, reclaim::Reports, setup::support::Targets as _};
 
 use crate::common::driver::Quiesce as _;
 use crate::common::driver::accept::{Capture, Next, Owner};
 
 type Route = KeyTag<0, kind::Accept>;
 
-const CONFIG: Config =
-    Config::for_profile::<profile::Datagram<2, 8>>().with_files(FileSlots::fixed::<1, 16>());
+const CONFIG: Config = crate::common::UDP_CFG.with_files(FileSlots::fixed::<1, 16>());
 
 #[test]
-fn failure_provenance() {
+fn trace_error() {
     let errno = dope_core::Errno::INVALID_ARGUMENT;
     let failure = Failure::from(Error::Setup(Setup::nonblock(Nonblock::Get(errno))));
     assert_eq!(
@@ -77,7 +72,7 @@ fn failure_provenance() {
 }
 
 #[test]
-fn pending_accept_identity() {
+fn keep_pending() {
     let mut reports = Reports::new(CONFIG, [Route::ROUTE]);
     Executor((), CONFIG)
         .try_run(&mut reports, |core, _: &mut (), _| {
@@ -199,7 +194,7 @@ fn pending_accept_identity() {
 }
 
 #[test]
-fn terminal_accept_identity() {
+fn keep_final() {
     use dope_core::io::fd::handles::Descriptor;
     use std::cell::Cell;
 
@@ -317,7 +312,7 @@ fn terminal_accept_identity() {
 }
 
 #[test]
-fn installed_owner_retires() {
+fn retire_owner() {
     use std::time::Duration;
 
     let mut reports = Reports::new(CONFIG, [Route::ROUTE]);
@@ -373,7 +368,7 @@ fn installed_owner_retires() {
 }
 
 #[test]
-fn retires_partial_request() {
+fn stop_partial() {
     use crate::common::{
         contract::reclaim::Canceled,
         driver::{Native as _, Received, accept::Accepted},

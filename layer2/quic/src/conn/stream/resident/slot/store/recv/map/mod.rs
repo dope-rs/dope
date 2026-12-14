@@ -1,38 +1,39 @@
+use crate::conn::output::{control, delivery};
 use crate::conn::scope::Access;
 use crate::conn::stream::event::queue::readable;
 use crate::conn::stream::resident::slot::store::recv;
 use crate::conn::stream::resident::{
     self,
-    slot::{self, plane, store},
+    slot::{self, store},
 };
 use crate::conn::stream::state::receive::credits;
-use crate::conn::stream::state::resident::events;
-use crate::conn::stream::state::resident::table::Table;
+use crate::conn::stream::state::resident::{events, sides, table::Table};
 use crate::conn::stream::{
     Streams,
     recv::credit,
-    state::{State, streams},
+    state::{Local, State, receive, streams},
 };
 use crate::conn::{self, id, life::options};
 use crate::stream::{Projection, Recv};
 use crate::wire::varint::VarInt;
-use crate::wire::{ranges::inserts, stream};
+use crate::wire::{
+    ranges::inserts,
+    stream::{self, Id},
+};
+use entries::Attached;
 use o3::alloc;
+use recv::state::Signal;
 use std::{mem, num::NonZero};
 
-pub(in crate::conn) use active::Active;
 pub(in crate::conn) use entries::{Occupied, Resolved, Slot};
 pub(in crate::conn) use loans::{Credit, Held};
 pub(crate) use sealed::queue::Queue;
-pub(in crate::conn) use slots::Slots;
 pub(in crate::conn) use storage::Storage;
 
-mod active;
 mod entries;
 mod loans;
 mod recycle;
 mod sealed;
-mod slots;
 mod storage;
 pub(crate) mod views;
 
@@ -68,8 +69,7 @@ impl Limit {
 }
 
 pub(in crate::conn) struct Map<B: Recv> {
-    pub(in crate::conn::stream) core:
-        store::Pool<Side, recv::Entry<B>, Option<readable::Handle>, plane::HeadOnly>,
+    pub(in crate::conn::stream) core: store::Pool<recv::Entry<B>>,
     pub(in crate::conn::stream) meta: credits::Meta,
 }
 
@@ -80,10 +80,7 @@ impl<B: Recv> Map<B> {
         meta: credits::Meta,
     ) -> Result<Self, alloc::Error> {
         Ok(Self {
-            core: store::Pool {
-                storage: slot::Table::try_new(capacity.0, ranges.get())?,
-                plane: plane::HeadOnly::default(),
-            },
+            core: store::Pool::try_new(capacity.0, ranges.get())?,
             meta,
         })
     }
@@ -93,17 +90,70 @@ impl<B: Recv> Map<B> {
     }
 
     pub(in crate::conn) fn discard(&mut self) {
-        for row in self.core.storage.nodes.writes() {
+        for row in self.core.nodes.writes() {
             let mut view = views::Write { row };
             view.clear();
             view.entry().buffer.assembled = B::Ready::default();
         }
     }
 
-    pub(in crate::conn) fn parts(&mut self) -> Slots<'_, B> {
-        Slots {
-            core: &mut self.core,
+    pub(in crate::conn) fn available(&self) -> usize {
+        self.core.available()
+    }
+
+    pub(in crate::conn) fn get(&mut self, id: Id, registry: &Table) -> Option<Occupied<'_, B>> {
+        self.at(registry.find::<false>(id)?.1)
+    }
+
+    pub(in crate::conn) fn try_get(
+        &mut self,
+        local: resident::Local,
+        table: &Table,
+    ) -> Result<Option<Occupied<'_, B>>, resident::Stale> {
+        Ok(table
+            .try_slot::<false>(local)?
+            .and_then(|slot| self.at(slot)))
+    }
+
+    pub(in crate::conn) fn prepared<'a>(
+        &'a mut self,
+        id: Id,
+        key: Option<resident::Key>,
+        registry: &'a mut Table,
+    ) -> Slot<'a, B> {
+        let Some((side, index)) = sides::State::new(registry).prepared(id, key) else {
+            return Slot::Vacant;
+        };
+        match self.at(index) {
+            Some(slot) => Slot::Occupied(Attached { slot, side }),
+            None => Slot::Unavailable,
         }
+    }
+
+    pub(in crate::conn) fn bind<'a>(
+        &'a mut self,
+        id: Id,
+        side: sides::Entry<'a, false>,
+    ) -> Option<Attached<'a, B>> {
+        let (slot, side) = match side {
+            sides::Entry::Occupied(side, index) => (self.at(index)?, side),
+            sides::Entry::Vacant(side) => {
+                let Some(entry) = self.core.insert(id, ()) else {
+                    side.release();
+                    return None;
+                };
+                let side = side.bind(entry.handle());
+                (Occupied { entry }, side)
+            }
+            sides::Entry::Unavailable => return None,
+        };
+        Some(Attached { slot, side })
+    }
+
+    fn at(&mut self, slot: u32) -> Option<Occupied<'_, B>> {
+        Some(Occupied {
+            entry: self.core.bind_at(slot)?,
+        })
     }
 
     fn retained(&mut self, handle: Handle) -> Occupied<'_, B> {
@@ -122,7 +172,7 @@ impl<B: Recv> Map<B> {
     }
 
     pub(in crate::conn) fn current(&self, slot: u32) -> Option<Resolved<'_, B>> {
-        let entry = self.core.storage.nodes.view(slot as usize)?;
+        let entry = self.core.nodes.view(slot as usize)?;
         (!entry.get().vacancy.is_free()).then_some(Resolved { entry })
     }
 
@@ -154,8 +204,42 @@ impl<B: Recv> Map<B> {
         Delivery::Applied
     }
 
-    pub(in crate::conn) fn front(&mut self) -> Option<Active<'_, B>> {
-        self.core.front().map(|inner| Active { inner })
+    pub(in crate::conn) fn drain(
+        &mut self,
+        local: stream::Initiator,
+        admit: &Local,
+        limits: &receive::Limits,
+        ctrl: &mut control::State,
+        left: usize,
+    ) -> Result<(), control::Admission> {
+        let allowed = admit.all_allowed();
+        for _ in 0..self.core.work().min(left) {
+            let Some(mut row) = self.core.front() else {
+                break;
+            };
+            let id = row.id();
+            let relative = streams::Relative::new(id, local);
+            if !allowed && !admit.allows(relative) {
+                row.move_to_back();
+                continue;
+            }
+            let signal = if let Signal::Stop(code) = row.get_mut().state.signal {
+                Signal::Stopped(
+                    ctrl.storage
+                        .try_insert(delivery::Control::StopSending(id, code))?,
+                )
+            } else {
+                let handle = Handle::from_storage(row.handle());
+                let limit = row.get_mut().state.credit.desired(limits.credit(relative));
+                Signal::Limit(Some(
+                    ctrl.storage
+                        .try_insert(delivery::Control::MaxStreamData(id, handle, limit))?,
+                ))
+            };
+            row.get_mut().state.signal = signal;
+            row.complete();
+        }
+        Ok(())
     }
 
     pub(in crate::conn) fn wake(&mut self) {
@@ -191,23 +275,20 @@ pub(in crate::conn::stream) fn release<
         let id = slot.id();
         let base = starts.credit(streams::Relative::new(id, local));
         let free = bytes.get() as u64;
-        let retired = slot.finish(base, free, ctrl, table, events);
-        state.finish_recv::<CONNECTION>(free, retired, ctrl);
+        let done = slot.finish::<false>(base, free, ctrl, table, events);
+        state.finish_recv::<CONNECTION>(free, done.break_value(), ctrl);
     }
 }
 
 const _: () = {
-    assert!(mem::size_of::<slot::Id<Side>>() == mem::size_of::<u64>());
-    assert!(!mem::needs_drop::<slot::Id<Side>>());
     assert!(mem::size_of::<Handle>() == mem::size_of::<u64>());
     assert!(mem::size_of::<Option<Handle>>() == mem::size_of::<u64>());
     assert!(!mem::needs_drop::<Handle>());
 };
 const _: () = assert!(
     std::mem::size_of::<Map<Vec<u8>>>()
-        == std::mem::size_of::<
-            store::Pool<Side, recv::Entry<Vec<u8>>, Option<readable::Handle>, plane::HeadOnly>,
-        >() + std::mem::size_of::<credits::Meta>()
+        == std::mem::size_of::<store::Pool<recv::Entry<Vec<u8>>>>()
+            + std::mem::size_of::<credits::Meta>()
 );
 
 type Row<B> = slot::Node<recv::Entry<B>, Option<readable::Handle>>;

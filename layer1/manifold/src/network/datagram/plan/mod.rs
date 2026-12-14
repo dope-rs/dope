@@ -4,7 +4,7 @@ use std::{marker, mem, num};
 use dope_core::driver::{
     self,
     retained::flight,
-    route::{self, Identity, lease, table},
+    route::{self, Identity, lease},
     settings::{self, claim, demands},
 };
 use o3::{
@@ -20,37 +20,27 @@ use crate::{
     },
 };
 
-pub(in crate::network::datagram) mod bounds;
+mod bounds;
 
-pub(in crate::network::datagram) enum Invalid {
-    Zero,
-    Route(table::Invalid),
-}
+type Pending = bounds::Count<false>;
+type Flights = bounds::Count<true>;
 
 /// Validated bounds for one datagram endpoint.
 #[derive(Clone, Copy)]
 pub struct Config<R = Option<num::NonZero<usize>>> {
-    pending_sends: bounds::Pending,
+    pending_sends: Pending,
     retained_send_bytes: usize,
-    in_flight_sends: bounds::Flights,
+    in_flight_sends: Flights,
     retained_receive: R,
 }
 
 impl<R: Default> Config<R> {
     /// Validates progress-capable pending and in-flight bounds.
     pub fn new(pending: usize, bytes: usize, flight: usize) -> Result<Self, crate::ConfigError> {
-        let pending = bounds::Pending::try_from(pending).map_err(|error| match error {
-            Invalid::Zero => crate::ConfigError::DatagramPendingZero,
-            Invalid::Route(cause) => crate::ConfigError::DatagramPendingCapacity(cause),
-        })?;
-        let flight = bounds::Flights::try_from(flight).map_err(|error| match error {
-            Invalid::Zero => crate::ConfigError::DatagramFlightZero,
-            Invalid::Route(cause) => crate::ConfigError::DatagramFlightCapacity(cause),
-        })?;
         Ok(Self {
-            pending_sends: pending,
+            pending_sends: Pending::try_from(pending)?,
             retained_send_bytes: bytes,
-            in_flight_sends: flight,
+            in_flight_sends: Flights::try_from(flight)?,
             retained_receive: R::default(),
         })
     }

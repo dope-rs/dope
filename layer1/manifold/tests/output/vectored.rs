@@ -13,7 +13,7 @@ use {
 };
 
 #[test]
-fn returns_owners_in_order() {
+fn yield_fifo() {
     let pair = [NonEmpty::fixed(b"ab"), NonEmpty::fixed(b"cdef")];
     run::<true, false>(&pair, Some(b"abcdef"));
     run::<true, false>(

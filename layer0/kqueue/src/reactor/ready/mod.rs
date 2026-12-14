@@ -6,17 +6,18 @@ use crate::{
 };
 use dope_sys::io::reactor::ready::Failure;
 
-pub mod delivery;
-mod poll;
 pub mod store;
+use crate::reactor::watch::Poll;
 
-pub use poll::Poll;
-
-pub(crate) fn acquire<'a, S: table::Slots, P: Poll<S>, const FILTER: i16>(
+pub(crate) fn acquire<
+    'a,
+    S: table::Slots,
+    F: Failure<Index = S::Index, Missing = S::Missing, Operation = ()>,
+    const FILTER: i16,
+>(
     files: &'a mut Files<S>,
-    poll: &mut P,
+    poll: &mut Poll<S, F>,
     slot: S::Physical,
-    op: <P::Failure as Failure>::Operation,
 ) -> Option<(fd::BorrowedFd<'a>, Interest<'a, S, FILTER>)> {
     if poll.is_failed() {
         return None;
@@ -25,7 +26,7 @@ pub(crate) fn acquire<'a, S: table::Slots, P: Poll<S>, const FILTER: i16>(
         Ok(file) => Some(file),
         Err(error) => {
             poll.fail(match error {
-                Error::Missing(cause) => P::Failure::missing(op, cause),
+                Error::Missing(cause) => F::missing((), cause),
                 Error::Index(error) => error.into(),
             });
             None

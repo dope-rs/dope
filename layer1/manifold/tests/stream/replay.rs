@@ -27,7 +27,7 @@ use dope_test::{
 };
 
 #[test]
-fn replays_owner() {
+fn reuse_owner() {
     let closed = Gate::new();
     let done = Gate::new();
     let seen = Rc::new(Trace::new());
@@ -62,7 +62,7 @@ fn replays_owner() {
 }
 
 #[test]
-fn replay_preserves_wake() {
+fn keep_wake() {
     let state = State::default();
 
     let config = One::driver().expect("listener layout");

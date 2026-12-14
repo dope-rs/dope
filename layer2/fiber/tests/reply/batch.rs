@@ -1,6 +1,5 @@
+use crate::common::runtime::profile::THROUGHPUT;
 use dope::core::driver::schedule::ready::Readiness;
-use dope::core::driver::settings::Config;
-use dope::manifold::timing::Throughput;
 use dope_fiber::reply::retain::Reservation;
 use dope_fiber::reply::{Work, layout::Layout, recv::Accepted, usage};
 use dope_fiber::reply::{
@@ -8,7 +7,6 @@ use dope_fiber::reply::{
     store::{Arena, LaneIndex, Pending, Push},
 };
 use dope_fiber::task::context::Context;
-use dope_test::harness::Executor;
 use dope_test::turn::Harness;
 use o3::base::cell::region;
 use std::{num::NonZero, ptr, task::Poll};
@@ -19,7 +17,7 @@ use crate::common::storage::replies::{
 };
 
 #[test]
-fn refunds_unpublished() {
+fn refund_drop() {
     let bytes = b"sample";
     region::Seed::scope(&mut (), |seed, ()| {
         let Setup(mut token, mut issue, seed) = Setup::new(seed);
@@ -68,13 +66,13 @@ fn refunds_unpublished() {
 }
 
 #[test]
-fn wakes_by_acceptance() {
+fn wake_taken() {
     use o3::buffer::{View, hold, resident, storage::Owned};
     use o3::mem::rc;
 
     let values = Drops::new();
     let failures = Drops::new();
-    Executor((), Config::for_profile::<Throughput>())
+    THROUGHPUT
         .try_clean(|core, domain: &mut resident::Domain, seed| {
             let data = View::new(b"sample".as_slice());
             let (seed, funds) = seed.split();
@@ -230,7 +228,7 @@ fn wakes_by_acceptance() {
 }
 
 #[test]
-fn drains_visited() {
+fn drain_prefix() {
     for stop in [2, 4] {
         let source = Drops::new();
         region::Seed::scope(&mut (), |seed, ()| {

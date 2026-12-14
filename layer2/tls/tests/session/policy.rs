@@ -10,7 +10,7 @@ use dope_tls::tls::client::Plan;
 use rustls::{HandshakeKind, client::Resumption, server::ServerSessionMemoryCache};
 
 #[test]
-fn cloned_plan_policy() -> impl Termination {
+fn clone_policy() -> impl Termination {
     let key = Identity::from_seed(&SEED).expect("server identity");
     let pubkey = key.public_key();
     let mut server = key.server().expect("server config");

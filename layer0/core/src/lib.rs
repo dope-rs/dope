@@ -18,8 +18,7 @@ pub mod topology;
 pub use dope_sys::{self, Errno};
 use dope_sys::{
     engine::{self, Port},
-    io::reactor::complete,
-    memory::Receive,
+    io::reactor::{complete, submit::Slot},
     ring::cqe::{flags::Flags, outcome::Outcome},
     table::{permit, token},
 };
@@ -34,19 +33,16 @@ type Regions<'d> = (
 );
 type Token = token::Encoded<Context>;
 type Observed = complete::Parts<Token, Outcome, Flags>;
-type Pool = <Backend as engine::raw::Native>::Pool<Receive>;
-type Ring = <Backend as engine::raw::Native>::Ring<Token, Receive>;
+type Pool = <Backend as engine::Native>::Pool;
+type Ring = <Backend as engine::Native>::Ring<Token>;
 type Reject = <Ring as Port<Token>>::Reject;
-type Stopped = <Backend as engine::raw::Native>::Stopped<Token, Receive>;
+type Stopped = <Backend as engine::Native>::Stopped<Token>;
 type Vacancy<'a> = <<Ring as Port<Token>>::Queue<'a> as engine::Queue<'a, Token>>::Vacancy;
-type Update = <Backend as engine::raw::Native>::Update;
-type Primary = <Backend as engine::raw::Native>::Refuse<Token, Receive>;
-type Resources = <Backend as engine::raw::Native>::Kept<Token, Receive>;
-type Released = <Backend as engine::raw::Native>::Freed<Token, Receive>;
-type ReleasePrimary = (
-    <Backend as engine::raw::Native>::Removed,
-    <Backend as engine::raw::Native>::Slot,
-);
+type Update = <Backend as engine::Native>::Update;
+type Primary = <Backend as engine::Native>::Refuse<Token>;
+type Resources = <Backend as engine::Native>::Kept<Token>;
+type Released = <Backend as engine::Native>::Freed<Token>;
+type ReleasePrimary = (<Backend as engine::Native>::Removed, Slot);
 type Unmap = <Engine as Spec>::Unmap;
 type Permits = <Backend as permit::Source>::Queue<Epoch, links::Index>;
 type CancelRejection = <Engine as Spec>::Reject;

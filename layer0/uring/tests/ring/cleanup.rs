@@ -23,14 +23,16 @@ use dope_sys::{
     Errno,
     engine::{Port as _, Queue as _, shutdown},
     io::{Close as _, Retry as _, reactor::submit},
-    memory::Receive,
     ring::{
         create,
         map::{self, Unmap as _},
     },
 };
 use dope_uring::Backend;
-use dope_uring::reactor::ring::{teardown, wait};
+use dope_uring::reactor::{
+    Held,
+    ring::{teardown, wait},
+};
 use o3::mem::slot::Vacant;
 
 use crate::common::{
@@ -44,8 +46,7 @@ use crate::common::{
 
 type Token = Encoded<Host>;
 use dope_sys::ring::create::Primary;
-type Resources<P> = teardown::Resources<Token, Receive, P>;
-type Target = <Backend as submit::Control>::Target;
+type Resources<P> = teardown::Resources<Token, P>;
 
 #[test]
 fn retire_owner() {
@@ -177,7 +178,7 @@ fn retire_owner() {
 }
 
 #[test]
-fn reserves_terminal_slot() {
+fn reserve_last() {
     use crate::common::cleanup::backend::{Open, Owner};
     use dope_uring::reactor::register::Sentinel;
     use o3::base::num::bounded::raw::U32;
@@ -193,9 +194,9 @@ fn reserves_terminal_slot() {
 }
 
 #[test]
-fn full_table() {
+fn fill_table() {
     use dope::core::driver::{route::indices::SlotIndex, settings::FileSlots};
-    use dope_sys::io::reactor::submit::Target as _;
+
     use o3::base::num::bounded;
 
     assert_eq!(FileSlots::per_worker(usize::MAX), (1 << 20) - 1);
@@ -211,7 +212,7 @@ fn full_table() {
     let mut ring = Host::try_ring().expect("file table ring");
     ring.prepare(files, Some(range))
         .expect("file table and range");
-    let last = Target::from_le([0, 1, 0]);
+    let last = submit::Slot::from_le([0, 1, 0]);
     let (first, second) = net::UnixStream::pair().expect("distinct descriptors");
     for socket in [first, second] {
         let occupied = ring
@@ -227,12 +228,12 @@ fn full_table() {
 #[test]
 fn probe_faults() {
     use crate::common::cleanup::backend::{Open, Owner};
-    use dope_sys::{engine::raw::Native, probe::Cause, ring::prepare::inspect::Unsupported};
+    use dope_sys::{engine::Native, probe::Cause, ring::prepare::inspect::Unsupported};
 
     for opcode in [true, false] {
         Join::scope(
             move || {
-                let primary: <Backend as Native>::Refuse<Token, Receive> = if opcode {
+                let primary: <Backend as Native>::Refuse<Token> = if opcode {
                     let mut ring = Host::try_ring().expect("probe reference ring");
                     Filter::Probe.install().expect("empty opcode probe");
                     let failure = ring.inspect().err().expect("unsupported opcode");
@@ -274,7 +275,7 @@ fn probe_faults() {
 }
 
 #[test]
-fn retains_setup_primary() {
+fn keep_setup() {
     use dope_sys::memory::Cleanup as _;
 
     let (reported, faults) = Failure::try_inject(|| {
@@ -294,8 +295,8 @@ fn retains_setup_primary() {
 }
 
 #[test]
-fn retains_resource_primary() {
-    use dope_sys::memory::{self, buffer::canary::Storage as _};
+fn keep_fault() {
+    use dope_sys::memory;
     use dope_uring::reactor::buffers::probe::Canary;
 
     let primary = Primary::Memory(memory::Error::Length {
@@ -304,7 +305,8 @@ fn retains_resource_primary() {
     });
     for buffered in [false, true] {
         let ring = Host::try_ring().expect("cleanup ring");
-        let canary = buffered.then(|| Canary::<Receive>::new().expect("mapped canary"));
+        let canary =
+            buffered.then(|| Canary::try_new(memory::Receive::PROBE).expect("mapped canary"));
         let (reported, attempts) = Failure::try_inject(|| {
             let mut place = MaybeUninit::uninit();
             let slot = Vacant::new(&mut place);
@@ -329,8 +331,7 @@ fn retains_resource_primary() {
 }
 
 #[test]
-fn retains_removed_slot() {
-    use dope_sys::io::reactor::submit::Target as _;
+fn keep_removed() {
     use o3::base::num::bounded;
 
     Join::scope(
@@ -340,7 +341,7 @@ fn retains_removed_slot() {
                 .sparse_files(bounded::raw::U32::<1, { u32::MAX }>::exact::<2>())
                 .expect("removal file table");
             let sockets = net::UnixStream::pair().expect("removal socket pair");
-            let slot = Target::from_le([0; 3]);
+            let slot = submit::Slot::ZERO;
             let file = ring
                 .registry()
                 .occupy(slot, sockets.0.as_fd())
@@ -353,10 +354,11 @@ fn retains_removed_slot() {
                 .expect("removal denied");
             assert_eq!(failed.failure.code().get(), libc::EPERM);
             let (reported, faults) = Failure::try_inject(|| {
-                let state =
-                    wait::Released::<Token, Receive, _>::raw(ring, failed.file, failed.failure)
-                        .err()
-                        .expect("file removal unmap failure");
+                let closed = Held::new(ring, failed.file)
+                    .try_close()
+                    .err()
+                    .expect("file removal unmap failure");
+                let state = wait::Released::<Token, _>::raw(closed, failed.failure);
                 let mut place = MaybeUninit::uninit();
                 let state = Vacant::new(&mut place).insert(state);
                 Failure::retry(state, (failed.failure, slot))
@@ -372,7 +374,7 @@ fn retains_removed_slot() {
 }
 
 #[test]
-fn close_frees_registration() {
+fn free_rec() {
     for attempt in 0..128 {
         let ring = try_create::<u64, 8, 16>(false).expect("ring fixture");
         let mut place = MaybeUninit::uninit();
@@ -387,7 +389,7 @@ fn close_frees_registration() {
 }
 
 #[test]
-fn release_keeps_mappings() {
+fn keeps_maps() {
     for denied in [true, false] {
         Join::scope(
         move || {
@@ -435,7 +437,7 @@ fn release_keeps_mappings() {
 }
 
 #[test]
-fn close_modes() {
+fn close_both() {
     use std::{cell::Cell, time::Duration};
 
     use crate::common::{
@@ -443,15 +445,13 @@ fn close_modes() {
         options::Options,
     };
     use dope_sys::{
-        engine::admit::{self, Chain, Service as _},
+        engine::admit::{Chain, Service as _},
         io::{reactor::submit::Control as _, socket::option},
-        table::{reclaim::Kind, token::Codec},
+        table::reclaim::Kind,
     };
-    use o3::depot::{capacity::Limit, raw::Proof};
+    use o3::depot::capacity::Limit;
 
-    let owner = Owner::try_ready().expect("tuning ring");
-    let (mut owner, auth) =
-        admit::Authority::install(unsafe { Proof::initialized(admit::Boot(owner, Host)) });
+    let mut owner = Owner::try_ready().expect("tuning ring");
     let capacity = Owner::config().submit.get();
     let tune = Owner::tune();
     let wait = Some(Duration::from_secs(1));
@@ -472,7 +472,11 @@ fn close_modes() {
             rest: &[],
         };
         let values = [Cell::new(0)];
-        Chain::submit(auth.issue((ready, Token::tuning(tune), (&values, options, Owner::SLOT))));
+        Chain::submit(owner.auth.issue((
+            ready,
+            Token::tuning(tune),
+            (&values, options, Owner::SLOT),
+        )));
         owner.ring.submit().expect("publish option");
         owner
             .ring
@@ -521,7 +525,7 @@ fn close_modes() {
 }
 
 #[test]
-fn native_wait_errors() {
+fn report_wait() {
     use dope_sys::ring::enter::Poll;
 
     use crate::common::cleanup::backend::Owner;

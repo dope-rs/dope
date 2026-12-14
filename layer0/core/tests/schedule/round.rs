@@ -1,3 +1,4 @@
+use crate::common::UDP_CFG;
 use dope_core::executor::root::Runner as _;
 
 use std::{cell::Cell, time::Duration};
@@ -5,20 +6,17 @@ use std::{cell::Cell, time::Duration};
 use dope_core::{
     driver::{
         route::{KeyTag, indices::SlotIndex},
-        schedule, settings,
+        schedule,
     },
     executor::session,
 };
 use dope_test::harness::Executor;
 
 use crate::common::wake::{Action, Ready, Seen, Storm};
-use dope_test::setup::{
-    profile,
-    support::{Configure as _, Targets as _},
-};
+use dope_test::setup::support::{Configure as _, Targets as _};
 
 #[test]
-fn ready_turn_contracts() {
+fn order_ready() {
     for (action, size, initial, expected) in [
         (Action::Coalesce, 2, 2, vec![0, 1]),
         (Action::Repeat, 1, 1, vec![0, 0]),
@@ -51,7 +49,7 @@ fn ready_turn_contracts() {
             (0..schedule::LIMIT + 3).collect(),
         ),
     ] {
-        let config = settings::Config::for_profile::<profile::Datagram<2, 8>>()
+        let config = UDP_CFG
             .with_ready(size + 1)
             .expect("application and root slots");
         Executor((), config)
@@ -119,9 +117,8 @@ fn ready_turn_contracts() {
 }
 
 #[test]
-fn refunds_stay_local() {
-    let config = settings::Config::for_profile::<profile::Datagram<2, 8>>();
-    Executor((), config)
+fn refund_local() {
+    Executor((), UDP_CFG)
         .try_clean(|core, _: &mut (), _| {
             let (_, driver, schedule) = core.split();
             let mut active = schedule.begin();

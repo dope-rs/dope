@@ -17,7 +17,7 @@ use dope_test::harness::peer;
 use std::time::Duration;
 
 #[test]
-fn retires_lossy_datagrams() {
+fn retire_loss() {
     for loss in [0, 300_000] {
         let params = param::Set::builder()
             .idle_ms(60_000)

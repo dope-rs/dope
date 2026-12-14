@@ -1,5 +1,6 @@
 use crate::assert_live;
 use crate::common::retry;
+use crate::common::suite::drive::try_deadline;
 use crate::common::{
     peer,
     receive::{Events, State, take_pair},
@@ -231,7 +232,7 @@ impl<'d> Receiver<'d> {
 }
 
 #[test]
-fn retains_receive_owners() {
+fn hold_owners() {
     let (signing, key) = peer::raw(0x52).expect("original identity");
     let auth = tls::client(key).expect("client TLS");
     let params = param::Set::builder()
@@ -261,11 +262,7 @@ fn retains_receive_owners() {
         .try_drive(settings, |core, stop, [d0, d1], seeds| {
             let (server, client, timeout) = {
                 let driver = core.driver();
-                let timeout = driver
-                    .driver_ref()
-                    .clock()
-                    .now()
-                    .try_add(Duration::from_secs(2))
+                let timeout = try_deadline(driver.driver_ref(), Duration::from_secs(2))
                     .expect("original receive deadline");
                 let server = server
                     .bind(Events::default(), driver, seeds.0, d0)
@@ -384,7 +381,7 @@ impl<'d, 'tls> Pooled<'d, 'tls> {
 }
 
 #[test]
-fn reuses_pooled_tls() {
+fn reuse_tls() {
     let (signing, key) = peer::raw(0x63).expect("original pooled identity");
     let params = param::Set::builder()
         .idle_ms(30_000)
@@ -413,11 +410,7 @@ fn reuses_pooled_tls() {
             .try_drive(settings, |core, stop, [d0, d1], seeds| {
                 let (server, client, timeout) = {
                     let driver = core.driver();
-                    let timeout = driver
-                        .driver_ref()
-                        .clock()
-                        .now()
-                        .try_add(Duration::from_secs(2))
+                    let timeout = try_deadline(driver.driver_ref(), Duration::from_secs(2))
                         .expect("original pooled deadline");
                     let server = server
                         .bind(bind, &srv_pool, Events::default(), driver, seeds.0, d0)

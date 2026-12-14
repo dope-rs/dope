@@ -11,8 +11,7 @@ use crate::{
     engine::register,
     io::{
         file::{self, native},
-        reactor::{Full, complete},
-        request,
+        reactor::{Full, complete, submit::Slot},
         socket::{self, accept, addr, msg, option},
     },
 };
@@ -29,14 +28,24 @@ pub trait Host {
     type Grant<V, K, A>: Into<(V, K, A)>;
 }
 
-pub struct Boot<R, H>(pub R, pub H);
+/// # Safety
+/// Retain the returned buffer context alongside the backend until native
+/// quiescence and destruction, including every returned partial cleanup owner.
+#[repr(transparent)]
+pub struct Boot<R>(R);
+
+impl<R> Boot<R> {
+    pub fn new(owner: R) -> Self {
+        Self(owner)
+    }
+}
 
 #[derive(Clone, Copy)]
 pub struct Authority<H>(Brand<H>);
 
 impl<H: Host> Authority<H> {
-    pub fn install<R>(boot: depot::raw::Proof<Boot<R, H>, Initialized<Self>>) -> (R, Self) {
-        let Boot(owner, _) = boot.into_inner();
+    pub fn install<R>(boot: depot::raw::Proof<(Boot<R>, H), Initialized<Self>>) -> (R, Self) {
+        let (Boot(owner), _) = boot.into_inner();
         (owner, Self(PhantomData))
     }
 
@@ -60,7 +69,6 @@ impl<V, K, A> AsRef<A> for Issued<V, K, A> {
     }
 }
 
-type Slot<C> = <<C as Context>::Native as request::Source<<C as Context>::Inputs>>::Target;
 type Options<C> = <<C as Context>::Native as file::File>::Options;
 type Metadata<'a, C> = slot::Vacant<'a, <<C as Context>::Native as file::File>::Metadata>;
 type Watch<C> = <<C as Context>::Native as native::Dir>::Watch;
@@ -74,11 +82,11 @@ type Entry<V, C, A> = Issued<V, <C as Context>::Key, A>;
 /// Submits into an admitted native slot. All borrowed inputs and exclusive outputs
 /// remain owned by the host through terminal completion or quiescence.
 pub trait Retain<C: Context>: Sized {
-    fn send(issued: Entry<Self, C, (Slot<C>, Input<'_>)>);
+    fn send(issued: Entry<Self, C, (Slot, Input<'_>)>);
     fn send_fd(issued: Entry<Self, C, (Permit<C>, BorrowedFd<'_>, Input<'_>)>);
-    fn send_msg(issued: Entry<Self, C, (Slot<C>, msg::Message<'_>)>);
+    fn send_msg(issued: Entry<Self, C, (Slot, msg::Message<'_>)>);
     fn send_msg_fd(issued: Entry<Self, C, (Permit<C>, BorrowedFd<'_>, msg::Message<'_>)>);
-    fn accept(issued: Entry<Self, C, (Slot<C>, &mut addr::Storage)>);
+    fn accept(issued: Entry<Self, C, (Slot, &mut addr::Storage)>);
     fn poll_fd(issued: Entry<Self, C, Socket<'_, C>>);
     fn recv_fd(issued: Entry<Self, C, Socket<'_, C>>);
     fn shutdown_fd(issued: Entry<Self, C, Socket<'_, C>>);
@@ -94,17 +102,14 @@ pub trait Retain<C: Context>: Sized {
 
 pub trait Service<T: complete::Token>: Sized {
     type Reject;
-    type Slot: Copy + Eq;
 
     fn cancel<const ALL: bool>(self, target: T, complete: T) -> Result<(), Self::Reject>;
     fn arm(issued: Issued<Self, T, register::Source<'_>>) -> Result<(), crate::Errno>;
-    fn defer(issued: Issued<Self, T, socket::Deferred<Self::Slot>>);
+    fn defer(issued: Issued<Self, T, socket::Deferred<Slot>>);
 }
 
 pub trait Chain<T: complete::Token, const N: usize>: Sized {
-    type Slot: Copy + Eq;
-
-    fn submit(issued: Issued<Self, T, (Values<'_, N>, impl option::Cursor, Self::Slot)>);
+    fn submit(issued: Issued<Self, T, (Values<'_, N>, impl option::Cursor, Slot)>);
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

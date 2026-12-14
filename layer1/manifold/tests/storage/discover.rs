@@ -44,7 +44,7 @@ use crate::common::{
     contract::codec,
     manifold::{
         client::{
-            Configure as _, Report,
+            Report, configured,
             connect::{open::DeferredWire, resolve::State},
             finish::close::{
                 members::{
@@ -66,7 +66,7 @@ fn plan<const N: usize>(max: Duration) -> Plan<KeyTag<0>, N> {
 }
 
 #[test]
-fn deferred_epochs() {
+fn defer_epoch() {
     run::<Preserve>(None);
     let prior = TcpListener::bind("127.0.0.1:0").expect("prior endpoint");
     run::<Replace>(Some(prior.local_addr().expect("prior address")));
@@ -87,7 +87,7 @@ fn deferred_epochs() {
         wire.state.first.set(false);
         wire.state.blocked.set(true);
         let plan = plan::<1>(TIMEOUT);
-        let config = plan.configured().expect("deferred connector resources");
+        let config = configured(&plan).expect("deferred connector resources");
         Executor::audit(config, [Id::fixed::<0>()], |core, domains, seed| {
             let state = audit.case(State {
                 ready: ready.handle(),
@@ -166,7 +166,7 @@ fn deferred_epochs() {
 }
 
 #[test]
-fn replacement_retires_all() {
+fn replace_all() {
     run::<Replace>();
     run::<Preserve>();
 
@@ -186,7 +186,7 @@ fn replacement_retires_all() {
             array::Vec::from([0, 1].map(|id| Endpoint::new(id, addrs[id as usize]))),
         ))));
         let plan = plan::<2>(TIMEOUT);
-        let config = plan.configured().expect("discovery resources");
+        let config = configured(&plan).expect("discovery resources");
         Executor::audit(config, [Id::fixed::<0>()], |runtime, domains, seed| {
             let target = Session::<codec::Outbound> {
                 wait_reply: Some(Gate::new()),
@@ -300,7 +300,7 @@ fn replacement_retires_all() {
 }
 
 #[test]
-fn withdrawal_releases_slot() {
+fn release_slot() {
     for response in [None, Some(true), Some(false)] {
         let waiting = response.is_some();
         let first = TcpListener::bind("127.0.0.1:0").expect("first endpoint");
@@ -313,7 +313,7 @@ fn withdrawal_releases_slot() {
         if response == Some(false) {
             plan = plan.with_ttl(Positive::from_millis::<250>());
         }
-        let config = plan.configured().expect("watched connector resources");
+        let config = configured(&plan).expect("watched connector resources");
         Executor::audit(config, [Id::fixed::<0>()], |runtime, domains, seed| {
             let mut target = Session::<_, scope::Error>::new(Decode);
             let removed = Gate::new();
@@ -417,7 +417,7 @@ fn withdrawal_releases_slot() {
 }
 
 #[test]
-fn renewal_keeps_epochs() {
+fn keep_epoch() {
     run::<1>();
     run::<2>();
 
@@ -427,7 +427,7 @@ fn renewal_keeps_epochs() {
         let chosen = Rc::new(Trace::new());
         let demand = Rc::<DemandState>::default();
         let plan = plan::<N>(TIMEOUT);
-        let config = plan.configured().expect("watched connector resources");
+        let config = configured(&plan).expect("watched connector resources");
         Executor::audit(config, [Id::fixed::<0>()], |runtime, domains, seed| {
             let target = Session::new(codec::Outbound);
             let log = target.log.clone();
@@ -545,13 +545,13 @@ fn renewal_keeps_epochs() {
 }
 
 #[test]
-fn renewal_sees_withdrawal() {
+fn lose_renewal() {
     for global in [false, true] {
         let listener = TcpListener::bind("127.0.0.1:0").expect("endpoint");
         let address = listener.local_addr().expect("endpoint address");
         let demand = Rc::<DemandState>::default();
         let plan = plan::<1>(TIMEOUT);
-        let config = plan.configured().expect("watched connector resources");
+        let config = configured(&plan).expect("watched connector resources");
         Executor::audit(config, [Id::fixed::<0>()], |runtime, domains, seed| {
             let target = Session::new(codec::Outbound);
             let log = target.log.clone();
@@ -615,7 +615,7 @@ fn renewal_sees_withdrawal() {
 }
 
 #[test]
-fn retired_retries() {
+fn retry_retire() {
     let refused = TcpListener::bind("127.0.0.1:0").expect("reserve refused address");
     let bad = refused.local_addr().expect("refused address");
     let listener = peer::TcpAcceptor::bind((Ipv4Addr::LOCALHOST, 0).into()).expect("endpoint");
@@ -630,7 +630,7 @@ fn retired_retries() {
     let failures = Gate::new();
     let changes = Rc::new(Trace::new());
     let plan = plan::<1>(Duration::from_secs(4));
-    let config = plan.configured().expect("discovery resources");
+    let config = configured(&plan).expect("discovery resources");
     Executor::audit(config, [Id::fixed::<0>()], |runtime, domains, seed| {
         let target = Session::new(codec::Outbound);
         let log = target.log.clone();

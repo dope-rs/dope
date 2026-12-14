@@ -1,154 +1,161 @@
-use std::{
-    convert::Infallible,
-    iter,
-    ops::{Deref, DerefMut},
-};
+use std::{convert::Infallible, ops::Deref};
 
 use dope_core::driver::{
     life::finish::Credit,
     route::{
         self, Identity,
-        table::{self, Slab, conn, entries::occupied},
+        indices::SlotIndex,
+        table::{self, conn},
     },
 };
 use o3::{
     alloc::Global,
+    base::num::Epoch,
     buffer::resident,
-    depot::arena::slab::{self, sibling},
+    depot::{
+        arena::slab::{self, external, sibling},
+        capacity::Count,
+    },
     mem::{self, slot},
 };
 
 use crate::network::{
     conn::pool::{
-        Lookup, Parsed, pending,
-        recv::storage::{self, Columns, Grant, Mode, Row, Seal},
+        Lookup, Slab,
+        recv::storage::{self, Columns, Grant, Mode, Occupied, Row, Seal},
     },
     wire,
 };
 
 pub struct Table<'d, T, ID: Identity, S, P: Mode, R> {
-    pub(crate) slab: Slab<T, ID, Columns<'d, ID, S, P, R>>,
+    pub(in crate::network::conn::pool) rows: Slab<T, ID, Columns<'d, ID, S, P, R>>,
 }
 
-impl<T, ID: Identity, S, P: Mode, R> DerefMut for Table<'_, T, ID, S, P, R> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.slab
-    }
-}
-
-impl<'d, T, ID: Identity, S, P: Mode, R> Deref for Table<'d, T, ID, S, P, R> {
-    type Target = Slab<T, ID, Columns<'d, ID, S, P, R>>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.slab
-    }
+fn external<ID: Identity>(parts: table::Parts<ID>) -> external::Key<Epoch, ID> {
+    external::Key::new(parts.slot().index().get(), parts.epoch())
 }
 
 impl<'d, T, ID: Identity, S: Store, P: Mode, R> Table<'d, T, ID, S, P, R> {
+    pub(crate) fn len(&self) -> Count {
+        self.rows.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == Count::EMPTY
+    }
+
+    pub(crate) fn capacity(&self) -> Count {
+        self.rows.capacity()
+    }
+
+    pub(crate) fn available(&self) -> Count {
+        Count::new(self.capacity().raw() - self.len().raw())
+    }
+
+    pub(crate) fn get(&self, parts: table::Parts<ID>) -> Option<&T> {
+        self.rows.get(external(parts))
+    }
+
+    pub(crate) fn get_mut(&mut self, parts: table::Parts<ID>) -> Option<&mut T> {
+        Some(self.rows.try_occupied(external(parts)).ok()?.0.into_mut())
+    }
+
+    pub(crate) fn at_mut(&mut self, lane: SlotIndex) -> Option<&mut T> {
+        Some(self.rows.occupied_at(lane.index().get()).ok()?.0.into_mut())
+    }
+
     pub(crate) fn try_entry<'a>(
         &'a mut self,
-        key: impl Into<Parsed<'d, ID>>,
+        target: route::Target<'d, ID>,
     ) -> Lookup<storage::Selected<'a, 'd, T, ID, S, P, R>, ID>
     where
         'd: 'a,
         R: 'a,
     {
-        let key = key.into();
-        Ok(self.try_row(key)?.with_key(key.target()))
+        Ok(self.try_row(target)?.with_key(target))
     }
 
     pub(crate) fn try_row(
         &mut self,
-        key: impl Into<Parsed<'d, ID>>,
+        target: route::Target<'d, ID>,
     ) -> Lookup<Row<'_, 'd, T, ID, S, P, R>, ID> {
-        let (entry, columns) = self.slab.access().try_row(key.into().parts())?;
+        let (entry, columns) = self.rows.try_occupied(external(target.parts()))?;
         Ok(Row::new(entry, columns))
     }
 
-    pub(crate) fn grant<'a>(
-        &'a mut self,
-        queue: &pending::Queue<'d, ID>,
-        capacity: conn::Capacity,
-    ) -> Result<Grant<'a, 'd, T, ID, S, P, R>, slab::Vacancy> {
-        if let Some(head) = queue.claimed(capacity)
-            && self.slab.access().select(head).is_err()
-        {
-            self.slab
-                .access()
-                .try_except(capacity, head.position().into_index().into())
-        } else {
-            self.slab.access().try_head(capacity)
-        }
-        .map(Grant)
+    pub(crate) fn grant(&mut self) -> Result<Grant<'_, 'd, T, ID, S, P, R>, slab::Vacancy> {
+        self.rows.try_grant().map(Grant)
     }
 
-    pub(crate) fn finish(&self, credit: Credit<'_, 'd>) -> Option<table::Capacity> {
-        let (_, (_, (_, retained))) = self.slab.columns();
+    pub(crate) fn detach(&self, credit: Credit<'_, 'd>) {
+        let (_, (_, (_, retained))) = self.rows.columns();
         if let Some(storage) = P::credits::<R>(retained) {
             credit.detach(storage);
         }
-        (!self.slab.is_empty()).then(|| self.slab.capacity())
     }
 
     pub(crate) fn pending(&self) -> usize {
-        self.slab.columns().0.len()
+        self.rows.columns().0.len()
     }
 }
 
+type Live<'a, T> = slot::Occupied<'a, T, (), slot::Tagged>;
+
 pub trait Store: Seal + Sized + sibling::Column {
+    type Value;
     type Stash<'a>
-    where
-        Self: 'a;
-    type Value<'a>: 'a
-    where
-        Self: 'a;
-    type Borrow<'a>: IntoIterator<Item = slot::Occupied<'a, Self::Value<'a>, (), slot::Tagged>>
     where
         Self: 'a;
 
     fn try_new(cap: conn::Capacity) -> Result<Self, dope_net::Resource>;
     fn select<'a, T, Tag: route::Tag>(
-        entry: occupied::Entry<'a, T, Tag>,
+        entry: Occupied<'a, T, Tag>,
         row: sibling::Row<'a, Self>,
     ) -> Slot<'a, T, Tag, Self>;
     fn split<'a, T, Tag: route::Tag>(
         slot: &'a mut Slot<'_, T, Tag, Self>,
     ) -> (&'a mut T, Self::Stash<'a>);
-    fn is_pending<T, Tag: route::Tag>(slot: &mut Slot<'_, T, Tag, Self>) -> bool;
-    fn bind<'a, T, Tag: route::Tag>(
-        slot: &'a mut Slot<'_, T, Tag, Self>,
-    ) -> (&'a mut T, Self::Borrow<'a>);
+
+    fn occupied<'a, 's: 'a>(_: &'a mut Self::Stash<'s>) -> Option<Live<'a, Self::Value>>
+    where
+        Self: 's,
+    {
+        None
+    }
+
+    fn is_pending<T, Tag: route::Tag>(slot: &mut Slot<'_, T, Tag, Self>) -> bool {
+        Self::occupied(&mut slot.tail).is_some()
+    }
+
+    fn clear<'a>(mut stash: Self::Stash<'a>)
+    where
+        Self: 'a,
+    {
+        if let Some(live) = Self::occupied(&mut stash) {
+            live.clear();
+        }
+    }
 }
 
 impl Store for () {
+    type Value = Infallible;
     type Stash<'a> = ();
-    type Value<'a> = Infallible;
-    type Borrow<'a> = iter::Empty<slot::Occupied<'a, Infallible, (), slot::Tagged>>;
+
     fn try_new(_: conn::Capacity) -> Result<Self, dope_net::Resource> {
         Ok(())
     }
 
     fn select<'a, T, Tag: route::Tag>(
-        entry: occupied::Entry<'a, T, Tag>,
+        entry: Occupied<'a, T, Tag>,
         _: sibling::Row<'a, Self>,
     ) -> Slot<'a, T, Tag, Self> {
         Slot { entry, tail: () }
-    }
-
-    fn is_pending<T, Tag: route::Tag>(_: &mut Slot<'_, T, Tag, Self>) -> bool {
-        false
     }
 
     fn split<'a, T, Tag: route::Tag>(
         slot: &'a mut Slot<'_, T, Tag, Self>,
     ) -> (&'a mut T, Self::Stash<'a>) {
         (slot.get_mut(), ())
-    }
-
-    fn bind<'a, T, Tag: route::Tag>(
-        slot: &'a mut Slot<'_, T, Tag, Self>,
-    ) -> (&'a mut T, Self::Borrow<'a>) {
-        (slot.entry.get_mut(), iter::empty())
     }
 }
 
@@ -157,18 +164,12 @@ type Queued<'w, 'd, W, P> = Box<[mem::raw::Storage<storage::Stash<'w, 'd, W, P>>
 impl<'w, W: wire::Spec + 'w, P: resident::Payer + 'w> Seal for Queued<'w, '_, W, P> {}
 
 impl<'w, 'd, W: wire::Spec + 'w, P: resident::Payer + 'w> Store for Queued<'w, 'd, W, P> {
+    type Value = storage::Stash<'w, 'd, W, P>;
     type Stash<'a>
-        = &'a mut mem::raw::Storage<Self::Value<'a>>
+        = &'a mut mem::raw::Storage<Self::Value>
     where
         Self: 'a;
-    type Value<'a>
-        = storage::Stash<'w, 'd, W, P>
-    where
-        Self: 'a;
-    type Borrow<'a>
-        = Option<slot::Occupied<'a, Self::Value<'a>, (), slot::Tagged>>
-    where
-        Self: 'a;
+
     fn try_new(cap: conn::Capacity) -> Result<Self, dope_net::Resource> {
         Global
             .try_blank(cap.entries().get())
@@ -176,7 +177,7 @@ impl<'w, 'd, W: wire::Spec + 'w, P: resident::Payer + 'w> Store for Queued<'w, '
     }
 
     fn select<'a, T, Tag: route::Tag>(
-        entry: occupied::Entry<'a, T, Tag>,
+        entry: Occupied<'a, T, Tag>,
         row: sibling::Row<'a, Self>,
     ) -> Slot<'a, T, Tag, Self> {
         Slot {
@@ -185,31 +186,27 @@ impl<'w, 'd, W: wire::Spec + 'w, P: resident::Payer + 'w> Store for Queued<'w, '
         }
     }
 
-    fn is_pending<T, Tag: route::Tag>(slot: &mut Slot<'_, T, Tag, Self>) -> bool {
-        slot.tail.get().is_some()
-    }
-
     fn split<'a, T, Tag: route::Tag>(
         slot: &'a mut Slot<'_, T, Tag, Self>,
     ) -> (&'a mut T, Self::Stash<'a>) {
         (slot.entry.get_mut(), slot.tail)
     }
 
-    fn bind<'a, T, Tag: route::Tag>(
-        slot: &'a mut Slot<'_, T, Tag, Self>,
-    ) -> (&'a mut T, Self::Borrow<'a>) {
-        let (conn, tail) = Self::split(slot);
-        (conn, tail.occupied())
+    fn occupied<'a, 's: 'a>(stash: &'a mut Self::Stash<'s>) -> Option<Live<'a, Self::Value>>
+    where
+        Self: 's,
+    {
+        stash.occupied()
     }
 }
 
 pub struct Slot<'a, T, Tag: route::Tag, S: Store + 'a> {
-    pub(super) entry: occupied::Entry<'a, T, Tag>,
+    pub(super) entry: Occupied<'a, T, Tag>,
     pub(super) tail: S::Stash<'a>,
 }
 
 impl<'a, T, Tag: route::Tag, S: Store> Deref for Slot<'a, T, Tag, S> {
-    type Target = occupied::Entry<'a, T, Tag>;
+    type Target = Occupied<'a, T, Tag>;
 
     fn deref(&self) -> &Self::Target {
         &self.entry
@@ -217,7 +214,7 @@ impl<'a, T, Tag: route::Tag, S: Store> Deref for Slot<'a, T, Tag, S> {
 }
 
 impl<'a, T, Tag: route::Tag, S: Store> Slot<'a, T, Tag, S> {
-    pub(crate) fn into_entry(self) -> occupied::Entry<'a, T, Tag> {
+    pub(crate) fn into_entry(self) -> Occupied<'a, T, Tag> {
         self.entry
     }
 

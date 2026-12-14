@@ -1,4 +1,4 @@
-use dope_kqueue::store::table::Files;
+use dope_kqueue::store::{change::Id, table::Files};
 
 use std::{
     iter,
@@ -6,10 +6,7 @@ use std::{
     os::fd::{AsFd as _, AsRawFd as _},
 };
 
-use dope_kqueue::table::{
-    self, Files as _,
-    change::{self, Batch as _, Changes as _, Interest as _, Tail as _},
-};
+use dope_kqueue::table::change::Batch as _;
 use dope_sys::table::{
     Install,
     change::{Filter, Index},
@@ -27,12 +24,10 @@ use crate::common::{
 
 type Table = Files<Slots>;
 
-type ChangeId = <<Table as table::Files<Slots>>::Changes as change::Changes>::Id;
-
 #[test]
-fn admits_whole_groups() {
+fn admit_groups() {
     use dope_core::driver::life::native::Context;
-    use dope_kqueue::{Backend, ring::Slot};
+    use dope_kqueue::Backend;
     use dope_sys::{
         Errno,
         engine::{Install as _, Port as _, Queue as _, admit},
@@ -42,7 +37,7 @@ fn admits_whole_groups() {
                 Full,
                 complete::Token as _,
                 ready::Fault,
-                submit::{Control as _, Target as _},
+                submit::{Control as _, Slot},
             },
             socket::{
                 Prepare as _,
@@ -113,7 +108,7 @@ fn admits_whole_groups() {
 }
 
 #[test]
-fn owns_successful_install() {
+fn owns_sock() {
     let mut files = Table::try_new(Layout).expect("file table must allocate");
     let slot = Physical::at::<1>();
     let (handle, mut peer) = try_pair().expect("socket pair");
@@ -139,7 +134,7 @@ fn owns_successful_install() {
 }
 
 #[test]
-fn rejects_replacement() {
+fn stop_replace() {
     let slot = Physical::at::<1>();
     let (first, mut peer) = try_pair().expect("socket pair");
     {
@@ -175,7 +170,7 @@ fn rejects_replacement() {
 }
 
 #[test]
-fn keeps_accepted_prefix() -> Result<(), &'static str> {
+fn keeps_prefix() -> Result<(), &'static str> {
     for install in [false, true] {
         let mut files = Table::try_new(Layout).expect("file table must allocate");
         let slot = Physical::at::<0>();
@@ -224,13 +219,17 @@ fn keeps_accepted_prefix() -> Result<(), &'static str> {
 }
 
 #[test]
-fn rejects_stale_identity() {
+fn reject_stale() {
     let mut files = Table::try_new(Layout).expect("file table must allocate");
     let slot = Physical::at::<1>();
     let (first, mut peer) = try_pair().expect("socket pair");
     let expected = first.as_fd().as_raw_fd();
     files.install(slot, first).expect("first socket");
-    let id = files.try_read(slot).expect("registered identity").id();
+    let id = files
+        .output::<{ libc::EVFILT_READ }>(slot)
+        .expect("registered identity")
+        .1
+        .id();
     assert_eq!(
         files
             .try_socket(id)
@@ -275,7 +274,7 @@ fn rejects_stale_identity() {
 }
 
 #[test]
-fn commits_staged_changes() {
+fn commit_edits() {
     let mut files = Table::try_new(Layout).expect("file table");
     let first = Physical::at::<0>();
     let second = Physical::at::<1>();
@@ -285,13 +284,15 @@ fn commits_staged_changes() {
     files.install(second, handle).expect("second owner");
     for slot in [first, second] {
         files
-            .try_read(slot)
+            .output::<{ libc::EVFILT_READ }>(slot)
             .expect("read interest")
+            .1
             .arm(libc::EV_ADD, NonZeroUsize::MIN);
     }
     files
-        .try_write(second)
+        .output::<{ libc::EVFILT_WRITE }>(second)
         .expect("write interest")
+        .1
         .arm(libc::EV_ADD, NonZeroUsize::MIN.saturating_add(1));
     assert_eq!(files.changes().len(), 3);
 
@@ -331,24 +332,35 @@ fn commits_staged_changes() {
 }
 
 #[test]
-fn counts_pending_changes() {
-    use change::{Delete as _, Write as _};
-
+fn count_edits() {
     let mut files = Table::try_new(Layout).expect("file table");
     let slot = Physical::at::<1>();
     let (handle, mut peer) = try_pair().expect("socket pair");
     files.install(slot, handle).expect("owner");
-    let id = files.try_read(slot).expect("read identity").id();
+    let id = files
+        .output::<{ libc::EVFILT_READ }>(slot)
+        .expect("read identity")
+        .1
+        .id();
     for _ in 0..2 {
         files
-            .try_read(slot)
+            .output::<{ libc::EVFILT_READ }>(slot)
             .expect("read")
+            .1
             .arm(libc::EV_ADD, NonZeroUsize::MIN);
     }
     assert_eq!(files.changes().len(), 1);
-    files.try_write(slot).expect("write").cancel();
+    files
+        .output::<{ libc::EVFILT_WRITE }>(slot)
+        .expect("write")
+        .1
+        .cancel();
     assert_eq!(files.changes().len(), 2);
-    files.try_write(slot).expect("write").cancel();
+    files
+        .output::<{ libc::EVFILT_WRITE }>(slot)
+        .expect("write")
+        .1
+        .cancel();
     assert_eq!(files.changes().len(), 1);
     {
         let deletion = files.try_delete([(id, Filter::Read), (id, Filter::Write)].into_iter());
@@ -362,7 +374,11 @@ fn counts_pending_changes() {
     assert_eq!(tail.as_slice().len(), 1);
     assert_eq!({ tail.as_slice()[0].flags }, libc::EV_ADD);
     drop(tail);
-    files.try_read(slot).expect("read").discard();
+    files
+        .output::<{ libc::EVFILT_READ }>(slot)
+        .expect("read")
+        .1
+        .discard();
     assert!(files.changes().is_empty());
 
     files
@@ -392,14 +408,12 @@ fn counts_pending_changes() {
 }
 
 #[test]
-fn rejects_plan_reuse() {
-    use change::{Delete as _, Id as _};
-
+fn reject_reuse() {
     let mut files = Table::try_new(Layout).expect("file table");
-    let id = ChangeId::new(Physical::at::<1>(), 41);
+    let id = Id::new(Physical::at::<1>(), 41);
     files
         .edit()
-        .read(id)
+        .interest::<{ libc::EVFILT_READ }>(id)
         .expect("represented cell")
         .arm(libc::EV_ADD, NonZeroUsize::MIN);
     let error = Index::new(Physical::at::<3>().index(), Filter::Read);
@@ -419,18 +433,16 @@ fn rejects_plan_reuse() {
 }
 
 #[test]
-fn abandons_plan_reuse() {
-    use change::{Delete as _, Id as _};
-
+fn drop_plan() {
     let mut files = Table::try_new(Layout).expect("file table");
-    let id = ChangeId::new(Physical::at::<1>(), 41);
+    let id = Id::new(Physical::at::<1>(), 41);
     let _ = files
         .edit()
         .try_delete([Ok(Some((id, Filter::Write)))].into_iter())
         .expect("deletion plan");
     files
         .edit()
-        .write(id)
+        .interest::<{ libc::EVFILT_WRITE }>(id)
         .expect("represented cell")
         .arm(libc::EV_ADD, NonZeroUsize::MIN);
     drop(files.edit().tail(1));

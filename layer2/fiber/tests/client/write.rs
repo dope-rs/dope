@@ -23,7 +23,7 @@ use crate::common::network::rounds::{
 };
 
 #[test]
-fn keeps_following_writes() {
+fn queue_writes() {
     for (eof, expected) in [(false, b"keptoldnew".as_slice()), (true, b"firstsecond")] {
         TcpScript::with(
             move |stream| {

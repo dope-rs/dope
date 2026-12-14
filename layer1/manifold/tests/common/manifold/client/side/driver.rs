@@ -7,7 +7,7 @@ use dope_core::{
         life,
         route::{self, indices::SlotIndex, kind::Any},
         schedule,
-        settings::{self, claim::Needs, errors::Claim},
+        settings::{self, errors::Claim},
     },
     executor::{self, session::Permit},
     topology::lending,
@@ -177,8 +177,8 @@ unsafe impl<'d, M: executor::raw::App<'d, ParkPlan = ()>, S: Scenario<'d, M>> ex
     const COORDS: usize = M::COORDS;
     const PARK: bool = M::PARK;
 
-    fn admit(app: Pin<&Self>, needs: &mut Needs) -> Result<(), Claim> {
-        M::admit(app.project_ref().inner, needs)
+    fn admit(app: Pin<&Self>, routes: &mut settings::Routes) -> Result<(), Claim> {
+        M::admit(app.project_ref().inner, routes)
     }
 
     fn child<'i>(app: Pin<&mut Self>) -> Option<Pin<&mut (impl executor::raw::App<'d> + 'i)>>

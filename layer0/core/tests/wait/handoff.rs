@@ -15,7 +15,7 @@ use dope_test::harness::Executor;
 type Registry<'d> = queue::Queue<'d, resident::Fixed<1>, u32, usize>;
 
 #[test]
-fn fifo_cancel_and_alloc() {
+fn cancel_fifo() {
     Executor((), settings::Config::default())
         .try_clean(|core, _: &mut (), _| {
             let driver = core.driver_ref();
@@ -74,7 +74,7 @@ fn fifo_cancel_and_alloc() {
 }
 
 #[test]
-fn drain_keeps_grants() {
+fn keep_grants() {
     Executor((), settings::Config::default())
         .try_clean(|core, _: &mut (), _| {
             let (_, life, schedule) = core.split();

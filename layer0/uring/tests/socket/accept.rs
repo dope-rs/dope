@@ -5,7 +5,7 @@ use dope_sys::{
 use dope_uring::Backend;
 
 #[test]
-fn classifies_failures() {
+fn group_errors() {
     for (code, retry) in [
         (libc::EINTR, true),
         (libc::ECONNABORTED, true),

@@ -33,7 +33,7 @@ use crate::common::{
     contract::codec::{self, errors},
     manifold::{
         client::{
-            Configure as _, Report,
+            Report, configured,
             finish::{
                 close::observe,
                 half::{AFTER_EOF, Action, Half, Progress, RESPONSE},
@@ -47,7 +47,7 @@ use crate::common::{
 };
 
 #[test]
-fn parser_error_redials() {
+fn retry_parse() {
     run(codec::Outbound, Some(errors::Inbound), Reason::Protocol);
     run(
         codec::Pending::<1>,
@@ -65,7 +65,7 @@ fn run<C: observe::Input<E>, E: PartialEq>(codec: C, error: Option<E>, reason: R
             .expect("valid retry bounds"),
     )
     .expect("connector capacity");
-    let config = plan.configured().expect("configure executor");
+    let config = configured(&plan).expect("configure executor");
     Executor::audit(config, [Id::fixed::<0>()], |runtime, domains, seed| {
         let target = observe::Session::<C, E>::new(codec);
         let log = target.log.clone();
@@ -106,7 +106,7 @@ fn run<C: observe::Input<E>, E: PartialEq>(codec: C, error: Option<E>, reason: R
 }
 
 #[test]
-fn retained_eof() {
+fn keep_eof() {
     for action in [Action::Send, Action::Close] {
         half::<Identity>(action);
     }

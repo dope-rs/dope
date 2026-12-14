@@ -1,3 +1,4 @@
+use crate::common::UDP_CFG;
 use crate::common::file::{Identity, Opens};
 use dope_core::{
     Errno,
@@ -12,7 +13,6 @@ use dope_core::{
 use dope_test::{
     harness::{Executor, support::file::Directory},
     reclaim::Events,
-    setup::profile,
 };
 use std::{
     array,
@@ -21,7 +21,7 @@ use std::{
 };
 
 #[test]
-fn file_metadata() {
+fn inspect_link() {
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, symlink};
 
     use dope_sys::io::file::File as _;
@@ -61,7 +61,7 @@ fn file_metadata() {
 }
 
 #[test]
-fn creates_component() {
+fn create_file() {
     let root = Directory::try_new("component_create", Result::unwrap).expect("temporary directory");
     let dir = (fs::Dir::open(root.path())).expect("directory capability");
     let part = path::Component::parse_bytes(&[b'x'; 255]).expect("bounded component");
@@ -72,7 +72,7 @@ fn creates_component() {
     .map(|options| fs::OpenRequest::new(dir.confine_name(part).expect("confined path"), options));
 
     let mut reports = Events::default();
-    Executor((), Config::for_profile::<profile::Datagram<2, 8>>())
+    Executor((), UDP_CFG)
         .try_run(&mut reports, |core, _: &mut (), _| {
             for _ in 0..2 {
                 Opens::try_drain(core, array::from_mut(&mut request), None).expect("create slot");
@@ -95,10 +95,9 @@ fn creates_component() {
 }
 
 #[test]
-fn finish_drains_opens() {
-    let config = Config::for_profile::<profile::Datagram<2, 8>>();
-    drain::<1>(config);
-    drain::<192>(config.with_queues(QueueLayout::fixed::<256, 256>()));
+fn drain_opens() {
+    drain::<1>(UDP_CFG);
+    drain::<192>(UDP_CFG.with_queues(QueueLayout::fixed::<256, 256>()));
 }
 
 fn drain<const N: usize>(config: Config) {
@@ -170,7 +169,7 @@ fn drain<const N: usize>(config: Config) {
 }
 
 #[test]
-fn rejects_long_component() {
+fn reject_long() {
     let part = "x".repeat(256);
     assert!(matches!(
         path::Component::parse_os(part.as_ref()),

@@ -102,14 +102,15 @@ impl<'wire> Ref<'wire> {
 
     pub fn decode(input: &'wire [u8]) -> Result<Self, decode::Error> {
         let prefix = super::Prefix::decode(input)?.ensure(super::Type::Retry)?;
-        let required = prefix.ids.end() + INTEGRITY_TAG_LEN;
+        let packet = super::Ids::new(input, prefix.ids);
+        let required = packet.end() + INTEGRITY_TAG_LEN;
         if input.len() < required {
             return Err(decode::Error::Underflow {
                 actual: input.len(),
                 required,
             });
         }
-        Ok(Self { packet: prefix.ids })
+        Ok(Self { packet })
     }
 
     pub const fn dcid(self) -> cid::Ref<'wire> {
@@ -128,13 +129,13 @@ impl<'wire> Ref<'wire> {
         out: &'storage mut Vec<u8>,
     ) -> Result<Option<Verified<'wire, 'storage>>, Fault> {
         out.clear();
-        if self.packet.tail().len() == INTEGRITY_TAG_LEN
+        let wire = self.packet.bytes();
+        if wire.len() == self.packet.end() + INTEGRITY_TAG_LEN
             || self.dcid() != dcid
             || self.scid() == odcid
         {
             return Ok(None);
         }
-        let wire = self.packet.bytes();
         let Some((header, tag)) = wire.split_last_chunk::<INTEGRITY_TAG_LEN>() else {
             unreachable!("retry")
         };

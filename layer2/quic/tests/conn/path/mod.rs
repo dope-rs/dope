@@ -24,7 +24,7 @@ use std::{
 };
 
 #[test]
-fn orders_path_intent() {
+fn order_intent() {
     for (altfirst, onactive) in [(false, false), (false, true), (true, false)] {
         let options = cid::path_options(4).expect("peer exchange");
         let delay = Duration::from_millis(options.params().timing().ack_ms().into());

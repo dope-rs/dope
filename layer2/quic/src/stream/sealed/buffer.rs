@@ -1,20 +1,67 @@
 use crate::errors::detail;
 use crate::stream::{Capacity, Extent, Layout, Projection, Recv, Retain};
+use o3::mem;
 use o3::{
     alloc,
     base::cell::region,
     buffer::{
-        self, bytes::scope, resident, segments::scatter::Backing, storage,
+        self,
+        bytes::{bounded, scope},
+        resident,
+        segments::scatter::Backing,
+        storage::{self, provided},
         write::consume::Consume as _,
     },
 };
-use std::{mem, ops};
+use std::{
+    borrow::Borrow,
+    mem::{align_of, size_of, take},
+    ops,
+};
 
 /// Receive storage retaining its original driver lifetime.
 ///
 /// A scoped selection cannot be applied through a different receive borrow.
 pub struct RecvBuffer<'d, const ADAPTIVE: bool = true> {
     storage: Backing<'d>,
+}
+
+type Account<'d, L> = storage::Shared<Option<mem::raw::Owner<provided::raw::Registration<'d, L>>>>;
+
+trait Source {
+    type Layout: provided::raw::Layout;
+}
+
+impl<L: provided::raw::Layout> Source for Account<'_, L> {
+    type Layout = L;
+}
+
+impl<T: Source> Source for bounded::Value<T> {
+    type Layout = T::Layout;
+}
+
+pub(crate) trait Registered<'d> {
+    fn try_get<const ADAPTIVE: bool>(
+        &self,
+        range: ops::Range<usize>,
+    ) -> Result<Projection<RecvBuffer<'d, ADAPTIVE>>, detail::Retention>;
+}
+
+impl<'d, L: provided::raw::Layout + 'd, T> Registered<'d> for T
+where
+    T: Source<Layout = L> + Borrow<Account<'d, L>>,
+    Account<'d, L>: Into<storage::Shared<resident::State<'d>>>,
+{
+    fn try_get<const ADAPTIVE: bool>(
+        &self,
+        range: ops::Range<usize>,
+    ) -> Result<Projection<RecvBuffer<'d, ADAPTIVE>>, detail::Retention> {
+        let view = buffer::View::new(self.borrow())
+            .try_get(range)
+            .map_err(detail::Retention::Range)?;
+        let bytes = view.try_retain().map_err(detail::Retention::Retain)?;
+        Ok(Projection(RecvBuffer::retained(bytes.into())))
+    }
 }
 
 impl<const ADAPTIVE: bool> Projection<RecvBuffer<'_, ADAPTIVE>> {
@@ -39,7 +86,7 @@ impl<'d, const ADAPTIVE: bool> RecvBuffer<'d, ADAPTIVE> {
         }
     }
 
-    pub(crate) fn retained(bytes: storage::Shared<resident::State<'d>>) -> Self {
+    fn retained(bytes: storage::Shared<resident::State<'d>>) -> Self {
         Self {
             storage: Backing::Retained(bytes),
         }
@@ -148,25 +195,19 @@ impl<'d, const ADAPTIVE: bool> Retain<'d> for RecvBuffer<'d, ADAPTIVE> {
     fn try_retain(&mut self) -> Result<storage::Shared<resident::State<'d>>, alloc::Exhausted> {
         match &mut self.storage {
             Backing::Owned(bytes) => bytes.try_retain(),
-            Backing::Compact(bytes) => Ok(storage::Shared::<resident::State<'_>>::from(mem::take(
-                bytes,
-            ))),
-            Backing::Retained(bytes) => Ok(mem::take(bytes)),
+            Backing::Compact(bytes) => {
+                Ok(storage::Shared::<resident::State<'_>>::from(take(bytes)))
+            }
+            Backing::Retained(bytes) => Ok(take(bytes)),
         }
     }
 }
 
 const _: () = {
-    assert!(
-        mem::size_of::<storage::Shared<resident::State<'static>>>() == 4 * mem::size_of::<usize>()
-    );
-    assert!(
-        mem::align_of::<storage::Shared<resident::State<'static>>>() == mem::align_of::<usize>()
-    );
-    assert!(mem::size_of::<RecvBuffer<'static>>() == 4 * mem::size_of::<usize>());
+    assert!(size_of::<storage::Shared<resident::State<'static>>>() == 4 * size_of::<usize>());
+    assert!(align_of::<storage::Shared<resident::State<'static>>>() == align_of::<usize>());
+    assert!(size_of::<RecvBuffer<'static>>() == 4 * size_of::<usize>());
 };
 const _: () = {
-    assert!(
-        mem::size_of::<RecvBuffer<'static, true>>() == mem::size_of::<RecvBuffer<'static, false>>()
-    );
+    assert!(size_of::<RecvBuffer<'static, true>>() == size_of::<RecvBuffer<'static, false>>());
 };

@@ -4,12 +4,9 @@ use std::{
     task::Poll,
 };
 
-use dope::core::driver::{
-    schedule::{
-        self,
-        ready::node::owner::{Owner, Scope::Exact},
-    },
-    settings::Config,
+use dope::core::driver::schedule::{
+    self,
+    ready::node::owner::{Owner, Scope::Exact},
 };
 use dope_fiber::task::{
     Ready,
@@ -18,7 +15,7 @@ use dope_fiber::task::{
     storage::fixed::schedule::queue::{OwnerCause, OwnerError, RetireCause, RetireError},
     storage::fixed::schedule::result::Selection,
 };
-use dope_test::{alloc::Tracker, harness::Executor, turn::Harness};
+use dope_test::{alloc::Tracker, turn::Harness};
 use o3::base::cell::region;
 
 use crate::common::{
@@ -33,8 +30,8 @@ use crate::common::{
 };
 
 #[test]
-fn resumes_held_items() {
-    Executor((), Config::for_profile::<profile::Tasks>())
+fn resume_held() {
+    profile::TASKS
         .try_clean::<()>(|core, (), _| {
             let (_, context, schedule) = core.split();
             let turn = schedule.begin();
@@ -177,8 +174,8 @@ fn resumes_held_items() {
 }
 
 #[test]
-fn retains_stream_owner() {
-    Executor((), Config::for_profile::<profile::Tasks>())
+fn keep_owner() {
+    profile::TASKS
         .try_clean::<()>(|core, (), _| {
             let (_, context, schedule) = core.split();
             let turn = schedule.begin();

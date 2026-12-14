@@ -20,7 +20,7 @@ use dope_test::harness::{
 };
 
 #[test]
-fn reports_early_frames() {
+fn report_early() {
     for (listener, frames, wrote) in [
         (Listener::new::<16>(Default::default()), FRAMES, None),
         (
@@ -67,7 +67,7 @@ fn reports_early_frames() {
 }
 
 #[test]
-fn recycle_resumes_waiter() {
+fn wake_waiter() {
     let setting = option::Buffer::try_from(1024_usize).expect("socket buffer size");
     let done = Gate::new();
     let deferred = Gate::new();

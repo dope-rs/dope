@@ -1,3 +1,4 @@
+use dope_sys::io::reactor::submit::Slot;
 use std::{cell::Cell, mem};
 
 use dope_sys::io::socket::{
@@ -20,7 +21,7 @@ pub(crate) const SHUTDOWN: op::Code = op::Code::new(ring::ffi::SHUTDOWN);
 
 pub(crate) const OPTION: op::Code = op::Code::new(ring::ffi::URING_CMD);
 
-pub(crate) fn accept<const MULTI: bool>(file: sq::Fixed) -> sq::Entry {
+pub(crate) fn accept<const MULTI: bool>(file: Slot) -> sq::Entry {
     use crate::reactor::ring::ffi;
 
     let mut entry = sq::Entry::new(ACCEPT, sq::Descriptor::Fixed(file));
@@ -37,20 +38,16 @@ pub(crate) fn shutdown(file: sq::Descriptor, how: How) -> sq::Entry {
     entry
 }
 
-pub(crate) fn set_option(
-    file: sq::Fixed,
-    option: Kind,
-    value: &Cell<libc::c_int>,
-) -> sq::Borrowed<'_> {
+pub(crate) fn set_option(file: Slot, option: Kind, value: &Cell<libc::c_int>) -> sq::Borrowed<'_> {
     sq::Borrowed::new(option_entry(file, option, value.as_ptr()))
 }
 
-pub(crate) fn keep_alive(file: sq::Fixed) -> sq::Entry {
+pub(crate) fn keep_alive(file: Slot) -> sq::Entry {
     const ENABLED: &libc::c_int = &1;
     option_entry(file, Kind::KEEP_ALIVE, ENABLED)
 }
 
-fn option_entry(file: sq::Fixed, option: Kind, value: *const libc::c_int) -> sq::Entry {
+fn option_entry(file: Slot, option: Kind, value: *const libc::c_int) -> sq::Entry {
     use crate::reactor::ring::ffi;
 
     let (level, name) = Backend::option(option);

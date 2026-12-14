@@ -54,7 +54,7 @@ impl<ID: Identity> Control<'_, '_, ID> {
 impl<'d, ID: Identity> Interval<'d, ID> {
     pub fn every_second(driver: &mut driver::Local<'d>) -> Result<Self, creation::Error> {
         Ok(Self {
-            route: timer::Timer::new(driver)?,
+            route: timer::Timer::new(driver.driver_ref())?,
             cadence: Cell::new(Cadence::Starting),
             tick: Cell::new(Tick::Empty),
         })

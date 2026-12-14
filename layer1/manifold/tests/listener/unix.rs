@@ -142,7 +142,7 @@ fn serves<N: native::Listen<Unix>>(tag: &str) {
 }
 
 #[test]
-fn ordinary_adopts_options() {
+fn adopt_flags() {
     use dope_core::{
         dope_sys::io::socket::option::Source as _,
         driver::{
@@ -212,7 +212,7 @@ fn ordinary_adopts_options() {
 }
 
 #[test]
-fn rejects_peer_family() {
+fn deny_family() {
     use crate::common::manifold::{
         listener::{
             Native,

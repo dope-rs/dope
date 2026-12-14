@@ -1,4 +1,3 @@
-use crate::reactor::ready::delivery;
 use dope_sys::{Errno, kernel};
 
 /// One initialized record returned by kevent.
@@ -9,14 +8,11 @@ impl Event {
     pub(crate) fn ident(&self) -> libc::uintptr_t {
         self.0.ident
     }
-}
-
-impl delivery::Event for &Event {
-    fn filter(&self) -> i16 {
+    pub fn filter(&self) -> i16 {
         self.0.filter
     }
 
-    fn error(&self) -> Option<Errno> {
+    pub fn error(&self) -> Option<Errno> {
         if self.0.flags & libc::EV_ERROR == 0 {
             return None;
         }
@@ -26,11 +22,11 @@ impl delivery::Event for &Event {
             .err()
     }
 
-    fn is_eof(&self) -> bool {
+    pub fn is_eof(&self) -> bool {
         self.0.flags & libc::EV_EOF != 0
     }
 
-    fn data(self) -> usize {
+    pub fn data(&self) -> usize {
         self.0.udata.addr()
     }
 }

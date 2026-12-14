@@ -18,23 +18,13 @@ pub use count::Count;
 pub(super) use derived::Derived;
 
 use crate::errors;
-use crate::proto::datagram::Size;
-use crate::proto::recovery::{RttTracker, numbers, pmtud};
+use crate::proto::recovery::{RttTracker, numbers};
 
-use crate::conn::life::options::capacity;
+use crate::conn::life::options;
 use crate::conn::life::status::phase::Close;
 use crate::conn::wire::{path::address::state, tls::ciphers};
 use crate::conn::{self, Epoch, State, Timing};
 use crate::wire::stream::Initiator;
-
-pub(super) struct Setup {
-    pub(super) packet_journal_capacity: capacity::Capacity<capacity::Packet>,
-    pub(super) control_journal_capacity: capacity::Capacity<capacity::Control>,
-    pub(super) stream_journal_capacity: capacity::Capacity<capacity::Stream>,
-    pub(super) max_pmtu: Size<{ pmtud::MAX_PMTU }>,
-    pub(super) pending_datagrams_capacity: bounded::Usize<{ crate::conn::MAX_QUEUE_CAPACITY }>,
-    pub(super) peer_address_validated: bool,
-}
 
 pub struct Egress {
     pub(super) derived: Derived,
@@ -61,52 +51,33 @@ pub(super) struct Timer {
     pub(super) pto_epoch: Option<Epoch>,
 }
 
+#[derive(Default)]
 pub(super) struct Probe {
     pub(super) count: PtoCount,
     pub(super) allowance: Allowance,
-    pub(super) epoch: Option<Epoch>,
-}
-
-pub(super) enum Consumption {
-    Exhausted,
-    Remaining,
-    Drained,
 }
 
 #[derive(Clone, Copy, Default)]
-#[repr(u8)]
 pub(super) enum Allowance {
     #[default]
     Empty,
-    One,
-    Two,
+    One(Epoch),
+    Two(Epoch),
 }
 
 impl Allowance {
-    pub(super) const fn is_armed(self) -> bool {
-        !matches!(self, Self::Empty)
-    }
-
-    pub(super) fn arm(&mut self) {
-        *self = Self::Two;
-    }
-
-    pub(super) fn clear(&mut self) {
-        *self = Self::Empty;
-    }
-
-    pub(super) fn consume(&mut self) -> Consumption {
+    pub(super) const fn epoch(self) -> Option<Epoch> {
         match self {
-            Self::Empty => Consumption::Exhausted,
-            Self::One => {
-                *self = Self::Empty;
-                Consumption::Drained
-            }
-            Self::Two => {
-                *self = Self::One;
-                Consumption::Remaining
-            }
+            Self::Empty => None,
+            Self::One(epoch) | Self::Two(epoch) => Some(epoch),
         }
+    }
+
+    pub(super) fn consume(&mut self) {
+        *self = match *self {
+            Self::Two(epoch) => Self::One(epoch),
+            Self::One(_) | Self::Empty => Self::Empty,
+        };
     }
 }
 
@@ -327,7 +298,8 @@ impl Activity {
 const _: () = assert!(std::mem::size_of::<AmpSent>() == 3 * std::mem::size_of::<u64>());
 
 impl Egress {
-    pub(super) fn new(setup: Setup) -> Self {
+    pub(super) fn new(input: &options::Options, valid: bool) -> Self {
+        let logs = &input.journals;
         Self {
             derived: Derived::default(),
             recovery: Recovery {
@@ -338,23 +310,15 @@ impl Egress {
                     loss: None,
                     pto_epoch: None,
                 },
-                probe: Probe {
-                    count: PtoCount::default(),
-                    allowance: Allowance::default(),
-                    epoch: None,
-                },
+                probe: Probe::default(),
                 peer_max_ack_delay: time::Duration::ZERO,
                 streaks: [recovery::Streak::default(); 3],
-                packet_journals: table::Table::new(
-                    setup.packet_journal_capacity,
-                    setup.control_journal_capacity,
-                    setup.stream_journal_capacity,
-                ),
+                packet_journals: table::Table::new(logs.packet, logs.control, logs.stream),
             },
-            cc: cc::State::new(setup.max_pmtu),
+            cc: cc::State::new(input.transport.max_pmtu()),
             datagrams: Datagram {
                 pending_datagrams: collections::VecDeque::new(),
-                pending_datagrams_capacity: setup.pending_datagrams_capacity,
+                pending_datagrams_capacity: input.datagrams.pending(),
                 bytes: 0,
             },
             lifecycle: Lifecycle {
@@ -366,7 +330,7 @@ impl Egress {
                 sent_initial: false,
                 handshake_confirmed: false,
             },
-            activity: Activity::new(setup.peer_address_validated),
+            activity: Activity::new(valid),
         }
     }
 }

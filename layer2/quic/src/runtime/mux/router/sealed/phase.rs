@@ -68,41 +68,36 @@ impl Phase {
             let phase = cursor.take();
             let driven = match phase {
                 Phase::Notify => table.notify(binding, handler.as_mut(), at),
-                Phase::Deadline => table.registry.promote(now),
+                Phase::Deadline => table.promote(now),
                 Phase::Reap => table.reap_one(binding, handler.as_mut(), now)?,
-                Phase::Flush if seen <= 2 && table.registry.promote(now).is_driven() => {
-                    Step::Driven
-                }
+                Phase::Flush if seen <= 2 && table.promote(now).is_driven() => Step::Driven,
                 Phase::Flush
                     if seen == 1 && table.reap_one(binding, handler.as_mut(), now)?.is_driven() =>
                 {
                     Step::Driven
                 }
                 Phase::Flush => 'flush: {
-                    if !outgoing.can_flush(table, *backlog) {
+                    let Some((count, blocked)) = outgoing.flushable(table, *backlog) else {
                         break 'flush Step::Idle;
-                    }
-                    let blocked = if *backlog == outgoing.pending.bytes() {
-                        table.flush_blocked
-                    } else {
-                        0
                     };
-                    let entries = &mut table.registry.entries;
-                    let count = entries.state()[mux::FLUSH_QUEUE].len();
+                    let entries = &mut table.entries;
                     let Some(head) = entries.head::<{ mux::FLUSH_QUEUE }>() else {
                         break 'flush Step::Idle;
                     };
                     let head = 'group: {
-                        if count < 4 || outgoing.cache.gso.is_none() {
+                        if count < 4 {
                             break 'group head;
                         }
+                        let Some(limits) = outgoing.cache.gso else {
+                            break 'group head;
+                        };
                         let first = head.get();
                         let Some((path, limit, bytes)) = Self::segment(first, now) else {
                             break 'group head;
                         };
                         let peer = first.peer_addr;
                         let width = limit.saturating_add(peer.overhead());
-                        let room = outgoing.gso_room(width);
+                        let room = outgoing.gso_room(limits, width);
                         if room < 4 {
                             break 'group head;
                         }
@@ -131,7 +126,7 @@ impl Phase {
                         }
                         let result = {
                             let mut buffer = Vec::new();
-                            match outgoing.gso(&mut buffer, len, wire, len) {
+                            match outgoing.gso(limits, &mut buffer, len, wire, len) {
                                 Err(error) => {
                                     let (index, epoch) = selected.first();
                                     let handle = binding.domain.handle(index.position(), epoch);
@@ -166,15 +161,20 @@ impl Phase {
                             }
                         };
                         for &(index, _) in &*picks {
-                            table.settle(binding, index, now, None);
+                            let Some(mut row) = entries.resident(index) else {
+                                unreachable!("row")
+                            };
+                            table.registry.settle(binding, &mut row, now, None);
                         }
                         if let Err((handle, cause)) = result {
                             return Err(errors::Transmit::new(handle, cause));
                         }
                         break 'flush Step::Driven;
                     };
-                    let (index, epoch, slot) = head.pop();
-                    let handle = binding.domain.handle(index.position(), epoch);
+                    let mut row = head.pop_resident();
+                    let index = row.index();
+                    let handle = binding.domain.handle(index.position(), row.epoch());
+                    let slot = row.get_mut();
                     slot.conn.mark(conn::Effects::TRANSMIT);
                     let mint = (
                         server.map(|server| A::config(server).0),
@@ -182,13 +182,13 @@ impl Phase {
                     );
                     let round = outgoing.flush(slot, handle, now, mint);
                     let ready = matches!(&round, Ok(Flush::More | Flush::Backpressure) | Err(_));
-                    table.settle(binding, index, now, Some(ready));
+                    table.registry.settle(binding, &mut row, now, Some(ready));
                     let round = round.map_err(|cause| errors::Transmit::new(handle, cause))?;
                     if matches!(round, Flush::Backpressure)
-                        && table.registry.entries.state()[mux::FLUSH_QUEUE].last() == Some(index)
+                        && entries.state()[mux::FLUSH_QUEUE].last() == Some(index)
                     {
                         *backlog = outgoing.pending.bytes();
-                        table.flush_blocked = blocked + 1;
+                        table.registry.flush_blocked = blocked + 1;
                     }
                     Step::Driven
                 }

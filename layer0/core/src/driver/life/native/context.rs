@@ -1,6 +1,5 @@
 use dope_sys::{
     engine::admit,
-    io::request,
     table::{token, token::host},
 };
 use o3::depot::arena::flight::Wire;
@@ -19,11 +18,7 @@ pub struct Context;
 
 impl admit::Context for Context {
     type Native = crate::Backend;
-    type Inputs = Self;
     type Key = crate::Token;
-}
-
-impl request::Context for Context {
     type Target = handles::PhysicalSlot;
     type Outbound = handles::OutboundSlot;
     type Datagram<'d> = handles::Datagram<'d>;

@@ -1,6 +1,6 @@
 use crate::client::conn::engine::ops::close::{gate, sealed::close_entry};
 use crate::client::conn::engine::{
-    Bundle, Input, RecvStore, Spec, State,
+    Bundle, Input, Link, RecvStore, Spec, State,
     drive::policy::finish,
     liveness::{self, Links},
     ops::close,
@@ -11,21 +11,16 @@ use crate::{
     app::env,
     client::{
         app::{self, resume::Mode},
-        attempt,
+        attempt::Retire,
         close::{Directive, Request as _},
         conn,
-        side::mode,
     },
     network::{
         conn::{
             event,
-            pool::{
-                self,
-                recv::{
-                    controls::{self, Control},
-                    delivery, reserve,
-                    storage::{self, queue::Ops as _},
-                },
+            pool::recv::{
+                controls, delivery, reserve,
+                storage::{self, queue::Ops as _},
             },
             slot::types::Access as _,
         },
@@ -43,8 +38,7 @@ use dope_core::{
         route::{self, Identity},
         schedule::{self, ready},
     },
-    io::event::Member,
-    io::event::{Entry, Item},
+    io::event::{Control, Entry, Item, Member},
 };
 use o3::mem::slot;
 use std::{mem::MaybeUninit, ops::ControlFlow};
@@ -54,13 +48,9 @@ pub(in crate::client) struct Peers<'w, 'd: 'w, P: Spec<'w, 'd>> {
     pub(super) state: State<'w, 'd, P>,
 }
 
-impl<'w, 'd, ID: Identity + 'd, N, S, E, X, F> Peers<'w, 'd, Bundle<ID, N, S, E, X, F>>
+impl<'w, 'd: 'w, P: Spec<'w, 'd>> Peers<'w, 'd, P>
 where
-    E: env::Spec,
-    E::Wire: wire::Spec + 'd,
-    N: app::Application<'w, 'd, E::Wire, ID>,
-    S: attempt::Retire<'d, E::Transport, ID>,
-    X: mode::Mode<'d, ID>,
+    P::Attempt: Retire<'d, Link<'w, 'd, P>, P::Id>,
 {
     pub(in crate::client) fn flush_recv(
         &mut self,
@@ -91,9 +81,7 @@ where
     E: env::Spec,
     E::Wire: wire::Spec + 'd,
     N: app::Application<'w, 'd, E::Wire, ID>,
-    S: attempt::Retire<'d, E::Transport, ID>,
-    X: mode::Mode<'d, ID>,
-    S: close::Finalize<'w, 'd, Bundle<ID, N, S, E, X, F>>,
+    S: Retire<'d, E::Transport, ID> + close::Finalize<'w, 'd, Bundle<ID, N, S, E, X, F>>,
     N::Requests: send::Policy<'w, 'd, Bundle<ID, N, S, E, X, F>>,
     X: liveness::Schedule<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
     F: failures::Source<N>,
@@ -101,40 +89,36 @@ where
     <<E::Wire as wire::Spec>::Receive as Policy<E::Wire>>::Credit:
         delivery::Ownership<E::Wire, RecvStore<E::Wire>>,
 {
-    pub(super) fn control<'event, T, K: route::Selection>(
+    pub(super) fn control<'event, K: route::Selection>(
         &mut self,
         target: ready::Target<'d>,
-        member: Member<'event, 'd, Entry<'d, kind::Recv, Item<T>>, K>,
+        member: Member<'event, 'd, Entry<'d, kind::Recv, Item<Control<'d>>>, K>,
         turn: schedule::Turn<'_, 'd>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) where
-        T: Control<'d>,
-    {
+    ) {
         let (token, flow, value) = member.take().0.into_batch();
         let keys = self.links.pool.keys;
         let (slab, io) = self.links.pool.parts();
-        let entry = keys
-            .parse(token)
-            .ok()
-            .and_then(|parsed| slab.try_entry(parsed.connection()).ok());
-        let Some((mut resident, mut recv)) = entry else {
-            driver.received(token, flow, value.result());
-            return;
-        };
-        if let Some(next) = controls::control::<true, ID, E::Wire, Input, _, T>(
-            (&mut resident.get_mut().0, &mut recv, io.pending),
-            (token, flow, value),
-            driver,
-        ) {
-            let _ = finish(
-                &mut self.state,
-                target,
-                (resident, recv),
-                Err(next),
-                io,
-                turn,
+        if let Ok(key) = keys.parse(token)
+            && let Ok((mut resident, mut recv)) = slab.try_entry(key)
+        {
+            if let Some(next) = controls::control::<true, ID, E::Wire, Input, _>(
+                (&mut resident.get_mut().0, &mut recv, io.pending),
+                event::Buffered(token, flow, value),
                 driver,
-            );
+            ) {
+                let _ = finish(
+                    &mut self.state,
+                    target,
+                    (resident, recv),
+                    Err(next),
+                    io,
+                    turn,
+                    driver,
+                );
+            }
+        } else {
+            driver.received(token, flow, value.result());
         }
     }
 
@@ -153,7 +137,7 @@ where
             drop(bytes);
             return;
         };
-        let Ok((mut resident, recv)) = slab.try_entry(key.connection()) else {
+        let Ok((mut resident, recv)) = slab.try_entry(key) else {
             drop(bytes);
             return;
         };
@@ -204,12 +188,11 @@ where
         let Ok(ready) = self.links.pool.resume_recv(target) else {
             return;
         };
-        let key = pool::Parsed::from_target(target);
         let mut first = true;
         loop {
             let (slab, io) = self.links.pool.parts();
             let state = &mut self.state;
-            let Ok((mut resident, mut recv)) = slab.try_entry(key) else {
+            let Ok((mut resident, mut recv)) = slab.try_entry(target) else {
                 break;
             };
             if resident.get().0.fields().can_replay()
@@ -247,13 +230,13 @@ where
                         );
                         continue;
                     }
-                    event::Completion::Control(value) => controls::replay::<ID, E::Wire, Input, _>(
-                        &mut resident.get_mut().0,
-                        &mut recv,
-                        io.pending,
-                        value,
-                        driver,
-                    ),
+                    event::Completion::Control(value) => {
+                        controls::control::<false, ID, E::Wire, Input, _>(
+                            (&mut resident.get_mut().0, &mut recv, io.pending),
+                            value,
+                            driver,
+                        )
+                    }
                 };
                 if let Some(next) = next {
                     let _ = finish(state, wake, (resident, recv), Err(next), io, turn, driver);
@@ -284,7 +267,7 @@ where
         self.resume(wake, target, turn.reborrow(), driver);
         let (slab, io) = self.links.pool.parts();
         let state = &mut self.state;
-        let Ok((mut resident, recv)) = slab.try_entry(pool::Parsed::from_target(target)) else {
+        let Ok((mut resident, recv)) = slab.try_entry(target) else {
             return;
         };
         let key = recv.rearm.key();

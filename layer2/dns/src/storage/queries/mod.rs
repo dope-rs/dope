@@ -1,4 +1,9 @@
-use std::{mem, net, ops, time, time::Instant};
+use std::{
+    mem, net,
+    ops::{self, ControlFlow},
+    time,
+    time::Instant,
+};
 
 use dope::{
     core::{
@@ -20,17 +25,21 @@ use o3::{
         time::{Nanos, Positive, Unix},
     },
     depot::index::{Ordinal, set},
-    mem::{Lease, Return, quota},
+    mem::{Lease, Return},
 };
 
 use crate::{
     Datagram, Frame, Packets, QueryPacket, config, lookup,
     lookup::error,
     net::entropy,
-    query::family,
     storage::queries::{
-        ledger::{sealed, slot},
+        ledger::{
+            sealed, slot,
+            starts::Tcp,
+            waiting::{Failure, Retire, Undo},
+        },
         state::poll,
+        tx::Queue,
     },
     wire::Id,
 };
@@ -58,35 +67,6 @@ pub(crate) struct Queries<'s, 'd, const LANES: usize, const N: usize> {
         region::Value<region::Identity<'d, 1>, ledger::Ledger<'s, LANES, N>>,
     pub(in crate::storage) lanes: Lanes<LANES>,
     pub(crate) config: &'s config::Validated,
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub(crate) enum Submission {
-    Committed,
-    Deferred,
-    Failed(error::Kind),
-}
-
-#[must_use = "a pending completion must update its exact ledger lane"]
-enum Finish<T> {
-    Done(T),
-    Complete { value: T, lane: Index },
-}
-
-impl<T> Finish<T> {
-    fn apply<const LANES: usize, const N: usize>(
-        self,
-        inner: &mut ledger::Ledger<'_, LANES, N>,
-        now: time::Instant,
-    ) -> T {
-        match self {
-            Self::Done(value) => value,
-            Self::Complete { value, lane } => {
-                inner.complete(lane, now);
-                value
-            }
-        }
-    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -221,22 +201,25 @@ impl<'s, 'd, const LANES: usize, const N: usize> Queries<'s, 'd, LANES, N> {
         token: &mut region::Token<region::Identity<'d, 1>>,
         now: time::Instant,
         work: app::Work<'_, '_>,
-        value: QueryPacket,
-        random: &mut entropy::Datagram<'_>,
+        buffer: QueryPacket,
+        random: &entropy::Datagram<'d>,
         (sender, sources): (
             &mut socket::Sender<'d, ID, Datagram, send::Sourced>,
             &[Source; config::MAX_SERVERS],
         ),
-    ) -> quota::Admission<Submission> {
-        let inner = self.get_mut(token);
-        let Some(start) = inner.start_udp(now) else {
-            return quota::Admission::Empty;
+    ) -> ControlFlow<()> {
+        let Some(start) = self.get_mut(token).start(None, now) else {
+            return ControlFlow::Break(());
         };
         let Some(_permit) = work.permit() else {
-            return quota::Admission::Exhausted;
+            return ControlFlow::Break(());
         };
-        let finish = start.start(random, value, sender, sources);
-        quota::Admission::Item(finish.apply(inner, now))
+        start.run(Queue {
+            random,
+            buffer,
+            sender,
+            sources,
+        })
     }
 
     pub(crate) fn submit<ID: Identity>(
@@ -247,17 +230,18 @@ impl<'s, 'd, const LANES: usize, const N: usize> Queries<'s, 'd, LANES, N> {
         id: Id,
         requests: &mut request::Requests<'_, '_, 'd, Frame, ID>,
         blocked: &mut bool,
-    ) -> stream::Submission {
+    ) -> ControlFlow<()> {
         if !self.lanes.is_empty(set::Id::at::<0>()) {
-            return stream::Submission::Deferred;
+            return ControlFlow::Break(());
         }
-        let now = now.into_raw();
-        let inner = self.get_mut(token);
-        let Some(start) = inner.start_tcp(server, id, now) else {
-            return stream::Submission::Deferred;
+        let Some(start) = self.get_mut(token).start(Some(server), now.into_raw()) else {
+            return ControlFlow::Break(());
         };
-        let finish = start.submit(requests, blocked);
-        finish.apply(inner, now)
+        start.run(Tcp {
+            id,
+            requests,
+            blocked,
+        })
     }
 
     pub(crate) fn has_udp(
@@ -319,13 +303,17 @@ impl<'s, 'd, const LANES: usize, const N: usize> Queries<'s, 'd, LANES, N> {
             return;
         }
         let retry = state::Retry::from_config(self.config);
-        let filter = ledger::Filter::Datagram { id, epoch, server };
-        match branch.family() {
-            family::Version::Four => {
-                inner.fail::<net::Ipv4Addr>(lane, filter, retry, now, cause);
-            }
-            family::Version::Six => inner.fail::<net::Ipv6Addr>(lane, filter, retry, now, cause),
-        }
+        inner.settle(
+            branch,
+            now,
+            retry,
+            Failure {
+                id,
+                epoch,
+                server,
+                cause,
+            },
+        );
     }
 
     pub(crate) fn undo_stream(&self, token: &mut region::Token<region::Identity<'d, 1>>, id: Id) {
@@ -337,10 +325,7 @@ impl<'s, 'd, const LANES: usize, const N: usize> Queries<'s, 'd, LANES, N> {
         if self.is_cancelled(lane) {
             return;
         }
-        match branch.family() {
-            family::Version::Four => inner.rollback::<net::Ipv4Addr>(lane, id),
-            family::Version::Six => inner.rollback::<net::Ipv6Addr>(lane, id),
-        }
+        let _ = inner.apply(branch, Undo(id));
     }
 
     pub(crate) fn retire(
@@ -371,14 +356,7 @@ impl<'s, 'd, const LANES: usize, const N: usize> Queries<'s, 'd, LANES, N> {
             if self.is_cancelled(lane) {
                 continue;
             }
-            match branch.family() {
-                family::Version::Four => {
-                    inner.retire::<net::Ipv4Addr>(lane, server, end, retry, now);
-                }
-                family::Version::Six => {
-                    inner.retire::<net::Ipv6Addr>(lane, server, end, retry, now);
-                }
-            }
+            inner.settle(branch, now, retry, Retire { server, end });
         }
     }
 }

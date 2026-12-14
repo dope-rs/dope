@@ -20,7 +20,7 @@ use crate::common::{
 };
 
 #[test]
-fn resumes_owned_plaintext() {
+fn resume_owner() {
     let wire = wire::Probe::new(Mode::CleanOnEof { control: false });
     let setup =
         Listener::<receive::Delivery<receive::Borrowed, false, true>>::new::<1>(Default::default())
@@ -72,7 +72,7 @@ fn resumes_owned_plaintext() {
 }
 
 #[test]
-fn retires_plaintext() {
+fn retire_bytes() {
     let wire = wire::Probe::new(Mode::CleanOnData);
     let setup =
         Listener::<receive::Delivery<receive::Borrowed, false, true>>::new::<1>(Default::default());

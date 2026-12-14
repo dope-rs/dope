@@ -75,8 +75,7 @@ impl<'wire> Negotiation<'wire> {
         if actual != 0 {
             return Err(Error::Version { actual });
         }
-        let ids = long::Ids::decode(wire).map_err(Error::Packet)?;
-        let versions = ids.tail();
+        let (ids, versions) = long::Ids::decode(wire).map_err(Error::Packet)?;
         if versions.is_empty() || !versions.len().is_multiple_of(4) {
             return Err(Error::List {
                 actual: versions.len(),

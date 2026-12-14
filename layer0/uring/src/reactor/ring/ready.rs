@@ -1,29 +1,29 @@
 use crate::reactor::register::owned;
+use dope_sys::io::reactor::submit::Slot;
 use std::{convert::Infallible, os::fd, time};
 
 use dope_sys::{
-    engine::{Install, Port, Publish, Queue as _, Receipt},
+    engine::{Install, Port, Publish, Receipt},
     io::{Close, reactor::complete},
-    memory::buffer::{Receive, provided::Producer as _},
     ring::enter::{Poll, Progress},
 };
 use o3::base::num::bounded;
 
 use crate::reactor::{
     buffers, mappings, ring,
-    ring::enter::{self, Enter, Timeout},
+    ring::enter::{Enter, Timeout},
     sq,
 };
 
 use buffers::GROUP;
 
 #[repr(transparent)]
-pub struct Ready<T, L: Receive> {
+pub struct Ready<T> {
     pub(crate) owner:
-        owned::Buffered<buffers::Producer<L>, GROUP, owned::Registered<T, Option<fd::OwnedFd>>>,
+        owned::Buffered<buffers::Producer, GROUP, owned::Registered<T, Option<fd::OwnedFd>>>,
 }
 
-impl<T: complete::Token, L: Receive> Ready<T, L> {
+impl<T: complete::Token> Ready<T> {
     fn prepare(&mut self) -> (&mut sq::State, ring::ffi::Binding<'_>) {
         let owned::Buffered { owner, storage } = &mut self.owner;
         owner.publish();
@@ -37,15 +37,15 @@ impl<T: complete::Token, L: Receive> Ready<T, L> {
     }
 }
 
-impl<T: complete::Token, L: Receive, H: fd::AsFd> Install<sq::Fixed, H> for Ready<T, L> {
+impl<T: complete::Token, H: fd::AsFd> Install<Slot, H> for Ready<T> {
     type Error = crate::Update;
 
-    fn install(&mut self, target: sq::Fixed, file: H) -> Result<(), Self::Error> {
+    fn install(&mut self, target: Slot, file: H) -> Result<(), Self::Error> {
         self.owner.registry().install(target, file.as_fd())
     }
 }
 
-impl<T: complete::Token, L: Receive> Publish for Ready<T, L> {
+impl<T: complete::Token> Publish for Ready<T> {
     fn snapshot(&mut self) {
         self.owner.acquire();
     }
@@ -59,13 +59,12 @@ impl<T: complete::Token, L: Receive> Publish for Ready<T, L> {
     }
 }
 
-impl<T: complete::Token, L: Receive> Port<T> for Ready<T, L> {
+impl<T: complete::Token> Port<T> for Ready<T> {
     type Output = Self;
     type Extra = Infallible;
     type Retirement = ();
     type Reject = Infallible;
     type Rest = [Option<Self::Error>; 0];
-    type Slot = sq::Fixed;
     type Error = crate::PollError;
     type Queue<'a>
         = sq::Queue<'a, T>
@@ -109,10 +108,13 @@ impl<T: complete::Token, L: Receive> Port<T> for Ready<T, L> {
     }
 
     fn submit(&mut self) -> Result<(), crate::PollError> {
+        let (queue, binding) = self.prepare();
+        queue.publish();
         loop {
-            self.enter().try_submit().map_err(Poll::Submit)?;
-            let mut queue = self.submission();
-            queue.refresh();
+            Enter::<T>::snapshot(queue, binding)
+                .try_submit()
+                .map_err(Poll::Submit)?;
+            queue.refresh_head();
             if queue.is_empty() {
                 return Ok(());
             }
@@ -121,7 +123,7 @@ impl<T: complete::Token, L: Receive> Port<T> for Ready<T, L> {
 
     fn commit(&mut self) -> Result<(), crate::PollError> {
         if matches!(self.advance()?, Progress::Entered) {
-            self.submission().refresh();
+            self.owner.ring.mapped.sq.refresh_head();
         }
         Ok(())
     }
@@ -136,7 +138,8 @@ impl<T: complete::Token, L: Receive> Port<T> for Ready<T, L> {
             None => None,
         };
         let (queue, binding) = self.prepare();
-        let submit = enter::publish(queue);
+        queue.publish();
+        let submit = queue.pending();
         match binding.try_enter::<true>(submit, false, wait.as_ref()) {
             Ok(()) => Ok(()),
             Err(errno)
@@ -164,7 +167,7 @@ impl<T: complete::Token, L: Receive> Port<T> for Ready<T, L> {
     }
 }
 
-impl<T, L: Receive> Close for Ready<T, L> {
+impl<T> Close for Ready<T> {
     type State = owned::Closing<mappings::Region, ring::Closing<T>>;
 
     fn try_close(self) -> Result<(), Self::State> {

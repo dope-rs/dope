@@ -106,44 +106,36 @@ impl<'d, ID: Identity, B: buffer::raw::Source, M: send::Mode> State<'d, ID, B, M
     }
 
     pub fn arm(
-        mut self: pin::Pin<&mut Self>,
+        self: pin::Pin<&mut Self>,
         work: app::Work<'_, 'd>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) -> Result<(), result::SubmitError> {
-        let this = self.as_mut().project();
-        let result = this
-            .receive
-            .arm(this.binding, this.recv_flights, work, driver.context());
+        let mut this = self.project();
+        let result =
+            this.receive
+                .as_mut()
+                .arm(this.binding, this.recv_flights, work, driver.context());
         if let Err(error) = result {
-            self.fail(error, &mut *driver);
+            this.sender.phase.fail(error);
+            this.receive.stop(driver);
         }
         result
     }
 
     pub fn send(
-        mut self: pin::Pin<&mut Self>,
+        self: pin::Pin<&mut Self>,
         work: app::Work<'_, 'd>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) -> Result<Option<send::Transfer<'d, ID>>, result::SubmitError>
     where
         M: send::Mode<Selector = ()>,
     {
-        let this = self.as_mut().project();
+        let this = self.project();
         let result = this.sender.send(this.binding, work, driver.context());
-        if let Err(error) = result {
-            self.fail(error, &mut *driver);
+        if result.is_err() {
+            this.receive.stop(driver);
         }
         result
-    }
-
-    fn fail(
-        self: pin::Pin<&mut Self>,
-        error: result::SubmitError,
-        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) {
-        let this = self.project();
-        this.sender.phase.fail(error);
-        this.receive.stop(&mut *driver);
     }
 
     pub fn stop(

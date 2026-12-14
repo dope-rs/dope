@@ -92,7 +92,7 @@ where
 }
 
 #[test]
-fn age_timeout_is_typed() {
+fn expire_age() {
     let server = peer::TcpAcceptor::bind((net::Ipv4Addr::LOCALHOST, 0).into()).expect("bind peers");
     let addr = server.local_addr().expect("peer address");
     let ready_g = LocalGate::new();
@@ -126,8 +126,8 @@ fn age_timeout_is_typed() {
 }
 
 #[test]
-fn drains_over_turn_limit() {
-    peer::TcpScript::with_many::<CONNECTIONS, _>(
+fn drain_turns() {
+    peer::TcpScript::with_many::<CONNECTIONS, _, _>(
         |held| {
             for stream in held {
                 assert_eq!(stream.read(&mut [0]).expect("peer shutdown"), 0);
@@ -158,7 +158,7 @@ fn drain_at(address: net::SocketAddr) {
 }
 
 #[test]
-fn shutdown_skips_discovery() {
+fn skip_lookup() {
     use dope_core::driver::schedule;
     use dope_manifold::{
         client::session::ingress,
@@ -169,7 +169,7 @@ fn shutdown_skips_discovery() {
     use crate::common::{
         contract::codec,
         manifold::client::{
-            Configure as _,
+            configured,
             finish::close::{
                 members::{Source, Watch},
                 observe::Session,
@@ -183,7 +183,7 @@ fn shutdown_skips_discovery() {
         Spec::new(Duration::from_secs(1), Duration::from_secs(1)).expect("retry bounds"),
     )
     .expect("empty connection capacity");
-    let config = plan.configured().expect("client resources");
+    let config = configured(&plan).expect("client resources");
     let pending = Rc::new(Cell::new(None));
     Executor::audit(config, [Id::fixed::<0>()], |runtime, domains, seed| {
         let setup = Session::new(codec::Outbound);
@@ -218,7 +218,7 @@ fn shutdown_skips_discovery() {
 }
 
 #[test]
-fn idle_timeout_redials() {
+fn redial_idle() {
     for timeout in [Some(IDLE_TIMEOUT), None] {
         let listener =
             peer::TcpAcceptor::bind((net::Ipv4Addr::LOCALHOST, 0).into()).expect("listener");

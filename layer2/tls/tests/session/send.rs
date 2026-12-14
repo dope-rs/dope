@@ -1,7 +1,7 @@
 use crate::common::retry::Case;
 
 #[test]
-fn send_retry() -> Result<(), (Case, String)> {
+fn retry_send() -> Result<(), (Case, String)> {
     for case in [
         Case::Partial,
         Case::Updates,

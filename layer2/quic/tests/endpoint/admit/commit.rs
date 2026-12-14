@@ -35,7 +35,7 @@ use dope_test::harness::{peer::udp::Socket, scenario::TIMEOUT};
 use std::{sync::Arc, time::Duration};
 
 #[test]
-fn error_keeps_terminal() {
+fn keep_close() {
     let (signing, key) = raw(0x61).expect("server identity");
     let auth = tls::client(key).expect("client authority");
     let params = param::Set::default();

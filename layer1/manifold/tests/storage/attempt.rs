@@ -34,7 +34,7 @@ use crate::common::{
 };
 
 #[test]
-fn reserves_independently() {
+fn split_slots() {
     let queue =
         mailbox::Domain::<Tcp, (), ()>::try_new(capacity::Count::new(2)).expect("attempt source");
     Tracker::no_alloc(|| {
@@ -75,7 +75,7 @@ fn idle(trace: &Trace) {
 }
 
 #[test]
-fn capacity_mismatch() {
+fn reject_limit() {
     let trace = Trace::default();
     Executor((), settings::Config::for_profile::<Throughput>())
         .try_clean::<()>(|scope, (), seed| {
@@ -101,7 +101,7 @@ fn capacity_mismatch() {
 }
 
 #[test]
-fn cancel_releases_slot() {
+fn free_cancel() {
     for live in [false, true] {
         let listener;
         let address = if live {
@@ -164,7 +164,7 @@ fn cancel_releases_slot() {
 }
 
 #[test]
-fn late_connect_retires() {
+fn retire_late() {
     use dope_core::executor::session;
     use dope_manifold::{client::attempt::ConnectFault, timing::Policy as _};
     use dope_test::{

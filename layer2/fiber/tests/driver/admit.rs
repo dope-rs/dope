@@ -18,7 +18,7 @@ use dope_test::{
 };
 
 #[test]
-fn one_credit_progress() {
+fn spend_one() {
     Executor((), settings::Config::default())
         .try_clean::<()>(|scope, (), _| {
             let (_, context, control) = scope.split();
@@ -61,7 +61,7 @@ fn one_credit_progress() {
 }
 
 #[test]
-fn spends_grant_once() {
+fn grant_once() {
     use crate::common::schedule::tasks::fixtures::{Capture, CaptureReady};
     use dope_fiber::task::future::Scope;
     use std::{cell::Cell, future::poll_fn};
@@ -129,7 +129,7 @@ fn spends_grant_once() {
 }
 
 #[test]
-fn reports_timer_errors() {
+fn fail_timer() {
     for (timers, guard, expected) in [
         (
             Slots::fixed::<1>(),
@@ -165,7 +165,7 @@ fn reports_timer_errors() {
 }
 
 #[test]
-fn ready_during_shutdown() {
+fn prefer_ready() {
     use dope::runtime::shutdown;
     use dope_core::executor::session::OBSERVE;
     use dope_fiber::session::Drive as _;

@@ -1,26 +1,28 @@
 use crate::client::conn::engine::ops::close::{gate, sealed::close_entry};
 use crate::client::conn::engine::{
-    Bundle, Input, Queue, Ready, Slot, Spec, Storage, liveness,
+    Bundle, Input, Io, Queue, Ready, Slot, Spec, Storage, liveness,
     ops::close,
     shutdown::state,
-    transfer::{
-        receiver,
-        send::{self, Policy as _},
-    },
+    transfer::send::{self, Deadline},
 };
 use crate::network::conn::Cause;
 use crate::{
     app::{env, receive},
     client::{
         Destination,
-        app::{self, request::Mode as _, resume},
+        app::{
+            self,
+            request::{self, Mode as _},
+            resume,
+        },
         attempt,
         close::{Directive, Reason, Request as _},
-        conn, deadline, session,
+        conn::{self, claim},
+        deadline, session,
     },
     network::{
         conn::{
-            pool::{pending, recv::storage::queue::Ops as _},
+            pool::{self, pending, recv::storage::queue::Ops as _},
             setup::Native as _,
             slot::{
                 transmit::{self, outcome::Retention},
@@ -72,12 +74,11 @@ where
         S: close::Finalize<'w, 'd, Bundle<ID, N, S, E, X, F>>,
     {
         let pool = &mut links.pool;
-        let (slab, mut io) = pool.parts();
-        let Some(mut round) =
-            pending::Round::<ID, E::Wire, _, Input, _>::new(io.pending, slab, io.runtime)
-        else {
+        let Some(batch) = pool.take_pending() else {
             return;
         };
+        let (slab, mut io) = pool.parts();
+        let mut round = pending::Round::<ID, E::Wire, _, Input, _>::new(batch, io.pending, slab);
         'round: while let Some((mut resident, mut recv)) = round.next(turn.reborrow().maint()) {
             let key = recv.rearm.key();
             let (_, (local, _)) = resident.get();
@@ -109,13 +110,7 @@ where
                     let conn = resident.get_mut();
                     let (control, (local, phase)) = conn;
                     local.work.clear_next();
-                    if matches!(
-                        local.closing.status(),
-                        conn::CloseStatus::Closing(
-                            conn::ClosePhase::Finalized | conn::ClosePhase::Claimed,
-                            _
-                        ),
-                    ) {
+                    if local.closing.is_final() {
                         break 'resume;
                     }
                     let id = conn::Id::from_key(key);
@@ -159,8 +154,7 @@ where
                             ),
                             session::Input::Yield | session::Input::Blocked,
                         );
-                    if let Some(reason) = receiver::after_app(
-                        self,
+                    if let Some(reason) = self.after_app(
                         target,
                         (conn, key),
                         (urgency, &outcome, queued),
@@ -297,6 +291,43 @@ where
         }
     }
 
+    pub(super) fn after_app(
+        &mut self,
+        target: ready::Target<'d>,
+        (conn, key): (&mut Slot<'w, 'd, ID, N, E::Wire>, pool::Key<'d, ID>),
+        (urgency, outcome, queued): (claim::Urgency, &receive::Outcome, bool),
+        io: Io<'_, 'w, 'd, ID, N::Send, E::Wire>,
+        turn: schedule::Turn<'_, 'd>,
+        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
+    ) -> Option<Reason>
+    where
+        N::Requests: send::Policy<'w, 'd, Bundle<ID, N, S, E, X, F>>,
+    {
+        if matches!(urgency, claim::Urgency::Deferred)
+            && !matches!(outcome, receive::Outcome::Failed(_))
+        {
+            let (lane, queue) = io.egress.lanes.bind_mut(key);
+            let core = driver.context();
+            send::submit(
+                self,
+                conn,
+                (
+                    io.pending.bound(key),
+                    lane,
+                    queue,
+                    &io.egress.flights,
+                    io.flights,
+                ),
+                target,
+                queued,
+                turn.reborrow(),
+                core,
+            );
+            return gate::ready(&self.app, conn, core);
+        }
+        None
+    }
+
     pub(super) fn drain(
         &mut self,
         slot: &mut Slot<'w, 'd, ID, N, E::Wire>,
@@ -308,9 +339,97 @@ where
     ) where
         N::Requests: send::Policy<'w, 'd, Bundle<ID, N, S, E, X, F>>,
     {
-        if let Some(request) = N::Requests::ENABLED {
-            request.drain(self, slot, (handle, queue), target, turn, driver);
+        let Some(request) = N::Requests::ENABLED else {
+            return;
+        };
+        let (control, (local, phase)) = slot;
+        if local.closing.is_final() {
+            return;
         }
+        let fields = control.fields();
+        let can_poll = <N::Continuation as resume::Mode<'w, 'd, E::Wire, N, ID>>::RESUMABLE;
+        if can_poll && local.work.has_priority() && !fields.engine.is_discarded() {
+            local.work.drain();
+            handle.wake();
+            return;
+        }
+        let Some(active) = phase else {
+            return;
+        };
+        let work = turn.app();
+        let before = if can_poll { work.remaining() } else { 0 };
+        let (region, token) = driver.regions_mut();
+        let mut requests = request::Requests {
+            connection: conn::Id::from_key(fields.key),
+            lane: request::Lane {
+                queue,
+                work,
+                wake: control.0.wake_target(),
+                state: request::State::EMPTY,
+            },
+            region,
+            close: None,
+        };
+        let flags = send::Policy::<'w, 'd, Bundle<ID, N, S, E, X, F>>::drain(
+            request,
+            &self.app,
+            &mut active.conn,
+            &mut requests,
+            token,
+        );
+        let waiting = flags.contains(request::Flag::Waiting);
+        let spent = flags.contains(request::Flag::Exhausted);
+        if !waiting {
+            queue.row.account().cancel(requests.region);
+        }
+        let served = can_poll && work.remaining() < before;
+        local.work.drained(waiting || spent, served);
+        let queued = !queue.is_empty();
+        let update = 'deadline: {
+            let urgency = match requests.close {
+                None => claim::Urgency::Deferred,
+                Some(rule) => {
+                    let (claimed, urgency) = gate::apply(control, &mut local.closing, rule);
+                    if claimed {
+                        handle.wake();
+                        break 'deadline Deadline::Cancel;
+                    }
+                    urgency
+                }
+            };
+            let shutdown = flags.contains(request::Flag::WriteShutdown);
+            if shutdown {
+                let (_, (_, fields)) = &mut *control;
+                fields.shutdown();
+            }
+            if spent {
+                local.work.drain();
+            }
+            if requests.close.is_some() || shutdown || spent || queued {
+                handle.wake();
+            }
+            if matches!(urgency, claim::Urgency::Immediate) {
+                break 'deadline Deadline::Cancel;
+            }
+            let status = control.send_status();
+            if local.work.has_requests()
+                || queued
+                || status.is_inflight()
+                || status.retention() == Retention::Held
+                || status.is_closing()
+            {
+                Deadline::Ensure
+            } else {
+                Deadline::Cancel
+            }
+        };
+        update.apply(
+            &mut self.liveness,
+            control,
+            target,
+            driver.driver_ref().clock().now(),
+            <E::Timing as timing::Policy>::SEND_DEADLINE,
+        );
     }
 
     pub(super) fn finish_send<const COMPLETED: bool>(
@@ -338,15 +457,7 @@ where
                 false
             }
         };
-        if COMPLETED && !armed
-            || matches!(
-                local.closing.status(),
-                conn::CloseStatus::Closing(
-                    conn::ClosePhase::Finalized | conn::ClosePhase::Claimed,
-                    _
-                ),
-            )
-        {
+        if COMPLETED && !armed || local.closing.is_final() {
             return;
         }
         if armed {

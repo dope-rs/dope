@@ -10,12 +10,12 @@ use crate::{
     io::fd::{domain::resident, identity},
 };
 
-const SIDE_BIT: u32 = 1 << route::SLOT_BITS;
+const SHIFT: u32 = route::SLOT_BITS;
+pub(in crate::io::fd::domain) const RETIRE_BIT: u64 = 1 << (SHIFT + u32::BITS);
+pub(in crate::io::fd::domain) const SIDE_BIT: u64 = RETIRE_BIT << 1;
 
-pub(in crate::io::fd::domain) struct Retirement {
-    index_and_side: u32,
-    pub(super) generation: num::Generation,
-}
+#[repr(transparent)]
+pub(in crate::io::fd::domain) struct Retirement(pub(in crate::io::fd::domain) u64);
 
 #[must_use = "a validated descriptor release must settle or enqueue its registry entry"]
 pub(in crate::io::fd::domain) struct Release<'a> {
@@ -48,7 +48,7 @@ impl Release<'_> {
 }
 
 const _: () = {
-    assert!(SIDE_BIT as u64 == route::SLOT_MASK + 1);
+    assert!(1_u64 << SHIFT == route::SLOT_MASK + 1);
     assert!(mem::size_of::<resident::Phase>() == mem::size_of::<u8>());
     assert!(mem::size_of::<Retirement>() == mem::size_of::<u64>());
 };
@@ -59,26 +59,23 @@ impl Retirement {
         epoch: num::Generation,
         side: resident::Side,
     ) -> Self {
-        Self {
-            index_and_side: index.raw()
-                | match side {
-                    resident::Side::Zero => 0,
-                    resident::Side::One => SIDE_BIT,
-                },
-            generation: epoch,
-        }
+        let side = match side {
+            resident::Side::Zero => 0,
+            resident::Side::One => SIDE_BIT,
+        };
+        Self(index.raw() as u64 | ((epoch.get() as u64) << SHIFT) | side)
     }
 
     pub(in crate::io::fd::domain) const fn index(&self) -> indices::SlotIndex {
-        indices::SlotIndex::from_field(self.index_and_side as u64)
+        indices::SlotIndex::from_field(self.0)
     }
 
     pub(in crate::io::fd::domain) const fn generation(&self) -> num::Generation {
-        self.generation
+        num::Generation::from_raw((self.0 >> SHIFT) as u32)
     }
 
     pub(in crate::io::fd::domain) const fn side(&self) -> resident::Side {
-        if self.index_and_side & SIDE_BIT == 0 {
+        if self.0 & SIDE_BIT == 0 {
             resident::Side::Zero
         } else {
             resident::Side::One

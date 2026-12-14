@@ -16,10 +16,14 @@ use dope_core::{
         thread,
     },
 };
-use dope_runtime::process::control::{Control, Main};
+use dope_runtime::process::control::{Control, Main, Outcome};
 use fd::AsFd as _;
-use o3::{alloc::array, base::marker::ThreadBound, depot::Bounds, mem::slot};
-use scripts::Script;
+use o3::{
+    alloc::array,
+    base::marker::ThreadBound,
+    depot::Bounds,
+    mem::{Lease, lease, slot},
+};
 
 mod finish;
 mod half;
@@ -168,7 +172,7 @@ impl Peer {
     pub fn with<T: Send, R>(
         self,
         script: impl FnOnce(&mut &Stream<'_>) -> T + Send,
-        run: impl for<'scope> FnOnce(TcpScript<'scope, T>) -> R,
+        run: impl for<'scope> FnOnce(Script<'scope, T, TcpScript>) -> R,
     ) -> Result<R, Spawn> {
         self.with_many::<1, T, R>(move |[stream]| script(stream), run)
     }
@@ -176,21 +180,22 @@ impl Peer {
     pub fn with_many<const N: usize, T: Send, R>(
         self,
         script: impl FnOnce(&mut [&Stream<'_>; N]) -> T + Send,
-        run: impl for<'scope> FnOnce(TcpScript<'scope, T, N>) -> R,
+        run: impl for<'scope> FnOnce(Script<'scope, T, TcpScript<N>>) -> R,
     ) -> Result<R, Spawn> {
         nonempty::<N>();
         let addr = self.addr;
-        Script::with(
+        scripts::with(
+            TcpScript::<N>,
             addr,
             move |control| fixed(|| Stream::connect(addr, None, Some(control)), script),
-            |inner| run(TcpScript { inner }),
+            run,
         )
     }
 
     pub fn exchange<R>(
         self,
         request: Vec<u8>,
-        run: impl for<'scope> FnOnce(TcpScript<'scope, Result<Vec<u8>, Exchange>>) -> R,
+        run: impl for<'scope> FnOnce(Script<'scope, Result<Vec<u8>, Exchange>, TcpScript>) -> R,
     ) -> Result<R, Spawn> {
         self.with(
             move |stream| {
@@ -208,103 +213,87 @@ impl Peer {
     }
 }
 
-/// A borrowing view of one scoped group of scripted TCP peers.
 #[must_use = "call finish to observe the script outcome"]
-pub struct TcpScript<'scope, T, const N: usize = 1> {
-    inner: Script<'scope, T>,
+pub struct Script<'scope, T, Role> {
+    addr: net::SocketAddr,
+    main: Lease<slot::Occupied<'scope, Main, (), slot::Tagged>, lease::Open>,
+    join: thread::Join<'scope, Outcome<T, Error>>,
+    _role: Role,
 }
 
-impl<T: Send> TcpScript<'_, T> {
-    pub fn with<R>(
-        script: impl FnOnce(&mut &Stream<'_>) -> T + Send,
-        run: impl for<'scope> FnOnce(TcpScript<'scope, T>) -> R,
-    ) -> Result<R, Spawn> {
-        Self::with_many::<1, R>(move |[stream]| script(stream), run)
+impl<T, Role> Script<'_, T, Role> {
+    pub const fn addr(&self) -> net::SocketAddr {
+        self.addr
     }
 
-    pub fn with_many<const N: usize, R>(
+    pub fn finish(self) -> Result<T, Finish> {
+        scripts::complete(self, false)
+    }
+}
+
+pub struct TcpScript<const N: usize = 1>;
+
+impl TcpScript {
+    pub fn with<T: Send, R>(
+        script: impl FnOnce(&mut &Stream<'_>) -> T + Send,
+        run: impl for<'scope> FnOnce(Script<'scope, T, TcpScript>) -> R,
+    ) -> Result<R, Spawn> {
+        Self::with_many::<1, T, R>(move |[stream]| script(stream), run)
+    }
+
+    pub fn with_many<const N: usize, T: Send, R>(
         script: impl FnOnce(&mut [&Stream<'_>; N]) -> T + Send,
-        run: impl for<'scope> FnOnce(TcpScript<'scope, T, N>) -> R,
+        run: impl for<'scope> FnOnce(Script<'scope, T, TcpScript<N>>) -> R,
     ) -> Result<R, Spawn> {
         nonempty::<N>();
-        let listener =
-            bind((net::Ipv4Addr::LOCALHOST, 0).into(), socket::Kind::Stream).map_err(Spawn::Io)?;
-        let addr = local(listener.as_fd()).map_err(Spawn::Io)?;
-        Script::with(
+        let (listener, addr) = loopback(socket::Kind::Stream)?;
+        scripts::with(
+            TcpScript::<N>,
             addr,
             move |control| {
-                let acceptor = TcpAcceptor {
-                    listener,
-                    control: Some(control),
-                    _thread: ThreadBound::NEW,
-                };
+                let acceptor = TcpAcceptor::new(listener, Some(control));
                 fixed(|| acceptor.accept(), script)
             },
-            |inner| run(TcpScript { inner }),
+            run,
         )
     }
 }
 
-impl<T, const N: usize> TcpScript<'_, T, N> {
-    pub const fn addr(&self) -> net::SocketAddr {
-        self.inner.addr
-    }
-
+impl<T, const N: usize> Script<'_, T, TcpScript<N>> {
     /// Borrows the completion signal; call `finish` after the registering driver closes.
     pub fn completion(&self) -> &Main {
-        self.inner.completion()
-    }
-
-    pub fn finish(self) -> Result<T, Finish> {
-        self.inner.finish()
+        self.main.sink().get()
     }
 }
 
-/// A borrowing view of one scoped listener and its accepted peers.
-#[must_use = "call finish to observe the script outcome"]
-pub struct AcceptScript<'scope, T> {
-    inner: Script<'scope, T>,
-}
+pub struct AcceptScript;
 
-impl<T: Send> AcceptScript<'_, T> {
-    pub fn with<R>(
+impl AcceptScript {
+    pub fn with<T: Send, R>(
         script: impl FnOnce(&mut TcpAcceptor<'_>) -> T + Send,
-        run: impl for<'scope> FnOnce(AcceptScript<'scope, T>) -> R,
+        run: impl for<'scope> FnOnce(Script<'scope, T, AcceptScript>) -> R,
     ) -> Result<R, Spawn> {
-        let listener =
-            bind((net::Ipv4Addr::LOCALHOST, 0).into(), socket::Kind::Stream).map_err(Spawn::Io)?;
-        let addr = local(listener.as_fd()).map_err(Spawn::Io)?;
-        Script::with(
+        let (listener, addr) = loopback(socket::Kind::Stream)?;
+        scripts::with(
+            AcceptScript,
             addr,
             move |control| {
-                let mut acceptor = TcpAcceptor {
-                    listener,
-                    control: Some(control),
-                    _thread: ThreadBound::NEW,
-                };
+                let mut acceptor = TcpAcceptor::new(listener, Some(control));
                 Ok(script(&mut acceptor))
             },
-            |inner| run(AcceptScript { inner }),
+            run,
         )
     }
 }
 
-impl<T> AcceptScript<'_, T> {
-    pub const fn addr(&self) -> net::SocketAddr {
-        self.inner.addr
+impl<T> Script<'_, T, AcceptScript> {
+    pub fn stop(self) -> Result<T, Finish> {
+        scripts::complete(self, true)
     }
 
     /// Borrows the completion signal; call `finish` after the registering driver closes.
     pub fn completion(&self) -> &Main {
-        self.inner.completion()
-    }
-
-    pub fn finish(self) -> Result<T, Finish> {
-        self.inner.finish()
-    }
-
-    pub fn stop(self) -> Result<T, Finish> {
-        self.inner.stop()
+        self.main.sink().get()
     }
 }
 
@@ -316,21 +305,21 @@ pub struct TcpAcceptor<'a> {
 }
 
 impl<'a> TcpAcceptor<'a> {
-    pub fn bind(address: net::SocketAddr) -> Result<Self, Error> {
-        Ok(Self {
-            listener: bind(address, socket::Kind::Stream)?,
-            control: None,
+    fn new(listener: fd::OwnedFd, control: Option<Control<'a>>) -> Self {
+        Self {
+            listener,
+            control,
             _thread: ThreadBound::NEW,
-        })
+        }
+    }
+
+    pub fn bind(address: net::SocketAddr) -> Result<Self, Error> {
+        Ok(Self::new(bind(address, socket::Kind::Stream)?, None))
     }
 
     /// Consumes one loopback listener, closing the descriptor if admission fails.
     pub fn try_adopt(listener: fd::OwnedFd) -> Result<Self, Error> {
-        Ok(Self {
-            listener: adopt(listener, socket::Kind::Stream)?,
-            control: None,
-            _thread: ThreadBound::NEW,
-        })
+        Ok(Self::new(adopt(listener, socket::Kind::Stream)?, None))
     }
 
     pub fn local_addr(&self) -> Result<net::SocketAddr, Error> {
@@ -427,6 +416,12 @@ fn adopt(file: fd::OwnedFd, kind: socket::Kind) -> Result<fd::OwnedFd, Error> {
         .map_err(socket::Setup::nonblock)
         .map_err(Error::Setup)?;
     Ok(file)
+}
+
+fn loopback(kind: socket::Kind) -> Result<(fd::OwnedFd, net::SocketAddr), Spawn> {
+    let socket = bind((net::Ipv4Addr::LOCALHOST, 0).into(), kind).map_err(Spawn::Io)?;
+    let addr = local(socket.as_fd()).map_err(Spawn::Io)?;
+    Ok((socket, addr))
 }
 
 fn bind(address: net::SocketAddr, kind: socket::Kind) -> Result<fd::OwnedFd, Error> {

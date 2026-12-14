@@ -30,7 +30,7 @@ use o3::{depot::capacity::Count, mem::slot::Vacant};
 use std::{mem::MaybeUninit, time::Duration};
 
 #[test]
-fn empty_owners() {
+fn free_empty() {
     let defaults = peer::Config::default()
         .try_build()
         .expect("original peer options");

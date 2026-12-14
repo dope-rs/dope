@@ -1,10 +1,9 @@
 use crate::common::{
-    recovery, runtime,
-    suite::owners::{Pair, readable},
+    runtime,
+    suite::owners::{readable, until},
 };
 use crate::stream::receive::resident;
-use dope::core::executor::{drive::clock, session};
-use dope::runtime::shutdown;
+use dope::core::executor::drive::clock;
 use dope_quic::{
     conn::{
         id,
@@ -17,14 +16,14 @@ use dope_quic::{
 use std::ops::ControlFlow;
 
 pub(super) fn directions<'case: 'd, 'd>(
-    app: &mut session::App<'_, '_, 'd, Pair<'case, 'd>, recovery::Teardown<2>, shutdown::Source>,
+    app: &mut crate::ResidentApp<'_, '_, 'case, 'd>,
     client: id::Handle<id::Driver<'d>, 1>,
     bound: clock::Bound<clock::Span>,
     (request, reverse): (Id, Id),
 ) -> Result<Id, runtime::Error> {
     let mut inbound = b"request".as_slice();
     let mut outbound = b"frame-body".as_slice();
-    Pair::until(app, client, bound, |mut conn, mut sender, _, _, _| {
+    until(app, client, bound, |mut conn, mut sender, _, _, _| {
         readable(&mut conn, request, &mut inbound);
         let received = conn
             .registry()
@@ -55,7 +54,7 @@ pub(super) fn directions<'case: 'd, 'd>(
         ControlFlow::Break(())
     })?;
     let mut response = b"response".as_slice();
-    let id = Pair::until(app, client, bound, |mut conn, mut sender, _, _, _| {
+    let id = until(app, client, bound, |mut conn, mut sender, _, _, _| {
         let received = {
             readable(&mut sender, request, &mut response);
             let receive = sender
@@ -94,7 +93,7 @@ pub(super) fn directions<'case: 'd, 'd>(
             .expect("unread payload");
         ControlFlow::Break(stream.id())
     })?;
-    Pair::until(app, client, bound, |conn, mut sender, _, _, _| {
+    until(app, client, bound, |conn, mut sender, _, _, _| {
         resident::writable(&mut sender);
         if !conn.view().has_events() {
             return ControlFlow::Continue(());
@@ -109,7 +108,7 @@ pub(super) fn directions<'case: 'd, 'd>(
             .expect("reset unread payload");
         ControlFlow::Break(())
     })?;
-    let (id, other) = Pair::until(app, client, bound, |mut conn, mut sender, _, _, _| {
+    let (id, other) = until(app, client, bound, |mut conn, mut sender, _, _, _| {
         resident::writable(&mut sender);
         if sender.view().try_done(id) != Ok(true) {
             return ControlFlow::Continue(());
@@ -141,7 +140,7 @@ pub(super) fn directions<'case: 'd, 'd>(
         assert_eq!(conn.view().try_done(id), Ok(false));
         ControlFlow::Break((id, other))
     })?;
-    let mut live = Pair::until(app, client, bound, |mut conn, mut sender, _, _, _| {
+    let mut live = until(app, client, bound, |mut conn, mut sender, _, _, _| {
         if conn.view().try_done(id) != Ok(true) {
             return ControlFlow::Continue(());
         }
@@ -193,7 +192,7 @@ pub(super) fn directions<'case: 'd, 'd>(
         ControlFlow::Break(live)
     })?;
     let id = other;
-    let id = Pair::until(app, client, bound, |mut conn, mut sender, _, _, _| {
+    let id = until(app, client, bound, |mut conn, mut sender, _, _, _| {
         resident::writable(&mut sender);
         readable(&mut conn, id, &mut live);
         if !live.is_empty() {
@@ -207,7 +206,7 @@ pub(super) fn directions<'case: 'd, 'd>(
             .expect("unwanted payload");
         ControlFlow::Break(stream.id())
     })?;
-    Pair::until(app, client, bound, |_, mut sender, _, _, _| {
+    until(app, client, bound, |_, mut sender, _, _, _| {
         while let Some(event) = sender.receiver().poll_event() {
             match event {
                 event::Item::Writable => {}
@@ -224,7 +223,7 @@ pub(super) fn directions<'case: 'd, 'd>(
         }
         ControlFlow::Continue(())
     })?;
-    let id = Pair::until(app, client, bound, |mut conn, mut sender, _, _, _| {
+    let id = until(app, client, bound, |mut conn, mut sender, _, _, _| {
         if conn.view().try_done(id) != Ok(true) {
             return ControlFlow::Continue(());
         }

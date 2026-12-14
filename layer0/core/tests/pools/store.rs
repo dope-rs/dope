@@ -9,7 +9,7 @@ use dope_core::driver::{
 use dope_test::{alloc::Tracker, harness::Executor, setup::support::Targets as _};
 
 #[test]
-fn reuses_ready_pool() {
+fn reuse_ready() {
     Executor((), settings::Config::default())
         .try_clean(|core, _: &mut (), _| {
             let driver = core.driver().driver_ref();

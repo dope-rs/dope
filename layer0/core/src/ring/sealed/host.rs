@@ -3,27 +3,23 @@ use std::{mem, num};
 use dope_sys::{
     engine::{self, Port as _, Queue as _, Rejected, admit, register, ring::config::Build},
     io::{
-        reactor::event::kind,
-        request::Source,
+        reactor::{event::kind, submit::Slot},
         socket::{self, addr, option::Cursor},
     },
-    memory::Receive,
     ring::cqe::flags::Buffer,
-    table::{
-        permit::Create as _,
-        token::{Codec, Tuning as _},
-    },
+    table::permit::Create as _,
 };
-use o3::depot::{self, capacity::Limit};
+use o3::{
+    buffer::storage::provided::native,
+    depot::{self, capacity::Limit},
+    mem::slot,
+};
 
 use crate::{
-    Backend, Permits, Released, Resources, Token,
+    Backend, Permits, Pool, Released, Resources, Token,
     driver::{
         Local,
-        life::{
-            domain::sealed::{Opened, Registered},
-            native::Context,
-        },
+        life::domain::{Access, sealed::Registered},
         result::Refused,
         retained::{
             self,
@@ -37,15 +33,22 @@ use crate::{
         fd::handles::{Descriptor, PhysicalSlot},
         socket::{
             option::{self, MAX_STREAM_OPTIONS, Tuning},
-            pending::{Cause, Rejection},
+            pending::{Cause, Owner, Rejection},
         },
     },
-    ring::{Engine, Grant, Host, Pending, Table},
+    ring::{Engine, Grant, Host, Pending, Table, Tune},
 };
+
+type Opened<'p, Q> = (
+    native::raw::Retained<Engine, Pool>,
+    Permits,
+    slot::Vacant<'p, Q>,
+);
 
 pub(crate) fn try_new<'p, Q>(
     plan: &settings::Plan<'_>,
-    recovery: &'p mut engine::raw::Recovery<Resources, Released, Q>,
+    recovery: &'p mut engine::Recovery<Resources, Released, Q>,
+    access: Access,
 ) -> Result<Opened<'p, Q>, executor::Error<'p>> {
     let config = plan.config();
     let queues = config.queue_layout();
@@ -59,21 +62,18 @@ pub(crate) fn try_new<'p, Q>(
         complete: num::NonZero::<u32>::MIN.saturating_add(queues.completion().get() - 1),
         defer: matches!(config.progress(), settings::Progress::BatchedWhenSupported),
         files: files.into_u32(),
-        receivers: count,
         range: slots.accept_slot().map(SlotIndex::position),
         receive: config.receive().native(),
     };
-    let boot = unsafe {
-        let opened =
-            <Backend as engine::raw::Native>::try_new::<Token, Receive, Q>(input, recovery)
-                .map_err(|why| match why {
-                    Rejected::Refused(cause) => Refused::Native(cause).into(),
-                    Rejected::Removed(pair) => Refused::Removal(pair).into(),
-                    Rejected::Cleanup(state) => executor::Error::Cleanup(state),
-                    Rejected::Release(state) => executor::Error::Release(state),
-                })?;
-        depot::raw::Proof::initialized(admit::Boot(opened, Host(())))
-    };
+    let opened = <Backend as engine::Native>::try_new::<Token, Q>(input, recovery).map_err(
+        |why| match why {
+            Rejected::Refused(cause) => Refused::Native(cause).into(),
+            Rejected::Removed(pair) => Refused::Removal(pair).into(),
+            Rejected::Cleanup(state) => executor::Error::Cleanup(state),
+            Rejected::Release(state) => executor::Error::Release(state),
+        },
+    )?;
+    let boot = unsafe { depot::raw::Proof::initialized((opened, Host(()))) };
     let ((ring, pool, ready), auth) = admit::Authority::install(boot);
     let engine = Engine {
         ring,
@@ -81,7 +81,11 @@ pub(crate) fn try_new<'p, Q>(
         authority: auth,
         retired: None,
     };
-    Ok(Opened::new(engine, pool, receive, ready))
+    Ok((
+        native::raw::Retained::new(engine, pool, access),
+        receive,
+        ready,
+    ))
 }
 
 pub(crate) fn register(
@@ -128,8 +132,8 @@ where
     let reserved = slots
         .try_reserve(op, &driver.flights)
         .map_err(Cause::Submit)?;
-    let token = Token::tuning(<Token as Codec>::Tuning::new(SlotIndex::from(slot)));
-    let slot = <Backend as Source<Context>>::target(slot);
+    let token = Token::tuning(Tune::new(slot.into()));
+    let slot = Slot::from_le(slot.into());
     let terminal = terminal
         .map(|address| socket::Deferred::new(backend.authority.issue(Grant((), slot, address))));
     let values = backend
@@ -151,7 +155,7 @@ pub(crate) fn connect<'d, T: route::Tag + route::Select<kind::Connect>>(
     }
     let auth = driver.backend.authority();
     let (permit, reserved) = input.0.admit(driver, input.1).map_err(Cause::Submit)?;
-    let slot = <Backend as Source<Context>>::target(slot);
+    let slot = Slot::from_le(slot.into());
     let entry = socket::Deferred::new(auth.issue(Grant((), slot, address)));
     let grant = Grant(permit, Token::from(&reserved), entry);
     admit::Service::defer(auth.issue(grant));
@@ -164,12 +168,11 @@ pub(crate) fn tune<'d, T: route::Tag + route::Select<kind::Tuning>>(
     fd: Descriptor<'d>,
     options: Option<&option::Plan>,
 ) -> Result<Tuning<'d>, Rejection<'d>> {
-    let fd = (fd, driver.driver.brand);
     let Some(options) = options else {
-        return Ok(fd.into());
+        return Ok(Tuning::Applied(fd));
     };
-    match submit(driver, input, fd.0.slot(), options.cursor(), None) {
-        Ok(flight) => Ok((fd, flight).into()),
-        Err(cause) => Err((fd, cause).into()),
+    match submit(driver, input, fd.slot(), options.cursor(), None) {
+        Ok(flight) => Ok(Tuning::Pending(Owner::new(fd, flight))),
+        Err(cause) => Err(Rejection::new(fd, cause)),
     }
 }

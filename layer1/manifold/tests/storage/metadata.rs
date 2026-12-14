@@ -24,7 +24,7 @@ use {
 };
 
 #[test]
-fn allocates_lanes_once() {
+fn alloc_once() {
     let failure = Tracker::fail_after(0, || {
         arena::Store::try_lanes(Config::DEFAULT, Capacity::fixed::<1>())
     });
@@ -42,7 +42,7 @@ fn allocates_lanes_once() {
 }
 
 #[test]
-fn partitions_protected() {
+fn split_quota() {
     region::Seed::scope(&mut (), |seed, ()| {
         let token = seed.token();
         let store = arena::Store::try_lanes(Config::DEFAULT, Capacity::fixed::<3>())
@@ -69,7 +69,7 @@ fn partitions_protected() {
 }
 
 #[test]
-fn rollback_reuses() {
+fn reuse_slot() {
     region::Seed::scope(&mut (), |seed, ()| {
         let mut token = seed.token();
         let arena = Credit::fixed::<4, 0>()
@@ -114,7 +114,7 @@ fn rollback_reuses() {
 }
 
 #[test]
-fn admission_keeps_queue() {
+fn keep_queue() {
     region::Seed::scope(&mut (), |seed, ()| {
         let mut token = seed.token();
         let arena = Credit::fixed::<1, 0>()
@@ -142,7 +142,7 @@ fn admission_keeps_queue() {
 }
 
 #[test]
-fn resident_once() {
+fn charge_once() {
     region::Seed::scope(&mut (), |seed, ()| {
         let mut token = seed.token();
         let bufs = pool::Pool::try_new(2, D.len()).expect("two cursor buffers");
@@ -170,7 +170,7 @@ fn resident_once() {
 }
 
 #[test]
-fn branch_keeps_owner() {
+fn keep_branch() {
     region::Seed::scope(&mut (), |seed, ()| {
         let mut token = seed.token();
         let limit = Credit::fixed::<1, 0>();
@@ -211,7 +211,7 @@ fn branch_keeps_owner() {
 }
 
 #[test]
-fn lane_reject_keeps_owner() {
+fn refuse_lane() {
     region::Seed::scope(&mut (), |seed, ()| {
         let mut token = seed.token();
         let bufs = pool::Pool::try_new(1, D.len()).expect("cursor pool");
@@ -234,7 +234,7 @@ fn lane_reject_keeps_owner() {
 }
 
 #[test]
-fn reservation_returns_all() {
+fn refund_all() {
     region::Seed::scope(&mut (), |seed, ()| {
         let mut token = seed.token();
         let bufs = pool::Pool::try_new(2, D.len()).expect("cursor pool");

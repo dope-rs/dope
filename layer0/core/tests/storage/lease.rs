@@ -1,16 +1,16 @@
-use crate::common::{DATAGRAM, LOCALHOST};
+use crate::common::{DATAGRAM, LOCALHOST, UDP_CFG};
 use dope_core::{
     driver::{result::poll::Commit, schedule, settings},
     io::socket::install::Install,
 };
 use dope_test::harness::Executor;
-use dope_test::setup::profile;
 
 #[test]
-fn defers_maintenance() {
-    let config = settings::Config::for_profile::<profile::Datagram<2, 8>>().with_files(
-        settings::FileSlots::fixed::<0, { schedule::LIMIT as u32 + 1 }>(),
-    );
+fn defer_work() {
+    let config = UDP_CFG.with_files(settings::FileSlots::fixed::<
+        0,
+        { schedule::LIMIT as u32 + 1 },
+    >());
     Executor::audit(config, [crate::common::FRAMEWORK], |core, _: &mut (), _| {
         let (_, driver, ctl) = core.split();
         {

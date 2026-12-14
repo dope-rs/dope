@@ -27,20 +27,8 @@ use dope_quic::{
 use dope_test::harness::{observe::VecCellExt as _, scenario::TIMEOUT};
 use std::time::Duration;
 
-#[pin_project::pin_project]
-#[derive(dope::Application)]
-#[dispatcher(driver = 'd)]
-struct Borrowed<'d, 'a> {
-    #[pin]
-    #[app(control)]
-    server: crate::Host<'d, 0, Capture<'a>>,
-    #[pin]
-    #[app(control)]
-    client: crate::Host<'d, 1, Capture<'a>>,
-}
-
 #[test]
-fn pin_keeps_address() {
+fn pin_addr() {
     let local = Counts::default();
     let peer = Counts::default();
     let (signing, key) = peer::raw(0x51).expect("fixture server identity");
@@ -79,7 +67,7 @@ fn pin_keeps_address() {
             };
             let remote = server.local_addr();
             session::PROPAGATE
-                .run(core, Borrowed { server, client }, TIMEOUT, |app| {
+                .run(core, crate::NativePair { server, client }, TIMEOUT, |app| {
                     let bound: Bound<Span> = TIMEOUT.into();
                     let handle = loop {
                         let mut turn = app.turn(bound).expect("connection turn");

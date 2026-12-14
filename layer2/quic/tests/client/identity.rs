@@ -3,7 +3,7 @@ use dope_test::alloc::Tracker;
 use rustls::pki_types::ServerName;
 
 #[test]
-fn policy_alloc_fails() {
+fn fail_policy() {
     drop(Identity::client([17; 32]).expect("initialize native config"));
 
     let (result, activity) = Tracker::activity(|| {

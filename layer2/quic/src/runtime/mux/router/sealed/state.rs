@@ -14,7 +14,7 @@ use crate::{
             manage,
             router::{Binding, Server, routing::issuer, sealed::phase::PhaseGraph},
         },
-        routing::{Direct, Dispatch, LocalRoute as _, Sealed, Shard, Spread},
+        routing::{Direct, Dispatch, LocalRoute as _, Sealed, Spread},
     },
     stream,
     wire::packet::long::retry,
@@ -23,27 +23,22 @@ use dope::core::driver::{self, schedule::clock};
 use o3::depot::{capacity, queue::links};
 use std::{ops::ControlFlow, time};
 
-pub struct Challenge {
-    pub(in crate::runtime::mux::router) key: retry::Key,
-    pub(in crate::runtime::mux::router) dispatch: Dispatch,
-}
-
 pub enum Gate<'a> {
     Direct(Option<&'a retry::Key>),
-    Spread(&'a mut Challenge),
+    Spread(&'a mut Dispatch),
 }
 
-pub trait Install<F>: Sealed {
+pub trait Install: Sealed {
     type State;
 
-    fn install(self, home: F, cfg: &Options) -> Result<Self::State, builder::Failure>;
+    fn install(self, cfg: &Options) -> Result<Self::State, builder::Failure>;
     fn gate(state: &mut Self::State, vacant: bool) -> Option<Gate<'_>>;
 }
 
-impl<F> Install<F> for Direct {
+impl Install for Direct {
     type State = Option<retry::Key>;
 
-    fn install(self, _: F, cfg: &Options) -> Result<Self::State, builder::Failure> {
+    fn install(self, cfg: &Options) -> Result<Self::State, builder::Failure> {
         cfg.security
             .validation
             .as_ref()
@@ -61,16 +56,15 @@ impl<F> Install<F> for Direct {
     }
 }
 
-impl Install<Shard> for Spread {
-    type State = Challenge;
+impl Install for Spread {
+    type State = Dispatch;
 
-    fn install(self, home: Shard, _: &Options) -> Result<Self::State, builder::Failure> {
+    fn install(self, _: &Options) -> Result<Self::State, builder::Failure> {
         use crate::runtime::mux::router::Error;
         let key = retry::Key::try_new().map_err(Failure::Retry)?;
-        let dispatch = Dispatch::try_new(self, home)
+        Dispatch::try_new(self, key)
             .map_err(Error::Dispatch)
-            .map_err(Failure::Storage)?;
-        Ok(Challenge { key, dispatch })
+            .map_err(Failure::Storage)
     }
 
     fn gate(state: &mut Self::State, _: bool) -> Option<Gate<'_>> {
@@ -88,9 +82,6 @@ pub struct State<'d, A: auth::Mode<'d, DOMAIN>, C, const DOMAIN: u8, B: stream::
     pub(in crate::runtime) lifecycle: manage::State,
 }
 
-type Found<'a, S> = (links::Index, &'a S);
-type Selected<'a, S> = Result<(links::Index, &'a mut S), errors::Access>;
-
 impl<'d, A, C, const DOMAIN: u8, B> State<'d, A, C, DOMAIN, B>
 where
     A: auth::Mode<'d, DOMAIN>,
@@ -105,36 +96,15 @@ where
         bytes: &[u8],
         hash: u64,
     ) -> Option<(id::Handle<A::Identity, DOMAIN>, Option<local::Key>)> {
-        let (index, epoch, local) = self.table.registry.find_cid(bytes, hash)?;
+        let (index, epoch, local) = routes::Registry::lookup(&self.table.entries, bytes, hash)?;
         Some((self.binding.domain.handle(index.position(), epoch), local))
-    }
-
-    pub(in crate::runtime::mux::router) fn retiring(
-        &mut self,
-    ) -> Option<Option<(links::Index, id::Handle<A::Identity, DOMAIN>)>> {
-        let row = self
-            .table
-            .registry
-            .entries
-            .scan(self.lifecycle.cursor as u32, u32::MAX)
-            .next()?;
-        self.lifecycle.cursor += 1;
-        Some(row.map(|(index, epoch, _slot)| {
-            (index, self.binding.domain.handle(index.position(), epoch))
-        }))
     }
 
     pub fn sole(&self) -> Option<id::Handle<A::Identity, DOMAIN>> {
         if self.table.registry.active != 1 {
             return None;
         }
-        let (index, epoch, _) = self
-            .table
-            .registry
-            .entries
-            .scan(0, u32::MAX)
-            .flatten()
-            .next()?;
+        let (index, epoch, _) = self.table.entries.scan(0, u32::MAX).flatten().next()?;
         Some(self.binding.domain.handle(index.position(), epoch))
     }
 
@@ -145,9 +115,9 @@ where
     ) -> ControlFlow<time::Instant, Option<time::Instant>> {
         let now = now.into_raw();
         let table = &self.table;
-        if !table.registry.entries.state()[mux::NOTIFY_QUEUE].is_empty()
-            || !table.registry.entries.state()[mux::REAP_QUEUE].is_empty()
-            || self.outgoing.can_flush(table, self.backlog)
+        if !table.entries.state()[mux::NOTIFY_QUEUE].is_empty()
+            || !table.entries.state()[mux::REAP_QUEUE].is_empty()
+            || self.outgoing.flushable(table, self.backlog).is_some()
         {
             return ControlFlow::Break(now);
         }
@@ -161,47 +131,36 @@ where
         }
     }
 
-    fn index(&self, handle: id::Handle<A::Identity, DOMAIN>) -> Option<links::Index> {
+    pub(in crate::runtime::mux::router) fn index(
+        &self,
+        handle: id::Handle<A::Identity, DOMAIN>,
+    ) -> Option<links::Index> {
         if !handle.belongs_to(self.binding.domain) {
             return None;
         }
         Some(links::Index::from(handle.position()))
     }
 
-    pub(in crate::runtime::mux::router) fn lookup(
-        &self,
-        handle: id::Handle<A::Identity, DOMAIN>,
-    ) -> Option<Found<'_, routes::Slot<'d, C, DOMAIN, B, A::Session>>> {
-        let index = self.index(handle)?;
-        let (epoch, slot) = self.table.registry.entries.get(index)?;
-        (epoch == handle.generation()).then_some((index, slot))
-    }
-
     pub fn inspect(
         &self,
         handle: id::Handle<A::Identity, DOMAIN>,
     ) -> Option<(&C, status::View<'_, 'd, DOMAIN, B>)> {
-        let (_, slot) = self.lookup(handle)?;
+        let index = self.index(handle)?;
+        let (epoch, slot) = self.table.entries.get(index)?;
+        if epoch != handle.generation() {
+            return None;
+        }
         Some((slot.connection.as_ref()?, slot.conn.view()))
     }
 
-    pub(crate) fn select(
-        &mut self,
+    pub(crate) fn try_index(
+        &self,
         handle: id::Handle<A::Identity, DOMAIN>,
-    ) -> Selected<'_, routes::Slot<'d, C, DOMAIN, B, A::Session>> {
+    ) -> Result<links::Index, errors::Access> {
         if self.lifecycle.shutting_down {
             return Err(errors::Access::Closed);
         }
-        let invalid = errors::Access::InvalidHandle;
-        let index = self.index(handle).ok_or(invalid)?;
-        let (epoch, slot) = self.table.registry.entries.get_mut(index).ok_or(invalid)?;
-        if epoch != handle.generation() {
-            return Err(invalid);
-        }
-        if slot.conn.view().output().lifecycle.state.is_closing() {
-            return Err(errors::Access::Closed);
-        }
-        Ok((index, slot))
+        self.index(handle).ok_or(errors::Access::InvalidHandle)
     }
 
     pub(crate) fn admission(&self) -> routes::Admission {
@@ -222,14 +181,16 @@ where
         let mut started = 0;
         if self.table.registry.active != 0 {
             let start = u32::from(schedule.cursor);
-            let issued = self.table.registry.entries.len() as u32;
+            let issued = self.table.entries.len() as u32;
             let end = (start + u32::from(schedule.scan_budget.get())).min(issued);
             for index in links::Index::positions(start..end) {
-                let Some((_, slot)) = self.table.registry.entries.get_mut(index) else {
+                let Some(mut row) = self.table.entries.resident(index) else {
                     continue;
                 };
-                let queued = slot.rotate();
-                self.table.settle(&mut self.binding, index, now, None);
+                let queued = row.get_mut().rotate();
+                self.table
+                    .registry
+                    .settle(&mut self.binding, &mut row, now, None);
                 started += usize::from(matches!(queued, local::Rotation::Queued));
             }
             if end < issued {
@@ -265,7 +226,6 @@ where
         let issuer = issuer::Issuer::for_driver(driver)
             .map_err(errors::Connect::RandomSpaceExhausted)
             .map_err(Failure::Connection)?;
-        let format = route.format();
         let (route, place) = route.into_local()?;
         let binding: Binding<'d, A, DOMAIN> = Binding {
             domain,
@@ -277,7 +237,7 @@ where
         let table = routes::Table::try_new(slots, &binding).map_err(Failure::Storage)?;
         let server = match server {
             Some(auth) => Some(Server {
-                gate: place.install(format, A::config(&auth).0)?,
+                gate: place.install(A::config(&auth).0)?,
                 authority: auth,
             }),
             None => None,

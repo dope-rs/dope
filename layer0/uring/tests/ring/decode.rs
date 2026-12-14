@@ -18,23 +18,22 @@ use dope_uring::reactor::buffers::probe::Payload;
 use dope_uring::reactor::cq::message::Output;
 
 #[test]
-fn control_word() {
-    use dope_sys::table::token::{self, Codec as _, Context as _, frame::Decode as _};
-    use token::{Decoded, frame};
+fn read_ctrl() {
+    use dope_sys::table::token::{self, Context as _, Decoded, frame};
 
     type Token = Encoded<Host>;
-    type Frame = <Token as token::Codec>::Frame;
+    type Frame = token::Frame<Host>;
 
     for raw in [0, 1, 255, 1 << 56, 248 << 56, 250 << 56, 254 << 56] {
-        assert_eq!(Frame::from_raw(raw).map(frame::Decode::control), Err(raw));
+        assert_eq!(Frame::from_raw(raw).map(Frame::control), Err(raw));
     }
     let key = num::NonZero::<u64>::MIN;
-    assert!(matches!(Token::flight(key).decode(), Decoded::Flight(found) if found == key));
+    assert!(matches!(Token::flight(key).classify(), Decoded::Flight(found) if found == key));
     let decode = <Token as complete::Token>::decode;
     for tag in [245_u64, 247] {
         let token = decode((tag << 56) | key.get());
-        assert!(matches!(token.decode(), Decoded::Flight(found) if found == key));
-        assert!(matches!(decode(tag << 56).decode(), Decoded::Invalid));
+        assert!(matches!(token.classify(), Decoded::Flight(found) if found == key));
+        assert!(matches!(decode(tag << 56).classify(), Decoded::Invalid));
     }
     for raw in [
         246_u64 << 56,
@@ -42,24 +41,24 @@ fn control_word() {
         (248_u64 << 56) | key.get(),
         (249_u64 << 56) | (1_u64 << 24),
     ] {
-        assert!(matches!(decode(raw).decode(), Decoded::Invalid));
+        assert!(matches!(decode(raw).classify(), Decoded::Invalid));
     }
     assert!(
-        matches!(Token::cancel_key(key).decode(), Decoded::CancelFlight(found) if found == key)
+        matches!(Token::cancel_key(key).classify(), Decoded::CancelFlight(found) if found == key)
     );
     assert!(
-        matches!(Token::shutdown().decode(), Decoded::Framework(control)
+        matches!(Token::shutdown().classify(), Decoded::Framework(control)
         if control.control() == Host::SHUTDOWN
             && matches!(control.decode(), frame::Control::Shutdown))
     );
     assert!(
-        matches!(Token::prepare().decode(), Decoded::Framework(control)
+        matches!(Token::prepare().classify(), Decoded::Framework(control)
         if matches!(control.decode(), frame::Control::ClosePrep))
     );
 }
 
 #[test]
-fn message_truncation() {
+fn cut_payload() {
     let mut storage = [0; PREFIX + 4 + 4 + 8];
     storage[..PREFIX].copy_from_slice([0, 5, 0, 0].map(u32::to_ne_bytes).as_flattened());
     assert!(matches!(
@@ -85,7 +84,7 @@ fn message_truncation() {
 }
 
 #[test]
-fn verifies_probe_payload() {
+fn verify_probe() {
     use dope_sys::io::socket::addr;
 
     assert_eq!(Payload::bytes(b"a", b"a"), Ok(()));
@@ -134,7 +133,7 @@ fn verifies_probe_payload() {
 }
 
 #[test]
-fn keeps_shutdown_mask() {
+fn keep_mask() {
     for bits in [
         libc::POLLIN,
         libc::POLLHUP,

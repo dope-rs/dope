@@ -3,7 +3,7 @@
 use crate::manifold::network::conn::identity;
 use crate::net::error;
 use crate::net::error::read::Read;
-use crate::net::port::result;
+use crate::net::port::entry::StageSend;
 use crate::net::port::table::Table;
 use crate::net::read;
 use crate::task::{Fiber, context};
@@ -121,7 +121,6 @@ impl<'w, 'd, W: wire::Spec + 'w, I: identity::Identity> Fiber<'d>
                     this.state = WriteState::Settled;
                     return task::Poll::Ready(Ok(()));
                 }
-                use crate::net::port::result::StageSend;
                 match port.channel().try_send(id, payload, wake) {
                     StageSend::Staged => {
                         this.state = WriteState::Committed;
@@ -138,14 +137,11 @@ impl<'w, 'd, W: wire::Spec + 'w, I: identity::Identity> Fiber<'d>
                 }
             }
             WriteState::Committed => {
-                use crate::net::port::result::SendStatus;
-                let result = match port.channel().send_status(id, wake) {
-                    SendStatus::Complete => Ok(()),
-                    SendStatus::Failed(error) => Err(error),
-                    SendStatus::Pending => return task::Poll::Pending,
-                };
-                this.state = WriteState::Settled;
-                task::Poll::Ready(result)
+                let result = port.channel().send_status(id, wake);
+                if result.is_ready() {
+                    this.state = WriteState::Settled;
+                }
+                result
             }
             WriteState::Settled => task::Poll::Pending,
         }
@@ -162,17 +158,8 @@ impl<'a, 'w, 'd, W: wire::Spec + 'w, I: identity::Identity> Fiber<'d>
         let this = this.get_mut();
         let (port, id) = this.io.handle();
         let wake = context.completion();
-        use result::Recv;
-        let result = match port.channel().recv(id, context.region_token(), wake) {
-            Recv::Ready(cursor) => Ok(Some(read::Lease::new(cursor))),
-            Recv::Closed => Ok(None),
-            Recv::Failed(error) => Err(error),
-            Recv::Pending => {
-                this.bound = true;
-                return task::Poll::Pending;
-            }
-        };
-        this.bound = false;
-        task::Poll::Ready(result)
+        let result = port.channel().recv(id, context.region_token(), wake);
+        this.bound = result.is_pending();
+        result.map_ok(|cursor| cursor.map(read::Lease::new))
     }
 }

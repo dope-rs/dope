@@ -13,18 +13,16 @@ use dope_sys::{
 
 use crate::{
     Backend, Fault, Reported, Token,
+    driver::life::Lifecycle,
     ring::{
         parts::Parts,
-        sealed::{
-            Loan,
-            packet::{Bound, actions::Selection},
-        },
+        sealed::packet::{Bound, actions::Selection},
     },
 };
 
 fn reclaim_fd(
     report: &mut impl event::Report<Event = Reported>,
-    bound: Bound<'_, '_, kind::Witness<kind::Open>>,
+    bound: Bound<'_, kind::Witness<kind::Open>>,
 ) -> Result<Reported, Fault> {
     let proof = bound.target;
     let raw = bound.packet.parts.raw;
@@ -48,15 +46,15 @@ fn reclaim_fd(
     Ok(event)
 }
 
-pub(in crate::ring::sealed) fn complete<'d, const RESUME: bool>(
-    loan: &mut Loan<'_, 'd, impl event::Report<Event = Reported>>,
-    bound: Bound<'_, 'd>,
+pub(super) fn complete<'d, const RESUME: bool>(
+    life: &mut Lifecycle<'d, impl event::Report<Event = Reported>>,
+    bound: Bound<'d>,
     selected: &mut Selection<'d>,
 ) -> Result<(), Fault> {
     let Bound {
         mut packet,
         flight,
-        target: (kind, _),
+        target: kind,
     } = bound;
     if matches!(
         &packet.local,
@@ -65,28 +63,22 @@ pub(in crate::ring::sealed) fn complete<'d, const RESUME: bool>(
         flight.end(Flow::Last);
         return Ok(());
     }
+    let fds = life.local.driver.descriptors();
     let event = match kind.into() {
         kind::Shape::Socket(proof) => {
-            let creation = match loan.fds.creation(flight.target(proof)) {
-                Some(creation) => creation,
-                None => return Err(packet.parts.reject_bound(flight, fault::Violation::Slot)),
-            };
-            let outcome = match packet.get_mut().created(&creation) {
-                Ok(outcome) => outcome,
-                Err(cause) => {
-                    loan.fds.fail_create(creation);
-                    return Err(packet.parts.reject_bound(flight, cause));
-                }
+            let (creation, outcome) = match packet.socket(&fds, flight.target(proof)) {
+                Ok(created) => created,
+                Err(cause) => return Err(packet.parts.reject_bound(flight, cause)),
             };
             let echo = fault::Echo::new(flight.end(Flow::Last));
             let slot = *creation.as_ref();
             let result = match outcome {
                 Ok(()) => {
-                    loan.fds.reclaim(creation);
+                    fds.reclaim(creation);
                     Ok(())
                 }
                 Err(errno) => {
-                    loan.fds.fail_create(creation);
+                    fds.fail_create(creation);
                     Err(errno)
                 }
             };
@@ -98,7 +90,7 @@ pub(in crate::ring::sealed) fn complete<'d, const RESUME: bool>(
             }
         }
         kind::Shape::Open(proof) => reclaim_fd(
-            loan.report,
+            life.report,
             Bound {
                 packet,
                 flight,
@@ -106,14 +98,14 @@ pub(in crate::ring::sealed) fn complete<'d, const RESUME: bool>(
             },
         )?,
         kind::Shape::Accept(_) => {
-            let outcome = match packet.get_mut().accepting(&loan.fds) {
+            let outcome = match packet.accepting(&fds) {
                 Ok(outcome) => outcome,
                 Err(cause) => return Err(packet.parts.reject_bound(flight, cause)),
             };
             let flow = packet.parts.flow();
             let echo = fault::Echo::new(flight.end(flow));
             let result = match outcome {
-                Ok(accepted) => Ok(loan.fds.abandon(accepted)),
+                Ok(accepted) => Ok(fds.abandon(accepted)),
                 Err(error) => Err(error),
             };
             event::Reclaimed::Accept { echo, result, flow }
@@ -152,7 +144,7 @@ pub(in crate::ring::sealed) fn complete<'d, const RESUME: bool>(
             let flow = packet.parts.flow();
             let echo = fault::Echo::new(flight.end(flow));
             let result = outcome.map(|value| value.get() as usize);
-            selected.release(loan.backend, loan.fds.as_ref());
+            selected.release(life.local.backend, fds.as_ref());
             event::Reclaimed::Recv { echo, result, flow }
         }
         kind::Shape::Send(_) | kind::Shape::SendOwned(_) => {
@@ -187,6 +179,6 @@ pub(in crate::ring::sealed) fn complete<'d, const RESUME: bool>(
             event::Reclaimed::Tuning { echo, result }
         }
     };
-    loan.report.report(event);
+    life.report.report(event);
     Ok(())
 }

@@ -14,13 +14,7 @@ use crate::{
         fd::{access::Access, handles},
         transfer,
     },
-    ring::{
-        sealed::{
-            Loan,
-            packet::{Bound, actions::Selection},
-        },
-        tuning,
-    },
+    ring::{sealed::packet::actions::Delivery, tuning},
 };
 
 use dope_sys::io::reactor::{
@@ -58,11 +52,7 @@ pub struct Retained<'d, S: route::Selection = route::Route> {
 pub enum Selected<'event, 'd, S: route::Selection = route::Route> {
     Accept(Member<'event, 'd, Accepted<'d>, S>),
     RecvData(Member<'event, 'd, Data<'d>, S>),
-    RecvEof(Member<'event, 'd, Recv<'d, Stop<true>>, S>),
-    RecvCancelled(Member<'event, 'd, Recv<'d, Stop<false>>, S>),
-    RecvExhausted(Member<'event, 'd, Recv<'d, receive::Exhausted<'d>>, S>),
-    RecvStarved(Member<'event, 'd, Recv<'d, Retryable>, S>),
-    RecvFailed(Member<'event, 'd, Recv<'d, Errno>, S>),
+    RecvControl(Member<'event, 'd, Recv<'d, Control<'d>>, S>),
     Send(Member<'event, 'd, Outcome<'d, kind::Send, transfer::Len>, S>),
     SendOwned(Member<'event, 'd, Owned<'d>, S>),
     Socket(Member<'event, 'd, Created<'d>, S>),
@@ -75,18 +65,14 @@ pub enum Selected<'event, 'd, S: route::Selection = route::Route> {
     Poll(Member<'event, 'd, Outcome<'d, kind::Poll, NonZero<u32>>, S>),
 }
 
-impl<'event, 'd> Dispatch<'event, 'd> {
-    pub(crate) fn resolve<R>(
-        bound: Bound<'_, 'd>,
-        selected: &mut Selection<'d>,
-        loan: &Loan<'_, 'd, R>,
-        output: slot::Vacant<'event, Kind<'d>>,
-    ) -> Result<Self, crate::Fault> {
-        let route = bound.route();
-        let event = bound.resolve(selected, &loan.fds, output)?;
-        Ok(Self { route, event })
+impl<'event, 'd> From<Delivery<'event, 'd>> for Dispatch<'event, 'd> {
+    fn from(delivery: Delivery<'event, 'd>) -> Self {
+        let (event, route) = delivery.into_parts();
+        Self { event, route }
     }
+}
 
+impl<'event, 'd> Dispatch<'event, 'd> {
     pub(crate) fn tuned(
         flight: Complete<'d>,
         outcome: Result<(), Connect>,
@@ -142,11 +128,7 @@ impl<'event, 'd, S: route::Selection> Dispatch<'event, 'd, S> {
             Kind::Accept(v) => Selected::Accept(Member::new(v, slot, route)),
             Kind::Poll(v) => Selected::Poll(Member::new(v, slot, route)),
             Kind::RecvData(v) => Selected::RecvData(Member::new(v, slot, route)),
-            Kind::RecvEof(v) => Selected::RecvEof(Member::new(v, slot, route)),
-            Kind::RecvCancelled(v) => Selected::RecvCancelled(Member::new(v, slot, route)),
-            Kind::RecvExhausted(v) => Selected::RecvExhausted(Member::new(v, slot, route)),
-            Kind::RecvStarved(v) => Selected::RecvStarved(Member::new(v, slot, route)),
-            Kind::RecvFailed(v) => Selected::RecvFailed(Member::new(v, slot, route)),
+            Kind::RecvControl(v) => Selected::RecvControl(Member::new(v, slot, route)),
             Kind::Send(v) => Selected::Send(Member::new(v, slot, route)),
             Kind::SendOwned(v) => Selected::SendOwned(Member::new(v, slot, route)),
             Kind::Socket(v) => Selected::Socket(Member::new(v, slot, route)),
@@ -201,11 +183,7 @@ impl<'event, 'd, S: route::Selection> Selected<'event, 'd, S> {
             Self::Accept(member) => member.dispatch(),
             Self::Poll(member) => member.dispatch(),
             Self::RecvData(member) => member.dispatch(),
-            Self::RecvEof(member) => member.dispatch(),
-            Self::RecvCancelled(member) => member.dispatch(),
-            Self::RecvExhausted(member) => member.dispatch(),
-            Self::RecvStarved(member) => member.dispatch(),
-            Self::RecvFailed(member) => member.dispatch(),
+            Self::RecvControl(member) => member.dispatch(),
             Self::Send(member) => member.dispatch(),
             Self::SendOwned(member) => member.dispatch(),
             Self::Socket(member) => member.dispatch(),
@@ -220,22 +198,30 @@ impl<'event, 'd, S: route::Selection> Selected<'event, 'd, S> {
 }
 
 const _: () = {
-    assert!(mem::size_of::<Stop<false>>() == 0);
     assert!(mem::size_of::<Option<Kind<'static>>>() == mem::size_of::<Kind<'static>>());
     assert!(mem::align_of::<Option<Kind<'static>>>() == mem::align_of::<Kind<'static>>());
     assert!(mem::size_of::<Dispatch<'static, 'static>>() == 2 * mem::size_of::<usize>());
     assert!(mem::size_of::<Selected<'static, 'static>>() == 3 * mem::size_of::<usize>());
 };
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Stop<const EOF: bool>;
+pub enum Control<'d> {
+    Eof,
+    Cancelled,
+    Exhausted(receive::Exhausted<'d>),
+    Starved(Retryable),
+    Failed(Errno),
+}
 
-impl<const EOF: bool> Stop<EOF> {
-    pub const RESULT: Result<transfer::Len, Errno> = if EOF {
-        Ok(transfer::Len::ZERO)
-    } else {
-        Err(Errno::CANCELED)
-    };
+impl Control<'_> {
+    pub const fn result(&self) -> Result<transfer::Len, Errno> {
+        match self {
+            Self::Eof => Ok(transfer::Len::ZERO),
+            Self::Cancelled => Err(Errno::CANCELED),
+            Self::Exhausted(_) => Err(Errno::NO_BUFFER_SPACE),
+            Self::Starved(error) => Err(error.0),
+            Self::Failed(error) => Err(*error),
+        }
+    }
 }
 
 #[repr(C)]
@@ -264,11 +250,7 @@ impl From<Retryable> for Errno {
 pub enum Kind<'d> {
     Accept(Accepted<'d>),
     RecvData(Data<'d>),
-    RecvEof(Recv<'d, Stop<true>>),
-    RecvCancelled(Recv<'d, Stop<false>>),
-    RecvExhausted(Recv<'d, receive::Exhausted<'d>>),
-    RecvStarved(Recv<'d, Retryable>),
-    RecvFailed(Recv<'d, Errno>),
+    RecvControl(Recv<'d, Control<'d>>),
     Send(Outcome<'d, kind::Send, transfer::Len>),
     SendOwned(Owned<'d>),
     Socket(Created<'d>),
@@ -307,29 +289,26 @@ impl<'d> Kind<'d> {
         output: slot::Vacant<'event, Self>,
     ) -> slot::Occupied<'event, Self> {
         let entry = Entry::new(flight, proof, flow);
-        match outcome {
-            Ok(()) => output.insert(Kind::RecvEof(entry.with_value(Item::new(flow, Stop)))),
+        let control = match outcome {
+            Ok(()) => Control::Eof,
             Err(error) if error == Errno::NO_BUFFER_SPACE => {
                 if flow == Flow::Last
                     && let Some(empty) = receive::Exhausted::try_new(*driver)
                 {
-                    output.insert(Kind::RecvExhausted(
-                        entry.with_value(Item::new(flow, empty)),
-                    ))
+                    Control::Exhausted(empty)
                 } else {
-                    let item = Item::new(flow, Retryable(error));
-                    output.insert(Kind::RecvStarved(entry.with_value(item)))
+                    Control::Starved(Retryable(error))
                 }
             }
-            Err(error) if error.is_intr() || error.is_block() => {
-                let item = Item::new(flow, Retryable(error));
-                output.insert(Kind::RecvStarved(entry.with_value(item)))
-            }
+            Err(error) if error.is_intr() || error.is_block() => Control::Starved(Retryable(error)),
             Err(error) => {
-                let stopped = entry.with_value(Item::new(flow, Stop));
-                stopped.terminal(error, output).into_event()
+                let stopped = entry.with_value(Item::new(flow, Control::Cancelled));
+                return stopped.terminal(error, output).0.into_event();
             }
-        }
+        };
+        output.insert(Kind::RecvControl(
+            entry.with_value(Item::new(flow, control)),
+        ))
     }
 }
 
@@ -345,33 +324,9 @@ impl<'d> From<Data<'d>> for Kind<'d> {
     }
 }
 
-impl<'d> From<Recv<'d, Stop<true>>> for Kind<'d> {
-    fn from(value: Recv<'d, Stop<true>>) -> Self {
-        Self::RecvEof(value)
-    }
-}
-
-impl<'d> From<Recv<'d, Stop<false>>> for Kind<'d> {
-    fn from(value: Recv<'d, Stop<false>>) -> Self {
-        Self::RecvCancelled(value)
-    }
-}
-
-impl<'d> From<Recv<'d, receive::Exhausted<'d>>> for Kind<'d> {
-    fn from(value: Recv<'d, receive::Exhausted<'d>>) -> Self {
-        Self::RecvExhausted(value)
-    }
-}
-
-impl<'d> From<Recv<'d, Retryable>> for Kind<'d> {
-    fn from(value: Recv<'d, Retryable>) -> Self {
-        Self::RecvStarved(value)
-    }
-}
-
-impl<'d> From<Recv<'d, Errno>> for Kind<'d> {
-    fn from(value: Recv<'d, Errno>) -> Self {
-        Self::RecvFailed(value)
+impl<'d> From<Recv<'d, Control<'d>>> for Kind<'d> {
+    fn from(value: Recv<'d, Control<'d>>) -> Self {
+        Self::RecvControl(value)
     }
 }
 

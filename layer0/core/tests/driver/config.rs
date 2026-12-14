@@ -1,9 +1,10 @@
+use crate::common::UDP_CFG;
 use dope_core::io::datagram::payload::Wire as _;
 use dope_core::{driver::route::KeyTag, io::socket::install::Install};
 use dope_test::harness::Executor;
 use o3::base::Zero;
 
-use dope_test::setup::profile::{self, Receive, StreamOnly};
+use dope_test::setup::profile::{Receive, StreamOnly};
 
 use std::net::SocketAddr;
 
@@ -22,7 +23,7 @@ use dope_core::{
 };
 
 #[test]
-fn resolves_file_demand() {
+fn size_files() {
     let claim = Claim::new(settings::Routes::EMPTY)
         .files(Files::accept(Accept::from(Slots::fixed::<112>())));
     let config = Needs::new()
@@ -37,7 +38,7 @@ fn resolves_file_demand() {
 }
 
 #[test]
-fn receive_layout() {
+fn size_recv() {
     use settings::Receive;
 
     let [one, two, three, many] =
@@ -83,12 +84,14 @@ fn receive_layout() {
             minimum: 1,
         })
     );
-    let udp = settings::Config::for_profile::<profile::Datagram<2, 8>>();
-    assert_eq!(udp.receive().buffer_len().into_nonzero().get(), prefix + 8);
+    assert_eq!(
+        UDP_CFG.receive().buffer_len().into_nonzero().get(),
+        prefix + 8
+    );
 }
 
 #[test]
-fn physical_wire_extent() {
+fn size_wire() {
     use std::num::NonZero;
 
     for (address, bytes) in [
@@ -122,7 +125,7 @@ fn physical_wire_extent() {
 }
 
 #[test]
-fn datagram_layout() {
+fn size_udp() {
     use std::num::NonZero;
 
     let prefix = settings::Receive::MIN_DATAGRAM_SLOT.into_nonzero().get() - 1;
@@ -155,7 +158,7 @@ fn datagram_layout() {
 }
 
 #[test]
-fn stream_datagram() {
+fn reject_udp() {
     use dope_core::io::socket::install;
 
     Executor((), settings::Config::for_profile::<StreamOnly>())
@@ -182,7 +185,7 @@ fn stream_datagram() {
 }
 
 #[test]
-fn failed_merge_is_atomic() {
+fn abort_merge() {
     let claims = Needs::new()
         .include(
             Claim::new(settings::Routes::singleton::<KeyTag<1>>())

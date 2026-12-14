@@ -265,15 +265,3 @@ impl<P, const ID: u8> events::Packet<P> for Pin<&mut &mut Observed<'_, ID>> {
             .get_or_insert_with(|| Unexpected::Diagnostic(error.clone()));
     }
 }
-
-#[pin_project::pin_project]
-#[derive(dope::Application)]
-#[dispatcher(driver = 'd)]
-pub struct App<'d, 'a> {
-    #[pin]
-    #[app]
-    pub server: crate::Host<'d, 0, &'a mut Observed<'d, 0>>,
-    #[pin]
-    #[app(control)]
-    pub client: crate::Host<'d, 1, &'a mut Observed<'d, 1>>,
-}

@@ -9,7 +9,7 @@ use dope_test::setup::support::Targets as _;
 use settings::demands::slots;
 
 #[test]
-fn reuses_slot_no_alloc() {
+fn reuse_slot() {
     let config = settings::Config::default();
     let config = config.set_schedule(settings::Schedule::new(
         config.schedule().ready(),

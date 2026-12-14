@@ -5,7 +5,10 @@ use crate::{
         conn::engine::liveness::{self, Links, Schedule},
         side::{self, registry::Table},
     },
-    network::{conn::oneshot, wire},
+    network::{
+        conn::{identity::Identity as _, oneshot},
+        wire,
+    },
 };
 use dope_core::io::socket::Prepared;
 use dope_core::{
@@ -169,8 +172,8 @@ where
                     quota::Admission::Item(stop) => stop,
                     quota::Admission::Empty | quota::Admission::Exhausted => return,
                 };
-                let before = Self::earliest(timers);
-                let done = timers.io.io.try_cancel(stop.target().key().lane(), driver);
+                let before = timers.io.io.earliest();
+                let done = timers.io.io.try_cancel(stop.target().slot(), driver);
                 timers.sync(before, target);
                 registry.cancel_done(stop, done);
             }
@@ -199,7 +202,7 @@ where
                 if !timers.io.io.has_retries() {
                     break;
                 }
-                let before = Self::earliest(timers);
+                let before = timers.io.io.earliest();
                 let result = Table::native(timers, driver).retry_one();
                 timers.sync(before, target);
                 let () = lease.into_parts().1;
@@ -230,7 +233,7 @@ where
         done: Sent<'event, 'd, K>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) -> Result<(), Sent<'event, 'd, K>> {
-        let before = Self::earliest(timers);
+        let before = timers.io.io.earliest();
         let step = Table::native(timers, driver).send(done);
         timers.sync(before, target);
         settle(self.registry, step?);
@@ -244,7 +247,7 @@ where
         done: Created<'_, 'd>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) {
-        let before = Self::earliest(timers);
+        let before = timers.io.io.earliest();
         let step = Table::native(timers, driver).socket(done);
         timers.sync(before, target);
         settle(self.registry, step);
@@ -257,7 +260,7 @@ where
         done: Connected<'event, 'd, K>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) -> Result<(), Connected<'event, 'd, K>> {
-        let before = Self::earliest(timers);
+        let before = timers.io.io.earliest();
         let step = Table::native(timers, driver).connect(done);
         timers.sync(before, target);
         settle(self.registry, step?);

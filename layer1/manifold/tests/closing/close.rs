@@ -26,7 +26,7 @@ use dope_test::harness::{
 use dope_test::turn;
 
 #[test]
-fn flushes_after_plaintext() {
+fn flush_last() {
     let closed = LocalGate::new();
     let gate = closed.handle();
     let seen = Trace::new();
@@ -58,7 +58,7 @@ fn flushes_after_plaintext() {
 }
 
 #[test]
-fn fence_drains_first() {
+fn drain_fence() {
     let closed = LocalGate::new();
     let gate = closed.handle();
     let setup = Listener::new::<64>(Default::default());
@@ -79,7 +79,7 @@ fn fence_drains_first() {
 }
 
 #[test]
-fn write_half_keeps_receive() {
+fn keep_read() {
     let closed = LocalGate::new();
     let gate = closed.handle();
     let setup = Listener::new::<64>(Default::default());
@@ -108,7 +108,7 @@ fn write_half_keeps_receive() {
 }
 
 #[test]
-fn drains_reply_and_eof() {
+fn drain_eof() {
     for (payload, request) in [
         (Some(Pattern(12_000).bytes()), b"GET\n".as_slice()),
         (None, b"REQ".as_slice()),
@@ -163,7 +163,7 @@ fn drains_reply_and_eof() {
 }
 
 #[test]
-fn quiesces_buffered_send() {
+fn quiesce_send() {
     let gates: [LocalGate; 2] = Default::default();
     let [chunk, close] = gates.each_ref().map(LocalGate::handle);
     let bound = socket::Listener::bind(([127, 0, 0, 1], 0).into()).expect("listener bind");

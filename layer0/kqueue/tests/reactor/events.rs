@@ -1,13 +1,13 @@
 use std::{cell::Cell, num::NonZero, task::Poll, time::Duration};
 
 use dope_core::driver::life::native::Context;
-use dope_kqueue::{Backend, ring::Slot, store::done};
+use dope_kqueue::{Backend, store::done};
 use dope_sys::{
     Errno,
     engine::{Install as _, Local, Port as _, Queue as _, Retirement, admit::Guard},
     io::reactor::{
-        complete::{Dequeued, Parts, Queue as _, Token as _, Vacancy as _, flags::Flow},
-        submit::{Control as _, Target as _},
+        complete::{Dequeued, Parts, Token as _, flags::Flow},
+        submit::{Control as _, Slot},
     },
     ring::cqe::{flags::Flags, outcome::Outcome},
     table::token::Encoded,
@@ -15,10 +15,10 @@ use dope_sys::{
 
 use crate::common::{Native, Record, socket::try_pair};
 
-type Queue<'a> = done::Queue<Record<'a>, NonZero<u32>>;
+type Queue<'a> = done::Queue<Record<'a>>;
 
 #[test]
-fn suppression_keeps_owners() {
+fn keeps_owners() {
     let retired = Cell::new(0);
     let key = NonZero::<u8>::MIN;
     let mut queue =
@@ -41,10 +41,10 @@ fn suppression_keeps_owners() {
         terminal: true,
         retired: &retired,
     });
-    assert!(queue.is_terminal(key));
+    assert!(Record::is_terminal(&queue, key));
     queue.suppress(key);
     assert_eq!(retired.get(), 1);
-    assert!(queue.is_terminal(key));
+    assert!(Record::is_terminal(&queue, key));
     for value in 1..4 {
         let entry = queue.pop_front().expect("retained completion");
         let event = match entry {
@@ -62,7 +62,7 @@ fn suppression_keeps_owners() {
         assert_eq!(retired.get(), value);
     }
     assert_eq!(retired.get(), 4);
-    assert!(!queue.is_terminal(key));
+    assert!(!Record::is_terminal(&queue, key));
 
     queue.vacant().expect("reused capacity").push(Record {
         key: Some(key),
@@ -78,7 +78,7 @@ fn suppression_keeps_owners() {
 }
 
 #[test]
-fn more_keeps_pending() {
+fn keep_pending() {
     let retired = Cell::new(0);
     let key = NonZero::<u8>::MIN;
     let mut queue = Queue::try_new(NonZero::<u32>::MIN).expect("completion storage");
@@ -88,9 +88,9 @@ fn more_keeps_pending() {
         terminal: false,
         retired: &retired,
     });
-    assert!(!queue.is_terminal(key));
+    assert!(!Record::is_terminal(&queue, key));
     queue.suppress(key);
-    assert!(!queue.is_terminal(key));
+    assert!(!Record::is_terminal(&queue, key));
     assert!(matches!(
         queue.pop_front(),
         Some(Dequeued::Reclaim(Record {
@@ -103,7 +103,7 @@ fn more_keeps_pending() {
 }
 
 #[test]
-fn suppressed_native_owners() {
+fn keeps_native() {
     use std::{
         io::Read as _,
         net::{Ipv4Addr, TcpListener, TcpStream},
@@ -185,7 +185,7 @@ fn suppressed_native_owners() {
 }
 
 #[test]
-fn suppressed_accept_error() {
+fn keep_error() {
     use dope_sys::io::socket::{Source as _, accept};
     use std::os::fd::AsFd as _;
 

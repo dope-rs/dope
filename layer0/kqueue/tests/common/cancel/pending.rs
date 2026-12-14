@@ -1,20 +1,17 @@
 use std::num::{NonZero, NonZeroUsize};
 
-use dope_kqueue::{reactor::input::sealed, store::done};
+use dope_kqueue::store::done;
 use dope_kqueue::{
-    reactor::{read, ready::Poll as _},
-    table::{
-        self, Files as _,
-        change::{self, Interest as _},
-        registry::{self, Entry as _, Query, Vacancy as _},
-    },
+    reactor::read,
+    table::{self, change},
 };
 use dope_sys::{
-    io::reactor::{self, complete::Queue as _},
+    io::reactor,
     table::{Install, registry::Failure},
 };
 use o3::{alloc, depot::map::Plan};
 
+use crate::Entry;
 use crate::common::{
     Files, Poll,
     cancel::{Context, Event},
@@ -25,12 +22,12 @@ use crate::common::{
     socket,
 };
 
-type Entry = sealed::Slot<Context>;
-use dope_kqueue::reactor::input::sealed::registry::Reads;
+use dope_kqueue::{
+    reactor::input::sealed::registry::{Key, Kind, Query, Reads},
+    store::change::Id,
+};
 
-type Queue = done::Queue<Event, NonZero<u32>>;
-type Id = <Entry as registry::Entry>::File;
-
+type Queue = done::Queue<Event>;
 type Index = <Slots as change::Slots>::Index;
 
 #[derive(Debug)]
@@ -40,8 +37,8 @@ pub enum Error {
     Install(Install<Index>),
     Interest(table::Error<Index, Missing>),
     Registry {
-        id: <Entry as registry::Entry>::Id,
-        file: Id,
+        id: Key,
+        file: Id<Physical>,
         cause: Failure,
     },
     Poll(reactor::Create),
@@ -62,24 +59,24 @@ pub(crate) fn insert(
     Ok(reads.try_vacant(entry)?.insert())
 }
 
-pub(crate) fn received(reads: &Reads<Context>, key: NonZeroUsize) -> Option<Id> {
-    let slot = reads.get(Query::Echo(key))?;
-    (slot.family() == read::Family::Recv).then(|| slot.file())
+pub(crate) fn received(reads: &mut Reads<Context>, key: NonZeroUsize) -> Option<Id<Physical>> {
+    let owner = reads.occupied(Query::Echo(key))?;
+    let slot = owner.get();
+    (slot.family() == read::Family::Recv).then_some(slot.file())
 }
 
 impl Pending {
     pub fn try_new() -> Result<Self, Error> {
-        use read::Entry as _;
         let mut files = Files::try_new(Layout).map_err(Error::Allocation)?;
         let mut reads = Reads::<Context>::try_new(Plan::fixed::<2>()).map_err(Error::Allocation)?;
         let (socket, peer) = socket::try_pair().map_err(Error::Socket)?;
         files
             .install(Physical::at::<1>(), socket)
             .map_err(Error::Install)?;
-        let interest = files
-            .try_read(Physical::at::<1>())
+        let (_, interest) = files
+            .output::<{ libc::EVFILT_READ }>(Physical::at::<1>())
             .map_err(Error::Interest)?;
-        let entry = Entry::recv(interest.id(), NonZeroUsize::MIN);
+        let entry = Entry::new(interest.id(), NonZeroUsize::MIN, Kind::Recv);
         let key = insert(&mut reads, entry).map_err(|(entry, cause)| Error::Registry {
             id: entry.id(),
             file: entry.file(),
@@ -95,9 +92,9 @@ impl Pending {
         })
     }
 
-    pub fn is_pending(&self) -> bool {
-        received(&self.reads, NonZeroUsize::MIN).is_some()
+    pub fn is_pending(&mut self) -> bool {
+        received(&mut self.reads, NonZeroUsize::MIN).is_some()
             && self.files.borrow(Physical::at::<1>()).is_some()
-            && self.queue.is_empty()
+            && self.queue.entries().is_empty()
     }
 }

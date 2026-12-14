@@ -7,10 +7,7 @@ use std::mem;
 use crate::{
     Errno,
     driver::{self, result, retained::flight},
-    io::{
-        event::Entry,
-        fd::handles::{self, Descriptor},
-    },
+    io::{event::Entry, fd::handles::Descriptor},
 };
 
 #[must_use = "a pending establishment owns its descriptor and completion authority"]
@@ -69,27 +66,23 @@ impl From<Errno> for Cause {
 
 #[must_use = "a rejected establishment retains its exact descriptor and cause"]
 pub struct Rejection<'d> {
-    fd: handles::Descriptor<'d>,
+    fd: Descriptor<'d>,
     cause: Cause,
 }
 
-impl<'d> From<((handles::Descriptor<'d>, driver::Invariant<'d>), Cause)> for Rejection<'d> {
-    fn from(((fd, _), cause): ((handles::Descriptor<'d>, driver::Invariant<'d>), Cause)) -> Self {
+impl<'d> Rejection<'d> {
+    pub(crate) fn new(fd: Descriptor<'d>, cause: Cause) -> Self {
         Self { fd, cause }
     }
-}
 
-impl<'d> Rejection<'d> {
-    pub fn into_parts(self) -> (handles::Descriptor<'d>, Cause) {
+    pub fn into_parts(self) -> (Descriptor<'d>, Cause) {
         (self.fd, self.cause)
     }
 }
 
 const _: () = {
-    assert!(mem::size_of::<Rejection<'_>>() == mem::size_of::<(handles::Descriptor<'_>, Cause)>());
-    assert!(
-        mem::align_of::<Rejection<'_>>() == mem::align_of::<(handles::Descriptor<'_>, Cause)>()
-    );
+    assert!(mem::size_of::<Rejection<'_>>() == mem::size_of::<(Descriptor<'_>, Cause)>());
+    assert!(mem::align_of::<Rejection<'_>>() == mem::align_of::<(Descriptor<'_>, Cause)>());
 };
 
 const _: () = {

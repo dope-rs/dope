@@ -7,7 +7,7 @@ use dope_runtime::shutdown;
 use dope_test::{harness::scenario::TIMEOUT, reclaim::Events};
 
 #[test]
-fn reclaims_shutdown() {
+fn reclaim_pair() {
     for (signaled, drive) in [(false, false), (true, false), (false, true)] {
         let (source, trigger) = shutdown::Pair::new().expect("shutdown pair").split();
         let mut place = Place::default();

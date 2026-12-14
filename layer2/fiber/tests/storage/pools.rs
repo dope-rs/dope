@@ -5,13 +5,11 @@ use std::{cell::Cell, num::NonZero, pin, rc::Rc};
 use dope::core::driver::{
     route::{KeyTag, indices::SlotIndex},
     schedule::ready::node::owner,
-    settings::Config,
 };
 use dope_fiber::task::{
     context::wake::RootWaker, storage::Scope, storage::fixed::schedule::Pool,
     storage::fixed::schedule::result::Selection,
 };
-use dope_test::harness::Executor;
 use dope_test::{alloc::Tracker, harness::scenario::TIMEOUT};
 use o3::{
     base::{cell::region, num::Epoch},
@@ -25,8 +23,8 @@ use crate::common::{
 };
 
 #[test]
-fn transfer_rearms_parent() {
-    Executor((), Config::for_profile::<profile::Tasks>())
+fn rearm_parent() {
+    profile::TASKS
         .try_clean::<()>(|session, (), _| {
             let view = session.driver().driver_ref();
             let targets = view.targets::<KeyTag<0>>();

@@ -1,16 +1,16 @@
+use crate::client::attempt::Retire;
 use crate::client::conn::engine::Bundle;
 use crate::client::conn::engine::ops::close::{gate, sealed::close_entry};
 use crate::network::conn::Cause;
 use crate::{
     app::{env, receive},
     client::{
-        app, attempt,
+        app,
         close::{Directive, LocalOrigin, Reason},
         conn::{
             self, ClosePhase, claim,
             engine::{self, liveness, ops::close, transfer::send},
         },
-        side::mode::Mode,
     },
     network::{
         conn::{event, setup::Native as _, slot::types::Access as _},
@@ -41,9 +41,8 @@ where
     E::Wire: wire::Spec + 'd,
     N: app::Application<'w, 'd, E::Wire, ID>,
     N::Requests: send::Policy<'w, 'd, Bundle<ID, N, S, E, X, F>>,
-    S: attempt::Retire<'d, E::Transport, ID>,
-    S: close::Finalize<'w, 'd, Bundle<ID, N, S, E, X, F>>,
-    X: Mode<'d, ID> + liveness::Schedule<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
+    S: Retire<'d, E::Transport, ID> + close::Finalize<'w, 'd, Bundle<ID, N, S, E, X, F>>,
+    X: liveness::Schedule<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
     F: failures::Source<N>,
     F::Sink: end::Sink<'w, 'd, E::Wire, ID>,
 {
@@ -241,7 +240,7 @@ where
             );
             let reason = packed.rule.reason();
             fields.close_after(Cause::PeerEof);
-            if matches!(packed.phase, ClosePhase::Finalized | ClosePhase::Claimed) {
+            if packed.phase.is_final() {
                 break 'reason reason;
             }
             let keep = match phase {

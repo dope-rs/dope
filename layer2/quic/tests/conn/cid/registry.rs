@@ -2,7 +2,6 @@ use crate::assert_live;
 use crate::common::suite::drive::{Step, once, until, wait_for};
 use crate::common::{
     peer,
-    protocol::Dispatch,
     recovery::Teardown,
     retry::{BIND, ENDPOINT, Events},
     suite::{mux::dispatch::Capture, peers::tls},
@@ -36,7 +35,7 @@ use dope_test::harness::scenario::TIMEOUT;
 use std::{rc::Rc, time::Duration};
 
 #[test]
-fn routes_bounded_cids() {
+fn bound_routes() {
     assert!(matches!(
         client::Plan::<1>::new(
             BIND,
@@ -112,8 +111,11 @@ fn routes_bounded_cids() {
             };
             let peer = server.local_addr();
             let shared = client.local_addr();
-            let result =
-                session::PROPAGATE.run(core, Dispatch { server, client }, TIMEOUT, |app| {
+            let result = session::PROPAGATE.run(
+                core,
+                crate::NativePair { server, client },
+                TIMEOUT,
+                |app| {
                     let handles = once(
                         app,
                         bound,
@@ -441,7 +443,8 @@ fn routes_bounded_cids() {
                             .expect("replacement delivery wait");
                     }
                     Teardown::try_finish(app, stop)
-                });
+                },
+            );
             let incoming = incoming.borrow();
             let outgoing = outgoing.borrow();
             for error in [&incoming.error, &outgoing.error] {

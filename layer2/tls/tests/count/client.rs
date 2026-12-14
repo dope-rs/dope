@@ -18,7 +18,7 @@ use o3::mem::slot;
 use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
 
 #[test]
-fn webpki_roots_build() {
+fn build_roots() {
     let result = Tracker::fail_after(0, RootCertStore::try_webpki);
     assert!(matches!(result, Err(o3::alloc::Error::Exhausted)));
 
@@ -35,7 +35,7 @@ fn webpki_roots_build() {
 }
 
 #[test]
-fn configs_stay_alive() -> Result<(), Error> {
+fn hold_cfgs() -> Result<(), Error> {
     let key = Identity::from_seed(&[9; 32]).expect("server key");
     let mut config = Identity::client(key.public_key())?;
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];

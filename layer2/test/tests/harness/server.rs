@@ -23,7 +23,7 @@ fn assert_clean(source: Shutdown<'_>) {
 }
 
 #[test]
-fn startup_timeout_wins() {
+fn time_start() {
     for failed in [false, true] {
         let harness = Pair::bind()
             .and_then(|pair| pair.timeouts(STARTUP_TIMEOUT, E2E_DEADLINE))
@@ -57,7 +57,7 @@ fn startup_timeout_wins() {
 }
 
 #[test]
-fn watchdogs_are_isolated() {
+fn split_timers() {
     let mut group = thread::Builder::try_new(8).expect("parallel watchdog owners");
     for _ in 0..8 {
         group

@@ -11,7 +11,7 @@ use o3::buffer::bytes::bounded::Value;
 type Control = <Backend as gso::Source>::Mode;
 
 #[test]
-fn segments_datagrams() {
+fn split_udp() {
     let receiver = net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0)).expect("receive socket");
     receiver
         .set_read_timeout(Some(time::Duration::from_secs(2)))
@@ -33,7 +33,7 @@ fn segments_datagrams() {
         let mut iov = MaybeUninit::uninit();
         let mut builder = msg::Builder::new(&mut header);
         builder.control(control.bytes());
-        let sent = Pending::<()>::message(builder.finish(&mut iov, &data))
+        let sent = Pending::message(builder.finish(&mut iov, &data))
             .send::<Backend, Errno, 0>(sender.as_fd())
             .expect("segmented sendmsg");
         assert_eq!(sent.get() as usize, payload.len());

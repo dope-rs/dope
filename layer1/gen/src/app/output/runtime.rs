@@ -1,21 +1,21 @@
 use proc_macro2::TokenStream;
 
 use crate::app::{
-    Owner, Spec,
+    Spec,
     output::{bounds, dispatch::Dispatch, progress, project::Project},
 };
 
-pub(crate) fn generate(app: &Spec, park: Option<TokenStream>) -> TokenStream {
+pub(crate) fn generate(app: &Spec<'_>, park: Option<TokenStream>) -> TokenStream {
     let vapp = &app.brand.app;
     let [vtarget, vdriver, vroute, vturn] =
         ["__target", "__driver", "__route", "__turn"].map(|name| app.brand.ident(name));
-    let name = &app.name;
+    let name = &app.input.ident;
     let core = &app.core;
     let report = quote::quote!(#core::dope_sys::io::reactor::event::Report<Event =
         <#core::ring::Engine as #core::ring::Spec>::Reported
     >);
     let life = app.brand.lifetime();
-    let args = app.generics.split_for_impl().1;
+    let args = app.input.generics.split_for_impl().1;
     let app_life = app.brand.fresh("__app");
     let driver = app.brand.fresh("__driver");
     let turn = app.brand.fresh("__turn");
@@ -34,7 +34,7 @@ pub(crate) fn generate(app: &Spec, park: Option<TokenStream>) -> TokenStream {
     let (wcall, wakes) = router.wakes(life, permit);
     let plan = match (app.coordinate, app.owners.as_slice()) {
         (false, [owner]) => {
-            let inner = owner.inner();
+            let inner = owner.inner;
             quote::quote!(<#inner as #core::executor::raw::Layout<#life>>::ParkPlan)
         }
         (_, []) => quote::quote!(()),
@@ -43,7 +43,7 @@ pub(crate) fn generate(app: &Spec, park: Option<TokenStream>) -> TokenStream {
     let parks = if app.coordinate {
         quote::quote!(true)
     } else {
-        let children = app.owners.iter().map(Owner::inner);
+        let children = app.owners.iter().map(|owner| owner.inner);
         quote::quote!(false #( || <#children as #core::executor::raw::App<#life>>::PARK )*)
     };
     let progress = progress::generate(app);
@@ -118,7 +118,7 @@ pub(crate) fn generate(app: &Spec, park: Option<TokenStream>) -> TokenStream {
     }
 }
 
-fn stages(app: &Spec, report: &TokenStream, issued: &syn::Lifetime) -> TokenStream {
+fn stages(app: &Spec<'_>, report: &TokenStream, issued: &syn::Lifetime) -> TokenStream {
     let vapp = &app.brand.app;
     let life = app.brand.lifetime();
     let permit = &issued.ident;
@@ -126,8 +126,8 @@ fn stages(app: &Spec, report: &TokenStream, issued: &syn::Lifetime) -> TokenStre
     match app.owners.as_slice() {
         [] => return TokenStream::new(),
         [owner] => {
-            let field = owner.name();
-            let child = if owner.is_optional() {
+            let field = owner.name;
+            let child = if owner.optional {
                 quote::quote!(::core::option::Option::as_pin_mut(#vapp.project().#field))
             } else {
                 quote::quote!(::core::option::Option::Some(#vapp.project().#field))
@@ -150,7 +150,7 @@ fn stages(app: &Spec, report: &TokenStream, issued: &syn::Lifetime) -> TokenStre
     let mut finish = TokenStream::new();
     let mut released = TokenStream::new();
     for (index, owner) in app.owners.iter().enumerate() {
-        let inner = owner.inner();
+        let inner = owner.inner;
         let child = quote::quote!(<#inner as #core::executor::raw::App<#life>>);
         let view = Project::new(owner, app);
         setup.extend(view.exclusive(
@@ -224,7 +224,7 @@ fn stages(app: &Spec, report: &TokenStream, issued: &syn::Lifetime) -> TokenStre
     }
 }
 
-fn traversal(app: &Spec, report: &TokenStream, issued: &syn::Lifetime) -> TokenStream {
+fn traversal(app: &Spec<'_>, report: &TokenStream, issued: &syn::Lifetime) -> TokenStream {
     if !app.coordinate && app.owners.is_empty() {
         return TokenStream::new();
     }
@@ -246,7 +246,7 @@ fn traversal(app: &Spec, report: &TokenStream, issued: &syn::Lifetime) -> TokenS
         });
     }
     for owner in &app.owners {
-        let inner = owner.inner();
+        let inner = owner.inner;
         let child = quote::quote!(<#inner as #core::executor::raw::App<#life>>);
         let project = Project::new(owner, app);
         let count = project.shared(quote::quote!(#child::census(#recv, #counts)?;));

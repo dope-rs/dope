@@ -1,3 +1,4 @@
+use crate::OwnerPair;
 use crate::common::peer::udp::{self, recv};
 use crate::common::suite::drive::WAIT;
 use crate::common::suite::peers::packet::recv_open;
@@ -5,7 +6,7 @@ use crate::common::{
     peer, recovery, retry, routes,
     runtime::{self, loopback},
     suite::{
-        owners::{Capture, Events, Pair},
+        owners::{Capture, Events},
         peers::{cid, tls},
     },
 };
@@ -48,7 +49,7 @@ fn writable(sender: &mut Access<'_, '_, 1, Vec<u8>>) {
 }
 
 #[test]
-fn reused_slot_is_clear() {
+fn clear_slot() {
     let (signing, key) = peer::raw(0x39).expect("identity");
     let options = peer::Config::new(1200, 1 << 20, 8, 8)
         .try_build()
@@ -87,7 +88,7 @@ fn reused_slot_is_clear() {
             let remote = server.local_addr();
             let auth = tls::client(key).expect("client TLS");
             driven = PROPAGATE
-                .run(core, Pair { server, client }, TIMEOUT, |app| {
+                .run(core, OwnerPair { server, client }, TIMEOUT, |app| {
                     let bound: Bound<Span> = TIMEOUT.into();
                     let key = loop {
                         let mut turn = app.turn(bound).map_err(runtime::Error::Drive)?;
@@ -126,7 +127,7 @@ fn reused_slot_is_clear() {
 }
 
 #[test]
-fn releases_final_size_hold() {
+fn free_hold() {
     use crate::common::suite::peers::packet::{
         bytes,
         frames::{Frames, Item},

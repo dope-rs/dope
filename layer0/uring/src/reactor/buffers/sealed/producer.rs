@@ -1,16 +1,15 @@
-use std::{mem, num, sync::atomic};
+use std::{mem, num, ptr, sync::atomic};
 
 use dope_sys::{
     io::Close,
-    memory::{
-        Context as _,
-        buffer::{Receive, provided},
-    },
+    memory::{Context as _, Receive},
     ring::cqe::flags::Buffer,
 };
 
+use o3::mem::slot;
+
 use crate::reactor::{
-    buffers::{self, cleanup::Open},
+    buffers::{self, cleanup::Create},
     mappings, ring,
 };
 
@@ -23,25 +22,32 @@ struct Entry {
     tail: u16,
 }
 
+struct Index(u16);
+
+unsafe impl slot::raw::Records<{ mem::offset_of!(Entry, tail) }> for mappings::Buffer<Entry> {
+    type Record = Entry;
+    type Key = Index;
+
+    fn record(&mut self, key: Index) -> (ptr::NonNull<Entry>, usize) {
+        (self.base(), usize::from(key.0))
+    }
+}
+
 #[derive(Debug)]
-pub struct Producer<L: Receive> {
+pub struct Producer {
     entries: mappings::Buffer<Entry>,
     base: *const u8,
-    layout: L,
+    pub(in crate::reactor::buffers) layout: Receive,
     mask: num::NonZero<u16>,
     tail: u16,
     published: u16,
 }
 
-impl<L: Receive> provided::Producer for Producer<L> {
-    type Layout = L;
-    type Context = buffers::Context<L>;
-    type Error = Open<L>;
-
-    fn new(context: &Self::Context) -> Result<Self, Self::Error> {
+impl Producer {
+    pub(crate) fn try_new(context: &buffers::Context) -> Result<Self, Create> {
         let base = context.0.mapping().as_ptr();
         let layout = context.layout();
-        let tail = layout.entries().get();
+        let tail = layout.slots.nonzero().get();
         let ring = tail.next_power_of_two();
         let entries = mappings::Buffer::<Entry>::allocate(usize::from(ring))?;
         let mut producer = Self {
@@ -62,7 +68,7 @@ impl<L: Receive> provided::Producer for Producer<L> {
         Ok(producer)
     }
 
-    fn flush(&mut self) {
+    pub(crate) fn flush(&mut self) {
         if self.tail == self.published {
             return;
         }
@@ -70,12 +76,6 @@ impl<L: Receive> provided::Producer for Producer<L> {
         self.published = self.tail;
     }
 
-    fn layout(&self) -> L {
-        self.layout
-    }
-}
-
-impl<L: Receive> Producer<L> {
     pub(in crate::reactor) fn into_region(self) -> mappings::Region {
         self.entries.into_region()
     }
@@ -91,16 +91,16 @@ impl<L: Receive> Producer<L> {
     }
 
     fn write<const FRESH: bool>(&mut self, index: u16, slot: Option<Buffer>) {
-        let entry = self.entries.as_mut_ptr().wrapping_add(usize::from(index));
-        let stride = self.layout.capacity();
-        unsafe {
-            if FRESH {
-                (&raw mut (*entry).len).write(stride.get());
-            }
-            if let Some(bid) = slot {
-                (&raw mut (*entry).addr).write(bid.address(self.base, stride) as u64);
-                (&raw mut (*entry).bid).write(bid);
-            }
+        let entry = slot::raw::Field::new(&mut self.entries, Index(index));
+        let (addr, rest) = entry.split::<{ mem::offset_of!(Entry, len) }>();
+        let (len, id) = rest.split::<{ mem::offset_of!(Entry, bid) }>();
+        let stride = self.layout.width.nonzero();
+        if FRESH {
+            len.write(stride.get());
+        }
+        if let Some(bid) = slot {
+            addr.write(bid.address(self.base, stride) as u64);
+            id.write(bid);
         }
     }
 
@@ -120,7 +120,7 @@ impl<L: Receive> Producer<L> {
     }
 }
 
-impl<L: Receive> Close for Producer<L> {
+impl Close for Producer {
     type State = <mappings::Region as Close>::State;
 
     fn try_close(self) -> Result<(), Self::State> {

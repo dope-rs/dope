@@ -1,3 +1,4 @@
+use crate::client::attempt::Retire;
 use crate::client::conn::engine::Bundle;
 use crate::client::conn::engine::ops::close::{gate, sealed::close_entry};
 use crate::network::conn::Cause;
@@ -5,7 +6,6 @@ use crate::{
     app::env,
     client::{
         app::{self, resume},
-        attempt,
         close::{Directive, Reason, Request as _},
         conn::{
             self, claim,
@@ -48,9 +48,8 @@ pub(in crate::client) fn complete<'w, 'd: 'w, ID: Identity + 'd, N, S, E, X, F>(
     E: env::Spec,
     E::Wire: wire::Spec + 'd,
     N: app::Application<'w, 'd, E::Wire, ID>,
-    S: attempt::Retire<'d, E::Transport, ID>,
     N::Requests: send::Policy<'w, 'd, Bundle<ID, N, S, E, X, F>>,
-    S: close::Finalize<'w, 'd, Bundle<ID, N, S, E, X, F>>,
+    S: Retire<'d, E::Transport, ID> + close::Finalize<'w, 'd, Bundle<ID, N, S, E, X, F>>,
     X: liveness::Schedule<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
 {
     use crate::network::conn::pool::send::sealed;
@@ -60,7 +59,7 @@ pub(in crate::client) fn complete<'w, 'd: 'w, ID: Identity + 'd, N, S, E, X, F>(
         return;
     };
     let (slab, io) = links.pool.parts();
-    let Ok((mut resident, recv)) = slab.try_entry(parsed.connection()) else {
+    let Ok((mut resident, recv)) = slab.try_entry(parsed) else {
         return;
     };
     let key = recv.rearm.key();

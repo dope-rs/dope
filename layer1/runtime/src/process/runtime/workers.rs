@@ -9,12 +9,16 @@ use crate::process::{
 };
 use dope_core::{
     Backend, Errno,
-    dope_sys::thread::{self, signal},
-    platform::{affinity::Cpu, poll},
+    dope_sys::{
+        io::poll,
+        thread::{self, signal},
+    },
+    platform::affinity::Cpu,
 };
 use o3::{alloc, mem};
 use std::{
     convert::Infallible,
+    iter,
     num::NonZeroU32,
     ops::ControlFlow,
     os::fd::{AsFd as _, BorrowedFd},
@@ -183,7 +187,8 @@ pub(super) fn watched<I: Send, N: watch::Notify, E: Entry<I, X>, X: Send, F>(
 }
 
 struct Buses<'a, 'id, I, E, X, const PREFIX: usize> {
-    entries: poll::Set<'a, Worker<'id, I, E, X>, PREFIX>,
+    entries: poll::Entries<'a>,
+    parents: &'a [Worker<'id, I, E, X>],
     live: mem::raw::Members<'a, 'id>,
 }
 
@@ -193,10 +198,17 @@ impl<'a, 'id, I, E, X, const PREFIX: usize> Buses<'a, 'id, I, E, X, PREFIX> {
         parents: &'a [Worker<'id, I, E, X>],
         live: mem::raw::Members<'a, 'id>,
     ) -> Result<Self, alloc::Error> {
-        let entries = poll::Set::try_new(prefix, parents, |slot| {
-            live.get(&slot.parent().main).as_fd()
-        })?;
-        Ok(Self { entries, live })
+        let sources = parents
+            .iter()
+            .map(|slot| live.get(&slot.parent().main).as_fd());
+        let sources = prefix.into_iter().chain(sources);
+        let mut entries = alloc::Global.try_vec(sources.size_hint().0)?;
+        entries.extend(sources.map(poll::Entry::readable));
+        Ok(Self {
+            entries: poll::Entries::try_new(entries)?,
+            parents,
+            live,
+        })
     }
 }
 
@@ -207,14 +219,15 @@ fn count(len: usize) -> NonZeroU32 {
 
 impl<I, E, X> Poll<Active> for (Buses<'_, '_, I, E, X, 1>, &signal::Source<'_, Backend>) {
     fn workers(&self) -> NonZeroU32 {
-        count(self.0.entries.parent_count())
+        count(self.0.parents.len())
     }
 
     fn poll(&mut self, timeout: i32) -> Result<Option<Active>, Errno> {
-        let Some(entry) = next(&mut self.0.entries, timeout)? else {
+        let owners = iter::once(None).chain(self.0.parents.iter().map(Some));
+        let Some((_, parent)) = next(&mut self.0.entries, owners, timeout)? else {
             return Ok(None);
         };
-        let Some(slot) = entry.parent() else {
+        let Some(slot) = parent else {
             return Ok(Some(ControlFlow::Break(self.1.wait())));
         };
         Ok(Some(ControlFlow::Continue(
@@ -245,15 +258,12 @@ impl<I, E: Entry<I, X>, X> Buses<'_, '_, I, E, X, 1> {
 
 impl<I, E, X> Poll<Message> for Buses<'_, '_, I, E, X, 0> {
     fn workers(&self) -> NonZeroU32 {
-        count(self.entries.parent_count())
+        count(self.parents.len())
     }
 
     fn poll(&mut self, timeout: i32) -> Result<Option<Message>, Errno> {
-        let Some(entry) = next(&mut self.entries, timeout)? else {
+        let Some((entry, slot)) = next(&mut self.entries, self.parents, timeout)? else {
             return Ok(None);
-        };
-        let Some(slot) = entry.parent() else {
-            unreachable!("signal")
         };
         let event = slot.parent().receive(self.live);
         if matches!(event.1, Ok(bus::Event::Done)) {
@@ -263,12 +273,14 @@ impl<I, E, X> Poll<Message> for Buses<'_, '_, I, E, X, 0> {
     }
 }
 
-fn next<'fd, 'poll, P, const PREFIX: usize>(
-    entries: &'poll mut poll::Set<'fd, P, PREFIX>,
+fn next<'fd, 'poll, P>(
+    entries: &'poll mut poll::Entries<'fd>,
+    owners: impl IntoIterator<Item = P>,
     timeout: i32,
-) -> Result<Option<poll::Ready<'poll, 'fd, P>>, Errno> {
-    match entries.poll(timeout) {
-        Err(error) if error.is_intr() => Ok(None),
-        result => result,
+) -> Result<Option<(&'poll mut poll::Entry<'fd>, P)>, Errno> {
+    match entries.wait::<Backend>(timeout) {
+        Ok(Some(ready)) => Ok(ready.iter_mut().zip(owners).find(|item| item.0.is_ready())),
+        Err(error) if !error.is_intr() => Err(error),
+        _ => Ok(None),
     }
 }

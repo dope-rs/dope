@@ -5,7 +5,11 @@ use dope_sys::{
     io::{Close as _, reactor::event},
     probe::Stopped,
 };
-use o3::{base::cell::region, buffer::storage::provided, mem::slot::Occupied};
+use o3::{
+    base::cell::region,
+    buffer::storage::provided::{self, native},
+    mem::slot::Occupied,
+};
 
 use crate::{
     Engine,
@@ -17,21 +21,23 @@ use crate::{
 pub struct Generation<'place, Q = ()>(Occupied<'place, Parts<Q>>);
 
 type Parts<Q> = (
-    Engine,
-    (flight::Arena, (driver::ReceiveArena, register::Owner<Q>)),
+    native::raw::Retained<Engine, driver::ReceiveArena>,
+    (flight::Arena, register::Owner<Q>),
 );
 
 /// Uninitialized storage for one generation or its unfinished native recovery.
 #[repr(transparent)]
-pub struct Place<Q = ()>(engine::raw::Recovery<crate::Resources, crate::Released, Parts<Q>>);
+pub struct Place<Q = ()>(engine::Recovery<crate::Resources, crate::Released, Parts<Q>>);
 
 impl<Q> Default for Place<Q> {
     fn default() -> Self {
-        Self(engine::raw::Recovery::default())
+        Self(engine::Recovery::default())
     }
 }
 
 pub(crate) mod sealed;
+
+pub struct Access(());
 
 type Outcome<T, E, Q> = Result<T, Error<E, T, Q>>;
 

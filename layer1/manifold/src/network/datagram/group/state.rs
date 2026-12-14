@@ -135,11 +135,11 @@ impl<'d, ID: Identity> State<'d, ID> {
     }
 
     pub fn submit(
-        mut self: pin::Pin<&mut Self>,
+        self: pin::Pin<&mut Self>,
         work: app::Work<'_, 'd>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) -> Result<(), (SlotIndex, result::SubmitError)> {
-        let this = self.as_mut().project();
+        let this = self.project();
         *this.deferred = false;
         let first = *this.send_first;
         if work.remaining() != 0 {
@@ -148,19 +148,16 @@ impl<'d, ID: Identity> State<'d, ID> {
         for send in [first, !first] {
             if send {
                 loop {
-                    let this = self.as_mut().project();
-                    let sent = this.sender.send(this.members, work, driver.context());
-                    match sent {
+                    match this.sender.send(this.members, work, driver.context()) {
                         Ok(Some(_)) => {}
                         Ok(None) => break,
-                        Err(error) => {
-                            self.fail(error, &mut *driver);
+                        Err(_) => {
+                            Self::stop_recv(this.members, driver);
                             return Ok(());
                         }
                     }
                 }
             } else {
-                let this = self.as_mut().project();
                 while work.remaining() != 0 {
                     let Some(front) = this.members.front() else {
                         break;
@@ -174,7 +171,8 @@ impl<'d, ID: Identity> State<'d, ID> {
                         driver.context(),
                     ) {
                         let slot = SlotIndex::from_index(row.key().position().into_index());
-                        self.fail(error, &mut *driver);
+                        this.sender.phase.fail(error);
+                        Self::stop_recv(this.members, driver);
                         return Err((slot, error));
                     }
                     if !member.receive.is_live() {
@@ -188,14 +186,11 @@ impl<'d, ID: Identity> State<'d, ID> {
         Ok(())
     }
 
-    fn fail(
-        self: pin::Pin<&mut Self>,
-        error: result::SubmitError,
+    fn stop_recv(
+        members: &mut forward::Store<Member<'d, ID>, (), Key<'d, ID>>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) {
-        let this = self.project();
-        this.sender.phase.fail(error);
-        for member in this.members.iter_mut() {
+        for member in members.iter_mut() {
             pin::Pin::new(&mut member.receive).stop(&mut *driver);
         }
     }
@@ -206,9 +201,7 @@ impl<'d, ID: Identity> State<'d, ID> {
     ) {
         let this = self.project();
         this.sender.phase.stop();
-        for member in this.members.iter_mut() {
-            pin::Pin::new(&mut member.receive).stop(&mut *driver);
-        }
+        Self::stop_recv(this.members, driver);
     }
 
     pub fn retry_stop(

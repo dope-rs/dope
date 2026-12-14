@@ -1,8 +1,7 @@
-use crate::common::suite::owners::{Capture, readable};
-use crate::common::{recovery, runtime, suite::owners::Pair};
+use crate::common::runtime;
+use crate::common::suite::owners::{Capture, readable, until};
 use crate::stream::receive::resident;
-use dope::core::executor::{drive::clock, session};
-use dope::runtime::shutdown;
+use dope::core::executor::drive::clock;
 use dope_quic::{
     conn::{
         id,
@@ -26,11 +25,11 @@ use std::convert::Infallible;
 use std::ops::ControlFlow;
 
 pub(super) fn released<'case: 'd, 'd>(
-    app: &mut session::App<'_, '_, 'd, Pair<'case, 'd>, recovery::Teardown<2>, shutdown::Source>,
+    app: &mut crate::ResidentApp<'_, '_, 'case, 'd>,
     client: id::Handle<id::Driver<'d>, 1>,
     bound: clock::Bound<clock::Span>,
 ) -> Result<(Id, Id), runtime::Error> {
-    let (id, resident) = Pair::until(app, client, bound, |_, mut sender, _, _, _| {
+    let (id, resident) = until(app, client, bound, |_, mut sender, _, _, _| {
         resident::writable(&mut sender);
         if sender.view().send().charge().wire_bytes != 0 {
             return ControlFlow::Continue(());
@@ -66,7 +65,7 @@ pub(super) fn released<'case: 'd, 'd>(
         let mut read = 0;
         let mut grants = 0u8;
         let mut held = Vec::new();
-        Pair::until(app, client, bound, |mut conn, mut sender, _, capture, _| {
+        until(app, client, bound, |mut conn, mut sender, _, capture, _| {
             resident::writable(&mut sender);
             let stream = conn
                 .registry()
@@ -237,7 +236,7 @@ pub(super) fn released<'case: 'd, 'd>(
             ControlFlow::Continue(())
         })?
     };
-    let (id, resident) = Pair::until(app, client, bound, |mut conn, mut sender, _, capture, _| {
+    let (id, resident) = until(app, client, bound, |mut conn, mut sender, _, capture, _| {
         if sender.view().try_done(inline) != Ok(true) || sender.view().try_done(owned) != Ok(true) {
             return ControlFlow::Continue(());
         }
@@ -280,7 +279,7 @@ pub(super) fn released<'case: 'd, 'd>(
         ControlFlow::Break((stream.id(), resident))
     })?;
     let mut payload = [0x5a; 257].as_slice();
-    let duplex = Pair::until(app, client, bound, |mut conn, mut sender, _, capture, _| {
+    let duplex = until(app, client, bound, |mut conn, mut sender, _, capture, _| {
         resident::writable(&mut sender);
         readable(&mut conn, id, &mut payload);
         if !payload.is_empty() || sender.view().send().charge().wire_bytes != 0 {

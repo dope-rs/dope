@@ -45,7 +45,7 @@ use rustls::Side;
 use std::{net::SocketAddr, num::NonZero, sync::Arc, time::Duration};
 
 #[test]
-fn admits_address_tokens() {
+fn admit_token() {
     let key = Key::try_new().expect("ticket key");
     let ticket = key.issue(0, "10.0.0.1:5000".parse().expect("original peer"));
     let changed = key.issue(0, "10.0.0.1:5001".parse().expect("changed peer"));
@@ -186,7 +186,7 @@ fn admit(route: Option<Ticket>, changed: Ticket) {
 }
 
 #[test]
-fn issues_distinct_tokens() {
+fn issue_fresh() {
     let (client, mut server, _) = protocol::configs::<0x3b, 8>().expect("TLS");
     server.send_tls13_tickets = 16;
     let client = Arc::new(client);

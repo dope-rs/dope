@@ -147,8 +147,7 @@ impl<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize> Machine<'d, DO
                 Err(error) => break 'loss Err(error),
             };
             if !lost && let Some(epoch) = egress.recovery.timer.pto_epoch {
-                egress.recovery.probe.epoch = Some(epoch);
-                egress.recovery.probe.allowance.arm();
+                egress.recovery.probe.allowance = output::Allowance::Two(epoch);
                 tls.crypto.deliveries.arm_probes(epoch);
                 if epoch == Epoch::Application {
                     control.storage.arm();

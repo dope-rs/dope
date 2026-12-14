@@ -37,7 +37,7 @@ use crate::common::{
 type Wire = Tls<ServerConnection>;
 
 #[test]
-fn released_direct() {
+fn release_both() {
     for forced in [false, true] {
         let key = Identity::from_seed(&SEED).expect("signing key");
         let pubkey = key.public_key();

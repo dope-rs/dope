@@ -12,7 +12,7 @@ use o3::buffer::{Residency as _, segments, storage};
 use std::{convert::Infallible, time::Duration};
 
 #[test]
-fn admission_keeps_owners() {
+fn keep_owners() {
     for (bytes, resident, parts) in [(8, 64, 4), (4, 64, 4), (10, 6, 8), (16, 8, 4)] {
         let srv_opts = Config::default().try_build().expect("server transport");
         let mut cli_opts: options::Config = Config::default()
@@ -23,7 +23,7 @@ fn admission_keeps_owners() {
         cli_opts.streams.max_send_resident = resident;
         cli_opts.streams.send_segments = parts;
         let cli_opts = Options::try_from(cli_opts).expect("send budget");
-        gso::Pair::try_run(
+        gso::try_run(
             srv_opts,
             cli_opts,
             Duration::from_secs(5),

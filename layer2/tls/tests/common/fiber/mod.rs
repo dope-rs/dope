@@ -100,8 +100,9 @@ impl<'socket> Peer<'socket> {
         })
     }
 
-    pub fn seal(&mut self, body: &[u8]) -> Result<Vec<u8>, Error> {
-        native::seal(&mut self.tls, body)
+    pub fn seal(&mut self, body: &[u8], wire: &mut Vec<u8>) -> Result<(), Error> {
+        self.tls.writer().write_all(body).map_err(Error::Io)?;
+        native::append(&mut self.tls, wire)
     }
 
     pub fn try_send(&mut self, body: &[u8]) -> Result<(), Error> {

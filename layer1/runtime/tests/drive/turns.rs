@@ -28,7 +28,7 @@ use crate::common::{
 };
 
 #[test]
-fn bounds_ready_cascade() {
+fn bound_chain() {
     cascade::<1, 4>(QUIC, 2, 4);
     let config = QUIC.set_schedule(settings::Schedule::new(
         Slots::fixed::<300>(),
@@ -65,7 +65,7 @@ fn cascade<const N: usize, const STOP: usize>(config: Config, expected: usize, t
 }
 
 #[test]
-fn admits_root_and_park() {
+fn admit_both() {
     let active = Cell::new(None);
     let parked = Cell::new(None);
     Executor::try_stopped(QUIC)
@@ -95,7 +95,7 @@ fn admits_root_and_park() {
 }
 
 #[test]
-fn keeps_turn_clock_stable() {
+fn hold_clock() {
     let stable = Cell::new(None);
     Executor::try_stopped(QUIC)
         .expect("shutdown")
@@ -118,7 +118,7 @@ fn keeps_turn_clock_stable() {
 }
 
 #[test]
-fn timer_ties() {
+fn order_ties() {
     let (source, trigger) = shutdown::Pair::new().expect("shutdown pair").split();
     Executor(source, QUIC)
         .try_clean(|session, _: &mut (), _| {
@@ -171,7 +171,7 @@ fn timer_ties() {
 }
 
 #[test]
-fn retains_deferred_event() {
+fn keep_ev() {
     let calls = Cell::new(Some(0));
     let fired = Cell::new(None);
     let (source, trigger) = shutdown::Pair::new().expect("shutdown pair").split();

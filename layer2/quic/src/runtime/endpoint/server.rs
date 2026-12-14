@@ -109,11 +109,9 @@ impl<'g, const ID: u8, R: receive::Policy, L: routing::LocalRoute> Plan<'g, ID, 
     {
         let auth = accept::Authority::from_parts(self.source, self.connection, self.early)
             .map_err(endpoint::BindError::Connection)?;
-        let routing::Parts(source, route) = self.socket;
         self.endpoint.open::<H, owner::Owned<L>, _>(
-            source,
+            self.socket,
             driver,
-            route,
             Some(auth),
             (seed, domains),
         )

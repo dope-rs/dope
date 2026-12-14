@@ -1,7 +1,7 @@
 use crate::common::routes;
-use crate::common::suite::drive::{Step, WAIT};
+use crate::common::suite::drive::WAIT;
 use crate::common::{
-    PooledClient, recovery, retry,
+    recovery, retry,
     runtime::Error,
     suite::{self, peers::tls},
 };
@@ -29,9 +29,8 @@ use dope_quic::{
     proto::{datagram, param},
     runtime::{
         endpoint::{client, server},
-        mux::{self, auth, handler, manage::GsoError, router::Set},
+        mux::{self, handler, manage::GsoError},
         receive,
-        routing::Plain,
     },
     stream::release,
 };
@@ -219,137 +218,113 @@ impl<I, P, const ID: u8> events::Certificate<I, P> for Pin<&mut &mut Events<'_, 
     }
 }
 
-#[pin_project::pin_project]
-#[derive(dope::Application)]
-#[dispatcher(driver = 'd)]
-pub struct Pair<'events, 'd, 'pool> {
-    #[pin]
-    #[app(control)]
-    pub server: crate::Host<'d, 0, &'events mut Events<'d, 0>>,
-    #[pin]
-    #[app(control)]
-    pub client: PooledClient<'d, 'pool, &'events mut Events<'d, 1>>,
-}
-
-type Connections<'a, 'd, const ID: u8> =
-    Set<'a, 'd, auth::Owned<Plain, id::Driver<'d>>, (), ID, Vec<u8>>;
-
 pub(crate) fn try_packet(arena: &datagram::Arena) -> Result<datagram::Packet<'_>, datagram::Error> {
     let mut packet = arena.try_acquire(1150)?;
     packet.payload_mut().fill(7);
     Ok(packet)
 }
 
-impl<'d> Step<'_, 'd, Pair<'_, 'd, '_>> {
-    pub(crate) fn server(&mut self) -> Connections<'_, 'd, 0> {
-        self.0.server.connections(self.1.now())
-    }
-
-    pub(crate) fn client(&mut self) -> Connections<'_, 'd, 1> {
-        self.0.client.connections(self.1.now())
-    }
-}
-
-impl Pair<'_, '_, '_> {
-    pub fn try_run(
-        srv_opts: Options,
-        cli_opts: Options,
-        budget: Duration,
-        body: impl for<'app, 'events, 'env, 'd, 'pool> FnOnce(
-            &mut session::App<'app, 'env, 'd, Pair<'events, 'd, 'pool>, recovery::Teardown<2>>,
-            id::Handle<id::Driver<'d>, 0>,
-            id::Handle<id::Driver<'d>, 1>,
-            Bound<Span>,
-        ),
-    ) -> Result<(), Error> {
-        let signing = keys::Identity::from_seed(&[0x47; 32]).map_err(Error::Identity)?;
-        let public = signing.public_key();
-        let serve = server::Plan::<0, receive::Copied>::new(
-            retry::BIND,
-            signing.server().map_err(Error::Tls)?,
-            srv_opts,
-            retry::ENDPOINT,
-        )
-        .map_err(Error::Plan)?;
-        let dial = client::Plan::<1>::new(retry::BIND, retry::ENDPOINT).map_err(Error::Config)?;
-        let auth = tls::client(public).map_err(Error::Tls)?;
-        let settings =
-            retry::Events::settings(32, (serve.as_ref(), dial.as_ref())).map_err(Error::Claim)?;
-        let mut teardown =
-            recovery::Teardown::new([route::Id::fixed::<0>(), route::Id::fixed::<1>()]);
-        let native =
-            Executor((), settings).try_run(&mut teardown, |core, [d0, d1]: &mut [_; 2], seed| {
-                let seeds = routes(seed);
-                let mut srv_log = Events::default();
-                let mut cli_log = Events::default();
-                let (server, client) = {
-                    let driver = core.driver();
-                    (
-                        serve
-                            .bind(&mut srv_log, driver, seeds.0, d0)
-                            .map_err(Error::Bind)?,
-                        dial.bind(&mut cli_log, driver, seeds.1, d1)
-                            .map_err(Error::Bind)?,
-                    )
-                };
-                let bound: Bound<Span> = budget.into();
-                let remote = server.local_addr();
-                let session =
-                    PROPAGATE.run(core, Pair { server, client }, TIMEOUT, |app| 'active: {
-                        let client = loop {
-                            let mut turn = app.turn(bound).map_err(Error::Drive)?;
-                            if let Some((mut peers, step)) = turn.step() {
-                                let handle = peers
-                                    .client
-                                    .connect(step.now(), remote, &auth, cli_opts, vec![0x47; 8])
-                                    .map_err(Error::Connect)?;
-                                turn.finish().map_err(Error::Drive)?;
-                                break handle;
+pub(crate) fn try_run(
+    srv_opts: Options,
+    cli_opts: Options,
+    budget: Duration,
+    body: impl for<'app, 'events, 'env, 'd, 'pool> FnOnce(
+        &mut session::App<'app, 'env, 'd, crate::GsoPair<'events, 'd, 'pool>, recovery::Teardown<2>>,
+        id::Handle<id::Driver<'d>, 0>,
+        id::Handle<id::Driver<'d>, 1>,
+        Bound<Span>,
+    ),
+) -> Result<(), Error> {
+    let signing = keys::Identity::from_seed(&[0x47; 32]).map_err(Error::Identity)?;
+    let public = signing.public_key();
+    let serve = server::Plan::<0, receive::Copied>::new(
+        retry::BIND,
+        signing.server().map_err(Error::Tls)?,
+        srv_opts,
+        retry::ENDPOINT,
+    )
+    .map_err(Error::Plan)?;
+    let dial = client::Plan::<1>::new(retry::BIND, retry::ENDPOINT).map_err(Error::Config)?;
+    let auth = tls::client(public).map_err(Error::Tls)?;
+    let settings =
+        retry::Events::settings(32, (serve.as_ref(), dial.as_ref())).map_err(Error::Claim)?;
+    let mut teardown = recovery::Teardown::new([route::Id::fixed::<0>(), route::Id::fixed::<1>()]);
+    let native =
+        Executor((), settings).try_run(&mut teardown, |core, [d0, d1]: &mut [_; 2], seed| {
+            let seeds = routes(seed);
+            let mut srv_log = Events::default();
+            let mut cli_log = Events::default();
+            let (server, client) = {
+                let driver = core.driver();
+                (
+                    serve
+                        .bind(&mut srv_log, driver, seeds.0, d0)
+                        .map_err(Error::Bind)?,
+                    dial.bind(&mut cli_log, driver, seeds.1, d1)
+                        .map_err(Error::Bind)?,
+                )
+            };
+            let bound: Bound<Span> = budget.into();
+            let remote = server.local_addr();
+            let session = PROPAGATE.run(
+                core,
+                crate::GsoPair { server, client },
+                TIMEOUT,
+                |app| 'active: {
+                    let client = loop {
+                        let mut turn = app.turn(bound).map_err(Error::Drive)?;
+                        if let Some((mut peers, step)) = turn.step() {
+                            let handle = peers
+                                .client
+                                .connect(step.now(), remote, &auth, cli_opts, vec![0x47; 8])
+                                .map_err(Error::Connect)?;
+                            turn.finish().map_err(Error::Drive)?;
+                            break handle;
+                        }
+                        turn.wait(bound, WAIT).map_err(Error::Drive)?;
+                    };
+                    let server = loop {
+                        let mut turn = app.turn(bound).map_err(Error::Drive)?;
+                        if let Some((peers, _)) = turn.step() {
+                            let left = peers.server.handler();
+                            let right = peers.client.handler();
+                            if left.error.is_some()
+                                || right.error.is_some()
+                                || !left.transmitted.is_empty()
+                                || !right.transmitted.is_empty()
+                            {
+                                break 'active Ok(());
                             }
-                            turn.wait(bound, WAIT).map_err(Error::Drive)?;
-                        };
-                        let server = loop {
-                            let mut turn = app.turn(bound).map_err(Error::Drive)?;
-                            if let Some((peers, _)) = turn.step() {
-                                let left = peers.server.handler();
-                                let right = peers.client.handler();
-                                if left.error.is_some()
-                                    || right.error.is_some()
-                                    || !left.transmitted.is_empty()
-                                    || !right.transmitted.is_empty()
+                            if let Some(&server) = left.established.first() {
+                                let (_, _, left) =
+                                    peers.client.inspect(client).ok_or(Error::Connection)?;
+                                let (_, _, right) =
+                                    peers.server.inspect(server).ok_or(Error::Connection)?;
+                                if left.output().lifecycle.state.is_ready()
+                                    && right.output().lifecycle.state.is_ready()
                                 {
-                                    break 'active Ok(());
-                                }
-                                if let Some(&server) = left.established.first() {
-                                    let (_, _, left) =
-                                        peers.client.inspect(client).ok_or(Error::Connection)?;
-                                    let (_, _, right) =
-                                        peers.server.inspect(server).ok_or(Error::Connection)?;
-                                    if left.output().lifecycle.state.is_ready()
-                                        && right.output().lifecycle.state.is_ready()
-                                    {
-                                        turn.finish().map_err(Error::Drive)?;
-                                        break server;
-                                    }
+                                    turn.finish().map_err(Error::Drive)?;
+                                    break server;
                                 }
                             }
-                            turn.wait(bound, WAIT).map_err(Error::Drive)?;
-                        };
-                        body(app, server, client, bound);
-                        Ok(())
-                    });
-                Ok(match session {
-                    Ok(Err(error)) => Ok(Err(error)),
-                    Ok(Ok(())) => Ok(match (srv_log.into_error(), cli_log.into_error()) {
-                        (Some(left), Some(right)) if right.rank() < left.rank() => Err(right),
-                        (Some(error), _) | (_, Some(error)) => Err(error),
-                        (None, None) => Ok(()),
-                    }),
-                    Err(error) => Err(error),
-                })
-            });
-        let output = crate::assert_session(native);
-        teardown.verify().map_err(Error::Retire)?;
-        output
-    }
+                        }
+                        turn.wait(bound, WAIT).map_err(Error::Drive)?;
+                    };
+                    body(app, server, client, bound);
+                    Ok(())
+                },
+            );
+            Ok(match session {
+                Ok(Err(error)) => Ok(Err(error)),
+                Ok(Ok(())) => Ok(match (srv_log.into_error(), cli_log.into_error()) {
+                    (Some(left), Some(right)) if right.rank() < left.rank() => Err(right),
+                    (Some(error), _) | (_, Some(error)) => Err(error),
+                    (None, None) => Ok(()),
+                }),
+                Err(error) => Err(error),
+            })
+        });
+    let output = crate::assert_session(native);
+    teardown.verify().map_err(Error::Retire)?;
+    output
 }

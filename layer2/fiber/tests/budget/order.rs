@@ -9,7 +9,7 @@ use std::{array, mem, task::Poll};
 use crate::common::storage::replies::support::{Setup, layout};
 
 #[test]
-fn rotates_without_alloc() {
+fn rotate_lanes() {
     let layout = layout(3, 6, [[6; 3], [1; 3]]).expect("reply layout");
     region::Seed::scope(&mut (), |seed, ()| {
         let (mut token, mut issue, arena, queues) = Setup::try_pair(seed, layout).expect("pair");
@@ -62,7 +62,7 @@ fn rotates_without_alloc() {
 }
 
 #[test]
-fn preserves_peer_reserve() {
+fn reserve_peer() {
     let layout = layout(2, 3, [[3; 3], [1; 3]]).expect("reply layout");
     region::Seed::scope(&mut (), |seed, ()| {
         let (mut token, mut issue, arena, queues) = Setup::try_pair(seed, layout).expect("pair");

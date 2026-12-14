@@ -8,7 +8,6 @@ use dope::core::executor::session::PROPAGATE;
 use dope_test::harness::scenario::TIMEOUT;
 
 use dope::core::driver::route::{FrameworkTag, Tag, kind};
-use dope_test::reclaim::Reports;
 use std::io;
 use std::net::Shutdown;
 
@@ -42,7 +41,7 @@ enum Input {
 }
 
 #[test]
-fn data_precedes_failure() {
+fn read_first() {
     for input in [Input::CorruptRecord, Input::Truncated] {
         let (end, pubkey) = Peer::try_server().expect("TLS fixture initialization");
         let bound = Peer::bind().expect("reserve TLS listener");
@@ -52,9 +51,10 @@ fn data_precedes_failure() {
         let config = Needs::from_tree(&plan)
             .and_then(|needs| needs.resolve::<Balanced>())
             .expect("listener configuration");
-        let mut reports = Reports::<1>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-        Executor((), config.with_queues(state::QUEUES))
-            .try_run(&mut reports, |core, domains, seed| {
+        Executor::audit(
+            config.with_queues(state::QUEUES),
+            [<FrameworkTag<kind::Any> as Tag>::ROUTE],
+            |core, domains, seed| {
                 let route = seed.split().1.split().1.rank::<0>();
                 let hash = HashState::new(core.driver(), listener::Domain::DEFAULT);
                 let store = plan
@@ -82,15 +82,16 @@ fn data_precedes_failure() {
                             move |socket| {
                                 let peer = Peer::establish(socket, pubkey);
                                 let mut peer = peer.expect("TLS handshake");
-                                let mut wire =
-                                    peer.seal(BEFORE_FAILURE).expect("authenticated TLS record");
+                                let mut wire = Vec::new();
+                                peer.seal(BEFORE_FAILURE, &mut wire)
+                                    .expect("authenticated TLS record");
                                 if matches!(input, Input::CorruptRecord) {
-                                    let mut bad =
-                                        peer.seal(b"corrupt").expect("TLS record to corrupt");
-                                    let last =
-                                        (bad.last_mut()).expect("TLS record authentication tag");
-                                    *last ^= 0xff;
-                                    wire.extend_from_slice(&bad);
+                                    let start = wire.len();
+                                    peer.seal(b"corrupt", &mut wire)
+                                        .expect("TLS record to corrupt");
+                                    *wire[start..]
+                                        .last_mut()
+                                        .expect("TLS record authentication tag") ^= 0xff;
                                 }
                                 assert!(
                                     peer.socket.write_all(&wire).is_ok(),
@@ -225,8 +226,7 @@ fn data_precedes_failure() {
                         .expect("spawn TLS client");
                 }
                 assert!(rejected.is_empty(), "TLS open failed");
-            })
-            .expect("listener port storage");
-        reports.assert_empty();
+            },
+        );
     }
 }

@@ -35,7 +35,7 @@ use dope_test::{
 };
 
 #[test]
-fn queued_writes_survive() {
+fn keep_queue() {
     let want = [
         b"first:body;second:owner;third:lease;".as_slice(),
         &admit::FIRST_REPLY,
@@ -60,7 +60,7 @@ fn queued_writes_survive() {
 }
 
 #[test]
-fn direct_recycles_bodies() {
+fn reuse_body() {
     use crate::common::manifold::root::Until;
 
     let gate = Gate::new();
@@ -105,7 +105,7 @@ fn direct_recycles_bodies() {
 }
 
 #[test]
-fn drains_and_rearms() {
+fn drain_rearm() {
     use crate::common::manifold::{Pattern, listener::trace::Turns, root::Until};
     use dope_manifold::{app::env::quota::Standard, network::listener::native::Ordinary};
     use o3::buffer::storage;
@@ -235,7 +235,7 @@ fn drains_and_rearms() {
 }
 
 #[test]
-fn changed_body_commits() {
+fn commit_body() {
     let gate = Gate::new();
     Listener::new::<1>(Default::default())
         .direct(1)
@@ -263,7 +263,7 @@ fn changed_body_commits() {
 }
 
 #[test]
-fn bounded_zero_rolls_back() {
+fn undo_zero() {
     for direct in [1, 0] {
         let gate = Gate::new();
         Listener::new::<1>(Default::default())
@@ -281,7 +281,7 @@ fn bounded_zero_rolls_back() {
 }
 
 #[test]
-fn waiters_preserve_grants() {
+fn keep_grants() {
     let seen = Rc::new(Cell::new(Seen::default()));
     let gate = Gate::new();
     let received = Gate::new();

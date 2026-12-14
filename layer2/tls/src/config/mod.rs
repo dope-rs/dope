@@ -23,10 +23,11 @@ pub trait Ext: ConfigSide + Sized {
             .cipher_suites
             .retain(|suite| suite.tls13().is_some());
         provider.kx_groups.sort_by_key(|group| match group.name() {
-            NamedGroup::X25519 => 0,
-            NamedGroup::secp256r1 => 1,
-            NamedGroup::secp384r1 => 2,
-            _ => 3,
+            NamedGroup::X25519MLKEM768 => 0,
+            NamedGroup::X25519 => 1,
+            NamedGroup::secp256r1 => 2,
+            NamedGroup::secp384r1 => 3,
+            _ => 4,
         });
         provider
     }

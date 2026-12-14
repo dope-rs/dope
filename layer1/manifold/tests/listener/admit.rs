@@ -9,7 +9,7 @@ use {
         manifold::listener::{
             CancelAt, Exhaustion, Trace,
             probes::{Allocation, Runtime, Wire},
-            trace::{self, Active, App, Connect, One, Refusal as _, Turns},
+            trace::{self, Active, Connect, One, Refusal as _, Turns},
         },
         scenario::case::Listener,
     },
@@ -47,7 +47,7 @@ use {
 };
 
 #[test]
-fn readiness_activates() {
+fn start_ready() {
     activate::<native::Fixed>();
     if Backend::batch().is_some() {
         activate::<native::Ordinary>();
@@ -104,28 +104,21 @@ fn activate<N: native::Listen<Tcp>>() {
 #[test]
 fn accepts_once() {
     for no_delay in [None, Some(option::Switch::On)] {
-        let trace = Rc::new(trace::Trace::default());
-        let gate = Gate::new();
+        let trace = trace::Trace::<false>::default();
+        let gate = trace.accepted.handle();
         let setup = Listener::new::<64>(Default::default())
             .per_ip(PerIp::UNLIMITED)
             .stream(StreamConfig {
                 no_delay,
                 ..Default::default()
             });
-        let (logic, wire) = (
-            App::<false> {
-                trace: trace.clone(),
-                gate: gate.clone(),
-            },
-            Identity,
-        );
         setup
-            .run::<Bundle<Tcp, Identity, Throughput>, _, _, _>(logic, wire, |case| {
+            .run::<Bundle<Tcp, Identity, Throughput>, _, _, _>(&trace, Identity, |case| {
                 let peer = (Peer::at(case.inspect().local_addr()).try_connect())
                     .expect("connect acceptance peer");
                 case.reach(&gate, 1);
 
-                assert_eq!(trace.accepted.get(), 1, "accept must fire exactly once");
+                assert_eq!(gate.hits(), 1, "accept must fire exactly once");
                 assert!(
                     matches!(peer.peer_addr(), Ok(addr) if addr == case.inspect().local_addr())
                 );
@@ -135,13 +128,13 @@ fn accepts_once() {
 }
 
 #[test]
-fn shutdown_cancels_tuning() {
+fn stop_tuning() {
     use std::net::TcpStream;
 
     if consts::OS != "linux" {
         return;
     }
-    let app = Rc::new(trace::Trace::default());
+    let app = trace::Trace::<false>::default();
     let mut disp = Trace::default();
     let tuning = LocalGate::new();
     let config = One::driver();
@@ -161,16 +154,12 @@ fn shutdown_cancels_tuning() {
             let install = topology::Install::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>, _>::new(
                 listener, Identity,
             );
-            let logic = App::<false> {
-                trace: Rc::clone(&app),
-                gate: Gate::new(),
-            };
             let watch = listener::Watch::new();
             let prepared = install
                 .prepare::<_, _, _>(hash, sess.driver(), crate::common::route(seed))
                 .expect("open cancellation listener");
             let server = prepared
-                .build(logic, &watch, sess.driver(), domains)
+                .build(&app, &watch, sess.driver(), domains)
                 .expect("open cancellation listener");
             let addr = server.local_addr();
             let result = PROPAGATE.run(
@@ -190,11 +179,11 @@ fn shutdown_cancels_tuning() {
     assert_eq!(disp.accepts, 1);
     assert_eq!(tuning.handle().hits(), 1);
     assert!(disp.tuned == Some(Count::EMPTY));
-    assert_eq!(app.accepted.get(), 0);
+    assert_eq!(app.accepted.handle().hits(), 0);
 }
 
 #[test]
-fn recovers_exhaustion() {
+fn retry_on_due() {
     use crate::common::manifold::root::Until;
     use dope_core::driver::{
         route::table::conn::Capacity,
@@ -215,8 +204,8 @@ fn recovers_exhaustion() {
     let reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
     let retained = LocalGate::new();
     let failures = Gate::new();
-    let accepted = Gate::new();
-    let app = Rc::new(trace::Trace::default());
+    let app = trace::Trace::<false>::default();
+    let accepted = app.accepted.handle();
 
     let mut report = Exhaustion {
         reports,
@@ -230,16 +219,12 @@ fn recovers_exhaustion() {
             let install = topology::Install::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>, _>::new(
                 config, Identity,
             );
-            let logic = App::<false> {
-                trace: app.clone(),
-                gate: accepted.clone(),
-            };
             let watch = listener::Watch::new();
             let prepared = install
                 .prepare::<_, _, _>(hash, session.driver(), crate::common::route(seed))
                 .expect("listener installation");
             let server = prepared
-                .build(logic, &watch, session.driver(), domains)
+                .build(&app, &watch, session.driver(), domains)
                 .expect("listener installation");
             let addr = server.local_addr();
             let start = session.driver().driver_ref().clock().now().into();
@@ -319,7 +304,7 @@ fn recovers_exhaustion() {
 }
 
 #[test]
-fn finite_capture_and_book() {
+fn bound_quota() {
     use dope_core::driver::route::table::conn::Capacity;
     use dope_manifold::{app::env::quota::Family as _, network::listener::handler::For};
 
@@ -350,7 +335,7 @@ fn finite_capture_and_book() {
 }
 
 #[test]
-fn colliding_ip_seats() {
+fn collide_ips() {
     use crate::common::manifold::root::Until;
     use dope_manifold::app::receive::{Borrowed, Delivery};
     use o3::depot::map::Plan;
@@ -380,18 +365,14 @@ fn colliding_ip_seats() {
                     homes[home].replace(ip).map(|old| (old, ip))
                 })
                 .expect("more addresses than buckets");
-            let trace = Rc::new(trace::Trace::default());
-            let gate = Gate::new();
-            let logic = App::<false> {
-                trace: trace.clone(),
-                gate: gate.clone(),
-            };
+            let trace = trace::Trace::<false>::default();
+            let gate = trace.accepted.handle();
             let watch = listener::Watch::new();
             let server = setup
                 .into_install::<KeyTag<0>, Environment, _>(Identity)
                 .prepare::<_, _, _>(hash, session.driver(), crate::common::route(seed))
                 .expect("prepare listener")
-                .build(logic, &watch, session.driver(), domains)
+                .build(&trace, &watch, session.driver(), domains)
                 .expect("build listener");
             let address = Peer::at(server.local_addr());
             PROPAGATE
@@ -401,7 +382,7 @@ fn colliding_ip_seats() {
                     let right = address.connect_from((second, 0).into()).expect("second IP");
                     case.reach(&gate, 2);
                     drop(left);
-                    case.reach(&trace.closed, 1);
+                    case.reach(&trace.closed.handle(), 1);
                     let excess = address
                         .connect_from((second, 0).into())
                         .expect("survivor IP");
@@ -414,14 +395,14 @@ fn colliding_ip_seats() {
                         .expect("reuse first IP");
                     case.reach(&gate, 3);
                     drop(right);
-                    case.reach(&trace.closed, 2);
+                    case.reach(&trace.closed.handle(), 2);
                     let right = address
                         .connect_from((second, 0).into())
                         .expect("reuse second IP");
                     case.reach(&gate, 4);
                     drop((left, right));
-                    case.reach(&trace.closed, 4);
-                    assert_eq!(trace.accepted.get(), 4);
+                    case.reach(&trace.closed.handle(), 4);
+                    assert_eq!(gate.hits(), 4);
                 })
                 .expect("listener lifecycle");
         },
@@ -429,19 +410,12 @@ fn colliding_ip_seats() {
 }
 
 #[test]
-fn ip_release_keeps_peers() {
-    let trace = Rc::new(trace::Trace::default());
-    let gate = Gate::new();
+fn release_peer() {
+    let trace = trace::Trace::<false>::default();
+    let gate = trace.accepted.handle();
     let setup = Listener::new::<8>(Default::default()).per_ip(PerIp::fixed::<2>());
-    let (logic, wire) = (
-        App::<false> {
-            trace: trace.clone(),
-            gate: gate.clone(),
-        },
-        Identity,
-    );
     setup
-        .run::<Bundle<Tcp, Identity, Throughput>, _, _, _>(logic, wire, |case| {
+        .run::<Bundle<Tcp, Identity, Throughput>, _, _, _>(&trace, Identity, |case| {
             let mut peers = case
                 .inspect()
                 .local_addr()
@@ -449,7 +423,7 @@ fn ip_release_keeps_peers() {
                 .expect("fill IP quota");
             case.reach(&gate, 2);
             peers.truncate(1);
-            case.reach(&trace.closed, 1);
+            case.reach(&trace.closed.handle(), 1);
             peers.push(
                 Peer::at(case.inspect().local_addr())
                     .try_connect()
@@ -462,56 +436,45 @@ fn ip_release_keeps_peers() {
                     .expect("excess peer socket"),
             );
             assert!(case.run_turns((), Turns(64)).is_ok());
-            assert_eq!(
-                trace.accepted.get(),
-                3,
-                "the surviving peer still occupies quota"
-            );
+            assert_eq!(gate.hits(), 3, "the surviving peer still occupies quota");
             peers.clear();
-            case.reach(&trace.closed, 3);
+            case.reach(&trace.closed.handle(), 3);
             let mut peers = case
                 .inspect()
                 .local_addr()
                 .connect_n(2)
                 .expect("reuse the retired IP entry");
             case.reach(&gate, 5);
-            assert_eq!(
-                trace.accepted.get(),
-                5,
-                "last release retires the exact IP entry"
-            );
+            assert_eq!(gate.hits(), 5, "last release retires the exact IP entry");
             peers.clear();
-            case.reach(&trace.closed, 5);
+            case.reach(&trace.closed.handle(), 5);
         })
         .expect("listener lifecycle");
 }
 
 #[test]
-fn admission_ignores_timing() {
-    let trace = Rc::new(trace::Trace::default());
-    let gate = Gate::new();
+fn ignore_time() {
+    let trace = trace::Trace::<false>::default();
+    let gate = trace.accepted.handle();
     let setup = Listener::new::<64>(Default::default());
-    let (logic, wire) = (
-        App::<false> {
-            trace: trace.clone(),
-            gate: gate.clone(),
-        },
-        Identity,
-    );
     setup
-        .run::<Bundle<Tcp, Identity, Throughput, Throughput, One>, _, _, _>(logic, wire, |case| {
-            let mut peers =
-                (case.inspect().local_addr().connect_n(2)).expect("connect quota peers");
-            case.reach(&gate, 1);
-            assert!(case.run_turns((), Turns(64)).is_ok());
-            assert_eq!(trace.accepted.get(), 1);
-            peers.clear();
-        })
+        .run::<Bundle<Tcp, Identity, Throughput, Throughput, One>, _, _, _>(
+            &trace,
+            Identity,
+            |case| {
+                let mut peers =
+                    (case.inspect().local_addr().connect_n(2)).expect("connect quota peers");
+                case.reach(&gate, 1);
+                assert!(case.run_turns((), Turns(64)).is_ok());
+                assert_eq!(gate.hits(), 1);
+                peers.clear();
+            },
+        )
         .expect("listener lifecycle");
 }
 
 #[test]
-fn rejects_then_admits() {
+fn admit_next() {
     rejects::<native::Fixed>();
     if Backend::batch().is_some() {
         rejects::<native::Ordinary>();
@@ -560,7 +523,7 @@ fn rejects<N: native::Listen<Tcp>>() {
 }
 
 #[test]
-fn ordinary_option_error() {
+fn fail_opt() {
     for limit in [PerIp::fixed::<1>(), PerIp::fixed::<2>()] {
         rejects_option(limit, None);
         let bound = socket::Listener::bind(([127, 0, 0, 1], 0).into()).expect("prebound");

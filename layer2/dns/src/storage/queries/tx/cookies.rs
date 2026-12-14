@@ -41,29 +41,25 @@ impl Cookies {
         &mut self,
         server: crate::ServerIndex,
         random: &entropy::Datagram<'_>,
-    ) -> Result<Cookie, error::Identity> {
+    ) -> Result<(Cookie, Option<&cookies::Server>), error::Identity> {
         if let Some(pair) = server.get(&self.values) {
-            return Ok(pair.cookie);
+            return Ok((pair.cookie, Some(&pair.server)));
         }
         let next = self.generation.try_next()?;
         let client = random.cookie(next.cookie(server));
         self.generation = next;
-        Ok(Cookie {
-            client,
-            generation: next,
-        })
+        Ok((
+            Cookie {
+                client,
+                generation: next,
+            },
+            None,
+        ))
     }
 
     pub(in crate::storage::queries::tx) fn clear(&mut self) {
         self.values.fill(None);
         self.retired = self.generation;
-    }
-
-    pub(in crate::storage::queries::tx) fn active(
-        &self,
-        server: crate::ServerIndex,
-    ) -> Option<&cookies::Server> {
-        Some(&server.get(&self.values).as_ref()?.server)
     }
 
     pub(in crate::storage::queries) fn cache(

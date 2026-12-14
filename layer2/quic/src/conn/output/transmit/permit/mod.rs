@@ -64,7 +64,7 @@ fn is_isolated<const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
     !egress.derived.is_pending()
         && !conn.streams.state.receive.has_ctrl(&conn.protocol.control)
         && !conn.protocol.control.storage.has_sendable()
-        && !egress.recovery.probe.allowance.is_armed()
+        && egress.recovery.probe.allowance.epoch().is_none()
         && !has_crypto::<kind::Initial, DOMAIN, B, TRACKED>(conn)
         && !has_crypto::<kind::Handshake, DOMAIN, B, TRACKED>(conn)
         && !conn.protocol.control.probe.has_work()
@@ -269,7 +269,7 @@ pub(crate) fn has_pending<const DOMAIN: u8, B: stream::Recv, const TRACKED: usiz
                 || keys.long.handshake().is_some()
                 || keys.long.initial().is_some());
     }
-    if egress.recovery.probe.allowance.is_armed() {
+    if egress.recovery.probe.allowance.epoch().is_some() {
         return true;
     }
     if keys.long.initial().is_some() && has_crypto::<kind::Initial, DOMAIN, B, TRACKED>(conn) {
@@ -335,12 +335,8 @@ pub(crate) fn deadline<const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
         return Some(now);
     }
     let amplify = egress.activity.available(&path.address) != 0;
-    if egress.recovery.probe.allowance.is_armed()
-        && egress
-            .recovery
-            .probe
-            .epoch
-            .is_some_and(|epoch| fit::can_probe(conn, epoch))
+    if let Some(epoch) = egress.recovery.probe.allowance.epoch()
+        && fit::can_probe(conn, epoch)
     {
         return Some(now);
     }

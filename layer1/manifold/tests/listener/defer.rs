@@ -34,7 +34,7 @@ use dope_test::harness::{
 };
 
 #[test]
-fn shutdown_keeps_close() {
+fn close_once() {
     let mut sent = None;
     let wire = wire::Probe::new(Mode::CleanOnEof { control: true });
     let server = One::config();
@@ -109,7 +109,7 @@ fn shutdown_keeps_close() {
 }
 
 #[test]
-fn deferred_eof() {
+fn defer_eof() {
     let ack = LocalGate::new();
     for release in [Some(ack.handle()), None] {
         let wire = wire::Probe::new(Mode::CleanOnEof {
@@ -184,7 +184,7 @@ fn deferred_eof() {
 }
 
 #[test]
-fn publishes_eof() {
+fn report_eof() {
     let wire = wire::Probe::new(Mode::FailOnEof);
     let mut setup =
         Listener::<receive::Delivery<receive::Borrowed, true, true>>::new::<4>(Default::default());

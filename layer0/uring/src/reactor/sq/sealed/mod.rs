@@ -1,17 +1,24 @@
 mod retain;
 mod service;
 
-use std::{mem, ptr, sync::atomic};
+use std::{marker, num::NonZero, sync::atomic};
 
-use o3::{base::num::bounded, depot::capacity};
+use o3::depot::{capacity, queue::ring};
 
-use crate::reactor::{ring, sq};
+use crate::reactor::sq;
 
 #[derive(Debug)]
-struct Cursor {
+pub(super) struct Cursor {
     head: u32,
-    tail: u32,
     published_tail: u32,
+    entries: NonZero<u32>,
+}
+
+pub(super) struct Permit<Op>(marker::PhantomData<fn(Op) -> Op>);
+
+impl ring::raw::Access for Cursor {
+    type Entry = sq::Entry;
+    type Permit<Op> = Permit<Op>;
 }
 
 #[derive(Debug)]
@@ -19,75 +26,73 @@ pub(crate) struct State {
     head: *const atomic::AtomicU32,
     tail: *const atomic::AtomicU32,
     flags: *const atomic::AtomicU32,
-    entries: ptr::NonNull<sq::Entry>,
-    axis: ring::Axis,
-    cursor: Cursor,
+    cursor: ring::raw::Plane<Cursor>,
 }
 
 impl State {
-    pub(crate) fn new(
-        mapped: ring::ffi::Mapped<(*const atomic::AtomicU32, ptr::NonNull<sq::Entry>)>,
-    ) -> Self {
+    pub(crate) fn new(mapped: sq::Setup) -> Self {
         let (axis, [head, tail], (flags, entries)) = mapped.into_inner();
-        let head_at = unsafe { (*head).load(atomic::Ordering::Acquire) };
-        let tail_at = unsafe { (*tail).load(atomic::Ordering::Relaxed) };
+        let cursor = unsafe {
+            let start = (*head).load(atomic::Ordering::Acquire);
+            let end = (*tail).load(atomic::Ordering::Relaxed);
+            let state = Cursor {
+                head: start,
+                published_tail: end,
+                entries: axis.entries(),
+            };
+            ring::raw::Plane::new(entries, axis.mask(), end, state)
+        };
         Self {
             head,
             tail,
             flags,
-            entries,
-            axis,
-            cursor: Cursor {
-                head: head_at,
-                tail: tail_at,
-                published_tail: tail_at,
-            },
+            cursor,
         }
     }
 
     /// The kernel cannot advance past the last published tail.
-    fn refresh_head(&mut self) {
-        if self.cursor.head != self.cursor.published_tail {
+    pub(in crate::reactor) fn refresh_head(&mut self) {
+        if self.cursor.state.head != self.cursor.state.published_tail {
             // SAFETY: construction binds this atomic to the live ring mapping.
-            self.cursor.head = unsafe { &*self.head }.load(atomic::Ordering::Acquire);
+            self.cursor.state.head = unsafe { &*self.head }.load(atomic::Ordering::Acquire);
         }
     }
 
     pub(crate) fn publish(&mut self) {
         self.refresh_head();
-        if self.cursor.tail != self.cursor.published_tail {
+        if self.cursor.position != self.cursor.state.published_tail {
             // SAFETY: construction binds this atomic to the live ring mapping.
-            unsafe { &*self.tail }.store(self.cursor.tail, atomic::Ordering::Release);
-            self.cursor.published_tail = self.cursor.tail;
+            unsafe { &*self.tail }.store(self.cursor.position, atomic::Ordering::Release);
+            self.cursor.state.published_tail = self.cursor.position;
         }
     }
 
     pub(crate) fn pending(&self) -> sq::Pending {
-        sq::Pending::from_raw(self.cursor.tail.wrapping_sub(self.cursor.head))
+        sq::Pending::from_raw(self.cursor.position.wrapping_sub(self.cursor.state.head))
     }
 
     pub(crate) fn retire(&mut self) {
         self.refresh_head();
-        self.cursor.published_tail = self.cursor.head;
-        self.cursor.tail = self.cursor.head.wrapping_add(self.axis.entries().get());
+        let state = &mut self.cursor.state;
+        state.published_tail = state.head;
+        self.cursor.position = state.head.wrapping_add(state.entries.get());
     }
 
     pub(super) fn try_refresh(&mut self) -> Result<(), sq::Pending> {
         self.refresh_head();
         let pending = self.pending();
-        if pending.0.get() == self.axis.entries().get() {
+        if pending.0.get() == self.cursor.state.entries.get() {
             return Err(pending);
         }
         Ok(())
     }
 
-    pub(super) fn is_empty(&self) -> bool {
-        self.cursor.tail == self.cursor.head
+    pub(in crate::reactor) fn is_empty(&self) -> bool {
+        self.cursor.position == self.cursor.state.head
     }
 
     pub(super) fn has_capacity<const N: usize>(&self, required: capacity::Limit<N>) -> bool {
-        let pending: bounded::raw::U32<0, { u32::MAX }> = self.pending().into();
-        self.axis.entries().get() - pending.get() >= required.count().get()
+        self.cursor.state.entries.get() - self.pending().0.get() >= required.count().get()
     }
 
     /// Samples kernel-owned flags for this single-issuer ring.
@@ -96,52 +101,19 @@ impl State {
         unsafe { &*self.flags }.load(atomic::Ordering::Acquire)
     }
 
-    pub(super) fn push<E, const N: usize>(&mut self, entries: &[E; N]) {
-        const { assert!(mem::size_of::<E>() == mem::size_of::<sq::Entry>()) };
-        const { assert!(mem::align_of::<E>() == mem::align_of::<sq::Entry>()) };
-        let start = (self.cursor.tail & self.axis.mask()) as usize;
-        let first = if N == 1 {
-            1
-        } else {
-            N.min(self.axis.entries().get() as usize - start)
-        };
-        // SAFETY: the aggregate capacity check reserves both destination
-        // spans, mapped SQEs cannot alias the caller-owned source slice, and
-        // `first` bounds both regions. copy_nonoverlapping lets the compiler
-        // select the target's optimal fixed-size or vectorized bulk copy.
-        unsafe {
-            ptr::copy_nonoverlapping(
-                entries.as_ptr().cast::<sq::Entry>(),
-                self.entries.as_ptr().add(start),
-                first,
-            );
-        }
-        let rest = N - first;
-        if rest != 0 {
-            // SAFETY: the remaining reserved slots wrap exactly once to the
-            // start of the power-of-two SQ mapping and do not overlap source.
-            unsafe {
-                ptr::copy_nonoverlapping(
-                    entries.as_ptr().add(first).cast::<sq::Entry>(),
-                    self.entries.as_ptr(),
-                    rest,
-                );
-            }
-        }
-        self.cursor.tail = self
-            .cursor
-            .tail
-            .wrapping_add(capacity::Limit::<N>::fixed::<N>().count().get());
+    pub(super) fn edit<T>(
+        vacancy: sq::Vacancy<'_, T>,
+    ) -> ring::raw::Reservation<'_, Cursor, sq::Entry, 1> {
+        vacancy.0.cursor.reserve(Permit(marker::PhantomData))
     }
 
-    pub(super) fn entry(&mut self) -> &mut sq::Entry {
-        let index = (self.cursor.tail & self.axis.mask()) as usize;
-        // SAFETY: the exact one-slot reservation and ring mask prove this slot
-        // is free and in bounds. Publication follows complete initialization.
-        unsafe { &mut *self.entries.as_ptr().add(index) }
-    }
-
-    pub(super) fn advance(&mut self) {
-        self.cursor.tail = self.cursor.tail.wrapping_add(1);
+    pub(super) fn prepare<'q, 'e, T, const N: usize>(
+        &'q mut self,
+        entries: &'e [sq::Owned<T>; N],
+    ) -> sq::Prepared<'q, 'e, T, N> {
+        sq::Prepared {
+            slot: self.cursor.reserve(Permit(marker::PhantomData)),
+            entries,
+        }
     }
 }

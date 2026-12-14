@@ -1,7 +1,7 @@
 use crate::app::Spec;
 
 pub(super) fn emit(
-    spec: &Spec,
+    spec: &Spec<'_>,
     helper: &syn::Ident,
     vproj: &syn::Ident,
     values: &proc_macro2::TokenStream,

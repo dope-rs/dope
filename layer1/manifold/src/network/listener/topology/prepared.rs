@@ -110,16 +110,10 @@ where
             stream,
             accept.permit,
         )?;
-        let (accept, acc_req) = accept
-            .bind::<listener::Socket<E>, A::Peer>(fd, watch, driver.driver_ref())
-            .map_err(creation::Error::Allocation)?;
         let (pool, pool_req) = pool;
-        let flights = driver
-            .storage()
-            .try_flights(pool_req.pair(acc_req))
+        let (accept, pool_ops) = accept
+            .bind::<listener::Socket<E>, A::Peer>(fd, watch, pool_req, driver)
             .map_err(creation::Error::Allocation)?;
-        let (pool_ops, acc_ops) = flights.slots();
-        let accept = accept.commit(acc_ops);
         // SAFETY: this route owns the committed native reservations. The listener
         // owns the pool through terminal completion before releasing its storage.
         let (pool, columns) = pool.bind(route, pool_ops);

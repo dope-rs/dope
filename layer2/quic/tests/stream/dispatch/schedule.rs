@@ -15,7 +15,7 @@ use std::{
 };
 
 #[test]
-fn pending_share_packets() -> Result<(), peer::Setup> {
+fn share_pkts() -> Result<(), peer::Setup> {
     let config = Config::default();
     let Connections(mut server, mut client, mut work) = Connections::try_new(
         config.try_build()?,
@@ -67,7 +67,7 @@ fn pending_share_packets() -> Result<(), peer::Setup> {
 }
 
 #[test]
-fn packed_delivery() -> Result<(), peer::Setup> {
+fn pack_data() -> Result<(), peer::Setup> {
     packed::<false>()?;
     packed::<true>()
 }
@@ -280,7 +280,7 @@ fn packed<const LOST: bool>() -> Result<(), peer::Setup> {
 }
 
 #[test]
-fn retained_prefix_ack() -> Result<(), peer::Setup> {
+fn ack_prefix() -> Result<(), peer::Setup> {
     let mut config = Config::new(1 << 20, 1 << 20, 0, 1);
     config.local = Some([0, 1]);
     let Connections(mut server, mut client, mut work) = Connections::try_new(
@@ -378,7 +378,7 @@ fn retained_prefix_ack() -> Result<(), peer::Setup> {
 }
 
 #[test]
-fn late_control_keeps_slot() -> Result<(), peer::Setup> {
+fn keep_slot() -> Result<(), peer::Setup> {
     let mut config = Config::new(64, 1 << 20, 0, 2);
     config.local = Some([0, 2]);
     let local = config.try_build()?;
@@ -516,7 +516,7 @@ fn late_control_keeps_slot() -> Result<(), peer::Setup> {
 }
 
 #[test]
-fn reclaim_admitted_head() -> Result<(), peer::Setup> {
+fn reuse_head() -> Result<(), peer::Setup> {
     for groups in [1, 32] {
         let mut config = Config::new(1 << 20, 1 << 20, 0, 64);
         config.local = Some([0, 64]);

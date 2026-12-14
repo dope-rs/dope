@@ -15,7 +15,7 @@ use crate::conn::wire::{
 use crate::wire::{
     frame,
     packet::{
-        LONG_INITIAL, LONG_ZERO_RTT, QUIC_V1,
+        LONG_HANDSHAKE, LONG_INITIAL, LONG_ZERO_RTT, QUIC_V1,
         header::{Payload, widths::Width},
         kind, long,
     },
@@ -28,46 +28,7 @@ use o3::{
 };
 use std::{num::NonZero, time};
 
-pub(in crate::conn::output::transmit::packet) fn write<
-    const LONG: bool,
-    const TYPE: u8,
-    const CLOSE: bool,
-    const PTO: bool,
-    const ACK: bool,
-    O: packet::Sink<RANGE>,
-    const RANGE: usize,
-    const DOMAIN: u8,
-    B: stream::Recv,
-    const TRACKED: usize,
-    const C: usize,
-    const S: usize,
->(
-    conn: &mut conn::Machine<'_, DOMAIN, B, TRACKED>,
-    out: (write::raw::Spare<'_, 0, O::Target>, usize),
-    target: &O::Destination,
-    now: time::Instant,
-) -> Result<Option<(bool, bool, [usize; RANGE])>, Admission> {
-    let keys = &conn.protocol.handshake.keys.long;
-    if (CLOSE || (LONG && TYPE != LONG_INITIAL && TYPE != LONG_ZERO_RTT))
-        && keys.handshake().is_some()
-    {
-        write_kind::<kind::Handshake, CLOSE, PTO, ACK, O, RANGE, _, _, _, C, S>(
-            conn, out, target, now,
-        )
-    } else if (CLOSE || (LONG && TYPE == LONG_INITIAL)) && keys.initial().is_some() {
-        write_kind::<kind::Initial, CLOSE, PTO, ACK, O, RANGE, _, _, _, C, S>(
-            conn, out, target, now,
-        )
-    } else if !CLOSE && LONG && TYPE == LONG_ZERO_RTT && keys.early().is_some() {
-        write_kind::<kind::ZeroRtt, CLOSE, PTO, ACK, O, RANGE, _, _, _, C, S>(
-            conn, out, target, now,
-        )
-    } else {
-        Ok(None)
-    }
-}
-
-fn write_kind<
+pub(in crate::conn::output::transmit::packet) fn write_kind<
     K: seals::LongKind,
     const CLOSE: bool,
     const PTO: bool,
@@ -85,6 +46,17 @@ fn write_kind<
     target: &O::Destination,
     now: time::Instant,
 ) -> Result<Option<(bool, bool, [usize; RANGE])>, Admission> {
+    let Some(key) = K::write_key(&conn.protocol.handshake.keys) else {
+        if CLOSE && K::TYPE == LONG_HANDSHAKE {
+            return write_kind::<kind::Initial, CLOSE, PTO, ACK, O, RANGE, _, _, _, C, S>(
+                conn,
+                (out, room),
+                target,
+                now,
+            );
+        }
+        return Ok(None);
+    };
     let close = if CLOSE {
         let Some(close) = conn.protocol.egress.lifecycle.close() else {
             return Ok(None);
@@ -266,10 +238,6 @@ fn write_kind<
     {
         Ok(number) => number,
         Err(_) => return Ok(None),
-    };
-    let Some(key) = K::write_key(&conn.protocol.handshake.keys) else {
-        drop(number.release());
-        return Ok(None);
     };
     let key = key.permit().map_err(Admission::Protection)?;
     let number = number.begin();

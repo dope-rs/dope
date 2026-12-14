@@ -14,7 +14,7 @@ use dope_test::{
 };
 
 #[test]
-fn domain_reclaims() {
+fn refund_task() {
     use core::{pin::pin, task::Poll};
     use dope_fiber::task::{PollFn, Ready, Task, batch, context::Context};
 

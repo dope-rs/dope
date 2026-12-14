@@ -24,7 +24,7 @@ use crate::common::{
 };
 
 #[test]
-fn installed_drain() {
+fn drain_clean() {
     let config = Positive::from_millis::<50>();
     for deadline in [false, true] {
         let begun = Cell::new(false);
@@ -55,7 +55,7 @@ fn installed_drain() {
 }
 
 #[test]
-fn run_stops_once() {
+fn stops_once() {
     let count = Count::default();
     let (source, trigger) = shutdown::Pair::new().expect("shutdown pair").split();
     Executor(source, QUIC)
@@ -72,7 +72,7 @@ fn run_stops_once() {
 }
 
 #[test]
-fn quiescent_precedes_park() {
+fn skips_park() {
     let calls = Cell::new(0);
     Executor::try_stopped(QUIC)
         .expect("shutdown")
@@ -101,7 +101,7 @@ fn wait_for_shutdown(source: process::Shutdown<'_>) -> Result<(), Infallible> {
 }
 
 #[test]
-fn ready_install_shutdown() {
+fn stop_ready() {
     let (main, worker) = control::Main::try_pair().expect("ready shutdown pair");
     let ((ready, stopped), outcome) = thread::Join::scope(
         move || worker.run(wait_for_shutdown),
@@ -116,7 +116,7 @@ fn ready_install_shutdown() {
 }
 
 #[test]
-fn ready_is_not_shutdown() {
+fn stay_ready() {
     let (main, worker) = control::Main::try_pair().expect("worker lifecycle");
     Executor(&main, QUIC)
         .try_clean(|session, _: &mut (), _| {
@@ -158,7 +158,7 @@ fn ready_is_not_shutdown() {
 }
 
 #[test]
-fn cancelled_ready() {
+fn cancel_ready() {
     let (main, worker) = control::Main::try_pair().expect("ready shutdown pair");
     assert!(matches!(
         main.wait_ready(time::Duration::ZERO),
@@ -180,7 +180,7 @@ fn cancelled_ready() {
 }
 
 #[test]
-fn drop_finishes_once() {
+fn drop_once() {
     let count = Count::default();
     Executor((), QUIC)
         .try_clean(|session, _: &mut (), _| {
@@ -199,7 +199,7 @@ fn drop_finishes_once() {
 }
 
 #[test]
-fn shutdown_ignores_timers() {
+fn keeps_timers() {
     let count = Count::default();
     Executor((), QUIC)
         .try_clean(|session, _: &mut (), _| {

@@ -49,7 +49,7 @@ enum Pending {
 }
 
 #[test]
-fn classifies_packets() {
+fn map_errors() {
     use dope_quic::wire::{frame::decode::error::Fault, varint::VarInt};
     let mut count = vec![frame::TYPE_ACK];
     for value in [600, 0, 257, 0] {
@@ -470,7 +470,7 @@ fn classifies_packets() {
 }
 
 #[test]
-fn retries_refused_reset() {
+fn retry_reset() {
     use crate::common::{
         runtime::relay,
         suite::{

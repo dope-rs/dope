@@ -3,7 +3,7 @@ use dope_net::{BindingError, Resource};
 use o3::{alloc, depot::queue::tagged};
 
 #[test]
-fn categories() {
+fn map_errors() {
     let cause = alloc::Error::Overflow;
     assert!(matches!(
         Error::from(Resource::Allocation(cause)),

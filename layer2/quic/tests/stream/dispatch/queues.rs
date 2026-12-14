@@ -5,10 +5,10 @@ use dope_quic::{conn::stream::Event, errors::Code};
 use std::time::Duration;
 
 #[test]
-fn traverses_after_removal() {
+fn walk_removed() {
     let mut config = Config::new(32, 1 << 20, 0, 128);
     config.local = Some([0, 128]);
-    gso::Pair::try_run(
+    gso::try_run(
         config.try_build().expect("server transport"),
         config.try_build().expect("client transport"),
         Duration::from_secs(5),

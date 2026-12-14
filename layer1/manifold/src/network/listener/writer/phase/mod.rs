@@ -38,6 +38,27 @@ pub(in crate::network::listener) mod wake;
 
 use wake::Wake;
 
+pub(in crate::network::listener) fn disposition<'a, 'w, 'd: 'w, P: listener::Spec<'w, 'd>>(
+    (mut resident, recv): listener::Selected<'a, 'w, 'd, P::Id, P::App>,
+    cause: event::Disposition,
+    call: &mut listener::Dispatch<'_, '_, 'w, 'd, P>,
+    egress: &mut listener::Egress<'w, 'd, P::Id, P::App>,
+    driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
+) -> ControlFlow<()> {
+    let key = recv.rearm.key();
+    let (output, queue) = egress.lanes.bind_mut(key);
+    let (source, (app_conn, _)) = resident.get_mut();
+    let result = received::<P::Id, P::App>(
+        Err(cause),
+        call.app.as_mut(),
+        app_conn,
+        call.writer.scope(source, output, key, queue),
+        &egress.flights,
+        driver.context(),
+    );
+    settle::<false, P::Id, P::App>(resident, recv, result, call, output, queue, driver)
+}
+
 pub(in crate::network::listener) fn received<'w, 'd: 'w, ID, A>(
     next: Result<receive::Outcome, event::Disposition>,
     mut app: pin::Pin<&mut A>,
@@ -195,17 +216,18 @@ pub(in crate::network::listener) fn flush_dirty<'w, 'd: 'w, P: listener::Spec<'w
     driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
 ) {
     let this = root.project();
+    let Some(batch) = this.owner.pool.take_pending() else {
+        return;
+    };
     let (slab, egress, mut call) = listener::Dispatch::parts(this, turn);
-    let Some(mut round) = pending::Round::<
+    let mut round = pending::Round::<
         P::Id,
         listener::Wire<'w, 'd, P>,
         _,
         listener::Input<'w, 'd, P>,
         (),
         _,
-    >::new(call.writer.pending, slab, call.runtime) else {
-        return;
-    };
+    >::new(batch, call.writer.pending, slab);
     while let Some((mut resident, recv)) = round.next(turn.reborrow().maint()) {
         let key = recv.rearm.key();
         let handle = call.writer.pending.bound(key);

@@ -13,7 +13,7 @@ use {
 };
 
 #[test]
-fn resume_keeps_owner() {
+fn keep_owner() {
     for left in [true, false] {
         let mut source: Option<Data<'_>> = None;
         let parts: [storage::Shared<resident::State<'_>>; 3] = [

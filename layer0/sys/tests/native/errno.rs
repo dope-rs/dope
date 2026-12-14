@@ -3,7 +3,7 @@ use std::num;
 use dope_sys::{Errno, kernel};
 
 #[test]
-fn errno_domain() {
+fn check_errno() {
     for raw in [i32::MIN, -1, 0, 1, libc::EBADF, libc::EINTR, i32::MAX] {
         let result = Errno::try_from(raw);
         if let Some(code) = num::NonZero::new(raw) {

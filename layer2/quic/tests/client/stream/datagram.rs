@@ -29,7 +29,7 @@ use o3::buffer::Residency as _;
 use std::time::Duration;
 
 #[test]
-fn retains_mixed_pull() {
+fn mix_pulls() {
     let (signing, public) = peer::raw(0x7e).expect("identity");
     let server = signing.server().expect("server TLS");
     let params = param::Set::builder()

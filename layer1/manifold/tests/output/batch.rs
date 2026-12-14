@@ -9,7 +9,7 @@ use {
     },
 };
 #[test]
-fn retry_keeps_measurement() {
+fn keep_charge() {
     let bytes = [1, 2, 3];
     let plan =
         batch::Plan::new(egress::Entries::new(1), egress::Resident::ZERO).expect("one payload");

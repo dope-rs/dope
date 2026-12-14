@@ -42,7 +42,7 @@ use o3::buffer::write::Sink as _;
 use std::{sync::Arc, time::Duration};
 
 #[test]
-fn resumes_buffered_owners() {
+fn resume_data() {
     let (signing, public) = raw(0x6b).expect("raw identity");
     let server = Arc::new(signing.server().expect("server TLS"));
     let params = param::Set::builder()

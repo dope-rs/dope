@@ -1,3 +1,4 @@
+use dope_sys::io::reactor::submit::Slot;
 use std::{mem, ops, os::fd::OwnedFd};
 
 use dope_sys::{
@@ -43,33 +44,17 @@ pub(crate) struct Buffered<P, const GROUP: u16, R> {
 pub struct Registered<T, A = Authority> {
     pub(crate) ring: Ring<T>,
     auth: A,
-    publication: Publication,
-}
-
-#[repr(u8)]
-#[derive(Debug)]
-enum Publication {
-    Clean,
-    Pending,
-}
-
-impl Publication {
-    fn publish<T>(self, ring: &mut Ring<T>) {
-        if let Self::Pending = self {
-            ring.completion().publish();
-        }
-    }
 }
 
 #[must_use = "occupied fixed-file authority must be removed or returned to its owner"]
 #[repr(transparent)]
 pub struct Occupied {
-    slot: sq::Fixed,
+    slot: Slot,
     local: ThreadBound,
 }
 
 impl Occupied {
-    pub(crate) const fn new(slot: sq::Fixed) -> Self {
+    pub(crate) const fn new(slot: Slot) -> Self {
         Self {
             slot,
             local: ThreadBound::NEW,
@@ -85,11 +70,7 @@ impl<P, const GROUP: u16, R> Buffered<P, GROUP, R> {
 
 impl<T, A> Registered<T, A> {
     pub(crate) const fn new(ring: Ring<T>, auth: A) -> Self {
-        Self {
-            ring,
-            auth,
-            publication: Publication::Clean,
-        }
+        Self { ring, auth }
     }
 }
 
@@ -105,7 +86,7 @@ impl<T> io::Close for Registered<T, Option<OwnedFd>> {
     type State = ring::Closing<T>;
 
     fn try_close(mut self) -> Result<(), Self::State> {
-        self.publication.publish(&mut self.ring);
+        self.publish();
         self.ring.try_close()
     }
 }
@@ -114,7 +95,7 @@ impl<T> io::Close for Registered<T> {
     type State = Retained<T>;
 
     fn try_close(mut self) -> Result<(), Self::State> {
-        self.publication.publish(&mut self.ring);
+        self.publish();
         self.ring.into_release(self.auth).try_close()
     }
 }
@@ -193,17 +174,15 @@ const _: () = {
         mem::size_of::<Buffered<(), 1, ring::Closing<()>>>() == mem::size_of::<ring::Closing<()>>()
     );
     assert!(mem::align_of::<Registered<()>>() == mem::align_of::<Ring<()>>());
-    assert!(mem::size_of::<Publication>() == mem::size_of::<bool>());
-    assert!(mem::align_of::<Publication>() == mem::align_of::<bool>());
     assert!(
         mem::size_of::<Registered<()>>() <= mem::size_of::<Ring<()>>() + mem::size_of::<usize>()
     );
-    assert!(mem::size_of::<Occupied>() == mem::size_of::<sq::Fixed>());
-    assert!(mem::align_of::<Occupied>() == mem::align_of::<sq::Fixed>());
+    assert!(mem::size_of::<Occupied>() == mem::size_of::<Slot>());
+    assert!(mem::align_of::<Occupied>() == mem::align_of::<Slot>());
 };
 
 impl Occupied {
-    pub fn slot(&self) -> sq::Fixed {
+    pub fn slot(&self) -> Slot {
         self.slot
     }
 }
@@ -222,12 +201,10 @@ impl<T, A> Registered<T, A> {
         self.ring.completion().acquire();
     }
     pub fn pop(&mut self) -> Option<cqe::Cqe<T>> {
-        let entry = self.ring.completion().pop()?;
-        self.publication = Publication::Pending;
-        Some(entry)
+        self.ring.completion().pop()
     }
     pub fn publish(&mut self) {
-        mem::replace(&mut self.publication, Publication::Clean).publish(&mut self.ring);
+        self.ring.completion().publish();
     }
     pub fn refresh(&mut self) -> bounded::raw::U32<0, { u32::MAX }> {
         self.publish();

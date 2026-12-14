@@ -18,7 +18,7 @@ use dope_core::{
 use dope_kqueue::{
     Backend,
     reactor::{ready::store::Create, watch},
-    ring::{Ring, Slot},
+    ring::Ring,
     store::table,
 };
 use dope_sys::{
@@ -31,18 +31,15 @@ use dope_sys::{
         reactor::{
             complete::{Dequeued, Parts, flags::Flow},
             ready::Fault,
-            submit::Target as _,
+            submit::Slot,
         },
         socket::option::{self, Kind},
     },
-    memory::{
-        Receive,
-        buffer::{Canary, Release},
-    },
+    memory::{Receive, buffer::Release},
     ring::cqe::{flags::Flags, outcome::Outcome},
     table::{
         Install,
-        token::{Codec as _, Encoded, host::Context as _},
+        token::{Encoded, host::Context as _},
     },
 };
 pub use failure::Failure;
@@ -58,7 +55,7 @@ use crate::common::slots::Slots;
 type Poll = watch::Poll<Slots, Failure>;
 type Files = table::Files<Slots>;
 type Token = Encoded<Context>;
-type Pool = <Backend as engine::raw::Native>::Pool<Receive>;
+type Pool = <Backend as engine::Native>::Pool;
 const FILES: u32 = 3;
 
 #[derive(Debug)]
@@ -84,7 +81,7 @@ impl admit::Host for Host {
 }
 
 pub struct Native {
-    pub ring: Ring<Token, Receive>,
+    pub ring: Ring<Token>,
     _pool: Pool,
     issuer: admit::Authority<Host>,
 }
@@ -139,7 +136,7 @@ impl Native {
         values: &'a [Cell<libc::c_int>; 3],
         options: &mut Options,
         first: Token,
-    ) -> Result<&'a mut Ring<Token, Receive>, admit::Error<Fault>> {
+    ) -> Result<&'a mut Ring<Token>, admit::Error<Fault>> {
         let chain = self.ring.try_reserve(Limit::<3>::fixed::<3>())?;
         Chain::submit(
             self.issuer
@@ -161,20 +158,17 @@ impl Native {
             defer: false,
             files: bounded::raw::U32::exact::<FILES>(),
             range: Some(bounded::raw::U32::exact::<2>()),
-            receivers: 2,
-            receive: <Receive as Canary>::LAYOUT,
+            receive: Receive::PROBE,
         };
-        let mut recovery = engine::raw::Recovery::default();
-        let (ring, pool, _) = unsafe {
-            <Backend as engine::raw::Native>::try_new::<Token, _, ()>(config, &mut recovery)
-        }
-        .map_err(|error| match error {
-            Rejected::Refused(cause) => cause,
-            Rejected::Removed((never, _)) => match never {},
-            Rejected::Cleanup(state) | Rejected::Release(state) => match *state {},
-        })?;
-        let boot = unsafe { depot::raw::Proof::initialized(admit::Boot((ring, pool), Host)) };
-        let ((ring, pool), issuer) = admit::Authority::install(boot);
+        let mut recovery = engine::Recovery::default();
+        let opened = <Backend as engine::Native>::try_new::<Token, ()>(config, &mut recovery)
+            .map_err(|error| match error {
+                Rejected::Refused(cause) => cause,
+                Rejected::Removed((never, _)) => match never {},
+                Rejected::Cleanup(state) | Rejected::Release(state) => match *state {},
+            })?;
+        let boot = unsafe { depot::raw::Proof::initialized((opened, Host)) };
+        let ((ring, pool, _), issuer) = admit::Authority::install(boot);
         Ok(Self {
             ring,
             _pool: pool,

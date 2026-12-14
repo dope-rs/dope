@@ -7,7 +7,6 @@ use crate::manifold::network::listener::handler::{events, failures};
 use crate::manifold::network::listener::{conn, native};
 use crate::net::error::read;
 use crate::net::port;
-use crate::net::port::table::channel::Quiescence;
 use crate::net::server::ListenerPort;
 use dope::core::driver::Seed;
 use dope::core::driver::route::Identity;
@@ -87,9 +86,10 @@ where
 
     fn close_gate(self: pin::Pin<&Self>, _: &(), conn: conn::Ref<'_, 'w, 'd, ID, W>) -> CloseGate {
         let channel = self.get_ref().port.connections.channel();
-        match channel.quiescence::<true>(conn.id()) {
-            Quiescence::Pending => CloseGate::Deferred,
-            Quiescence::Ready => CloseGate::Immediate,
+        if channel.quiescence::<true>(conn.id()).is_ready() {
+            CloseGate::Immediate
+        } else {
+            CloseGate::Deferred
         }
     }
 

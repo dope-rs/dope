@@ -8,7 +8,6 @@ use crate::{conn, runtime::mux::auth::Boundary, security::crypto, stream};
 use conn::wire::{ingress, path::local};
 use frames::record;
 use ingress::{events, frames};
-use stream::retain;
 
 pub(super) trait LongKind: kind::Long {
     const FRAME_KIND: frames::PacketKind;
@@ -106,7 +105,7 @@ impl<
     'turn,
     'd,
     Y: resident::Payer,
-    T: provided::Mutable<'d, Payer = Y, Account: retain::Retain<'d>>,
+    T: provided::Mutable<'d, Payer = Y, Account: stream::Registered<'d>>,
     const ADAPTIVE: bool,
 > Policy<crate::Packet<'turn, 'd, T>, stream::RecvBuffer<'d, ADAPTIVE>>
     for packet::Retainer<'d, Y>
@@ -169,7 +168,7 @@ impl<'d, const ADAPTIVE: bool, Y: resident::Payer, P: long::Buffer + buffer::raw
     Commit<P, stream::RecvBuffer<'d, ADAPTIVE>> for packet::Retainer<'d, Y>
 where
     P::Output:
-        packet::Backing<Storage: provided::Frozen<'d, Payer = Y, Account: retain::Retain<'d>>>,
+        packet::Backing<Storage: provided::Frozen<'d, Payer = Y, Account: stream::Registered<'d>>>,
 {
     fn try_process<
         'source,

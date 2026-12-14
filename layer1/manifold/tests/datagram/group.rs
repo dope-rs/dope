@@ -25,7 +25,7 @@ use dope_test::{
 use o3::buffer::pool;
 
 #[test]
-fn routes_work_budget() {
+fn bound_work() {
     for credits in [
         NonZero::<usize>::MIN,
         NonZero::<usize>::MIN.saturating_add(3),
@@ -125,7 +125,7 @@ fn routes_work_budget() {
 }
 
 #[test]
-fn admission_keeps_owner() {
+fn keep_owner() {
     for (pending, slot) in [(1, SlotIndex::ZERO), (2, SlotIndex::fixed::<1>())] {
         let client =
             udp::Socket::bind((net::Ipv4Addr::LOCALHOST, 0).into()).expect("client socket");
@@ -184,7 +184,7 @@ fn admission_keeps_owner() {
 }
 
 #[test]
-fn reports_native_failure() {
+fn fail_native() {
     let client = udp::Socket::bind((net::Ipv4Addr::LOCALHOST, 0).into()).expect("client socket");
     let pool = pool::Pool::try_new(1, 16).expect("send owner");
     let state = State::default();
@@ -234,7 +234,7 @@ fn reports_native_failure() {
 }
 
 #[test]
-fn forced_finish_retains() {
+fn hold_send() {
     let client = udp::Socket::bind((net::Ipv4Addr::LOCALHOST, 0).into()).expect("client socket");
     let upstream =
         udp::Socket::bind((net::Ipv4Addr::LOCALHOST, 0).into()).expect("upstream socket");

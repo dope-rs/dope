@@ -9,7 +9,7 @@ use crate::{
     driver::{Shared, retained::flight::Complete, route::Erased, schedule::ready},
     io::{
         Received,
-        event::{Dispatch, Item, Kind, Stop},
+        event::{Control, Dispatch, Item, Kind},
     },
 };
 
@@ -97,22 +97,19 @@ impl<'d, V, E: Copy> Entry<'d, kind::Accept, Item<Result<V, E>>> {
     }
 }
 
-impl<'d> Entry<'d, kind::Recv, Item<Stop<false>>> {
+impl<'d> Entry<'d, kind::Recv, Item<Control<'d>>> {
     pub fn terminal<'event>(
-        self,
+        mut self,
         error: Errno,
         output: slot::Vacant<'event, Kind<'d>>,
-    ) -> Dispatch<'event, 'd> {
+    ) -> (Dispatch<'event, 'd>, bool) {
         let route = self.target.route();
-        let event = if error.is_canceled() {
-            output.insert(Kind::RecvCancelled(self))
-        } else {
-            output.insert(Kind::RecvFailed(Entry {
-                target: self.target,
-                value: Item::new(self.flow(), error),
-            }))
-        };
-        Dispatch { event, route }
+        let stopped = matches!(self.data(), Control::Cancelled);
+        if stopped && !error.is_canceled() {
+            self.value.value = Control::Failed(error);
+        }
+        let event = output.insert(Kind::RecvControl(self));
+        (Dispatch { event, route }, stopped)
     }
 }
 

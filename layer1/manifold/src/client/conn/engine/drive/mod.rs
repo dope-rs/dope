@@ -122,8 +122,8 @@ impl<'d, ID: Identity> Drive<'d, ID> {
         E::Wire: wire::Spec + 'd,
         N: app::Application<'w, 'd, E::Wire, ID>,
         N::Requests: send::Policy<'w, 'd, Bundle<ID, N, S, E, X, F>>,
-        S: attempt::Retire<'d, E::Transport, ID>,
-        S: close::Finalize<'w, 'd, Bundle<ID, N, S, E, X, F>>,
+        S: attempt::Retire<'d, E::Transport, ID>
+            + close::Finalize<'w, 'd, Bundle<ID, N, S, E, X, F>>,
         X: Complete<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
         Peers<'w, 'd, Bundle<ID, N, S, E, X, F>>: opens::Phase<'d, ID>,
     {

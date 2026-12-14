@@ -94,7 +94,7 @@ impl<'turn, 'd> Work<'turn, 'd> {
     #[must_use]
     pub fn share<const N: usize>(self) -> impl Sized + 'turn {
         let ledger = &self.state.lanes.app;
-        ledger.lease_up::<Domain<'d>>(lanes::share::<N>(ledger.remaining(), 0))
+        ledger.lease_up::<Domain<'d>>(lanes::share::<N>(ledger.remaining()))
     }
 }
 

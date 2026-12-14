@@ -4,7 +4,7 @@ use {
 };
 
 #[test]
-fn combines_budgets() {
+fn sum_budgets() {
     use dope_core::driver::route::table::conn::Capacity;
     use dope_manifold::app::receive::limits::Budget;
     use o3::buffer::hold::limits::Bound;
@@ -19,7 +19,7 @@ fn combines_budgets() {
 }
 
 #[test]
-fn admits_port_shape() {
+fn admit_port() {
     let outside = u32::MAX as usize;
     for actual in [0, outside] {
         assert_eq!(

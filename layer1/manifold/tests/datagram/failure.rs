@@ -27,7 +27,7 @@ use {
 
 use o3::base::num::Epoch;
 #[test]
-fn settles_exact_owner() {
+fn settle_owner() {
     let addr = net::SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], 9));
     let expected = vec![b"send-correlation-owner-1".to_vec(), vec![2; 2000]];
     let source = net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0)).expect("shutdown socket");

@@ -1,9 +1,6 @@
 use std::{cell::Cell, time::Duration};
 
-use crate::{
-    reactor::ready::{Poll as _, delivery::Event as _},
-    table::{Files as _, change::Changes as _, registry::Query},
-};
+use crate::reactor::input::sealed::{registry::Query, resume};
 use crate::{
     reactor::{CAPACITY, watch::Poll},
     ring::{Ring, event::Event, sealed::slots::Slots},
@@ -12,10 +9,9 @@ use dope_sys::{
     Errno,
     engine::register::Interest,
     io::reactor::{
-        complete::{self, Queue as _, Vacancy as _},
+        complete,
         ready::{Cause, Fault},
     },
-    memory::buffer,
 };
 use o3::mem::{Lease, quota};
 
@@ -33,9 +29,7 @@ enum Lane {
     Ready,
 }
 
-pub(super) fn acquire<T: complete::Token, L: buffer::Receive>(
-    ring: &mut Ring<T, L>,
-) -> Result<(), Fault> {
+pub(super) fn acquire<T: complete::Token>(ring: &mut Ring<T>) -> Result<(), Fault> {
     let lanes = [Lane::Resume, Lane::Changes, Lane::Ready];
     let first = ring.state.poll.next_lane();
     for lane in lanes.into_iter().cycle().skip(first).take(lanes.len()) {
@@ -48,9 +42,7 @@ pub(super) fn acquire<T: complete::Token, L: buffer::Receive>(
                     let Some(item) = ring.state.reads.next(ring.state.recv.has_free()) else {
                         break;
                     };
-                    if let Some(read) = ring.state.poll(Query::Exact(item))
-                        && read.resume(vacant).is_break()
-                    {
+                    if resume(&mut ring.state, Query::Exact(item), None, vacant).is_break() {
                         ring.state.poll.check()?;
                         break;
                     }
@@ -67,16 +59,14 @@ pub(super) fn acquire<T: complete::Token, L: buffer::Receive>(
     Ok(())
 }
 
-pub(super) fn wait<T: complete::Token, L: buffer::Receive>(
-    ring: &mut Ring<T, L>,
+pub(super) fn wait<T: complete::Token>(
+    ring: &mut Ring<T>,
     timeout: Option<Duration>,
 ) -> Result<(), Fault> {
     service(ring, timeout, ring.state.files.changes().len(), CAPACITY)
 }
 
-pub(super) fn flush<T: complete::Token, L: buffer::Receive>(
-    ring: &mut Ring<T, L>,
-) -> Result<(), Fault> {
+pub(super) fn flush<T: complete::Token>(ring: &mut Ring<T>) -> Result<(), Fault> {
     service(
         ring,
         Some(Duration::ZERO),
@@ -85,8 +75,8 @@ pub(super) fn flush<T: complete::Token, L: buffer::Receive>(
     )
 }
 
-fn service<T: complete::Token, L: buffer::Receive>(
-    ring: &mut Ring<T, L>,
+fn service<T: complete::Token>(
+    ring: &mut Ring<T>,
     timeout: Option<Duration>,
     changes: usize,
     limit: usize,
@@ -95,8 +85,8 @@ fn service<T: complete::Token, L: buffer::Receive>(
     poll(ring, timeout, budget.lease_up(usize::MAX), limit)
 }
 
-pub(super) fn poll<T: complete::Token, L: buffer::Receive>(
-    ring: &mut Ring<T, L>,
+pub(super) fn poll<T: complete::Token>(
+    ring: &mut Ring<T>,
     timeout: Option<Duration>,
     mut edits: Lease<quota::Return<'_, (), usize>>,
     limit: usize,
@@ -126,8 +116,13 @@ pub(super) fn poll<T: complete::Token, L: buffer::Receive>(
             if matches!(interest, Interest::Readable) || event.is_eof() || error.is_some() {
                 vacant.push(Event::new(token, Ok(1)));
             }
-        } else if let Some(read) = state.poll(Query::Echo(key)) {
-            read.dispatch(filter, error, vacant);
+        } else {
+            let fault = if filter != libc::EVFILT_READ {
+                Some(Errno::PROTOCOL)
+            } else {
+                error
+            };
+            let _ = resume(state, Query::Echo(key), fault, vacant);
         }
         state.poll.check()?;
     }

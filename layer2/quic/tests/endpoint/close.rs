@@ -29,7 +29,7 @@ use dope_tls::config::keys;
 use std::time::Duration;
 
 #[test]
-fn releases_queued_payloads() {
+fn drain_queue() {
     use crate::common::{peer, recovery};
     use dope::core::{driver::route::Id, executor::drive};
     use dope_quic::{
@@ -241,7 +241,7 @@ fn releases_queued_payloads() {
 }
 
 #[test]
-fn initial_close_floor() {
+fn pad_initial() {
     use crate::common::{peer, recovery, suite::peers::tls};
     use dope::core::driver::route::Id;
     use dope_quic::{
@@ -270,7 +270,7 @@ fn initial_close_floor() {
     let plan = client::Plan::<0>::new(retry::BIND, retry::ENDPOINT).expect("native client plan");
     let settings = retry::Events::settings(32, plan.as_ref()).expect("client claims");
     recovery::Teardown::new([Id::fixed::<0>()])
-        .try_run(Executor((), settings), |core, [d0], seeds| {
+        .run(Executor((), settings), |core, [d0], seeds| {
             let client = plan
                 .bind::<_, owner::Owned>(Initial, core.driver(), seeds.0, d0)
                 .expect("native client");
@@ -321,12 +321,11 @@ fn initial_close_floor() {
                 })
                 .expect("native session retirement");
         })
-        .expect("native driver retirement")
-        .expect("native receive cancellation and output reclamation");
+        .expect("native retirement, receive cancellation and output reclamation");
 }
 
 #[test]
-fn retains_first_cause() {
+fn keep_first() {
     use crate::common::{peer, recovery};
     use dope::core::{driver::route::Id, io::datagram::payload::Len};
     use dope_quic::{
@@ -373,7 +372,7 @@ fn retains_first_cause() {
         let socket = Socket::bind(retry::BIND).expect("original wire peer");
         socket.nonblock(true);
         recovery::Teardown::new([Id::fixed::<0>()])
-            .try_run(Executor((), settings), |core, [d0], seeds| {
+            .run(Executor((), settings), |core, [d0], seeds| {
                 let server = plan
                     .bind(
                         PeerClosing {
@@ -458,7 +457,6 @@ fn retains_first_cause() {
                     })
                     .expect("native session retirement");
             })
-            .expect("native driver retirement")
-            .expect("native receive cancellation and output reclamation");
+            .expect("native retirement, receive cancellation and output reclamation");
     }
 }

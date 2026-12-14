@@ -125,10 +125,9 @@ where
             };
             let _ = permit.into_parts();
             let pool = &mut self.links.pool;
-            let Ok(mut resident) = pool.slab.access().try_occupied(key.parts()) else {
+            let Some((_, (local, _))) = pool.slab.get_mut(key.parts()) else {
                 continue;
             };
-            let (_, (local, _)) = resident.get_mut();
             if local.owner.attempt() == attempt {
                 Closing::apply(
                     local.closing.state.get_mut(),

@@ -4,90 +4,50 @@ use std::{
     os::fd::{self, AsFd as _},
 };
 
+use crate::Count;
 use crate::{
     Backend,
     output::{
         ARM,
-        pending::{Kind, Pending, Record},
-        state::State,
+        state::{Kind, State},
     },
-    store::change::Interest,
-    store::table::Files,
+    store::{done::Vacancy, table::Files},
 };
 use crate::{
-    reactor::{
-        ready::{Poll, acquire},
-        retry::{self, Occupied as _, State as _, Vacancy as _},
-    },
-    table::{
-        Files as _,
-        change::{self, Changes as _, Id as _, Interest as _},
-    },
+    reactor::{ready::acquire, retry, watch::Poll},
+    table::change,
 };
 use dope_sys::{
     Errno,
     io::{
-        reactor::{
-            complete::Vacancy,
-            ready::{self, Failure as _},
-        },
+        reactor::ready,
         socket::{self, Socket as _},
     },
     table::change::{Filter, Index},
 };
-use o3::{base::num::bounded, buffer::bytes::bounded::MAX};
 
-pub struct Retry<'a, C: retry::Context, E, P> {
+pub struct Retry<'a, C: retry::Context, E, F> {
     pub(crate) files: &'a mut Files<C::Slots>,
-    pub(crate) state: &'a mut State<Pending<C>>,
-    pub(crate) poll: &'a mut P,
+    pub(crate) state: &'a mut State<C>,
+    pub(crate) poll: &'a mut Poll<C::Slots, F>,
     pub(crate) event: PhantomData<fn() -> E>,
 }
 
-impl<C, E, P> Retry<'_, C, E, P>
-where
-    C: retry::Context,
-    E: retry::Complete<C>,
-    P: Poll<C::Slots, Files = Files<C::Slots>, Failure: ready::Failure<Operation = C::Operation>>,
-{
-    fn insert(
-        state: &mut State<Pending<C>>,
-        file: Interest<'_, C::Slots, { libc::EVFILT_WRITE }>,
-        key: C::Key,
-        kind: Kind<C>,
-        errno: Errno,
-        vacant: impl Vacancy<Event = E>,
-    ) {
-        let pending = Pending {
-            target: key,
-            record: Record {
-                file: file.id(),
-                kind,
-            },
-        };
-        let vacancy = match state.vacancy(pending) {
-            Ok(vacancy) => vacancy,
-            Err(pending) => {
-                vacant.push(pending.rejected(errno));
-                return;
-            }
-        };
-        file.arm(ARM, key.into());
-        vacancy.commit();
-    }
-}
-
-impl<'a, C, E, P> Retry<'a, C, E, P>
+impl<'a, C, E, F> Retry<'a, C, E, F>
 where
     C: retry::Context + 'a,
     C::Key: 'a,
     E: retry::Complete<C>,
-    P: Poll<C::Slots, Files = Files<C::Slots>, Failure: ready::Failure<Operation = C::Operation>>,
+    F: ready::Failure<
+            Operation = (),
+            Index = <C::Slots as change::Slots>::Index,
+            Missing = <C::Slots as crate::table::Slots>::Missing,
+        >,
 {
     pub fn new(
         files: &'a mut Files<C::Slots>,
-        state: &'a mut State<Pending<C>>,
-        poll: &'a mut P,
+        state: &'a mut State<C>,
+        poll: &'a mut Poll<C::Slots, F>,
     ) -> Self {
         Self {
             files,
@@ -104,7 +64,7 @@ where
         let Some(owner) = self.state.occupied_fd(fd) else {
             return ControlFlow::Continue(None);
         };
-        match self.files.write(owner.record().file) {
+        match self.files.tracked::<{ libc::EVFILT_WRITE }>(owner.file()) {
             Ok(Some(file)) => file.discard(),
             Ok(None) => {}
             Err(error) => {
@@ -112,47 +72,47 @@ where
                 return ControlFlow::Break(());
             }
         }
-        ControlFlow::Continue(Some(owner.remove().target))
+        ControlFlow::Continue(Some(owner.row.into_inner().key))
     }
 
     pub(crate) fn connect(
         &mut self,
         key: C::Key,
         addr: socket::Deferred<<C::Slots as change::Slots>::Physical>,
-        vacant: impl Vacancy<Event = E>,
+        vacant: Vacancy<'_, E>,
     ) {
-        let Some((socket, file)) = acquire(self.files, self.poll, addr.slot(), C::CONNECT) else {
+        let Some((socket, file)) = acquire(self.files, self.poll, addr.slot()) else {
             return;
         };
         let errno = match addr.apply::<Backend, Errno, true>(socket) {
             Ok(()) => {
-                vacant.push(E::connected(key, C::connected(Ok(()))));
+                vacant.push(E::connected(key, Ok(())));
                 return;
             }
             Err(errno) => errno,
         };
         if errno == Errno::IN_PROGRESS || errno.is_block() {
-            Self::insert(self.state, file, key, Kind::Connect, errno, vacant);
+            self.state.insert(file, key, Kind::Connect, errno, vacant);
             return;
         }
-        vacant.push(E::connected(key, C::connected(Err(errno))));
+        vacant.push(E::connected(key, Err(errno)));
     }
 
     pub(crate) fn shutdown(
         &mut self,
         key: C::Key,
         slot: <C::Slots as change::Slots>::Physical,
-        vacant: impl Vacancy<Event = E>,
+        vacant: Vacancy<'_, E>,
     ) {
         let result = match self.files.borrow(slot) {
             Some(file) => Backend::shutdown(file, socket::How::WRITE),
             None => Err(Errno::BAD_DESCRIPTOR),
         };
-        let result = result.map(|()| bounded::raw::U32::<0, { MAX as u32 }>::exact::<0>().into());
-        vacant.push(E::sent(key, C::sent(result)));
+        let result = result.map(|()| Count::exact::<0>());
+        vacant.push(E::sent(key, result));
     }
 
-    pub fn dispatch(&mut self, key: C::Key, error: Option<Errno>, vacant: impl Vacancy<Event = E>) {
+    pub fn dispatch(&mut self, key: C::Key, error: Option<Errno>, vacant: Vacancy<'_, E>) {
         if self.poll.is_failed() {
             return;
         }
@@ -160,46 +120,45 @@ where
             return;
         };
         if let Some(errno) = error {
-            vacant.push(owner.remove().rejected(errno));
+            vacant.push(owner.row.into_inner().rejected(errno));
             return;
         }
-        let record = owner.record();
+        let record = owner.row.get();
         let file = match self.files.try_socket(record.file) {
             Ok(file) => file.as_fd(),
             Err(cause) => {
-                let op = match &record.kind {
-                    Kind::Data(_) => C::SEND,
-                    Kind::Connect => C::CONNECT,
-                };
-                self.poll.fail(P::Failure::missing(op, cause));
-                owner.remove();
+                self.poll.fail(F::missing((), cause));
+                owner.row.into_inner();
                 return;
             }
         };
         let event = 'ready: {
             match &record.kind {
                 Kind::Data(write) => {
-                    if let retry::Attempt::Ready(result) = retry::Attempt::send::<C, _>(write, file)
-                    {
+                    if let retry::Attempt::Ready(result) = retry::Attempt::send(write, file) {
                         break 'ready E::sent(key, result);
                     }
                 }
                 Kind::Connect => {
-                    if let retry::Attempt::Ready(result) = retry::Attempt::connected::<C>(file) {
+                    if let retry::Attempt::Ready(result) = retry::Attempt::connected(file) {
                         break 'ready E::connected(key, result);
                     }
                 }
             }
-            if let Some(interest) = self.files.edit().write(record.file) {
+            if let Some(interest) = self
+                .files
+                .edit()
+                .interest::<{ libc::EVFILT_WRITE }>(record.file)
+            {
                 interest.arm(ARM, key.into());
             } else {
                 let error = Index::new(record.file.slot().into(), Filter::Write);
                 self.poll.fail(error.into());
-                owner.remove();
+                owner.row.into_inner();
             }
             return;
         };
-        owner.remove();
+        owner.row.into_inner();
         vacant.push(event);
     }
 
@@ -207,16 +166,17 @@ where
         &mut self,
         key: C::Key,
         slot: <C::Slots as change::Slots>::Physical,
-        write: socket::Pending<C::Extent, C::Hold>,
-        vacant: impl Vacancy<Event = E>,
+        write: socket::Pending<C::Hold>,
+        vacant: Vacancy<'_, E>,
     ) {
-        let Some((socket, file)) = acquire(self.files, self.poll, slot, C::SEND) else {
+        let Some((socket, file)) = acquire(self.files, self.poll, slot) else {
             return;
         };
-        match retry::Attempt::send::<C, _>(&write, socket) {
+        match retry::Attempt::send(&write, socket) {
             retry::Attempt::Ready(result) => vacant.push(E::sent(key, result)),
             retry::Attempt::Blocked(errno) => {
-                Self::insert(self.state, file, key, Kind::Data(write), errno, vacant);
+                self.state
+                    .insert(file, key, Kind::Data(write), errno, vacant);
             }
         }
     }

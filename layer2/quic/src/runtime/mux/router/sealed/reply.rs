@@ -290,7 +290,7 @@ impl<'a> Reply<'a> {
             }
             _ => root
                 .binding
-                .next_cid(&root.table.registry, Some(dcid.into_slice()))
+                .next_cid(&root.table, Some(dcid.into_slice()))
                 .map(|issued| issued.0),
         };
         let Some(new_scid) = issued else {

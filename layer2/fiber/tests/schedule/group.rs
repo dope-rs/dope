@@ -1,4 +1,4 @@
-use dope::manifold::timing::Throughput;
+use crate::common::runtime::profile::THROUGHPUT;
 use dope_test::{harness::Executor, turn::Harness};
 use o3::base::num::Epoch;
 use std::{array::from_fn, cell::Cell, mem::MaybeUninit, pin::Pin};
@@ -14,8 +14,8 @@ use o3::{depot::array::Len, mem::slot};
 use crate::common::schedule::tasks::fixtures::{Capture, CaptureReady, Drain, OwnedOnce, Tight};
 
 #[test]
-fn transfers_one_credit() {
-    Executor((), Config::for_profile::<Throughput>())
+fn share_credit() {
+    THROUGHPUT
         .try_clean::<()>(|core, (), _| {
             let (_, context, schedule) = core.split();
             let turn = schedule.begin();
@@ -54,7 +54,7 @@ fn transfers_one_credit() {
 }
 
 #[test]
-fn seed_failure_drops() {
+fn drop_seed() {
     Executor((), Config::for_profile::<Tight>())
         .try_clean::<()>(|core, (), _| {
             let core = core.driver().driver_ref();
@@ -103,8 +103,8 @@ fn seed_failure_drops() {
 }
 
 #[test]
-fn seed_partial_drop() {
-    Executor((), Config::for_profile::<Throughput>())
+fn drop_partial() {
+    THROUGHPUT
         .try_clean::<()>(|core, (), _| {
             let (_, context, schedule) = core.split();
             let turn = schedule.begin();

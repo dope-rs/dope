@@ -4,16 +4,16 @@ mod parser;
 mod state;
 
 use output::{control, runtime};
-pub(super) use owner::Owner;
-pub(super) use state::State;
+use owner::Owner;
+use state::State;
 
 use crate::{Failure, manifold::Brand};
 
-pub(crate) struct Spec {
-    name: syn::Ident,
-    generics: syn::Generics,
-    owners: Vec<Owner>,
-    states: Vec<State>,
+pub(crate) struct Spec<'a> {
+    input: &'a syn::DeriveInput,
+    owners: Vec<Owner<'a>>,
+    states: Vec<State<'a>>,
+    project: bool,
     brand: Brand,
     coordinate: bool,
     lending: bool,
@@ -21,10 +21,10 @@ pub(crate) struct Spec {
 }
 
 pub(crate) fn try_expand(
-    input: syn::DeriveInput,
+    mut input: syn::DeriveInput,
     source: proc_macro2::TokenStream,
 ) -> Result<proc_macro::TokenStream, Failure> {
-    let spec = parser::parse(input, source)?;
+    let spec = parser::parse(&mut input, source)?;
     let (fields, view, park) = control::generate(&spec)?;
     let runtime = runtime::generate(&spec, park);
     Ok(quote::quote! {

@@ -1,7 +1,6 @@
 use crate::store::change::Id;
 use crate::{reactor::retry::Context, table::change};
 
-pub mod pending;
 mod retry;
 pub mod state;
 

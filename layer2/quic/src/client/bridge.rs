@@ -16,7 +16,7 @@ use crate::conn::{
 };
 use crate::errors::detail::Diagnostic;
 use crate::runtime::mux;
-use crate::{errors, stream::release};
+use crate::{errors, stream::release, wire::stream::Id};
 use dope::core::driver::schedule::clock;
 use dope::manifold::network::datagram::send;
 use mux::handler::{self, Delivery, Observe, writable};
@@ -91,52 +91,49 @@ impl<'d, const DOMAIN: u8, P: protocol::Protocol<'d>, B: client::Backoff> Bridge
             || (P::STREAMS == Delivery::Pull && conn.view().has_events())
     }
 
-    /// Both callback and pull delivery consume the same native event owner.
-    pub(crate) fn receive<'scope>(
+    fn readable(
+        conn: &mut scope::Access<'_, 'd, DOMAIN, P::Receive>,
+        id: Id,
+    ) -> Option<(Option<P::Receive>, bool)> {
+        let stream = conn.registry().resolve_recv(id).ok()?;
+        let (data, end) = conn.receiver().recv_eof(stream);
+        (data.is_some() || end).then_some((data, end))
+    }
+
+    pub(crate) fn receive(
         self: pin::Pin<&mut Self>,
-        conn: &mut scope::Access<'scope, 'd, DOMAIN, P::Receive>,
+        conn: &mut scope::Access<'_, 'd, DOMAIN, P::Receive>,
         event: Event,
     ) -> (Option<protocol::Stream<P::Receive>>, bool) {
-        let id = match event {
+        use protocol::Stream;
+
+        let stream = match event {
             Event::Writable => {
                 P::Writable::exchange(self.project().writable, writable::Receipt::Ready);
-                return (Some(protocol::Stream::Writable), true);
+                Stream::Writable
             }
             Event::Reset {
                 id,
                 error_code: code,
-            } => {
-                return (
-                    Some(protocol::Stream::Reset {
-                        id,
-                        error_code: code,
-                    }),
-                    true,
-                );
-            }
+            } => Stream::Reset {
+                id,
+                error_code: code,
+            },
             Event::Stopped {
                 id,
                 error_code: code,
-            } => {
-                return (
-                    Some(protocol::Stream::Stopped {
-                        id,
-                        error_code: code,
-                    }),
-                    true,
-                );
+            } => Stream::Stopped {
+                id,
+                error_code: code,
+            },
+            Event::Readable { id } => {
+                let Some((data, end)) = Self::readable(conn, id) else {
+                    return (None, true);
+                };
+                return (Some(Stream::Readable { id, data, end }), end);
             }
-            Event::Readable { id } => id,
         };
-        let Ok(stream) = conn.registry().resolve_recv(id) else {
-            return (None, true);
-        };
-        let data = conn.receiver().recv(stream, ());
-        let end = conn.registry().is_recv_eof(stream);
-        if data.is_none() && !end {
-            return (None, true);
-        }
-        (Some(protocol::Stream::Readable { id, data, end }), end)
+        (Some(stream), true)
     }
 
     pub(super) fn drain_close(mut self: pin::Pin<&mut Self>, budget: usize) -> usize {
@@ -244,7 +241,7 @@ where
     }
 
     fn stream<'scope, const READY: bool>(
-        mut self: pin::Pin<&'scope mut Self>,
+        self: pin::Pin<&'scope mut Self>,
         _: &'scope mut (),
         mut conn: scope::Access<'scope, 'd, DOMAIN, P::Receive>,
         handle: id::Handle<id::Driver<'d>, DOMAIN>,
@@ -257,45 +254,24 @@ where
         let Some((bound, _)) = self.table.bound(conn.brand(), handle) else {
             return mux::Disposition::Accept;
         };
-        let (input, accept) = self.as_mut().receive(&mut conn, event.event());
         let this = self.project();
-        match input {
-            Some(protocol::Stream::Readable { id, data, end }) => {
-                protocol::Protocol::stream(this.protocol, bound, id, data, end);
+        match event.event() {
+            Event::Readable { id } => {
+                if let Some((data, end)) = Self::readable(&mut conn, id) {
+                    protocol::Protocol::stream(this.protocol, bound, id, data, end);
+                    if !end {
+                        return Disposition::Defer;
+                    }
+                }
             }
-            Some(protocol::Stream::Reset {
-                id,
-                error_code: code,
-            }) => {
-                protocol::Protocol::stream_event(
-                    this.protocol,
-                    bound,
-                    Event::Reset {
-                        id,
-                        error_code: code,
-                    },
-                );
+            event @ (Event::Reset { .. } | Event::Stopped { .. }) => {
+                protocol::Protocol::stream_event(this.protocol, bound, event);
             }
-            Some(protocol::Stream::Stopped {
-                id,
-                error_code: code,
-            }) => {
-                protocol::Protocol::stream_event(
-                    this.protocol,
-                    bound,
-                    Event::Stopped {
-                        id,
-                        error_code: code,
-                    },
-                );
+            Event::Writable => {
+                P::Writable::exchange(this.writable, writable::Receipt::Ready);
             }
-            Some(protocol::Stream::Writable) | None => {}
         }
-        if accept {
-            mux::Disposition::Accept
-        } else {
-            mux::Disposition::Defer
-        }
+        Disposition::Accept
     }
 
     fn close(

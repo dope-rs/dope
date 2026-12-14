@@ -3,7 +3,7 @@ use std::time::Duration;
 use dope_manifold::service::health;
 
 #[test]
-fn rejects_backoff() {
+fn deny_backoff() {
     let maximum = Duration::from_secs(1);
     let base = Duration::from_secs(2);
     for (base, error) in [
@@ -15,7 +15,7 @@ fn rejects_backoff() {
 }
 
 #[test]
-fn retry_limits() {
+fn bound_delay() {
     let maximum = Duration::from_secs(6);
     let plan = health::Plan::new(Duration::from_nanos(1), maximum).expect("plan");
     let mut refresh = health::Failures::<16>::ZERO;

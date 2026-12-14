@@ -8,7 +8,6 @@ use std::convert;
 use o3::mem::Rejected;
 
 pub mod reactor;
-pub mod request;
 
 /// Consumes an owner, retaining failed cleanup for retry.
 pub trait Close: Sized {

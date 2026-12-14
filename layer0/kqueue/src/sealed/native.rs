@@ -1,53 +1,48 @@
+use dope_sys::io::reactor::submit::Slot;
 use o3::{buffer::storage::provided::native, mem::slot};
 use std::convert::Infallible;
 
 use dope_sys::{
-    engine::{self, Rejected, ring::config::Build},
+    engine::{self, Rejected, admit::Boot, ring::config::Build},
     io::{
         Close,
         reactor::{complete, ready::Fault},
     },
-    memory::buffer,
+    memory::Receive,
     table::Install,
 };
 
-use crate::{
-    Backend,
-    reactor::ready::store::Create,
-    ring::{Ring, Slot},
-};
+use crate::{Backend, reactor::ready::store::Create, ring::Ring};
 
 type Error<'p> = Rejected<'p, Create, (Infallible, Slot), Infallible, Infallible>;
 
-impl engine::raw::Native for Backend {
+impl engine::Native for Backend {
     const SYNC_CLOSE: bool = true;
 
-    type Ring<T: complete::Token, L: buffer::Receive> = Ring<T, L>;
-    type Slot = Slot;
+    type Ring<T: complete::Token> = Ring<T>;
     type Poll = Fault;
     type Update = Install<u32>;
-    type Pool<L: buffer::Receive> = (native::raw::Address, L);
-    type Refuse<T: complete::Token, L: buffer::Canary> = Create;
+    type Pool = (native::raw::Address, Receive);
+    type Refuse<T: complete::Token> = Create;
     type Removed = Infallible;
-    type Kept<T: complete::Token, L: buffer::Canary> = Infallible;
-    type Freed<T: complete::Token, L: buffer::Canary> = Infallible;
-    type Stopped<T: complete::Token, L: buffer::Receive> = Infallible;
+    type Kept<T: complete::Token> = Infallible;
+    type Freed<T: complete::Token> = Infallible;
+    type Stopped<T: complete::Token> = Infallible;
 
-    unsafe fn try_new<'p, T, L, Q>(
-        config: Build<L>,
-        recovery: &'p mut engine::raw::Recovery<Infallible, Infallible, Q>,
-    ) -> Result<(Ring<T, L>, Self::Pool<L>, slot::Vacant<'p, Q>), Error<'p>>
+    fn try_new<'p, T, Q>(
+        config: Build,
+        recovery: &'p mut engine::Recovery<Infallible, Infallible, Q>,
+    ) -> Result<Boot<(Ring<T>, Self::Pool, slot::Vacant<'p, Q>)>, Error<'p>>
     where
         T: complete::Token,
-        L: buffer::Canary,
     {
         let (ring, pool) = Ring::try_new(config).map_err(Rejected::Refused)?;
-        Ok((ring, pool, recovery.ready()))
+        Ok(recovery.ready(ring, pool))
     }
 
-    fn try_stop<T: complete::Token, L: buffer::Receive>(
-        ring: Ring<T, L>,
-        _: (native::raw::Address, L),
+    fn try_stop<T: complete::Token>(
+        ring: Ring<T>,
+        _: (native::raw::Address, Receive),
     ) -> Result<(), Infallible> {
         ring.try_close()
     }

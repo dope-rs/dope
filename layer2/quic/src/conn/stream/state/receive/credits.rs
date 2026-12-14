@@ -1,6 +1,6 @@
 use crate::errors::detail;
 use o3::base::num::bounded;
-use std::num;
+use std::{num, ops::ControlFlow};
 
 use crate::conn::id;
 use crate::conn::stream::resident;
@@ -161,10 +161,14 @@ impl Window {
         &mut self,
         base: varint::VarInt,
         count: num::NonZero<u64>,
-    ) -> Option<varint::VarInt> {
+    ) -> ControlFlow<()> {
         let released = self.released.get();
         self.released = bounded::U64::clamp(released.saturating_add(count.get()));
-        (base.get() + released < varint::VarInt::MAX).then(|| self.desired(base))
+        if base.get() + released < varint::VarInt::MAX {
+            ControlFlow::Continue(())
+        } else {
+            ControlFlow::Break(())
+        }
     }
 
     pub(in crate::conn) fn has_held(&self, seen: u64) -> bool {

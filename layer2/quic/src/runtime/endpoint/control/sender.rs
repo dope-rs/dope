@@ -2,6 +2,7 @@ use crate::{
     conn::{
         id,
         output::transmit::{self, packet::sealed::try_pooled},
+        wire::path::local::routes,
     },
     errors,
     proto::datagram,
@@ -74,7 +75,7 @@ where
                 errors::SendFailure::Admission(packet, transmit::Admission::Datagram(cause)),
             ));
         }
-        let (index, slot) = match state.select(handle) {
+        let (mut row, registry, binding) = match routes::Table::select(state, handle) {
             Ok(selected) => selected,
             Err(errors::Access::Closed | errors::Access::InvalidHandle) => {
                 return Err(mem::Rejected::new(
@@ -83,12 +84,11 @@ where
                 ));
             }
         };
+        let slot = row.get_mut();
         let peer = slot.peer_addr;
         let mtu = slot.max_packet_bytes.get() as usize;
         let result = try_pooled(&mut slot.conn, packet, self.now, mtu, peer);
-        state
-            .table
-            .settle(&mut state.binding, index, self.now, None);
+        registry.settle(binding, &mut row, self.now, None);
         let packet = match result {
             Ok(sent) => sent,
             Err(error) => return Err(mem::Rejected::new(self, error)),

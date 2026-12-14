@@ -14,7 +14,7 @@ use dope_test::harness::Executor;
 use dope_test::{alloc::Tracker, reclaim::Reports};
 
 #[test]
-fn retains_output_failure() {
+fn keep_error() {
     let mut count = 0;
     let mut budget = None;
     let mut failed = false;

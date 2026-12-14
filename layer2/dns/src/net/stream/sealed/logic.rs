@@ -37,7 +37,7 @@ use crate::{
     },
     storage::{
         self,
-        queries::{self, StreamStatus, index, receive::try_stream, stream::Submission},
+        queries::{self, StreamStatus, index, receive::try_stream},
     },
 };
 
@@ -393,12 +393,10 @@ where
                 self.root
                     .queries
                     .submit(token, now, bind.server, id, reqs, &mut bind.blocked);
-            match sent {
-                Submission::Committed | Submission::Rejected => {
-                    bind.ids = next;
-                }
-                Submission::Deferred => break,
+            if sent.is_break() {
+                break;
             }
+            bind.ids = next;
         }
         self.link.set(Some(Link::Open(bind)));
         if let Some(reason) = bind.close(StreamStatus::read(&self.root.queries, token, bind.server))

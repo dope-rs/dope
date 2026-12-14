@@ -30,7 +30,7 @@ use {
 };
 
 #[test]
-fn released_stays_sealed() {
+fn stay_sealed() {
     use crate::common::manifold::listener::finish::lifetime::Released;
     use dope_manifold::network::listener::conn::write;
 
@@ -65,7 +65,7 @@ fn released_stays_sealed() {
 }
 
 #[test]
-fn persists_then_clears() {
+fn clear_expiry() {
     use dope_manifold::network::listener::handler::Timing;
 
     for (expiry, timing, count) in [
@@ -131,7 +131,7 @@ fn persists_then_clears() {
 }
 
 #[test]
-fn drain_bound() {
+fn bound_drain() {
     for drain in [handler::Drain::Pending, handler::Drain::Complete] {
         let gates: [LocalGate; 4] = Default::default();
         let [accept, expire, begun, closed] = gates.each_ref().map(LocalGate::handle);
@@ -182,7 +182,7 @@ fn drain_bound() {
 }
 
 #[test]
-fn past_keeps_bounds() {
+fn rearm_bounds() {
     check_rearmed_lifetime::<1>(Positive::from_millis::<20>());
     check_rearmed_lifetime::<2>(Positive::from_millis::<100>());
 }
@@ -247,7 +247,7 @@ fn check_rearmed_lifetime<const COUNT: usize>(lifetime: Positive) {
 }
 
 #[test]
-fn overdue_stays_admitted() {
+fn admit_late() {
     let gates: [LocalGate; 5] = Default::default();
     let [accept, expire, begun, closed, eof] = gates.each_ref().map(LocalGate::handle);
     let mut setup = Listener::new::<1>(Default::default());
@@ -286,7 +286,7 @@ fn overdue_stays_admitted() {
 }
 
 #[test]
-fn retained_honors_deadline() {
+fn expire_held() {
     use std::cell::Cell;
 
     use crate::common::{

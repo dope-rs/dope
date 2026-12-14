@@ -7,14 +7,12 @@ use o3::base::cell::region;
 use crate::{
     app::env,
     client::{
-        app,
-        attempt::{Control as _, queue::mailbox::Domain},
-        conn::engine::{Bundle, Drive, Found, Spec, liveness::Links, ops::work},
-        session,
-        side::{self, mode},
+        attempt::Control,
+        conn::engine::{Bundle, Drive, Found, Link, Spec, liveness::Links, ops::work},
+        session, side,
     },
     network::wire,
-    service::{Published, discover, observe, sync},
+    service::{Pool, Published, discover, observe, sync},
 };
 
 type Pair<'a, 'b, 'w, 'd, ID, N, E> = (&'a mut Links<'w, 'd, ID, N, E>, &'b mut N);
@@ -42,14 +40,9 @@ pub(super) trait Cycle<'w, 'd: 'w, P: Spec<'w, 'd>> {
     );
 }
 
-impl<'source, 'w, 'd: 'w, ID: Identity + 'd, N, E, X, F, C, O>
-    Cycle<'w, 'd, Bundle<ID, N, &'source Domain<'d, E::Transport, C, O, ID>, E, X, F>>
-    for &'source Domain<'d, E::Transport, C, O, ID>
+impl<'w, 'd: 'w, S, P: Spec<'w, 'd, Attempt = S>> Cycle<'w, 'd, P> for S
 where
-    E: env::Spec,
-    E::Wire: wire::Spec + 'd,
-    N: app::Application<'w, 'd, E::Wire, ID>,
-    X: mode::Mode<'d, ID>,
+    S: super::Passive + Control<'d, Link<'w, 'd, P>, P::Id>,
 {
     type Prepare = Infallible;
     const PREPARE: Option<Self::Prepare> = None;
@@ -57,7 +50,7 @@ where
     fn wait(
         &self,
         proof: Infallible,
-        _: &(),
+        _: &Found<'w, 'd, P>,
         _: &region::Token<region::Identity<'d, 1>>,
         _: Option<&mut schedule::Waits<'d>>,
     ) -> ControlFlow<()> {
@@ -67,56 +60,9 @@ where
     fn prepare(
         &mut self,
         proof: Infallible,
-        _: &mut (),
-        _: Pair<'_, '_, 'w, 'd, ID, N, E>,
-        _: &Drive<'d, ID>,
-        _: schedule::Turn<'_, 'd>,
-        _: &mut region::Token<region::Identity<'d, 1>>,
-    ) {
-        match proof {}
-    }
-}
-
-impl<'w, 'd: 'w, ID: Identity + 'd, N, R, I, E, X, const ENDPOINTS: usize, const MAX: usize, H>
-    Cycle<
-        'w,
-        'd,
-        Bundle<
-            ID,
-            N,
-            crate::service::Pool<'d, ID, E::Transport, R, I, ENDPOINTS, discover::Silent<MAX>>,
-            E,
-            X,
-            H,
-        >,
-    > for crate::service::Pool<'d, ID, E::Transport, R, I, ENDPOINTS, discover::Silent<MAX>>
-where
-    E: env::Spec,
-    E::Wire: wire::Spec + 'd,
-    N: app::Application<'w, 'd, E::Wire, ID>,
-    X: mode::Mode<'d, ID>,
-    R: sync::Policy,
-    I: Eq,
-{
-    type Prepare = Infallible;
-    const PREPARE: Option<Self::Prepare> = None;
-
-    fn wait(
-        &self,
-        proof: Infallible,
-        _: &discover::Silent<MAX>,
-        _: &region::Token<region::Identity<'d, 1>>,
-        _: Option<&mut schedule::Waits<'d>>,
-    ) -> ControlFlow<()> {
-        match proof {}
-    }
-
-    fn prepare(
-        &mut self,
-        proof: Infallible,
-        _: &mut discover::Silent<MAX>,
-        _: Pair<'_, '_, 'w, 'd, ID, N, E>,
-        _: &Drive<'d, ID>,
+        _: &mut Found<'w, 'd, P>,
+        _: Pair<'_, '_, 'w, 'd, P::Id, P::App, P::Env>,
+        _: &Drive<'d, P::Id>,
         _: schedule::Turn<'_, 'd>,
         _: &mut region::Token<region::Identity<'d, 1>>,
     ) {
@@ -125,18 +71,8 @@ where
 }
 
 impl<'w, 'd: 'w, ID: Identity + 'd, N, R, I, E, const ENDPOINTS: usize, S, H>
-    Cycle<
-        'w,
-        'd,
-        Bundle<
-            ID,
-            N,
-            crate::service::Pool<'d, ID, E::Transport, R, I, ENDPOINTS, discover::Watched<S>>,
-            E,
-            side::Disabled,
-            H,
-        >,
-    > for crate::service::Pool<'d, ID, E::Transport, R, I, ENDPOINTS, discover::Watched<S>>
+    Cycle<'w, 'd, Bundle<ID, N, Self, E, side::Disabled, H>>
+    for Pool<'d, ID, E::Transport, R, I, ENDPOINTS, discover::Watched<S>>
 where
     N: session::Parser<'w, 'd, E::Wire, ID>,
     S: discover::Demand<'d, Endpoint = I>,
@@ -179,14 +115,13 @@ where
             match action {
                 work::Action::Discovery => {
                     due = false;
-                    self.set_demand(token, pool.slab.capacity());
+                    self.set_demand(token, links.primary.into());
                     drive.activate();
                 }
                 work::Action::Retirement(lane) => {
-                    let Some(slot) = pool.slab.access().at(lane) else {
+                    let Some(((_, (_, fields)), (local, phase))) = pool.slab.at_mut(lane) else {
                         continue;
                     };
-                    let ((_, (_, fields)), (local, phase)) = slot.into_mut();
                     if self.is_retired(local.owner.attempt(), token) {
                         let key = fields.key;
                         local.withdraw(phase, app, key);
@@ -201,27 +136,8 @@ where
 }
 
 impl<'w, 'd: 'w, ID: Identity + 'd, N, R, I, O, E, const ENDPOINTS: usize, S, H, const UNIQUE: bool>
-    Cycle<
-        'w,
-        'd,
-        Bundle<
-            ID,
-            N,
-            crate::service::Pool<
-                'd,
-                ID,
-                E::Transport,
-                R,
-                I,
-                ENDPOINTS,
-                discover::Refreshing<'d, S, O>,
-            >,
-            E,
-            side::Disabled,
-            H,
-        >,
-    >
-    for crate::service::Pool<'d, ID, E::Transport, R, I, ENDPOINTS, discover::Refreshing<'d, S, O>>
+    Cycle<'w, 'd, Bundle<ID, N, Self, E, side::Disabled, H>>
+    for Pool<'d, ID, E::Transport, R, I, ENDPOINTS, discover::Refreshing<'d, S, O>>
 where
     N: session::Parser<'w, 'd, E::Wire, ID>,
     S: discover::Output
@@ -320,7 +236,7 @@ where
                         }
                     };
                     let revision = snapshot.revision();
-                    let result = self.try_sync(snapshot, pool.slab.capacity());
+                    let result = self.try_sync(snapshot, links.primary.into());
                     if result.is_ok() {
                         drive.activate();
                     }
@@ -335,10 +251,9 @@ where
                     }
                 }
                 work::Action::Retirement(lane) => {
-                    let Some(slot) = pool.slab.access().at(lane) else {
+                    let Some(((_, (_, fields)), (local, phase))) = pool.slab.at_mut(lane) else {
                         continue;
                     };
-                    let ((_, (_, fields)), (local, phase)) = slot.into_mut();
                     if self.current(local.owner.attempt()) == Some(false) {
                         let key = fields.key;
                         local.withdraw(phase, app, key);

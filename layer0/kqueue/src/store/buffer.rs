@@ -1,7 +1,7 @@
-use std::{marker::PhantomData, num::NonZero, os::fd::BorrowedFd};
+use std::{num::NonZero, os::fd::BorrowedFd};
 
 use crate::Backend;
-use dope_sys::{Errno, io::socket::Socket as _, memory::buffer::Layout};
+use dope_sys::{Errno, io::socket::Socket as _, memory::Receive};
 use o3::{
     alloc,
     base::num::bounded,
@@ -9,23 +9,16 @@ use o3::{
 };
 
 type Count = bounded::raw::U32<0, { MAX as u32 }>;
-type Context<L> = (native::raw::Address, L);
+type Context = (native::raw::Address, Receive);
 
-pub struct ReceivePool<L> {
+pub struct ReceivePool {
     pub(crate) pool: native::raw::Pool,
-    layout: PhantomData<L>,
 }
 
-impl<L: Layout> ReceivePool<L> {
-    pub(crate) fn try_new(layout: L) -> Result<(Self, Context<L>), alloc::Error> {
-        let (pool, address) = native::raw::Pool::try_new(layout.entries(), layout.width())?;
-        Ok((
-            Self {
-                pool,
-                layout: PhantomData,
-            },
-            (address, layout),
-        ))
+impl ReceivePool {
+    pub(crate) fn try_new(layout: Receive) -> Result<(Self, Context), alloc::Error> {
+        let (pool, address) = native::raw::Pool::try_new(layout.slots.nonzero(), layout.width)?;
+        Ok((Self { pool }, (address, layout)))
     }
 
     pub(crate) fn capacity(&self) -> NonZero<u32> {

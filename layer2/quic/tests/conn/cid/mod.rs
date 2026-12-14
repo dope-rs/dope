@@ -1,3 +1,4 @@
+use crate::common::suite::drive::try_deadline;
 use crate::common::{
     peer::udp,
     protocol,
@@ -34,7 +35,7 @@ mod path;
 mod registry;
 
 #[test]
-fn hash_rotation() {
+fn rotate_hash() {
     use crate::common::{
         routes,
         suite::drive::{Step, WAIT, once, until},
@@ -146,7 +147,7 @@ fn hash_rotation() {
 }
 
 #[test]
-fn ack_recycles_cids() {
+fn reuse_on_ack() {
     let options = stream_options().expect("stream options");
     let (server, mut peer) = server(0x60, &options).expect("native peer");
     let initial = peer.initial().expect("Initial");
@@ -156,12 +157,8 @@ fn ack_recycles_cids() {
     active.nonblock(true);
     Teardown::new([Id::fixed::<0>()])
         .try_drive(settings, |core, stop, [d0], seeds| {
-            let deadline = core
-                .driver_ref()
-                .clock()
-                .now()
-                .try_add(Duration::from_secs(2))
-                .expect("deadline");
+            let deadline =
+                try_deadline(core.driver_ref(), Duration::from_secs(2)).expect("deadline");
             let endpoint = plan
                 .bind(ReplyEvents::default(), core.driver(), seeds.0, d0)
                 .expect("bind");
@@ -251,7 +248,7 @@ fn ack_recycles_cids() {
 }
 
 #[test]
-fn challenge_owns_cid() {
+fn own_probe() {
     let options = path_options(4).expect("path options");
     let (server, mut peer) = server(0x39, &options).expect("native peer");
     let initial = peer.initial().expect("Initial");
@@ -266,11 +263,7 @@ fn challenge_owns_cid() {
     let target = probe.local_addr().expect("candidate address");
     let other = third.local_addr().expect("third address");
     Teardown::new([Id::fixed::<0>()]).try_drive(settings, |core, stop, [d0], seeds| {
-        let deadline = core
-            .driver_ref()
-            .clock()
-            .now()
-            .try_add(Duration::from_secs(2))
+        let deadline = try_deadline(core.driver_ref(), Duration::from_secs(2))
             .expect("deadline");
         let endpoint = plan
             .bind(ReplyEvents::default(), core.driver(), seeds.0, d0)
@@ -330,7 +323,7 @@ fn challenge_owns_cid() {
 }
 
 #[test]
-fn accepts_opaque_peer_cids() {
+fn admit_opaque() {
     let options = stream_options().expect("stream options");
     let (server, mut peer) = server(0x60, &options).expect("native peer");
     let initial = peer.initial().expect("Initial");
@@ -355,12 +348,7 @@ fn accepts_opaque_peer_cids() {
     active.nonblock(true);
     Teardown::new([Id::fixed::<0>()])
         .try_drive(settings, |core, stop, [d0], seeds| {
-            let deadline = core
-                .driver_ref()
-                .clock()
-                .now()
-                .try_add(TIMEOUT)
-                .expect("deadline");
+            let deadline = try_deadline(core.driver_ref(), TIMEOUT).expect("deadline");
             let endpoint = plan
                 .bind(ReplyEvents::default(), core.driver(), seeds.0, d0)
                 .expect("bind");

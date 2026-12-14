@@ -24,9 +24,9 @@ use dope_quic::{
 use std::time::Duration;
 
 #[test]
-fn zero_credit_fin() {
+fn end_at_zero() {
     let config = Config::new(0, 0, 1, 0);
-    gso::Pair::try_run(
+    gso::try_run(
         config.try_build().expect("server options"),
         config.try_build().expect("client options"),
         Duration::from_secs(5),
@@ -68,10 +68,10 @@ fn zero_credit_fin() {
 }
 
 #[test]
-fn returned_credit_admits() {
+fn reuse_credit() {
     for owned in [false, true] {
         let config = Config::new(5, 1 << 20, 8, 8);
-        gso::Pair::try_run(
+        gso::try_run(
             config.try_build().expect("server options"),
             config.try_build().expect("client options"),
             Duration::from_secs(5),
@@ -129,7 +129,7 @@ fn returned_credit_admits() {
 }
 
 #[test]
-fn blocked_control_and_fin() {
+fn block_fin() {
     for (data, stream) in [(0, 1024), (1024, 0), (0, 0)] {
         let params = param::Set::builder()
             .initial_data(data)
@@ -296,7 +296,7 @@ fn blocked_control_and_fin() {
 }
 
 #[test]
-fn response_credit_and_loss() {
+fn lose_reply() {
     const BODY: &[u8] = b"response";
     const N: u8 = BODY.len() as u8;
     for (stream, data, blocked, grant) in [
@@ -444,7 +444,7 @@ fn response_credit_and_loss() {
 }
 
 #[test]
-fn stopped_limit() {
+fn stop_limit() {
     let params = param::Set::builder()
         .initial_data(8)
         .stream_uni(8)

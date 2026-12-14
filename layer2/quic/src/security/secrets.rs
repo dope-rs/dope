@@ -1,13 +1,13 @@
 use aws_lc_rs::constant_time;
 use o3::{base::time::Positive, buffer::write::Sink};
-use std::net;
+use std::{mem::MaybeUninit, net};
 
 use subtle::ConstantTimeEq as _;
 use zeroize::Zeroize as _;
 
 use crate::{
     proto::{epoch, path},
-    security::crypto::Context,
+    security::crypto::sha256::Context,
     wire::packet::cid,
 };
 
@@ -40,14 +40,7 @@ pub(crate) fn encode_socket_addr(addr: net::SocketAddr) -> [u8; SOCKET_ADDR_LEN]
     encoded
 }
 
-fn address(
-    secret: &[u8; 32],
-    direct: &[u8],
-    relayed: &[u8],
-    peer: &path::Peer,
-    expiry: u64,
-) -> Context {
-    let mut ctx = Context::new(secret);
+fn address(ctx: &mut Context<'_>, direct: &[u8], relayed: &[u8], peer: &path::Peer, expiry: u64) {
     let ticket = peer.ticket();
     ctx.update(if ticket.is_some() { relayed } else { direct });
     ctx.update(&encode_socket_addr(peer.addr()));
@@ -55,7 +48,6 @@ fn address(
         ctx.update(ticket.as_bytes());
     }
     ctx.update(&expiry.to_be_bytes());
-    ctx
 }
 
 #[derive(Clone)]
@@ -69,7 +61,8 @@ impl Drop for Reset {
 
 impl Reset {
     pub(crate) fn token_for(&self, cid: &[u8]) -> [u8; 16] {
-        let mut ctx = Context::new(&self.0);
+        let mut slot = MaybeUninit::uninit();
+        let mut ctx = Context::new(&mut slot, &self.0);
         ctx.update(b"qsrt");
         ctx.update(cid);
         ctx.finish()
@@ -149,7 +142,9 @@ impl Retry {
     }
 
     pub(crate) fn attempt(&self, peer: &path::Peer, odcid: cid::Ref<'_>) -> u64 {
-        let mut ctx = address(&self.0, b"qspread", b"qspread-relay", peer, 0);
+        let mut slot = MaybeUninit::uninit();
+        let mut ctx = Context::new(&mut slot, &self.0);
+        address(&mut ctx, b"qspread", b"qspread-relay", peer, 0);
         ctx.update(odcid.into_slice());
         u64::from_ne_bytes(ctx.finish())
     }
@@ -161,7 +156,9 @@ impl Retry {
         (cid, scope): (cid::Ref<'_>, Option<u8>),
         expiry: u64,
     ) -> [u8; TOKEN_TAG_LEN] {
-        let mut ctx = address(&self.0, b"qretrytok", b"qretrytok-relay", peer, expiry);
+        let mut slot = MaybeUninit::uninit();
+        let mut ctx = Context::new(&mut slot, &self.0);
+        address(&mut ctx, b"qretrytok", b"qretrytok-relay", peer, expiry);
         ctx.update(&[odcid.length().get()]);
         ctx.update(odcid.into_slice());
         ctx.update(&[cid.length().get()]);
@@ -227,7 +224,9 @@ impl Address<'_> {
     }
 
     fn tag(&self, peer: &path::Peer, expiry: u64, nonce: &[u8]) -> [u8; TOKEN_TAG_LEN] {
-        let mut ctx = address(self.0, b"qnewtoken", b"qnewtoken-relay", peer, expiry);
+        let mut slot = MaybeUninit::uninit();
+        let mut ctx = Context::new(&mut slot, self.0);
+        address(&mut ctx, b"qnewtoken", b"qnewtoken-relay", peer, expiry);
         ctx.update(nonce);
         ctx.finish()
     }

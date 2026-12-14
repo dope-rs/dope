@@ -34,7 +34,7 @@ use crate::common::{
 };
 
 #[test]
-fn wire_failure_wins() {
+fn prefer_wire() {
     let (listener, addr) = Peer::bind().expect("bind wire-failure peer");
     let conn = signals::Gate::new();
     let events = Rc::new(Trace::new());
@@ -118,7 +118,7 @@ fn failed(events: &Trace<Event, 4>, expected: Cause) {
 }
 
 #[test]
-fn outgoing_failure_once() {
+fn report_once() {
     outgoing::<false>(Cause::Close, b"");
     outgoing::<true>(Cause::Completion, b"!?");
 }

@@ -63,7 +63,7 @@ fn retired<'d>(driver: &mut Local<'d>) -> id::Handle<id::Driver<'d>, 0> {
 }
 
 #[test]
-fn alias_and_handle_owners() {
+fn hold_alias() {
     Executor((), settings::Config::default())
         .try_clean::<()>(|core, (), _| {
             retired(core.driver());
@@ -253,7 +253,7 @@ fn alias_and_handle_owners() {
 }
 
 #[test]
-fn shares_server_cid() {
+fn share_cid() {
     let (client, server, _) = protocol::configs::<0x7a, 8>().expect("TLS");
     let params = param::Set::default();
     let original = cid::Id::try_from([1, 1, 2, 3, 4, 5, 6, 7]).expect("original");

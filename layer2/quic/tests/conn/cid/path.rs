@@ -78,7 +78,7 @@ fn responses(peer: &mut packet::Session, wire: &mut [u8], multi: bool, replies: 
 }
 
 #[test]
-fn retain_cid_path_owners() {
+fn keep_owners() {
     for (limit, wanted) in [(2, 17u64), (8, 17), (4, 1)] {
         let options = path_options(limit).expect("path options");
         let (server, mut peer) = server(0x39, &options).expect("native peer");

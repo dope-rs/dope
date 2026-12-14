@@ -1,3 +1,4 @@
+use crate::Entry;
 use crate::common::slots::inputs::Layout;
 
 use crate::common::slots::Slots;
@@ -6,24 +7,11 @@ use dope_kqueue::store::table;
 
 use std::{array, iter, num::NonZeroUsize, os::fd::AsRawFd as _, time::Duration};
 
-use dope_kqueue::reactor::input::{self, sealed};
-use dope_kqueue::{
-    reactor::{
-        read::{self, Entry as _},
-        ready::{Failures, Poll as _},
-    },
-    table::{
-        Files as _,
-        change::{Batch as _, Changes as _, Delete as _, Id as _, Interest as _},
-        registry::{Entry as _, Occupied as _, Query},
-    },
-};
+use dope_kqueue::reactor::input;
+use dope_kqueue::{reactor::ready::Failures, table::change::Batch as _};
 use dope_sys::{
     Errno,
-    io::{
-        reactor::{complete::Queue as _, ready},
-        socket::accept,
-    },
+    io::{reactor::ready, socket::accept},
     table::{change, registry},
 };
 use o3::{depot::map::Plan, mem::quota};
@@ -40,14 +28,14 @@ use crate::common::{
 type Files = table::Files<Slots>;
 type Poll = watch::Poll<Slots, Failure>;
 
-type Entry = sealed::Slot<Context>;
-use dope_kqueue::reactor::input::sealed::registry::Reads;
-
-type Id = <Entry as read::Call>::File;
-type Arm<'a> = input::Arm<'a, Context, Event, Poll>;
+use dope_kqueue::{
+    reactor::input::sealed::registry::{Kind, Query, Reads},
+    store::change::Id,
+};
+type Arm<'a> = input::Arm<'a, Context, Event, Failure>;
 
 #[test]
-fn accept_keeps_cause() {
+fn keep_cause() {
     for cause in [
         registry::Failure::Slot,
         registry::Failure::TargetOccupied,
@@ -67,7 +55,7 @@ fn accept_keeps_cause() {
             assert!(
                 insert(
                     &mut pending.reads,
-                    Entry::recv(id, NonZeroUsize::MIN.saturating_add(1)),
+                    Entry::new(id, NonZeroUsize::MIN.saturating_add(1), Kind::Recv),
                 )
                 .is_ok()
             );
@@ -85,13 +73,13 @@ fn accept_keeps_cause() {
         assert!(
             matches!(event.result, Err(accept::Error::Registration(actual)) if actual == cause)
         );
-        assert!(pending.queue.is_empty());
+        assert!(pending.queue.entries().is_empty());
         assert_eq!(pending.reads.files().collect::<Vec<_>>(), before);
     }
 }
 
 #[test]
-fn prepare_rolls() {
+fn undo_del() {
     let mut pending = Pending::try_new().expect("pending fixture");
     let mut reads = Reads::<Context>::try_new(Plan::fixed::<4>()).expect("registry storage");
     let file = pending
@@ -100,7 +88,9 @@ fn prepare_rolls() {
         .expect("owned descriptor");
     let key = NonZeroUsize::MIN;
     let id = Id::new(Physical::at::<1>(), file);
-    assert!(matches!(insert(&mut reads, Entry::recv(id, key)), Ok(actual) if actual == key));
+    assert!(
+        matches!(insert(&mut reads, Entry::new(id,key,Kind::Recv)), Ok(actual) if actual == key)
+    );
     {
         let entries = reads.files().map(|id| (id, change::Filter::Read));
         let write = (
@@ -114,7 +104,7 @@ fn prepare_rolls() {
             if error.into_parts() == (Physical::at::<3>().index(), change::Filter::Write)
         ));
     }
-    assert_eq!(received(&reads, key), Some(id));
+    assert_eq!(received(&mut reads, key), Some(id));
     let tail = pending.files.edit().tail(8);
     assert_eq!(tail.as_slice().len(), 1);
     assert_eq!(tail.as_slice()[0].flags, libc::EV_ADD | libc::EV_DISPATCH);
@@ -124,16 +114,17 @@ fn prepare_rolls() {
 }
 
 #[test]
-fn plan_commits() {
+fn commit_plan() {
     let mut pending = Pending::try_new().expect("pending fixture");
     let file = pending
         .files
         .raw(Physical::at::<1>())
         .expect("owned descriptor");
     let plan = {
-        let entries = [Entry::recv(
+        let entries = [Entry::new(
             Id::new(Physical::at::<1>(), file),
             NonZeroUsize::MIN,
+            Kind::Recv,
         )];
         let reads = entries
             .iter()
@@ -164,13 +155,15 @@ fn plan_commits() {
 }
 
 #[test]
-fn remove_holds() {
+fn keep_read() {
     let mut pending = Pending::try_new().expect("pending fixture");
     let mut reads = Reads::<Context>::try_new(Plan::fixed::<4>()).expect("registry storage");
     let raw = pending.peer.as_raw_fd();
     let id = Id::new(Physical::at::<3>(), raw);
     let key = NonZeroUsize::MIN;
-    assert!(matches!(insert(&mut reads, Entry::recv(id, key)), Ok(actual) if actual == key));
+    assert!(
+        matches!(insert(&mut reads, Entry::new(id,key,Kind::Recv)), Ok(actual) if actual == key)
+    );
     let result = reads.remove_fd(raw, &mut pending.files);
     assert_eq!(
         result,
@@ -179,16 +172,16 @@ fn remove_holds() {
             change::Filter::Read
         ))
     );
-    assert_eq!(received(&reads, key), Some(id));
+    assert_eq!(received(&mut reads, key), Some(id));
     assert!(pending.is_pending());
     assert!(matches!(
-        reads.try_vacant(Entry::recv(id, key.saturating_add(1))),
+        reads.try_vacant(Entry::new(id, key.saturating_add(1), Kind::Recv)),
         Err((_, registry::Failure::FileOccupied))
     ));
 }
 
 #[test]
-fn keeps_registry_identity() {
+fn keep_id() {
     let mut reads = Reads::<Context>::try_new(Plan::fixed::<4>()).expect("registry");
     let physical = [
         Physical::at::<0>(),
@@ -198,59 +191,81 @@ fn keeps_registry_identity() {
     ];
     let ids = physical.map(|slot| Id::new(slot, 41 + u32::from(slot) as i32));
     let keys = [1, 65, 129, 193].map(|key| NonZeroUsize::new(key).expect("key"));
-    let calls = array::from_fn::<_, 4, _>(|index| Entry::recv(ids[index], keys[index]).id());
+    let calls =
+        array::from_fn::<_, 4, _>(|index| Entry::new(ids[index], keys[index], Kind::Recv).id());
     reads
-        .try_vacant(Entry::recv(ids[0], keys[0]))
+        .try_vacant(Entry::new(ids[0], keys[0], Kind::Recv))
         .ok()
         .expect("borrowed vacancy");
     for index in 0..4 {
         assert!(matches!(
-            insert(&mut reads, Entry::recv(ids[index], keys[index])),
+            insert(&mut reads, Entry::new(ids[index], keys[index],Kind::Recv)),
             Ok(actual) if actual == keys[index]
         ));
     }
     assert!(matches!(
-        reads.try_vacant(Entry::recv(ids[0], keys[0])),
+        reads.try_vacant(Entry::new(ids[0], keys[0], Kind::Recv)),
         Err((_, registry::Failure::TargetOccupied))
     ));
     let next = NonZeroUsize::new(257).expect("next key");
     assert!(matches!(
-        reads.try_vacant(Entry::recv(ids[0], next)),
+        reads.try_vacant(Entry::new(ids[0], next, Kind::Recv)),
         Err((_, registry::Failure::TargetFull))
     ));
-    let stale = Entry::message(ids[0], keys[0], ()).id();
-    assert!(reads.get(Query::Exact(stale)).is_none());
-    assert!(reads.take(stale).is_none());
-    assert!(reads.take(calls[0]).is_some());
+    let stale = Entry::new(ids[0], keys[0], Kind::Message(())).id();
+    assert!(reads.occupied(Query::Exact(stale)).is_none());
+    assert_eq!(
+        reads
+            .occupied(Query::Exact(calls[0]))
+            .map(|entry| entry.remove().id()),
+        Some(calls[0])
+    );
     assert!(matches!(
-        reads.try_vacant(Entry::recv(ids[1], next)),
+        reads.try_vacant(Entry::new(ids[1], next, Kind::Recv)),
         Err((_, registry::Failure::FileOccupied))
     ));
     assert!(matches!(
-        insert(&mut reads, Entry::message(ids[0], keys[0], ())),
+        insert(&mut reads, Entry::new(ids[0],keys[0],Kind::Message(()))),
         Ok(actual) if actual == keys[0]
     ));
-    assert!(reads.get(Query::Exact(calls[0])).is_none());
-    assert_eq!(reads.get(Query::Echo(keys[0])).map(Entry::id), Some(stale));
-    assert_eq!(reads.take(stale).map(|entry| entry.id()), Some(stale));
+    assert!(reads.occupied(Query::Exact(calls[0])).is_none());
+    assert_eq!(
+        reads
+            .occupied(Query::Echo(keys[0]))
+            .map(|entry| entry.get().id()),
+        Some(stale)
+    );
+    assert_eq!(
+        reads
+            .occupied(Query::Exact(stale))
+            .map(|entry| entry.remove().id()),
+        Some(stale)
+    );
     for call in &calls[1..] {
-        assert_eq!(reads.take(*call).map(|entry| entry.id()), Some(*call));
+        assert_eq!(
+            reads
+                .occupied(Query::Exact(*call))
+                .map(|entry| entry.remove().id()),
+            Some(*call)
+        );
     }
     assert_eq!(reads.files().count(), 0);
-    assert!(reads.get(Query::Echo(keys[0])).map(Entry::id).is_none());
+    assert!(reads.occupied(Query::Echo(keys[0])).is_none());
     for index in 0..4 {
-        assert!(insert(&mut reads, Entry::recv(ids[index], keys[index])).is_ok());
-        let occupied = reads.occupied(keys[index]).expect("occupied read");
+        assert!(insert(&mut reads, Entry::new(ids[index], keys[index], Kind::Recv)).is_ok());
+        let occupied = reads
+            .occupied(Query::Echo(keys[index]))
+            .expect("occupied read");
         assert_eq!(occupied.remove().id(), calls[index]);
-        assert!(insert(&mut reads, Entry::recv(ids[index], keys[index])).is_ok());
+        assert!(insert(&mut reads, Entry::new(ids[index], keys[index], Kind::Recv)).is_ok());
     }
 }
 
 #[test]
-fn remove_fd_reuses() {
+fn reuse_fd() {
     let mut pending = Pending::try_new().expect("pending fixture");
     let key = NonZeroUsize::MIN;
-    let id = received(&pending.reads, key).expect("read");
+    let id = received(&mut pending.reads, key).expect("read");
     assert_eq!(
         pending.reads.remove_fd(id.fd(), &mut pending.files),
         Ok(Some(key))
@@ -259,11 +274,11 @@ fn remove_fd_reuses() {
         pending.reads.remove_fd(id.fd(), &mut pending.files),
         Ok(None)
     );
-    assert!(insert(&mut pending.reads, Entry::recv(id, key)).is_ok());
+    assert!(insert(&mut pending.reads, Entry::new(id, key, Kind::Recv)).is_ok());
 }
 
 #[test]
-fn cancel_queued_receive() {
+fn cancel_recv() {
     use dope_sys::{
         engine::{Port as _, Queue as _, admit::Service as _},
         io::{Close as _, reactor::complete::Parts},
@@ -305,18 +320,18 @@ fn cancel_queued_receive() {
 }
 
 #[test]
-fn receipts_full() {
+fn fail_revoke() {
     let mut files = Files::try_new(Layout).expect("file table");
     let mut poll = Poll::try_new().expect("reactor owner");
     let id = Id::new(Physical::at::<1>(), -1);
     files
         .edit()
-        .read(id)
+        .interest::<{ libc::EVFILT_READ }>(id)
         .expect("read cell")
         .arm(libc::EV_ADD, NonZeroUsize::MIN);
     files
         .edit()
-        .write(id)
+        .interest::<{ libc::EVFILT_WRITE }>(id)
         .expect("write cell")
         .arm(libc::EV_ADD, NonZeroUsize::MIN);
     let write = Failure::Revoke {
@@ -343,9 +358,7 @@ fn receipts_full() {
 }
 
 #[test]
-fn revoke_keeps_replacement() {
-    use dope_kqueue::reactor::ready::delivery::Event as _;
-
+fn keep_new_id() {
     let Pending {
         mut files,
         mut reads,
@@ -368,16 +381,12 @@ fn revoke_keeps_replacement() {
         .next()
         .expect("read event");
     let key = NonZeroUsize::new(event.data()).expect("read key");
-    let old = reads.get(Query::Echo(key)).expect("read");
-    let file = old.file();
-    let stale = old.id();
+    let old = reads.occupied(Query::Echo(key)).expect("read");
+    let file = old.get().file();
+    let stale = old.get().id();
     let next = key.saturating_add(1);
-    reads
-        .occupied(key)
-        .expect("original owner")
-        .cancel(&mut files)
-        .expect("retire original");
-    assert!(reads.get(Query::Echo(key)).is_none());
+    old.cancel(&mut files).expect("retire original");
+    assert!(reads.occupied(Query::Echo(key)).is_none());
     Arm::new(&mut files, &mut reads, &mut poll).recv(
         next,
         Physical::at::<1>(),
@@ -386,7 +395,7 @@ fn revoke_keeps_replacement() {
     let id = Id::new(Physical::at::<0>(), -1);
     files
         .edit()
-        .read(id)
+        .interest::<{ libc::EVFILT_READ }>(id)
         .expect("read cell")
         .arm(libc::EV_ENABLE, NonZeroUsize::MIN);
     let failure = Failure::Revoke {
@@ -399,24 +408,28 @@ fn revoke_keeps_replacement() {
         Err(failure)
     );
     assert_eq!(poll.check(), Err(failure));
-    let mut arm = Arm::new(&mut files, &mut reads, &mut poll);
-    arm.finish(stale);
-    assert_eq!(arm.enable(file, next), read::Enabled::Failed);
-    assert!(reads.get(Query::Echo(key)).is_none());
-    assert_eq!(received(&reads, next), Some(file));
+    assert!(reads.occupied(Query::Exact(stale)).is_none());
+    let slot = reads.occupied(Query::Echo(next)).expect("replacement");
+    assert!(slot.socket(&files, &mut poll).is_none());
+    assert!(reads.occupied(Query::Echo(key)).is_none());
+    assert_eq!(received(&mut reads, next), Some(file));
     assert_eq!(files.changes().len(), 2);
-    assert!(queue.is_empty());
+    assert!(queue.entries().is_empty());
 }
 
 #[test]
-fn mixed_error_keeps_edits() {
+fn keeps_edits() {
     let mut files = Files::try_new(Layout).expect("file table");
     let mut poll = Poll::try_new().expect("reactor owner");
     let id = Id::new(Physical::at::<1>(), -1);
-    files.edit().read(id).expect("absent read cell").delete();
     files
         .edit()
-        .write(id)
+        .interest::<{ libc::EVFILT_READ }>(id)
+        .expect("absent read cell")
+        .delete();
+    files
+        .edit()
+        .interest::<{ libc::EVFILT_WRITE }>(id)
         .expect("invalid write cell")
         .arm(libc::EV_ADD, NonZeroUsize::MIN);
     let source = quota::Ledger::<()>::new(2);

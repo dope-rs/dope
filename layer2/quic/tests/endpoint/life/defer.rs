@@ -33,7 +33,7 @@ use dope_test::harness::{observe::VecCellExt as _, peer::udp::Socket, scenario::
 use std::{num::NonZero, rc::Rc, sync::Arc, time::Duration};
 
 #[test]
-fn parks_until_established() {
+fn await_ready() {
     let auth = Authority::try_default().expect("original early authority");
     let params = Authority::params().expect("cached early credit");
     let pool = Pool::new(auth.server, NonZero::<usize>::MIN);

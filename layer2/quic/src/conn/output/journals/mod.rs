@@ -111,8 +111,6 @@ impl Sent {
         pmtu: Option<pmtud::Probe>,
         amp: output::AmpSent,
     ) {
-        use output::Consumption;
-
         let included = ack.is_included();
         ack.apply(&mut conn.receive.packet_numbers);
         let number = self.pn;
@@ -138,12 +136,7 @@ impl Sent {
             .cc
             .packet_sent(bytes as u64, flight, now, probe);
         if PTO {
-            match conn.protocol.egress.recovery.probe.allowance.consume() {
-                Consumption::Exhausted | Consumption::Drained => {
-                    conn.protocol.egress.recovery.probe.epoch = None;
-                }
-                Consumption::Remaining => {}
-            }
+            conn.protocol.egress.recovery.probe.allowance.consume();
         }
         if tx.is_eliciting()
             && !conn

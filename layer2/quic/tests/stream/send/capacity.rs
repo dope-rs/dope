@@ -14,7 +14,7 @@ use dope_quic::{
 use std::time::Duration;
 
 #[test]
-fn full_terminal_cause() {
+fn fail_full() {
     for cause in [
         admit::Cause::Finished,
         admit::Cause::Reset,
@@ -26,7 +26,7 @@ fn full_terminal_cause() {
         client.streams.max_send_resident = 64;
         client.streams.send_segments = 2;
         let client = Options::try_from(client).expect("send budgets");
-        gso::Pair::try_run(
+        gso::try_run(
             config.try_build().expect("server options"),
             client,
             Duration::from_secs(5),
@@ -132,10 +132,10 @@ fn full_terminal_cause() {
 }
 
 #[test]
-fn implicit_send_capacity() {
+fn admit_peer() {
     let mut config = Config::new(1 << 20, 1 << 20, 2, 0);
     config.local = Some([0, 0]);
-    gso::Pair::try_run(
+    gso::try_run(
         config.try_build().expect("two resident slots"),
         Config::default().try_build().expect("client options"),
         Duration::from_secs(5),

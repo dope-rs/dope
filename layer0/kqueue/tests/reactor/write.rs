@@ -9,11 +9,11 @@ use dope_sys::{
 use dope_test::harness::scenario::process::Child;
 use o3::buffer::bytes::bounded::Value;
 
-use crate::common::{cancel::Context, signal::Signals};
+use crate::common::signal::Signals;
 
 #[test]
 fn adopt_epipe() {
-    type Data = socket::Pending<()>;
+    type Data = socket::Pending;
 
     if !Child::try_run("reactor::write::adopt_epipe").expect("isolated process") {
         return;
@@ -36,7 +36,7 @@ fn adopt_epipe() {
     let message = msg::Builder::new(&mut header).finish(&mut vector, &payload);
     for data in [Data::bytes(payload), Data::message(message)] {
         assert!(matches!(
-            Attempt::send::<&Context, _>(&data, accepted.as_fd()),
+            Attempt::send(&data, accepted.as_fd()),
             Attempt::Ready(Err(error)) if error.code().get() == libc::EPIPE
         ));
     }

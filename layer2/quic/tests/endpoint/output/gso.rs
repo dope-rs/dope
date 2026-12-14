@@ -3,7 +3,7 @@ use crate::common::suite::drive::{Step, WAIT, once, until, wait_for};
 use crate::common::{
     peer, recovery,
     retry::{self, BIND, ENDPOINT},
-    runtime::gso::{self, Events, Pair},
+    runtime::gso::{self, Events},
     suite::peers::tls,
 };
 use dope::core::{
@@ -25,7 +25,7 @@ use dope_test::harness::scenario::TIMEOUT;
 use std::time::Duration;
 
 #[test]
-fn groups_keep_storage() {
+fn hold_storage() {
     for (conns, varied) in [(3usize, false), (4, true), (4, false)] {
         let (signing, public) = peer::raw(0x47).expect("identity");
         let options = gso::try_options().expect("GSO options");
@@ -63,7 +63,7 @@ fn groups_keep_storage() {
                 (server, client, bound)
             };
             let remote = server.local_addr();
-            PROPAGATE.run(core, Pair { server, client }, TIMEOUT, |app| {
+            PROPAGATE.run(core, crate::GsoPair { server, client }, TIMEOUT, |app| {
                     let handles = once(app, bound, WAIT, |Step(mut peers, step)| {
                         (0..conns)
                             .map(|ordinal| {

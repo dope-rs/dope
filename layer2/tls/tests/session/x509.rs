@@ -5,7 +5,7 @@ use dope_tls::tls::client::Plan;
 use rustls::{HandshakeKind, pki_types::ServerName};
 
 #[test]
-fn clones_resume() -> impl Termination {
+fn resume_clone() -> impl Termination {
     let (roots, mut server) = Kind::trusted().expect("server identity");
     let clock = Arc::new(Clock::VALID);
     let plan = Plan::from((

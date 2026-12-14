@@ -4,10 +4,10 @@ use dope_core::dope_sys::io::{
 };
 use dope_core::{
     driver::{
-        receive::{Exhausted, Stale, credit::Arm},
+        receive::{Stale, credit::Arm},
         result, route,
     },
-    io::{event::Retryable, transfer},
+    io::{event, transfer},
 };
 use o3::{base::num::bounded, depot::queue::tagged::entry, mem::rc};
 
@@ -74,16 +74,8 @@ pub enum Completion<'d, R = ()> {
 pub struct Buffered<'d>(
     pub(crate) route::Erased<'d, kind::Recv>,
     pub(crate) Flow,
-    pub(crate) Deferred<'d>,
+    pub(crate) event::Control<'d>,
 );
-
-pub(crate) enum Deferred<'d> {
-    Eof,
-    Cancelled,
-    Exhausted(Exhausted<'d>),
-    Starved(Retryable),
-    Failed(dope_core::Errno),
-}
 
 #[must_use = "observed receive data must be delivered, deferred, or dropped"]
 pub struct Data<'d, R = ()> {

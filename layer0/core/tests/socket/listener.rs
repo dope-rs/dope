@@ -1,3 +1,4 @@
+use crate::common::UDP_CFG;
 use std::{net::TcpStream, os::unix::net::UnixStream};
 
 use dope_core::{
@@ -6,14 +7,11 @@ use dope_core::{
 };
 use dope_test::harness::{Executor, support::file::Directory};
 
-use dope_test::setup::profile;
-
 #[test]
-fn adopts_known_listener() {
+fn adopt_tcp() {
     let listener = Listener::bind(([127, 0, 0, 1], 0).into()).expect("listener");
     let local = listener.local_addr();
-    let config = settings::Config::for_profile::<profile::Datagram<2, 8>>();
-    Executor::audit::<route::Route, 0, ()>(config, [], |core, _, _| {
+    Executor::audit::<route::Route, 0, ()>(UDP_CFG, [], |core, _, _| {
         let driver = core.split().1;
         let (listener, address) =
             Install::adopt_bound(driver.context(), listener).expect("install listener");
@@ -24,14 +22,13 @@ fn adopts_known_listener() {
 }
 
 #[test]
-fn adopts_unix_listener() {
+fn adopt_unix() {
     let root = Directory::try_new("adopt", Result::unwrap).expect("socket directory");
     let path = root.path().join("listen");
     let bound = Unix::from_path(&path).expect("Unix address");
     let listener = bound.listen().expect("listener");
     assert!(listener.local_addr() == bound);
-    let config = settings::Config::for_profile::<profile::Datagram<2, 8>>();
-    Executor::audit::<route::Route, 0, ()>(config, [], |core, _, _| {
+    Executor::audit::<route::Route, 0, ()>(UDP_CFG, [], |core, _, _| {
         let driver = core.split().1;
         let (listener, address) =
             Install::adopt_bound(driver.context(), listener).expect("install listener");
@@ -43,7 +40,7 @@ fn adopts_unix_listener() {
 }
 
 #[test]
-fn listener_replacement() {
+fn rebind_slot() {
     use crate::common::{
         driver::{
             Native as _,
@@ -67,8 +64,7 @@ fn listener_replacement() {
     use std::{cell::Cell, io::Read as _, time::Duration};
 
     type Accept = KeyTag<0, kind::Accept>;
-    let config = settings::Config::for_profile::<profile::Datagram<2, 8>>()
-        .with_files(settings::FileSlots::fixed::<2, 1>());
+    let config = UDP_CFG.with_files(settings::FileSlots::fixed::<2, 1>());
     let timeout = Duration::from_secs(2);
     let listener = Listener::bind(crate::common::LOCALHOST).expect("listener");
     let addr = listener.local_addr();
@@ -76,24 +72,17 @@ fn listener_replacement() {
     let refused = Listener::bind(crate::common::LOCALHOST).expect("refused listener");
     Join::scope(
         move || {
-            let mut reports = Reports::new(config, [Accept::ROUTE]);
-            Executor((), config)
-                .try_run(&mut reports, move |core, _: &mut (), _| {
-                    let driver = core.driver();
-                    let full = Install::bind_udp(
-                        driver,
-                        crate::common::LOCALHOST,
-                        crate::common::DATAGRAM,
-                    )
-                    .expect("occupy outbound slot");
-                    assert!(matches!(
-                        Install::adopt_bound(driver, refused),
-                        Err(install::Error::Slot(slot::Error::Capacity { available: 0 }))
-                    ));
-                    drop(full);
-                })
-                .expect("refused generation");
-            reports.assert_empty();
+            Executor::audit(config, [Accept::ROUTE], move |core, _: &mut (), _| {
+                let driver = core.driver();
+                let full =
+                    Install::bind_udp(driver, crate::common::LOCALHOST, crate::common::DATAGRAM)
+                        .expect("occupy outbound slot");
+                assert!(matches!(
+                    Install::adopt_bound(driver, refused),
+                    Err(install::Error::Slot(slot::Error::Capacity { available: 0 }))
+                ));
+                drop(full);
+            });
         },
         STACK,
         |join| join.finish(),

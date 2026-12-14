@@ -1,7 +1,13 @@
+use dope::manifold::timing::Throughput;
 use dope_core::driver::{
     schedule, settings,
     settings::{QueueLayout, Receive, Schedule},
 };
+
+use dope_test::harness::Executor;
+
+pub const THROUGHPUT: Executor<()> = Executor((), settings::Config::for_profile::<Throughput>());
+pub const TASKS: Executor<()> = Executor((), settings::Config::for_profile::<Tasks>());
 
 pub struct Tasks;
 

@@ -3,8 +3,7 @@ use dope_core::{
         complete::flags::Flow,
         event::{self, kind},
     },
-    io::event::Entry,
-    io::event::Selected,
+    io::event::{Control, Entry, Selected},
 };
 use std::{
     cell::Cell, marker::PhantomData, mem::MaybeUninit, net::SocketAddr, ops::ControlFlow, pin::Pin,
@@ -71,7 +70,7 @@ impl<Q: executor::Startup, R: event::Report<Event = common::Reported>> Quiesce
 pub const FIRST: Index = <Index as num::raw::Word>::ZERO;
 
 pub const SYNC_CLOSE: bool = {
-    use dope_core::dope_sys::engine::raw::Native as _;
+    use dope_core::dope_sys::engine::Native as _;
     Backend::SYNC_CLOSE
 };
 
@@ -165,7 +164,9 @@ impl<'d, const N: usize> executor::Observer<'d> for Received<'_, 'd, N> {
                 assert!(this.buffer.replace(Some(data)).is_none());
                 this.count.set(this.count.get() + 1);
             }
-            Selected::RecvExhausted(member) => {
+            Selected::RecvControl(member)
+                if matches!(member.get().data(), Control::Exhausted(_)) =>
+            {
                 assert_eq!(member.get().flow(), Flow::Last);
             }
             other => return ControlFlow::Break(other.dispatch()),
@@ -327,16 +328,15 @@ impl<'d> executor::Observer<'d> for Datagrams<'_, 'd> {
                         .is_none()
                 );
             }
-            Selected::RecvCancelled(member) => {
-                assert!(this.flight.matches(member.get().token()));
-                assert_eq!(member.get().flow(), Flow::Last);
-                assert_eq!(this.sequence.get(), this.receives);
-                assert!(!this.finished.replace(true));
-            }
-            Selected::RecvExhausted(member) => {
-                assert!(this.flight.matches(member.get().token()));
-                assert_eq!(member.get().flow(), Flow::Last);
-                assert!(this.sequence.get() + 1 >= this.receives);
+            Selected::RecvControl(member) => {
+                let done = member.get();
+                match done.data() {
+                    Control::Cancelled => assert_eq!(this.sequence.get(), this.receives),
+                    Control::Exhausted(_) => assert!(this.sequence.get() + 1 >= this.receives),
+                    _ => return ControlFlow::Break(member.dispatch()),
+                }
+                assert!(this.flight.matches(done.token()));
+                assert_eq!(done.flow(), Flow::Last);
                 assert!(!this.finished.replace(true));
             }
             other => return ControlFlow::Break(other.dispatch()),
@@ -366,7 +366,9 @@ impl<'d> executor::Observer<'d> for Retired<'_, 'd> {
         Self: 'i,
     {
         let member = match event.select() {
-            Selected::RecvCancelled(member) => member,
+            Selected::RecvControl(member) if matches!(member.get().data(), Control::Cancelled) => {
+                member
+            }
             other => return ControlFlow::Break(other.dispatch()),
         };
         let token = member.get().token();
@@ -552,7 +554,9 @@ impl<'d> executor::Observer<'d> for CancelQueue<'_, 'd> {
         Self: 'i,
     {
         let member = match event.select() {
-            Selected::RecvCancelled(member) => member,
+            Selected::RecvControl(member) if matches!(member.get().data(), Control::Cancelled) => {
+                member
+            }
             other => return ControlFlow::Break(other.dispatch()),
         };
         let token = member.get().token();

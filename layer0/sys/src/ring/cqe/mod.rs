@@ -12,7 +12,7 @@ use outcome::Outcome;
 
 type Value = bounded::raw::U32<0, { i32::MAX as u32 }>;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 #[repr(C, align(8))]
 pub struct Cqe<T> {
     user_data: u64,

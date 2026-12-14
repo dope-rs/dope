@@ -24,7 +24,7 @@ use dope_test::harness::{
 use dope_test::turn;
 
 #[test]
-fn keeps_write_failure() {
+fn fail_write() {
     let rejected = LocalGate::new();
     let wire = wire::Probe::new(Mode::FailOnEof);
     let setup =
@@ -51,7 +51,7 @@ fn keeps_write_failure() {
 }
 
 #[test]
-fn app_failure_wins() {
+fn prefer_app() {
     fn check<const N: usize>(mode: Mode, request: &[u8]) {
         assert_eq!(
             exchange::<N>(Ingress::Fail, mode, request, b""),
@@ -118,7 +118,7 @@ fn exchange<const COUNT: usize>(
 }
 
 #[test]
-fn keeps_accept_failure() {
+fn fail_accept() {
     let wire = wire::Probe::new(Mode::CleanOnData);
     let cause = receive::Failure::ParseCapacity;
     let setup =
@@ -146,7 +146,7 @@ fn keeps_accept_failure() {
 }
 
 #[test]
-fn drains_scoped_tail() {
+fn drain_tail() {
     let wire = wire::Probe::new(Mode::FailOnData { closing: false });
     let setup =
         Listener::<receive::Delivery<receive::Scoped, false, false>>::new::<4>(Default::default());
@@ -186,7 +186,7 @@ fn drains_scoped_tail() {
 }
 
 #[test]
-fn sends_control_first() {
+fn send_ctrl() {
     let request = b"application abort";
     for closing in [None, Some(Fault::Closing)] {
         let mode = Mode::FailOnData {
@@ -207,7 +207,7 @@ fn sends_control_first() {
 }
 
 #[test]
-fn abandons_stalled_control() {
+fn drop_stalled() {
     let request = b"stalled terminal control";
     assert_eq!(
         exchange::<4>(Ingress::Close, Mode::StallOnData, request, b""),
@@ -221,7 +221,7 @@ fn abandons_stalled_control() {
 }
 
 #[test]
-fn rejects_terminal_send() {
+fn reject_send() {
     use crate::common::{manifold::listener::terminal::Pressure, scenario::case::Failure};
     use dope_core::{
         Errno,

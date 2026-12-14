@@ -7,9 +7,4 @@ pub trait Context: Copy {
     type Datagram: Copy;
     type Peer: Copy;
     type Flow: Copy + Eq;
-    type Operation: Copy;
-
-    const ACCEPT: Self::Operation;
-    const RECV: Self::Operation;
-    const MESSAGE: Self::Operation;
 }

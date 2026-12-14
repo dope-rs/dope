@@ -43,7 +43,7 @@ fn one_slot() -> settings::Config {
 }
 
 #[test]
-fn binds_concurrently() {
+fn share_bind() {
     let errors = Cell::new(Vec::new());
     let received = Gate::new();
     let in_use = dope_core::Errno::try_from(libc::EADDRINUSE).expect("errno");
@@ -146,7 +146,7 @@ fn idle<'env: 'd, 'd, const ID: u8>(
 }
 
 #[test]
-fn finish_reuses_slot() {
+fn reuse_slot() {
     let errors = Cell::new(Vec::new());
     let received = Gate::new();
     let normal = Duration::from_secs(2);

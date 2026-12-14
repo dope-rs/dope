@@ -18,7 +18,7 @@ use std::{cell::Cell, mem, pin::pin, ptr, rc::Rc, task::Poll, time::Duration};
 const SHUTDOWN: Duration = Duration::from_secs(2);
 
 #[test]
-fn pending_drop_pins() {
+fn pin_on_drop() {
     Executor((), Config::for_profile::<Throughput>())
         .try_clean::<()>(|core, (), seed| {
             let drops = Cell::new(0);
@@ -49,7 +49,7 @@ fn pending_drop_pins() {
 }
 
 #[test]
-fn rejected_keeps_owner() {
+fn keep_owner() {
     Executor((), Config::for_profile::<Throughput>())
         .try_clean::<()>(|core, (), seed| {
             let previous = Cell::new(0);
@@ -99,7 +99,7 @@ fn rejected_keeps_owner() {
 }
 
 #[test]
-fn reclaims_forgotten() {
+fn reclaim_leak() {
     Executor((), Config::for_profile::<Throughput>())
         .try_clean::<()>(|core, (), seed| {
             let pending = Cell::new(0);
@@ -127,7 +127,7 @@ fn reclaims_forgotten() {
 }
 
 #[test]
-fn ready_lease_reuse() {
+fn reuse_lease() {
     Executor((), Config::for_profile::<Throughput>())
         .try_clean::<()>(|core, (), seed| {
             let dref = core.driver().driver_ref();
@@ -162,7 +162,7 @@ fn ready_lease_reuse() {
 }
 
 #[test]
-fn retains_rejected_outcome() {
+fn keep_refusal() {
     Executor((), Config::for_profile::<Throughput>())
         .try_clean::<()>(|core, (), seed| {
             let source =

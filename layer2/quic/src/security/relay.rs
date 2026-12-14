@@ -8,7 +8,7 @@ use o3::base::marker::ThreadBound;
 use subtle::ConstantTimeEq as _;
 use zeroize::{Zeroize as _, Zeroizing};
 
-use crate::security::{crypto::Context, secrets};
+use crate::security::{crypto::sha256::Context, secrets};
 
 const BODY_LEN: usize = 15;
 const WIRE_LEN: usize = BODY_LEN + secrets::TOKEN_TAG_LEN;
@@ -157,7 +157,8 @@ impl Key {
     }
 
     fn tag(&self, ticket: &Ticket, original: net::SocketAddr) -> [u8; secrets::TOKEN_TAG_LEN] {
-        let mut ctx = Context::new(&self.secret);
+        let mut slot = MaybeUninit::uninit();
+        let mut ctx = Context::new(&mut slot, &self.secret);
         ctx.update(b"qrelayreturn-v1");
         ctx.update(&ticket.0[..BODY_LEN]);
         ctx.update(&secrets::encode_socket_addr(original));

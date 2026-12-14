@@ -1,9 +1,12 @@
-use crate::conn::stream::resident::slot::store::recv::map::{Side, sealed::publish, views};
+use crate::conn::stream::resident::slot::store::recv::map::{sealed::publish, views};
 use crate::conn::{
     self,
     stream::{
-        event::queue::{self, readable},
-        resident::slot::{self, store::recv},
+        event::queue,
+        resident::slot::{
+            self,
+            store::{self, recv},
+        },
         state::{State, resident::scopes},
     },
     wire::ingress::frames::record::{self, sources},
@@ -29,7 +32,7 @@ pub(super) struct Bound<'table, 'body, B: Recv> {
 
 pub(super) struct Pending<'a, 'id, 'body, B: Recv, V> {
     pub(super) table: scopes::Scope<'a, 'id>,
-    pub(super) storage: &'a mut slot::Table<Side, recv::Entry<B>, Option<readable::Handle>>,
+    pub(super) storage: &'a mut store::Pool<recv::Entry<B>>,
     pub(super) values: Rows<'a, 'a, Bound<'id, 'body, B>, V>,
 }
 
@@ -83,7 +86,7 @@ impl Storage {
             let body = records.body();
             let mut pending = Pending {
                 table: registry.scope(seed),
-                storage: &mut map.core.storage,
+                storage: &mut map.core,
                 values: Rows::new(&mut self.block, records.source()),
             };
             let mut slots = 0;
@@ -208,7 +211,7 @@ impl<'id, B: Recv, V> Pending<'_, 'id, '_, B, V> {
         for bound in self.values {
             if let Entry::Vacant(resident) = bound.resident {
                 table.remove(resident);
-                slot::Occupied::new(self.storage, bound.index).vacate();
+                store::Occupied::new(self.storage, bound.index).vacate();
             }
         }
     }

@@ -8,17 +8,17 @@ use crate::common::suite::peers::packet::{
 use crate::common::{
     peer::Config,
     runtime::{gso, relay},
-    suite::peers::config::Parameters as _,
+    suite::peers::config,
 };
 use dope_quic::runtime::receive;
-use dope_quic::{conn::life::options::Options, wire::stream::Id};
+use dope_quic::wire::stream::Id;
 use dope_test::alloc::Tracker;
 use std::time::Duration;
 
 #[test]
-fn first_state() {
+fn start_strm() {
     let config = Config::default();
-    gso::Pair::try_run(
+    gso::try_run(
         config.try_build().expect("server options"),
         config.try_build().expect("client options"),
         Duration::from_secs(5),
@@ -38,9 +38,9 @@ fn first_state() {
 }
 
 #[test]
-fn delayed_ack() {
+fn delay_ack() {
     relay::Events::try_run::<receive::Adaptive>(
-        Options::try_send().expect("send options"),
+        config::uni(1 << 20, 8).expect("send options"),
         Duration::from_secs(5),
         |app, peer, socket, remote, handle, buffer, bound| {
             let (victim, anchor) = once(app, bound, WAIT, |Step(mut endpoint, step)| {

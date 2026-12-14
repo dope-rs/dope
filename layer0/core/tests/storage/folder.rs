@@ -9,7 +9,7 @@ use dope_test::alloc::Tracker;
 use fd::{AsFd as _, AsRawFd as _};
 
 #[test]
-fn copies_unix_path() {
+fn copy_path() {
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
 
     use fs::path::CStrExt as _;
@@ -20,7 +20,7 @@ fn copies_unix_path() {
 }
 
 #[test]
-fn directory_open() {
+fn open_dir() {
     assert!(matches!(
         fs::Dir::open("bad\0path"),
         Err(fs::open::Error::Path(fs::path::Error::Nul { position: 3 }))
@@ -49,7 +49,7 @@ fn directory_open() {
 }
 
 #[test]
-fn relative_stop_priority() {
+fn stop_first() {
     use fs::path::{Error, Relative};
 
     let parse = Relative::parse_until::<b'%'>;
@@ -67,7 +67,7 @@ fn relative_stop_priority() {
 }
 
 #[test]
-fn relative_admission() {
+fn check_paths() {
     use fs::path::{Component, Error, Relative, RelativeOpenError};
 
     for (bytes, error) in [
@@ -128,7 +128,7 @@ fn relative_admission() {
 }
 
 #[test]
-fn paths_retain_dir() {
+fn keep_dir() {
     use fs::path;
 
     let (fd, name) = {

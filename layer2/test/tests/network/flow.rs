@@ -7,7 +7,7 @@ use dope_test::quic::{
 use o3::alloc;
 
 #[test]
-fn shape_bounds() {
+fn bound_shape() {
     use ShapeError::{Bytes, Count, Flows, Payload, PerFlow};
 
     let flows = usize::MAX;
@@ -33,7 +33,7 @@ fn shape_bounds() {
 }
 
 #[test]
-fn encoding_bounds() {
+fn bound_wire() {
     let scenario = Datagram::try_new(1, 1, 17).expect("valid scenario");
     let mut payload = [0; 17];
     scenario.encode(0, 0, &mut payload).expect("exact buffer");
@@ -63,7 +63,7 @@ fn encoding_bounds() {
 }
 
 #[test]
-fn complete_once() -> Result<(), EncodeError> {
+fn deliver_once() -> Result<(), EncodeError> {
     for (flows, count, size, start) in [(2, 3, 32, 0), (1, 65, HEADER_BYTES, 63)] {
         let scenario = Datagram::try_new(flows, count, size).expect("valid scenario");
         let mut oracle = Oracle::new(scenario);
@@ -94,7 +94,7 @@ fn complete_once() -> Result<(), EncodeError> {
 }
 
 #[test]
-fn flow_state_is_disjoint() -> Result<(), EncodeError> {
+fn split_flows() -> Result<(), EncodeError> {
     let scenario = Datagram::try_new(2, 3, 24).expect("valid scenario");
     let mut payload = scenario.try_payload(0, 0)?;
     let (first, _) = FlowOracle::bind(scenario, &payload).expect("first flow");
@@ -121,7 +121,7 @@ fn flow_state_is_disjoint() -> Result<(), EncodeError> {
 }
 
 #[test]
-fn missing_keeps_flow() -> Result<(), EncodeError> {
+fn keep_missing() -> Result<(), EncodeError> {
     let scenario = Datagram::try_new(2, 65, HEADER_BYTES).expect("valid scenario");
     let mut payload = scenario.try_payload(1, 63)?;
     let (mut oracle, _) = FlowOracle::bind(scenario, &payload).expect("out-of-order payload");
@@ -137,7 +137,7 @@ fn missing_keeps_flow() -> Result<(), EncodeError> {
 }
 
 #[test]
-fn transport_conservation() -> Result<(), net::Violation> {
+fn count_gso() -> Result<(), net::Violation> {
     use net::{Outcome::Sent, Violation::*};
     assert!(!Lane::Plain.is_gso());
     assert!(Lane::Gso.is_gso());
@@ -187,7 +187,7 @@ fn transport_conservation() -> Result<(), net::Violation> {
 }
 
 #[test]
-fn keeps_transport_bounds() -> Result<(), net::Violation> {
+fn bound_total() -> Result<(), net::Violation> {
     use net::{Outcome, Violation::*};
     let mut oracle = net::Oracle::default();
     let current = usize::MAX - 1;

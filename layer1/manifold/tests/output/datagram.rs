@@ -28,7 +28,7 @@ use o3::base::num::Epoch;
 type Config = plan::Config;
 
 #[test]
-fn send_bounds_progress() {
+fn bound_send() {
     assert!(matches!(
         Config::new(0, 1, 1),
         Err(ConfigError::DatagramPendingZero)
@@ -49,7 +49,7 @@ fn send_bounds_progress() {
 }
 
 #[test]
-fn shares_one_credit() {
+fn share_credit() {
     let errors = Cell::new(Vec::new());
     let peer = udp::Socket::bind((net::Ipv4Addr::LOCALHOST, 0).into()).expect("peer socket");
     peer.nonblock(true);

@@ -1,6 +1,7 @@
 use dope_core::executor::root::Runner as _;
 
 use crate::common::{
+    UDP_CFG,
     driver::{Datagrams, Native as _, Retired},
     wake::Seen,
 };
@@ -26,7 +27,7 @@ use {
 };
 
 #[test]
-fn keeps_next_datagram() {
+fn keep_next() {
     type Route = KeyTag<7>;
     let config = settings::Config::for_profile::<profile::Datagram<3, 8>>();
     Executor::audit(config, [crate::common::FRAMEWORK], |core, _: &mut (), _| {
@@ -118,11 +119,10 @@ fn keeps_next_datagram() {
 }
 
 #[test]
-fn retires_routed() {
+fn retire_route() {
     type Route = KeyTag<7>;
-    let config = settings::Config::for_profile::<profile::Datagram<2, 8>>();
-    let mut reports = Reports::new(config, [crate::common::FRAMEWORK]);
-    Executor((), config)
+    let mut reports = Reports::new(UDP_CFG, [crate::common::FRAMEWORK]);
+    Executor((), UDP_CFG)
         .try_run(&mut reports, |core, _: &mut (), _| {
             let driver = core.driver();
             let (socket, _) = Install::bind_udp(

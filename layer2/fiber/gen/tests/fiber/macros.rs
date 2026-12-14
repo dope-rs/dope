@@ -29,7 +29,7 @@ async fn sum_repeated<'d>() -> usize {
 }
 
 #[test]
-fn lifecycle_counts() -> Result<(), String> {
+fn calls_once() -> Result<(), String> {
     Executor((), native::CONFIG).try_run(&mut native::Report, |session, _: &mut (), _| {
         for drive in [true, false] {
             let calls: [Counts; 3] = Default::default();
@@ -67,7 +67,7 @@ fn lifecycle_counts() -> Result<(), String> {
 }
 
 #[test]
-fn shared_budgets() -> Result<(), String> {
+fn split_budget() -> Result<(), String> {
     Executor((), native::CONFIG).try_run(&mut native::Report, |session, _: &mut (), _| {
         let first = [const { Cell::new(None) }; 3];
         let app = Dispatcher::new(first.each_ref());
@@ -85,7 +85,7 @@ fn shared_budgets() -> Result<(), String> {
 }
 
 #[test]
-fn routes_active_owners() {
+fn route_active() {
     let result =
         Executor((), native::CONFIG).try_run(&mut native::Report, |session, _: &mut (), _| {
             let driver = session.driver().driver_ref();

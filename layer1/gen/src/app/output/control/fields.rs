@@ -6,35 +6,32 @@ use crate::{
     },
     failure::App,
 };
+use proc_macro2::TokenStream;
 
 pub(super) fn emit(
-    spec: &Spec,
+    spec: &Spec<'_>,
     helper: &syn::Ident,
     seal: &syn::Ident,
     root: &syn::Ident,
-    project: bool,
     view: &syn::Ident,
-    values: &proc_macro2::TokenStream,
-) -> Result<(proc_macro2::TokenStream, proc_macro2::TokenStream), Failure> {
-    let name = &spec.name;
+) -> Result<(TokenStream, TokenStream, TokenStream), Failure> {
+    let name = &spec.input.ident;
+    let project = spec.project;
     let core = &spec.core;
     let lifetime = spec.brand.lifetime();
-    let args = spec.generics.split_for_impl().1;
+    let args = spec.input.generics.split_for_impl().1;
     let step = spec.brand.fresh("__coordinate_step");
-    let mut generics = spec.brand.generics(&spec.generics);
+    let mut generics = spec.brand.generics(&spec.input.generics);
     generics.params.insert(0, syn::parse_quote!(#step));
-    generics
-        .make_where_clause()
+    let clause = generics.make_where_clause();
+    clause
         .predicates
         .push(syn::parse_quote! { #lifetime: #step });
-    generics
-        .make_where_clause()
-        .predicates
-        .extend(members::iter(spec).map(|member| member.bound(core, lifetime, &step)));
+    let (fields, mut values) = members::emit(spec, view, &step, clause);
+    values.extend(quote::quote!(#root: #seal::new()));
     let params = generics.params.iter();
     let clause = &generics.where_clause;
     let (head, typeargs, _) = generics.split_for_impl();
-    let fields = members::iter(spec).map(|member| member.declaration(core, lifetime, &step));
 
     let mut mode = None;
     let coord = spec.coordinate.then(|| {
@@ -57,7 +54,7 @@ pub(super) fn emit(
         }
 
         pub struct #helper<#(#params,)* #mode> #clause {
-            #(pub #fields,)*
+            #fields
             #coord
             #root: #seal::Seal<#name #args>,
         }
@@ -94,7 +91,7 @@ pub(super) fn emit(
         });
     }
     if !spec.coordinate {
-        return Ok((quote::quote! {}, decl));
+        return Ok((TokenStream::new(), decl, values));
     }
 
     decl.extend(quote::quote! {
@@ -141,7 +138,7 @@ pub(super) fn emit(
                 <super::#name #args as #core::control::Fields<#step, #lifetime>>::View;
         }
     };
-    Ok((alias, decl))
+    Ok((alias, decl, values))
 }
 
 fn check_path(path: &syn::Path) -> Result<(), Failure> {

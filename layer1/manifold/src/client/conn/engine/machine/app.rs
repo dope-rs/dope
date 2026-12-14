@@ -75,22 +75,23 @@ where
         'd: 'driver + 'turn,
         Self: 'i,
     {
-        if app.as_ref().get_ref().peers.state.shutdown.is_open()
-            && let Some(proof) = <S as Cycle<'w, 'd, Bundle<ID, N, S, E, X, F>>>::PREPARE
-        {
-            let fields = app.as_mut().project();
-            let peers = fields.peers;
-            Cycle::prepare(
-                &mut peers.state.controller,
-                proof,
-                fields.discovery,
-                (&mut peers.links, &mut peers.state.app),
-                &*fields.drive,
-                turn.reborrow(),
-                driver.context().state_token(),
-            );
+        if app.as_ref().get_ref().peers.state.shutdown.is_open() {
+            if let Some(proof) = <S as Cycle<'w, 'd, Bundle<ID, N, S, E, X, F>>>::PREPARE {
+                let fields = app.as_mut().project();
+                let peers = fields.peers;
+                Cycle::prepare(
+                    &mut peers.state.controller,
+                    proof,
+                    fields.discovery,
+                    (&mut peers.links, &mut peers.state.app),
+                    &*fields.drive,
+                    turn.reborrow(),
+                    driver.context().state_token(),
+                );
+            }
+        } else {
+            shutdown::Drain::drain(app.as_mut(), turn.reborrow(), driver);
         }
-        shutdown::Drain::drain(app.as_mut(), turn.reborrow(), &mut *driver);
         let mut fields = app.project();
         if let Some(owner) = fields.peers.state.app.maintenance() {
             owner.park(Park {
@@ -201,11 +202,7 @@ where
         let work = turn.reborrow();
         match event.select() {
             Selected::RecvData(m) => peers.data(drive.target(), m, work, driver),
-            Selected::RecvEof(m) => peers.control(drive.target(), m, work, driver),
-            Selected::RecvCancelled(m) => peers.control(drive.target(), m, work, driver),
-            Selected::RecvStarved(m) => peers.control(drive.target(), m, work, driver),
-            Selected::RecvExhausted(m) => peers.control(drive.target(), m, work, driver),
-            Selected::RecvFailed(m) => peers.control(drive.target(), m, work, driver),
+            Selected::RecvControl(m) => peers.control(drive.target(), m, work, driver),
             Selected::Send(m) => {
                 if let Some(side) = side
                     && !primary.contains(m.get().token().slot())

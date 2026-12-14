@@ -14,7 +14,7 @@ use dope_tls::{
 };
 
 #[test]
-fn rejects_reentry() {
+fn bar_reentry() {
     let config = Arc::new(
         Identity::from_seed(&[11; 32])
             .expect("server identity")

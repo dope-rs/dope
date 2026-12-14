@@ -1,10 +1,10 @@
-use dope::{core::driver::settings::Config, manifold::timing::Throughput};
+use crate::common::runtime::profile::THROUGHPUT;
 use dope_fiber::reply::{
     recv::Accepted,
     store::{LaneIndex, Pending, Push},
     usage::{Acquire, Capacity, InsertError, Resource},
 };
-use dope_test::{harness::Executor, reclaim::Events};
+use dope_test::reclaim::Events;
 use o3::base::cell::region;
 use std::task::Poll;
 
@@ -14,7 +14,7 @@ use crate::common::storage::replies::{
 };
 
 #[test]
-fn deferral_holds_credit() {
+fn hold_credit() {
     let failures = Drops::new();
     let values = Drops::new();
     region::Seed::scope(&mut (), |seed, ()| {
@@ -54,10 +54,10 @@ fn deferral_holds_credit() {
 }
 
 #[test]
-fn terminal_follows_values() {
+fn drain_first() {
     let drops = &Drops::new();
     let mut reports = Events(Vec::with_capacity(1));
-    Executor((), Config::for_profile::<Throughput>())
+    THROUGHPUT
         .try_run(&mut reports, |session, _: &mut (), seed| {
             let (token, issue) = session.driver().regions_mut();
             let limit = 2 * SCALAR.len() + 1;

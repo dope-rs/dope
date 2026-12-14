@@ -18,7 +18,6 @@ use dope::net::tcp::Tcp;
 use dope::runtime::random::HashState;
 use dope_fiber::net::server::{Listener, Plan};
 use dope_test::harness::{Executor, peer};
-use dope_test::reclaim::Reports;
 
 use crate::common::state;
 use o3::buffer::write::consume::Consume as _;
@@ -30,17 +29,18 @@ fn run_client(socket: &peer::Stream<'_>, pubkey: [u8; 32]) -> Vec<u8> {
     peer.tls
         .refresh_traffic_keys()
         .expect("refresh client traffic keys");
-    let mut wire = peer.seal(FIRST).expect("first TLS record");
-    wire.extend_from_slice(&peer.seal(SECOND).expect("second TLS record"));
+    let mut wire = Vec::new();
+    peer.seal(FIRST, &mut wire).expect("first TLS record");
+    peer.seal(SECOND, &mut wire).expect("second TLS record");
     for _ in 0..TAIL_RECORDS {
-        wire.extend_from_slice(&peer.seal(b"x").expect("retained TLS tail"));
+        peer.seal(b"x", &mut wire).expect("retained TLS tail");
     }
     peer.socket.write_all(&wire).expect("write TLS records");
     peer.try_recv().expect("receive TLS reply")
 }
 
 #[test]
-fn records_share_cursors() {
+fn share_cursor() {
     {
         let (end, pubkey) = Peer::try_server().expect("TLS fixture initialization");
         let bound = Peer::bind().expect("reserve TLS listener");
@@ -50,11 +50,15 @@ fn records_share_cursors() {
         let config = Needs::from_tree(&plan)
             .and_then(|needs| needs.resolve::<Balanced>())
             .expect("listener configuration");
-        let mut reports = Reports::<1>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-        Executor((),config.with_queues(state::QUEUES)).try_run(&mut reports, |core, domains, seed| {
+        Executor::audit(
+            config.with_queues(state::QUEUES),
+            [<FrameworkTag<kind::Any> as Tag>::ROUTE],
+            |core, domains, seed| {
                 let route = seed.split().1.split().1.rank::<0>();
                 let hash = HashState::new(core.driver(), listener::Domain::DEFAULT);
-                let store = plan.try_build(core.driver().storage()).expect("listener port must initialize");
+                let store = plan
+                    .try_build(core.driver().storage())
+                    .expect("listener port must initialize");
                 let Ok(wire) = owner.bind(end);
                 let config = Peer::config(bound, MAX_CONNECTIONS, wire);
                 let addr = config.bound.local_addr();
@@ -64,10 +68,15 @@ fn records_share_cursors() {
                     &store,
                     config,
                     |cause| rejected.push(cause),
-                    hash, &watch, core.driver(),(route,domains)).expect("TLS listener must be adopted");
-                    {
-                        let accept = pool.handle();
-                        peer::Peer::at(addr).with(move |socket| run_client(socket, pubkey), |client| {
+                    hash,
+                    &watch,
+                    core.driver(),
+                    (route, domains),
+                )
+                .expect("TLS listener must be adopted");
+                {
+                    let accept = pool.handle();
+                    peer::Peer::at(addr).with(move |socket| run_client(socket, pubkey), |client| {
                         let data = PROPAGATE.run(core, App { pool }, TIMEOUT, |app| {
                                 let stream = app.drive((), dope_fiber::fiber!('_ => async move {
                                     accept.accept().await
@@ -104,9 +113,9 @@ fn records_share_cursors() {
                         let reply = (client.finish()).expect("finish TLS client");
                         assert_eq!(reply, b"!");
                         }).expect("spawn TLS client");
-                    }
+                }
                 assert!(rejected.is_empty(), "TLS open failed");
-            }).expect("listener port storage");
-        reports.assert_empty();
+            },
+        );
     }
 }

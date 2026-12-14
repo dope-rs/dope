@@ -112,7 +112,7 @@ where
         let bridge = core.endpoint.handler();
         if bridge.table.has_events()
             || ((P::DATAGRAMS == Delivery::Pull || P::STREAMS == Delivery::Pull)
-                && !core.endpoint.mux.state.table.registry.entries.state()[mux::APPLICATION_QUEUE]
+                && !core.endpoint.mux.state.table.entries.state()[mux::APPLICATION_QUEUE]
                     .is_empty())
         {
             return ControlFlow::Break(());

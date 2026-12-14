@@ -16,8 +16,8 @@ use dope_sys::{
 use o3::{base::num::Step, depot};
 
 use crate::{
-    Control, Errno, Fifo, Poll, accept, complete, error, fast, file, gso, kernel, num, option,
-    permit, pipe, record, socket, sq, submit, types,
+    Control, Errno, Fifo, accept, complete, error, fast, file, gso, kernel, num, option, permit,
+    pipe, record, socket, sq, submit, types,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -183,15 +183,13 @@ impl socket::Prepare for Backend {
 }
 
 impl submit::Control for Backend {
-    type Target = sq::Fixed;
     type Owned<T: complete::Token> = sq::Owned<T>;
-    type Poll<'a, T: complete::Token> = Poll<'a, T>;
 
     fn nop<T: complete::Token>(complete: T) -> Self::Owned<T> {
         sq::Entry::new(sq::Entry::NOP, sq::Descriptor::File(-1)).user_data(complete)
     }
 
-    fn close<T: complete::Token>(slot: Self::Target, complete: T) -> Self::Owned<T> {
+    fn close<T: complete::Token>(slot: submit::Slot, complete: T) -> Self::Owned<T> {
         use crate::reactor::op::files;
 
         let mut entry = sq::Entry::new(files::CLOSE, sq::Descriptor::File(0));
@@ -199,7 +197,7 @@ impl submit::Control for Backend {
         entry.user_data(complete)
     }
 
-    fn shutdown<T: complete::Token>(slot: Self::Target, complete: T) -> Self::Owned<T> {
+    fn shutdown<T: complete::Token>(slot: submit::Slot, complete: T) -> Self::Owned<T> {
         use crate::reactor::op::sockets;
 
         sockets::shutdown(sq::Descriptor::Fixed(slot), socket::How::BOTH)

@@ -1,6 +1,6 @@
 use crate::conn::output::control;
 use crate::conn::stream::resident::slot;
-use crate::conn::stream::resident::slot::store::recv;
+use crate::conn::stream::resident::slot::store::recv::{self, state::Signal};
 use crate::stream;
 use std::marker::PhantomData;
 
@@ -25,7 +25,7 @@ impl<B: stream::Recv> slot::Recycle for Recycle<'_, B> {
     type Value = recv::Entry<B>;
 
     fn recycle(self, value: &mut Self::Value) {
-        value.retire(self.control);
+        value.state.replace(self.control, Signal::Limit(None));
         value.buffer.next = 0;
         value.state.recycle();
     }

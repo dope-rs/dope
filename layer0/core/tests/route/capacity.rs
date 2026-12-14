@@ -5,7 +5,7 @@ use dope_core::driver::{
 };
 
 #[test]
-fn reports_scale_product() {
+fn size_product() {
     let cap = conn::Capacity::fixed::<2>();
     let observed = Capacity::connections::<{ usize::MAX }>(cap);
 
@@ -19,7 +19,7 @@ fn reports_scale_product() {
 }
 
 #[test]
-fn reports_scale_limit() {
+fn limit_scale() {
     let cap = conn::Capacity::fixed::<{ route::SLOT_MASK as usize }>();
     let observed = Capacity::connections::<2>(cap);
 

@@ -1,7 +1,6 @@
 use crate::conn;
 use crate::conn::life::options::{Field, Invalid};
 use crate::proto::{datagram, param, recovery::pmtud};
-use crate::wire::varint;
 
 type Maximum = datagram::Size<{ pmtud::MAX_PMTU }>;
 
@@ -15,12 +14,6 @@ pub(in crate::conn) struct Transport {
     params: param::Set,
     max_pmtu: Maximum,
 }
-
-#[derive(Clone, Copy)]
-pub(in crate::conn) struct Flow<'a>(&'a Transport);
-
-#[derive(Clone, Copy)]
-pub(in crate::conn) struct Identity<'a>(&'a Transport);
 
 impl Path {
     pub const CID_LIMIT: u64 = conn::MAX_ACTIVE_CONNECTION_IDS as u64;
@@ -97,14 +90,6 @@ impl Transport {
         &self.params
     }
 
-    pub(in crate::conn) const fn flow(&self) -> Flow<'_> {
-        Flow(self)
-    }
-
-    pub(in crate::conn) const fn identity(&self) -> Identity<'_> {
-        Identity(self)
-    }
-
     pub(in crate::conn) const fn max_pmtu(&self) -> Maximum {
         self.max_pmtu
     }
@@ -122,46 +107,10 @@ impl Transport {
     }
 }
 
-impl Flow<'_> {
-    pub(in crate::conn) const fn initial_data(self) -> varint::VarInt {
-        self.0.params.flow().initial_data()
-    }
-
-    pub(in crate::conn) const fn local_bidi(self) -> varint::VarInt {
-        self.0.params.flow().local_bidi()
-    }
-
-    pub(in crate::conn) const fn remote_bidi(self) -> varint::VarInt {
-        self.0.params.flow().remote_bidi()
-    }
-
-    pub(in crate::conn) const fn stream_uni(self) -> varint::VarInt {
-        self.0.params.flow().stream_uni()
-    }
-
-    pub(in crate::conn) const fn datagram(self) -> Option<u64> {
-        self.0.params.flow().datagram()
-    }
-}
-
-impl Identity<'_> {
-    pub(in crate::conn) const fn is_fixed(self) -> bool {
-        self.0.params.identity().is_fixed()
-    }
-
-    pub(in crate::conn) const fn cid_limit(self) -> u64 {
-        self.0.params.identity().cid_limit()
-    }
-}
-
 impl Default for Path {
     fn default() -> Self {
         Self::DEFAULT
     }
 }
 
-const _: () = {
-    assert!(std::mem::size_of::<Transport>() == std::mem::size_of::<Path>());
-    assert!(std::mem::size_of::<Flow<'static>>() == std::mem::size_of::<usize>());
-    assert!(std::mem::size_of::<Identity<'static>>() == std::mem::size_of::<usize>());
-};
+const _: () = assert!(std::mem::size_of::<Transport>() == std::mem::size_of::<Path>());

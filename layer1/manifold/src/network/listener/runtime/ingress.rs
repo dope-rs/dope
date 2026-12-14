@@ -1,12 +1,9 @@
 use crate::network::{
     conn::{
         event,
-        pool::{
-            self,
-            recv::{
-                controls, reserve,
-                storage::{queue::Ops as _, tail},
-            },
+        pool::recv::{
+            controls, reserve,
+            storage::{queue::Ops as _, tail},
         },
         slot::types::Access as _,
     },
@@ -16,13 +13,14 @@ use crate::network::{
             control::{admit_deadline, due},
             policies,
         },
-        topology, writer,
+        topology,
+        writer::phase,
     },
 };
 use dope_core::{
     dope_sys::io::reactor::event::{Report, kind},
     driver::{life, route, schedule},
-    io::event::{Dispatch, Entry, Item, Member},
+    io::event::{Control, Dispatch, Entry, Item, Member},
 };
 use o3::mem::slot;
 use policies::{Budget, Input as _};
@@ -47,7 +45,7 @@ where
     let token = member.get().token();
     let (key, mut work) = if let Some(now) = due(listener.as_ref(), driver.context()) {
         let key = listener.as_ref().project_ref().owner.pool.keys.parse(token);
-        let target = key.as_ref().ok().map(|key| key.target());
+        let target = key.as_ref().ok().copied();
         if let ControlFlow::Break(wake) =
             admit_deadline(listener.as_mut(), target, now, turn.reborrow(), driver)
         {
@@ -75,7 +73,7 @@ where
     let this = listener.project();
     let (slab, egress, mut call) = listener::Dispatch::parts(this, turn);
     if let Ok(key) = key
-        && let Ok((mut resident, mut recv)) = slab.try_entry(key.connection())
+        && let Ok((mut resident, mut recv)) = slab.try_entry(key)
     {
         let source = &mut resident.get_mut().0;
         let cause = match reserve::observe(source, token.erase_route(), flow) {
@@ -115,14 +113,7 @@ where
                 cause
             }
         };
-        let _ = writer::received::<P::Id, P::App>(
-            resident,
-            recv,
-            Err(cause),
-            &mut call,
-            egress,
-            driver,
-        );
+        let _ = phase::disposition((resident, recv), cause, &mut call, egress, driver);
     } else {
         drop(work);
         drop(bytes);
@@ -141,7 +132,6 @@ pub(in crate::network::listener) fn resume<'watch, 'w, 'd: 'w, P: topology::Spec
     let Ok(ready) = listener.as_mut().project().owner.pool.resume_recv(target) else {
         return;
     };
-    let key = pool::Parsed::from_target(target);
     let mut first = true;
     loop {
         if let Some(now) = due(listener.as_ref(), driver.context())
@@ -158,7 +148,7 @@ pub(in crate::network::listener) fn resume<'watch, 'w, 'd: 'w, P: topology::Spec
         }
         let this = listener.as_mut().project();
         let (slab, egress, mut call) = listener::Dispatch::parts(this, turn);
-        let Ok((mut resident, mut recv)) = slab.try_entry(key) else {
+        let Ok((mut resident, mut recv)) = slab.try_entry(target) else {
             break;
         };
         if tail::Store::is_pending(&mut resident) {
@@ -210,24 +200,15 @@ pub(in crate::network::listener) fn resume<'watch, 'w, 'd: 'w, P: topology::Spec
                     }
                 },
                 event::Completion::Control(value) => {
-                    controls::replay::<_, _, Input<'w, 'd, P>, ()>(
-                        source,
-                        &mut recv,
-                        call.writer.pending,
+                    controls::control::<false, _, _, Input<'w, 'd, P>, ()>(
+                        (source, &mut recv, call.writer.pending),
                         value,
                         driver,
                     )
                 }
             };
             if let Some(next) = next {
-                let _ = writer::received::<P::Id, P::App>(
-                    resident,
-                    recv,
-                    Err(next),
-                    &mut call,
-                    egress,
-                    driver,
-                );
+                let _ = phase::disposition((resident, recv), next, &mut call, egress, driver);
             }
             continue;
         }
@@ -235,10 +216,9 @@ pub(in crate::network::listener) fn resume<'watch, 'w, 'd: 'w, P: topology::Spec
             if resident.get().0.fields().terminal.has_send() {
                 call.writer.pending.bound(recv.rearm.key()).wake();
             }
-            if writer::received::<P::Id, P::App>(
-                resident,
-                recv,
-                Err(event::Disposition::Control(event::ControlRecv::NoChunk)),
+            if phase::disposition(
+                (resident, recv),
+                event::Disposition::Control(event::ControlRecv::NoChunk),
                 &mut call,
                 egress,
                 driver,
@@ -260,11 +240,10 @@ pub(in crate::network::listener) fn done<
     'w,
     'd: 'w,
     P: topology::Spec<'w, 'd>,
-    T: controls::Control<'d>,
     K: route::Selection,
 >(
     listener: pin::Pin<&mut Listener<'watch, 'w, 'd, P>>,
-    member: Member<'event, 'd, Entry<'d, kind::Recv, Item<T>>, K>,
+    member: Member<'event, 'd, Entry<'d, kind::Recv, Item<Control<'d>>>, K>,
     turn: schedule::Turn<'_, 'd>,
     driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
 ) {
@@ -273,21 +252,14 @@ pub(in crate::network::listener) fn done<
     let keys = this.owner.pool.keys;
     let (slab, egress, mut call) = listener::Dispatch::parts(this, turn);
     if let Ok(key) = keys.parse(token)
-        && let Ok((mut resident, mut recv)) = slab.try_entry(key.connection())
+        && let Ok((mut resident, mut recv)) = slab.try_entry(key)
     {
-        if let Some(next) = controls::control::<true, _, _, Input<'w, 'd, P>, (), T>(
+        if let Some(next) = controls::control::<true, _, _, Input<'w, 'd, P>, ()>(
             (&mut resident.get_mut().0, &mut recv, call.writer.pending),
-            (token, flow, value),
+            event::Buffered(token, flow, value),
             driver,
         ) {
-            let _ = writer::received::<P::Id, P::App>(
-                resident,
-                recv,
-                Err(next),
-                &mut call,
-                egress,
-                driver,
-            );
+            let _ = phase::disposition((resident, recv), next, &mut call, egress, driver);
         }
         return;
     }

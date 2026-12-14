@@ -13,7 +13,7 @@ use crate::conn::output::{
 };
 use crate::conn::wire::{
     crypto::tx::stores::table::prepared::Prepared,
-    packet::{self, Destination},
+    packet::{self, Destination, PacketBuffer},
 };
 use crate::runtime::mux::router::routing::issuer::Mint;
 use crate::{
@@ -24,6 +24,7 @@ use crate::{
     wire::{
         frame,
         packet::{
+            LONG_HANDSHAKE, LONG_INITIAL, LONG_ZERO_RTT,
             header::{Payload, widths::Width},
             kind, short,
         },
@@ -98,7 +99,7 @@ pub(in crate::conn::output::transmit) fn emit<
             && N != 0
             && matches!(
                 conn.protocol.egress.recovery.probe.allowance,
-                Allowance::One
+                Allowance::One(_)
             )) {
         path.output_route::<false, 0>(&conn.protocol.control, maximum, &[])
     } else {
@@ -123,15 +124,25 @@ pub(in crate::conn::output::transmit) fn emit<
         return Ok(None);
     };
     let result = 'packet: {
-        let (out, room) = O::out(&mut reserved, overhead);
+        let (out, room) = reserved.writer(overhead);
         let keys = &conn.protocol.handshake.keys;
         let Some(key) = (if CLOSE || !LONG { keys.write() } else { None }) else {
-            break 'packet sealed::write::<LONG, TYPE, CLOSE, PTO, ACK, O, RANGE, _, _, _, C, S>(
-                conn,
-                (out, room),
-                target,
-                now,
-            );
+            let packet = (out, room);
+            break 'packet if CLOSE || (LONG && TYPE == LONG_HANDSHAKE) {
+                sealed::write_kind::<kind::Handshake, CLOSE, PTO, ACK, O, RANGE, _, _, _, C, S>(
+                    conn, packet, target, now,
+                )
+            } else if LONG && TYPE == LONG_INITIAL {
+                sealed::write_kind::<kind::Initial, CLOSE, PTO, ACK, O, RANGE, _, _, _, C, S>(
+                    conn, packet, target, now,
+                )
+            } else if LONG && TYPE == LONG_ZERO_RTT {
+                sealed::write_kind::<kind::ZeroRtt, CLOSE, PTO, ACK, O, RANGE, _, _, _, C, S>(
+                    conn, packet, target, now,
+                )
+            } else {
+                Ok(None)
+            };
         };
         let probe = probes.first().copied();
         let (number, journal) = match journal {
@@ -178,11 +189,11 @@ pub(in crate::conn::output::transmit) fn emit<
         let carrier = match journal {
             Either::Right(table) if recorded => {
                 match table.vacant::<kind::OneRtt>(number.protected(), 1) {
-                    Ok(entry) => Some(Either::Left(entry)),
+                    Ok(entry) => Either::Left(entry),
                     Err(_) => break 'packet Ok(None),
                 }
             }
-            journal => Some(journal),
+            journal => journal,
         };
         header.write(&mut out);
         let mut packet = records::Frames::<C, S>::new(&mut conn.scratch.frames);
@@ -194,7 +205,7 @@ pub(in crate::conn::output::transmit) fn emit<
         let mut fresh = 0;
         let mut done = false;
         let (track, capacity) = match &carrier {
-            Some(Either::Left(entry)) if N != 0 => (true, entry.budget()),
+            Either::Left(entry) if N != 0 => (true, entry.budget()),
             _ => (false, journals::Demand::ZERO),
         };
         match (|| -> Result<bool, Admission> {
@@ -402,7 +413,7 @@ pub(in crate::conn::output::transmit) fn emit<
                 frame::Writer::pad(&mut out, needed);
             }
         }
-        let admitted = if elicit && let Some(carrier) = carrier {
+        let admitted = if elicit {
             let pn = number.protected();
             match packet.reserve(&mut conn.streams.state.transmit, carrier, pn, fresh) {
                 Ok(record) => Some(record),

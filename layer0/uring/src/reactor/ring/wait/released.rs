@@ -1,8 +1,8 @@
 use crate::reactor::register::owned;
+use dope_sys::io::reactor::submit::Slot;
 use dope_sys::{
-    io::{Close, Retry as _, reactor::complete},
-    kernel,
-    memory::{self, buffer},
+    io::{Close, Retry, reactor::complete},
+    kernel, memory,
     ring::map::{Storage, Unmap},
 };
 use o3::mem::slot;
@@ -13,39 +13,39 @@ use crate::{
         Held,
         buffers::probe::Canary,
         ring::{self, Session},
-        sq,
     },
 };
 
-type Occupied<T, L> = Session<T, Canary<L>, owned::Occupied>;
-type Closed<T, L> = <Occupied<T, L> as Close>::State;
+type Occupied<T> = Session<T, Canary, owned::Occupied>;
+type Closed<T> = <Occupied<T> as Close>::State;
 
-pub struct Released<T: complete::Token, L: buffer::Canary, P> {
+pub struct Released<T: complete::Token, P> {
     primary: P,
-    state: State<T, L>,
+    state: State<T>,
 }
 
-enum State<T: complete::Token, L: buffer::Canary> {
+enum State<T: complete::Token> {
     Raw(Held<ring::Closing<T>, owned::Occupied>),
-    Session(Closed<T, L>),
+    Session(Closed<T>),
 }
 
-impl<T: complete::Token, L: buffer::Canary, P: Copy> Released<T, L, P> {
-    pub fn raw(ring: Ring<T>, file: owned::Occupied, primary: P) -> Result<(P, sq::Fixed), Self> {
-        let slot = file.slot();
-        match ring.try_close() {
-            Ok(()) => Ok((primary, slot)),
-            Err(ring) => Err(Self {
-                primary,
-                state: State::Raw(Held::new(ring, file)),
-            }),
+impl<T: complete::Token, P: Copy> Released<T, P> {
+    pub fn raw(state: Held<<Ring<T> as Close>::State, owned::Occupied>, primary: P) -> Self {
+        Self {
+            primary,
+            state: State::Raw(state),
         }
     }
 
+    fn finish<S: Retry>(state: Held<S, owned::Occupied>) -> Result<Slot, Held<S, owned::Occupied>> {
+        let slot = state.slot();
+        state.retry().map(|()| slot)
+    }
+
     pub(in crate::reactor::ring) fn session(
-        session: Occupied<T, L>,
+        session: Occupied<T>,
         primary: P,
-    ) -> Result<(P, sq::Fixed), Self> {
+    ) -> Result<(P, Slot), Self> {
         let slot = session.slot();
         match session.try_close() {
             Ok(()) => Ok((primary, slot)),
@@ -57,12 +57,10 @@ impl<T: complete::Token, L: buffer::Canary, P: Copy> Released<T, L, P> {
     }
 }
 
-impl<T: complete::Token, L: buffer::Canary, P: Copy> memory::Cleanup<(P, sq::Fixed)>
-    for Released<T, L, P>
-{
+impl<T: complete::Token, P: Copy> memory::Cleanup<(P, Slot)> for Released<T, P> {
     type Error = Storage<kernel::Errno<error::Unmap>>;
 
-    fn primary(&self) -> (P, sq::Fixed) {
+    fn primary(&self) -> (P, Slot) {
         let slot = match &self.state {
             State::Raw(state) => state.slot(),
             State::Session(state) => state.slot(),
@@ -79,31 +77,13 @@ impl<T: complete::Token, L: buffer::Canary, P: Copy> memory::Cleanup<(P, sq::Fix
 
     fn try_close<'p>(
         state: slot::Occupied<'p, Self>,
-    ) -> Result<(P, sq::Fixed), slot::Occupied<'p, Self>> {
+    ) -> Result<(P, Slot), slot::Occupied<'p, Self>> {
         let (Self { primary, state }, slot) = state.take();
         match state {
-            State::Raw(state) => Self::finish(state, primary, State::Raw),
-            State::Session(state) => Self::finish(state, primary, State::Session),
+            State::Raw(state) => Self::finish(state).map_err(State::Raw),
+            State::Session(state) => Self::finish(state).map_err(State::Session),
         }
-        .map_err(|state| slot.insert(state))
-    }
-}
-
-impl<T: complete::Token, L: buffer::Canary, P: Copy> Released<T, L, P> {
-    fn finish<S: Unmap<Error = kernel::Errno<error::Unmap>>>(
-        state: Held<S, owned::Occupied>,
-        primary: P,
-        retain: impl FnOnce(Held<S, owned::Occupied>) -> State<T, L>,
-    ) -> Result<(P, sq::Fixed), Self> {
-        let slot = state.slot();
-        let (owner, _) = state.recover().into_parts();
-        let state = match owner.try_close() {
-            Ok(()) => return Ok((primary, slot)),
-            Err(state) => state,
-        };
-        Err(Self {
-            primary,
-            state: retain(state),
-        })
+        .map(|position| (primary, position))
+        .map_err(|state| slot.insert(Self { primary, state }))
     }
 }

@@ -1,3 +1,4 @@
+use crate::common::suite::drive::try_deadline;
 mod reopen;
 mod retry;
 
@@ -23,7 +24,7 @@ use dope_test::harness::scenario::TIMEOUT;
 use std::{cell::Cell, net::UdpSocket, time::Duration};
 
 #[test]
-fn rejects_foreign_attempt() {
+fn deny_foreign() {
     let (_, public) = peer::raw(0x4d).expect("raw identity");
     let receiver = UdpSocket::bind(BIND).expect("quiet peer");
     let address = receiver.local_addr().expect("peer address");
@@ -37,12 +38,8 @@ fn rejects_foreign_attempt() {
             let mut next_rx = failure::Events::new(writable::Off, []);
             let (first, second, timeout, bound) = {
                 let driver = core.driver();
-                let timeout = driver
-                    .driver_ref()
-                    .clock()
-                    .now()
-                    .try_add(domains::TIMEOUT)
-                    .expect("test deadline");
+                let timeout =
+                    try_deadline(driver.driver_ref(), domains::TIMEOUT).expect("test deadline");
                 let bound: Bound<Span> = domains::TIMEOUT.into();
                 let config = budget(1);
                 let first = build::Builder::dense(

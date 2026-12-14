@@ -10,12 +10,11 @@ use dope_core::{
         route::{self, Identity},
         schedule::{self, app, ready},
     },
-    io::event::{Entry, Item, Retryable},
     io::{
         datagram::{Decoded, ReceiveError},
-        event::{self, Dispatch, Selected, net::Owned},
+        event::{self, Dispatch, Entry, Item, Selected, net::Owned},
         fd::handles,
-        transfer::{self, Length as _},
+        transfer::Length as _,
     },
 };
 use o3::{base::cell::region, buffer::storage::provided, depot::queue::resident::fifo};
@@ -65,11 +64,7 @@ impl<'d, ID: Identity> Receive<'d, ID> {
     ) -> Event<'event, 'd, ID> {
         match event.select() {
             Selected::RecvData(member) => member.apply(self, driver),
-            Selected::RecvEof(member) => member.apply(self, driver),
-            Selected::RecvCancelled(member) => member.apply(self, driver),
-            Selected::RecvExhausted(member) => member.apply(self, driver),
-            Selected::RecvStarved(member) => member.apply(self, driver),
-            Selected::RecvFailed(member) => member.apply(self, driver),
+            Selected::RecvControl(member) => member.apply(self, driver),
             Selected::SendOwned(member) => Event::Send(member),
             other => Event::Return(ControlFlow::Break(other.dispatch())),
         }
@@ -124,36 +119,6 @@ impl<'d, ID: Identity> Receive<'d, ID> {
         };
         let _permit = lease.commit();
         result
-    }
-
-    fn control<'event, T, S>(
-        self: pin::Pin<&mut Self>,
-        member: Member<'event, 'd, ID, T>,
-        result: Result<transfer::Len, dope_core::Errno>,
-        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) -> Event<'event, 'd, ID, S>
-    where
-        event::Kind<'d>: From<Entry<'d, Recv, Item<T>>>,
-    {
-        let this = self.project();
-        let done = member.get();
-        let target = done.token();
-        let flow = done.flow();
-        match this.arm.complete(target, flow) {
-            arm::Disposition::Discard => {
-                return Event::Return(ControlFlow::Break(member.dispatch()));
-            }
-            arm::Disposition::Probe => Self::settle(this.arm, *this.ready),
-            arm::Disposition::Deliver | arm::Disposition::Retiring => {}
-        }
-        drop(member);
-        driver.received(target, flow, result);
-        Event::Return(ControlFlow::Continue(()))
-    }
-
-    fn settle(arm: &mut arm::State<'d, Tag<ID, Recv>>, target: ready::Handle<'d>) {
-        receive::Registration::clear(target);
-        arm.settle_probe();
     }
 
     pub(in crate::network::datagram) fn is_live(&self) -> bool {
@@ -273,52 +238,7 @@ impl<'event, 'd, ID: Identity> Complete<'event, 'd, ID>
 }
 
 impl<'event, 'd, ID: Identity> Complete<'event, 'd, ID>
-    for Member<'event, 'd, ID, receive::Exhausted<'d>>
-{
-    fn apply<S>(
-        self,
-        receive: pin::Pin<&mut Receive<'d, ID>>,
-        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) -> Event<'event, 'd, ID, S> {
-        let this = receive.project();
-        let pending = 'registration: {
-            let done = self.get();
-            match this.arm.complete(done.token(), done.flow()) {
-                arm::Disposition::Discard => {
-                    return Event::Return(ControlFlow::Break(self.dispatch()));
-                }
-                arm::Disposition::Retiring => break 'registration self,
-                arm::Disposition::Deliver | arm::Disposition::Probe => {}
-            }
-            let reg = match receive::Registration::try_acquire(*this.ready) {
-                Ok(reg) => reg,
-                Err(receive::Absent) => break 'registration self,
-            };
-            let retry = match self.register(reg) {
-                Ok(retry) => retry,
-                Err((member, receive::Stale)) => break 'registration member,
-            };
-            match retry {
-                Poll::Ready(retry) => {
-                    if this.retry.is_none() {
-                        *this.retry = Some(retry);
-                    }
-                }
-                Poll::Pending => this.arm.wait(),
-            }
-            return Event::Return(ControlFlow::Continue(()));
-        };
-        let done = pending.get();
-        let target = done.token();
-        let flow = done.flow();
-        drop(pending);
-        driver.received(target, flow, Err(dope_core::Errno::NO_BUFFER_SPACE));
-        Event::Return(ControlFlow::Continue(()))
-    }
-}
-
-impl<'event, 'd, ID: Identity> Complete<'event, 'd, ID>
-    for Member<'event, 'd, ID, dope_core::Errno>
+    for Member<'event, 'd, ID, event::Control<'d>>
 {
     fn apply<S>(
         self,
@@ -327,45 +247,44 @@ impl<'event, 'd, ID: Identity> Complete<'event, 'd, ID>
     ) -> Event<'event, 'd, ID, S> {
         let this = receive.project();
         let done = self.get();
-        match this.arm.complete(done.token(), done.flow()) {
-            arm::Disposition::Discard => return Event::Return(ControlFlow::Break(self.dispatch())),
-            arm::Disposition::Retiring => {
-                let target = done.token();
-                let flow = done.flow();
-                let result = Err(*done.data());
-                drop(self);
-                driver.received(target, flow, result);
-                return Event::Return(ControlFlow::Continue(()));
-            }
-            arm::Disposition::Probe => Receive::<ID>::settle(this.arm, *this.ready),
-            arm::Disposition::Deliver => {}
+        let target = done.token();
+        let flow = done.flow();
+        let action = this.arm.complete(target, flow);
+        if action == arm::Disposition::Discard {
+            return Event::Return(ControlFlow::Break(self.dispatch()));
         }
-        let (done, _) = self.take();
-        Event::Receive(Err(ReceiveError::Socket(done.into_batch().2)))
-    }
-}
-
-impl<'event, 'd, ID: Identity, const EOF: bool> Complete<'event, 'd, ID>
-    for Member<'event, 'd, ID, event::Stop<EOF>>
-where
-    event::Kind<'d>: From<Entry<'d, Recv, Item<event::Stop<EOF>>>>,
-{
-    fn apply<S>(
-        self,
-        receive: pin::Pin<&mut Receive<'d, ID>>,
-        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) -> Event<'event, 'd, ID, S> {
-        receive.control(self, event::Stop::<EOF>::RESULT, driver)
-    }
-}
-
-impl<'event, 'd, ID: Identity> Complete<'event, 'd, ID> for Member<'event, 'd, ID, Retryable> {
-    fn apply<S>(
-        self,
-        receive: pin::Pin<&mut Receive<'d, ID>>,
-        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) -> Event<'event, 'd, ID, S> {
-        let result = Err((*self.get().data()).into());
-        receive.control(self, result, driver)
+        let (done, _slot) = self.take();
+        let (_, _, control) = done.into_batch();
+        let result = control.result();
+        if action != arm::Disposition::Retiring {
+            match control {
+                event::Control::Exhausted(proof) => {
+                    if let Ok(reg) = receive::Registration::try_acquire(*this.ready)
+                        && let Ok(retry) = reg.exhausted(proof)
+                    {
+                        match retry {
+                            Poll::Ready(retry) => {
+                                if this.retry.is_none() {
+                                    *this.retry = Some(retry);
+                                }
+                            }
+                            Poll::Pending => this.arm.wait(),
+                        }
+                        return Event::Return(ControlFlow::Continue(()));
+                    }
+                }
+                other => {
+                    if action == arm::Disposition::Probe {
+                        receive::Registration::clear(*this.ready);
+                        this.arm.settle_probe();
+                    }
+                    if let event::Control::Failed(error) = other {
+                        return Event::Receive(Err(ReceiveError::Socket(error)));
+                    }
+                }
+            }
+        }
+        driver.received(target, flow, result);
+        Event::Return(ControlFlow::Continue(()))
     }
 }

@@ -1,14 +1,12 @@
 use std::ops::ControlFlow;
 
-use crate::table::Files as _;
 use dope_sys::{
     Errno,
     engine::admit,
     io::{
-        reactor::complete::{self, Vacancy as _},
+        reactor::complete,
         socket::option::{self, Source as _, Step as _},
     },
-    memory::buffer,
 };
 
 use crate::{
@@ -16,11 +14,7 @@ use crate::{
     ring::{Slot, event::Event, queue::Chain, sealed::Values},
 };
 
-impl<T: complete::Token, L: buffer::Receive, const N: usize> admit::Chain<T, N>
-    for Chain<'_, T, L, N>
-{
-    type Slot = Slot;
-
+impl<T: complete::Token, const N: usize> admit::Chain<T, N> for Chain<'_, T, N> {
     fn submit(issued: admit::Issued<Self, T, (&Values<N>, impl option::Cursor, Slot)>) {
         let (mut chain, token, (_, mut options, slot)) = issued.into_parts();
         let mut file = chain.state.files.borrow(slot).ok_or(Errno::BAD_DESCRIPTOR);

@@ -2,7 +2,7 @@ use crate::network::conn::oneshot;
 use dope_core::{
     driver::{
         self,
-        route::{Identity, indices, table::conn::Capacity},
+        route::{Identity, indices},
         schedule::ready,
     },
     io::socket,
@@ -23,7 +23,7 @@ pub trait Startup<'d, ID: Identity + 'd>: Mode<'d, ID> + Sized {
         self,
         caps: side::Capacities,
         driver: &mut driver::Local<'d>,
-    ) -> Result<(Self, Self::Transport<P>, Capacity), creation::Error>
+    ) -> Result<(Self, Self::Transport<P>, side::Capacities), creation::Error>
     where
         P: socket::Prepared;
 
@@ -35,12 +35,11 @@ impl<'d, ID: Identity + 'd> Startup<'d, ID> for side::Disabled {
         self,
         caps: side::Capacities,
         _: &mut driver::Local<'d>,
-    ) -> Result<(Self, Self::Transport<P>, Capacity), creation::Error>
+    ) -> Result<(Self, Self::Transport<P>, side::Capacities), creation::Error>
     where
         P: socket::Prepared,
     {
-        let capacity = caps.primary();
-        Ok((self, (), capacity))
+        Ok((self, (), side::Capacities::standard(caps.primary())))
     }
 
     fn start(self, _: ready::Target<'d>) -> Self {
@@ -56,15 +55,14 @@ where
         self,
         caps: side::Capacities,
         driver: &mut driver::Local<'d>,
-    ) -> Result<(Self, Self::Transport<P>, Capacity), creation::Error>
+    ) -> Result<(Self, Self::Transport<P>, side::Capacities), creation::Error>
     where
         P: socket::Prepared,
     {
         let capacity = caps.primary();
-        let total = caps.total;
         let io =
             oneshot::raw::Pool::prepare(indices::Edge::from(capacity), capacity.into(), driver)?;
-        Ok((self, Transport::new(io), total))
+        Ok((self, Transport::new(io), caps))
     }
 
     fn start(self, target: ready::Target<'d>) -> Self {

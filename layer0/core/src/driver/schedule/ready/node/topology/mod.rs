@@ -1,4 +1,4 @@
-use std::{cell, marker, num};
+use std::{cell, marker};
 
 use o3::{depot::queue::links, mem::Lease};
 
@@ -40,17 +40,9 @@ impl<'d, I: local::Index> Endpoint<'d, I> {
     pub fn try_new(parent: node::Parent<'d>) -> Result<Self, node::Error> {
         let driver = parent.driver();
         let entries = &driver.ready().arena().entries;
-        let key = match entries.pool.try_topology(&entries.slots) {
-            Ok(key) => key,
-            Err(error) => {
-                return Err(node::Error::Capacity {
-                    requested: num::NonZero::<usize>::MIN,
-                    available: error.available(),
-                });
-            }
-        };
+        let held = entries.pool.try_node(&entries.slots)?;
         Ok(Self {
-            owner: Lease::new(key, driver),
+            owner: Lease::new(entries.slots.topology(held), driver),
             local: marker::PhantomData,
         })
     }
@@ -65,10 +57,7 @@ impl<'d, I: local::Index> Endpoint<'d, I> {
 
     pub fn detach(&self, child: binding::Child<'d>) -> Option<pool::Credit<'d>> {
         let arena = self.owner.item().ready().arena();
-        match arena.reclaim_node(child.0) {
-            ready::Renewal::Reusable(key) => Some(pool::Credit(key)),
-            ready::Renewal::Retired => None,
-        }
+        arena.reclaim_node(child.0).map(pool::Credit)
     }
 
     pub fn peek(&self) -> Option<I> {
@@ -167,13 +156,13 @@ impl<'a> Root<'a> {
             lanes.unlink(slots, side, node.link());
         }
         let root = lanes.0;
-        let next = root.flags().wrapping_sub(1);
-        root.set_flags(next);
+        let (epoch, _, flags) = root.root();
+        let next = flags.wrapping_sub(1);
         if next as u32 == 0 && next & CLOSED_MASK != 0 {
             let index = ready::FreeIndex::from_code(root.index);
-            let key = ready::TopologyKey::new(index, root.generation());
-            Some(root.unroot(key))
+            Some(root.unroot(ready::TopologyKey::new(index, epoch)))
         } else {
+            root.set_flags(next);
             None
         }
     }
@@ -214,10 +203,12 @@ impl<'a> Root<'a> {
         self,
         key: ready::TopologyKey<'a>,
     ) -> Option<ready::ReservedKey<'a>> {
-        if self.lanes.0.flags() as u32 == 0 {
-            Some(self.lanes.0.unroot(key))
+        let root = self.lanes.0;
+        let flags = root.flags();
+        if flags as u32 == 0 {
+            Some(root.unroot(key))
         } else {
-            self.lanes.close();
+            root.set_flags(flags | CLOSED_MASK);
             None
         }
     }
@@ -329,11 +320,6 @@ impl Lanes<'_> {
         let state = self.0.flags();
         self.0.set_flags(state + 1);
         staged.attach()
-    }
-
-    fn close(self) {
-        let state = self.0.flags();
-        self.0.set_flags(state | CLOSED_MASK);
     }
 
     fn head(self, side: state::Lane) -> Option<ready::NodeIndex> {

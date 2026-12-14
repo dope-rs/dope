@@ -1,9 +1,7 @@
 use std::num;
 
-use dope_sys::{io::reactor::submit::Target as _, probe::accept};
+use dope_sys::{io::reactor::submit::Slot, probe::accept};
 use o3::base::num::bounded;
-
-use crate::reactor::sq;
 
 /// Created only after the ring admits this direct-accept allocation range.
 #[derive(Debug)]
@@ -15,15 +13,15 @@ impl Range {
         Self(num::NonZero::<u32>::MIN.saturating_add(position.get() - 1))
     }
 
-    pub(in crate::reactor::ring) fn fixed(&self) -> sq::Fixed {
+    pub(in crate::reactor::ring) fn fixed(&self) -> Slot {
         let bytes = (self.0.get() - 1).to_le_bytes();
-        sq::Fixed::from_le([bytes[0], bytes[1], bytes[2]])
+        Slot::from_le([bytes[0], bytes[1], bytes[2]])
     }
 
     pub(in crate::reactor::ring) fn accepted(
         &self,
         value: bounded::raw::U32<0, { i32::MAX as u32 }>,
-    ) -> Result<sq::Fixed, accept::Outside> {
+    ) -> Result<Slot, accept::Outside> {
         if value.get() >= 1 << 24 {
             return Err(accept::Outside::Abi(value));
         }
@@ -35,7 +33,7 @@ impl Range {
             });
         }
         let bytes = value.get().to_le_bytes();
-        Ok(sq::Fixed::from_le([bytes[0], bytes[1], bytes[2]]))
+        Ok(Slot::from_le([bytes[0], bytes[1], bytes[2]]))
     }
 }
 

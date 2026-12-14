@@ -1,10 +1,5 @@
-use dope::{
-    core::driver::{
-        schedule::{self, ready::Readiness},
-        settings::Config,
-    },
-    manifold::timing::Throughput,
-};
+use crate::common::runtime::profile::THROUGHPUT;
+use dope::core::driver::schedule::{self, ready::Readiness};
 use dope_fiber::reply::{
     Progress, Work,
     order::{Depth, Front},
@@ -12,7 +7,7 @@ use dope_fiber::reply::{
     store::{LaneIndex, Pending, Push},
     usage::{InsertError, Resource},
 };
-use dope_test::{alloc::Tracker, harness::Executor, reclaim::Events, turn::Harness};
+use dope_test::{alloc::Tracker, reclaim::Events, turn::Harness};
 
 use crate::common::storage::replies::{
     builds::Scalar,
@@ -21,10 +16,10 @@ use crate::common::storage::replies::{
 use std::task::Poll;
 
 #[test]
-fn retry_after_cancel() {
+fn retry_cancel() {
     let drops = Drops::new();
     let mut reports = Events::default();
-    Executor((), Config::for_profile::<Throughput>())
+    THROUGHPUT
         .try_run(&mut reports, |session, _: &mut (), seed| {
             let (_, context, control) = session.split();
             let root = Harness::try_root(context.driver_ref()).expect("ready slot");
@@ -111,7 +106,7 @@ fn retry_after_cancel() {
 }
 
 #[test]
-fn drops_one_per_step() {
+fn drop_one() {
     for (values, close, release) in [
         (3, None, 4),
         (0, Some(1), 2),
@@ -121,7 +116,7 @@ fn drops_one_per_step() {
         let drops = Drops::new();
         let failures = Drops::new();
         let mut reports = Events(Vec::with_capacity(1));
-        Executor((), Config::for_profile::<Throughput>())
+        THROUGHPUT
             .try_run(&mut reports, |core, _: &mut (), seed| {
                 let (_, driver, control) = core.split();
                 let (token, issue) = driver.context().regions_mut();
@@ -181,10 +176,10 @@ fn drops_one_per_step() {
 }
 
 #[test]
-fn failure_uses_budget() {
+fn bill_failure() {
     let drops = Drops::new();
     let mut reports = Events(Vec::with_capacity(1));
-    Executor((), Config::for_profile::<Throughput>())
+    THROUGHPUT
         .try_run(&mut reports, |core, _: &mut (), seed| {
             let (_, driver, control) = core.split();
             let (token, issue) = driver.context().regions_mut();

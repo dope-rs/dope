@@ -162,4 +162,3 @@ fn kind(record: &delivery::Control) -> Option<Lane> {
 }
 
 const _: () = assert!(std::mem::size_of::<Option<owner::Key<kind::MaxData>>>() == 8);
-const _: () = assert!(std::mem::size_of::<owner::Signal>() == 8);

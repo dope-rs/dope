@@ -1,337 +1,134 @@
-use crate::network::conn::Cause;
-use crate::network::conn::setup::Native;
-use dope_core::dope_sys::io::reactor::{
-    complete::flags::Flow,
-    event::{Report, kind},
-};
-use std::{ops::ControlFlow, task::Poll};
-
-use dope_core::{
-    Errno,
-    driver::{
-        life::Lifecycle,
-        receive::{Absent, Exhausted, Registration},
-        route::{self, Identity},
-    },
-    io::{
-        event::{Retryable, Stop},
-        transfer::Len,
-    },
-};
-
 use crate::network::{
     conn::{
-        event::{Buffered, Completion, ControlRecv, Deferred, Disposition, ParkRecv},
+        Cause,
+        event::{Buffered, Completion, ControlRecv, Disposition, ParkRecv},
         pool::{
             self, pending,
-            recv::{Rearm, input, storage::queue},
+            recv::{input, storage::queue::Ops as _},
         },
+        setup::Native,
         slot::{recv::Capture, types::Access as _},
     },
     wire::{self, receive::Policy},
 };
-use queue::Ops as _;
+use dope_core::{
+    Errno,
+    dope_sys::io::reactor::event::Report,
+    driver::{life::Lifecycle, receive::Registration, route::Identity},
+    io::event::Control,
+};
+use std::{ops::ControlFlow, task::Poll};
 
-type Target<'d> = route::Erased<'d, kind::Recv>;
 type Input<'c, 'a, 'w, 'd, ID, W, M, C, N> = (
     &'c mut crate::Control<'w, 'd, ID, W, N>,
     &'c mut pool::Receive<'a, 'd, ID, W, M, C>,
     &'c pending::Queue<'d, ID>,
 );
 
-pub(crate) fn control<'a, 'w, 'd: 'w, const FRESH: bool, ID, W, M, C: 'a, T>(
+pub(crate) fn control<'a, 'w, 'd: 'w, const FRESH: bool, ID, W, M, C: 'a>(
     (source, recv, pending): Input<'_, 'a, 'w, 'd, ID, W, M, C, impl Native<'d>>,
-    (token, flow, value): (Target<'d>, Flow, T),
-    driver: &mut Lifecycle<'d, impl Report<Event = crate::Reported>>,
-) -> Option<Disposition>
-where
-    ID: Identity + 'w,
-    W: wire::Spec + 'w + 'd,
-    M: input::Mode<W>,
-    T: Control<'d>,
-{
-    let (arm, end, paused, follows) =
-        match observe::<FRESH, ID, W, T>(source, pending.bound(recv.rearm.key()), token, flow) {
-            Ok(Some(state)) => state,
-            Ok(None) => {
-                if T::REPORT_STOP {
-                    driver.received(token, flow, value.result());
-                }
-                return None;
-            }
-            Err(cause) => {
-                driver.received(token, flow, value.result());
-                return Some(cause);
-            }
-        };
-    if FRESH && let ControlFlow::Break(slot) = recv.storage.park::<true>(paused, follows) {
-        match slot {
-            Ok(vacant) => {
-                vacant.append(Completion::Control(value.buffered(token, flow)));
-                if source.fields().engine.recv.has_cancel() {
-                    recv.rearm.queue();
-                }
-                return Some(Disposition::Parked(ParkRecv::Deferred));
-            }
-            Err(cause) => {
-                driver.received(token, flow, value.result());
-                return Some(Disposition::Parked(ParkRecv::Failed(cause)));
-            }
-        }
-    }
-    match value.apply::<FRESH, ID, W>(token, flow, source, &mut recv.rearm, (arm, end), driver) {
-        Ok(Some(next)) => Some(Disposition::Control(next)),
-        Ok(None) => None,
-        Err(cause) => Some(cause),
-    }
-}
-
-pub(crate) fn replay<'a, 'w, 'd: 'w, ID, W, M, R: 'a>(
-    source: &mut crate::Control<'w, 'd, ID, W, impl Native<'d>>,
-    recv: &mut pool::Receive<'a, 'd, ID, W, M, R>,
-    pending: &pending::Queue<'d, ID>,
     Buffered(token, flow, value): Buffered<'d>,
     driver: &mut Lifecycle<'d, impl Report<Event = crate::Reported>>,
 ) -> Option<Disposition>
 where
     ID: Identity + 'w,
-    W: wire::Spec + 'd,
+    W: wire::Spec + 'w + 'd,
     M: input::Mode<W>,
 {
-    let state = (source, recv, pending);
-    match value {
-        Deferred::Eof => {
-            control::<false, ID, W, M, R, _>(state, (token, flow, Stop::<true>), driver)
-        }
-        Deferred::Cancelled => {
-            control::<false, ID, W, M, R, _>(state, (token, flow, Stop::<false>), driver)
-        }
-        Deferred::Failed(v) => control::<false, ID, W, M, R, _>(state, (token, flow, v), driver),
-        Deferred::Starved(v) => control::<false, ID, W, M, R, _>(state, (token, flow, v), driver),
-        Deferred::Exhausted(v) => control::<false, ID, W, M, R, _>(state, (token, flow, v), driver),
-    }
-}
-
-fn observe<
-    'w,
-    'd: 'w,
-    const FRESH: bool,
-    ID: Identity + 'w,
-    W: wire::Spec + 'w + 'd,
-    T: Control<'d>,
->(
-    (native, (_, control)): &mut crate::Control<'w, 'd, ID, W, impl Native<'d>>,
-    pending: pending::Handle<'_, 'd, ID>,
-    token: Target<'d>,
-    flow: Flow,
-) -> Result<Option<(bool, bool, bool, bool)>, Disposition> {
-    let close = control.engine.is_closing();
-    let stop = control.is_recv_done();
-    let (mut arm, probe) = if FRESH {
-        let Some(seen) = control.engine.recv.observe(token, flow, stop) else {
-            return Err(Disposition::Drop);
+    let (native, (_, fields)) = source;
+    let engine = &mut fields.engine;
+    let close = engine.is_closing();
+    let stop = close || fields.terminal.is_read_done();
+    let arm = if FRESH {
+        let Some(seen) = engine.recv.observe(token, flow, stop) else {
+            driver.received(token, flow, value.result());
+            return Some(Disposition::Drop);
         };
-        (seen.rearm.is_needed(), seen.probe)
-    } else {
-        (control.engine.recv.is_armable(stop), false)
-    };
-    let end = !control.engine.recv.is_armed();
-    if probe && !T::EXHAUSTED {
-        control
-            .engine
-            .settle_probe(native)
-            .map_err(Disposition::Stale)?;
-        arm = control.engine.recv.is_armable(stop);
-    } else if probe {
-        arm = !stop;
-    }
-    if close && end {
-        pending.wake();
-    }
-    if stop && !T::FAILED {
-        return Ok(None);
-    }
-    let eof = FRESH && control.terminal.has_eof();
-    let paused = FRESH
-        && (eof || (!close && control.engine.recv.is_paused() && !control.terminal.is_read_done()));
-    Ok(Some((arm, end, paused, FRESH && (!close || eof))))
-}
-
-pub(crate) trait Control<'d>: Sized {
-    const EXHAUSTED: bool = false;
-    const FAILED: bool = false;
-    const REPORT_STOP: bool = true;
-
-    fn result(&self) -> Result<Len, Errno>;
-
-    fn buffered(self, token: Target<'d>, flow: Flow) -> Buffered<'d>;
-
-    fn apply<'w, const FRESH: bool, ID: Identity + 'w, W: wire::Spec + 'w + 'd>(
-        self,
-        token: Target<'d>,
-        flow: Flow,
-        control: &mut crate::Control<'w, 'd, ID, W, impl Native<'d>>,
-        rearm: &mut Rearm<'_, 'd, ID>,
-        state: (bool, bool),
-        driver: &mut Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) -> Result<Option<ControlRecv>, Disposition>
-    where
-        'd: 'w;
-}
-
-impl<'d, const EOF: bool> Control<'d> for Stop<EOF> {
-    const REPORT_STOP: bool = false;
-
-    fn result(&self) -> Result<Len, Errno> {
-        Self::RESULT
-    }
-
-    fn buffered(self, token: Target<'d>, flow: Flow) -> Buffered<'d> {
-        let done = if EOF {
-            Deferred::Eof
+        if !seen.probe {
+            seen.rearm.is_needed()
+        } else if matches!(value, Control::Exhausted(_)) {
+            !stop
         } else {
-            Deferred::Cancelled
-        };
-        Buffered(token, flow, done)
-    }
-
-    fn apply<'w, const FRESH: bool, ID: Identity + 'w, W: wire::Spec + 'w + 'd>(
-        self,
-        _: Target<'d>,
-        _: Flow,
-        control: &mut crate::Control<'w, 'd, ID, W, impl Native<'d>>,
-        rearm: &mut Rearm<'_, 'd, ID>,
-        (arm, end): (bool, bool),
-        _driver: &mut Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) -> Result<Option<ControlRecv>, Disposition>
-    where
-        'd: 'w,
-    {
-        if EOF {
-            if !control.fields().terminal.is_read_done() {
-                <<W::Receive as Policy<W>>::Eof as Capture<W>>::capture(control);
-                return Ok(Some(ControlRecv::Eof));
+            if let Err(stale) = engine.settle_probe(native) {
+                driver.received(token, flow, value.result());
+                return Some(Disposition::Stale(stale));
             }
-        } else if end && control.fields().engine.is_closing() {
-            return Ok(Some(ControlRecv::Cancelled));
-        } else if arm {
-            rearm.queue();
+            engine.recv.is_armable(stop)
         }
-        Ok(Some(ControlRecv::NoChunk))
+    } else {
+        engine.recv.is_armable(stop)
+    };
+    let end = !engine.recv.is_armed();
+    if close && end {
+        pending.bound(recv.rearm.key()).wake();
     }
-}
-
-impl<'d> Control<'d> for Errno {
-    const FAILED: bool = true;
-
-    fn result(&self) -> Result<Len, Errno> {
-        Err(*self)
-    }
-
-    fn buffered(self, token: Target<'d>, flow: Flow) -> Buffered<'d> {
-        Buffered(token, flow, Deferred::Failed(self))
-    }
-
-    fn apply<'w, const FRESH: bool, ID: Identity + 'w, W: wire::Spec + 'w + 'd>(
-        self,
-        _: Target<'d>,
-        _: Flow,
-        control: &mut crate::Control<'w, 'd, ID, W, impl Native<'d>>,
-        _rearm: &mut Rearm<'_, 'd, ID>,
-        _: (bool, bool),
-        _driver: &mut Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) -> Result<Option<ControlRecv>, Disposition>
-    where
-        'd: 'w,
-    {
-        control.discard(Cause::transport(self));
-        Ok(Some(ControlRecv::Failed(self)))
-    }
-}
-
-impl<'d> Control<'d> for Retryable {
-    fn result(&self) -> Result<Len, Errno> {
-        Err((*self).into())
-    }
-
-    fn buffered(self, token: Target<'d>, flow: Flow) -> Buffered<'d> {
-        Buffered(token, flow, Deferred::Starved(self))
-    }
-
-    fn apply<'w, const FRESH: bool, ID: Identity + 'w, W: wire::Spec + 'w + 'd>(
-        self,
-        token: Target<'d>,
-        flow: Flow,
-        _control: &mut crate::Control<'w, 'd, ID, W, impl Native<'d>>,
-        rearm: &mut Rearm<'_, 'd, ID>,
-        (arm, _): (bool, bool),
-        driver: &mut Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) -> Result<Option<ControlRecv>, Disposition>
-    where
-        'd: 'w,
-    {
-        if arm {
-            rearm.queue();
+    if stop && !matches!(value, Control::Failed(_)) {
+        if !matches!(value, Control::Eof | Control::Cancelled) {
+            driver.received(token, flow, value.result());
         }
-        driver.received(token, flow, self.result());
-        Ok(Some(ControlRecv::NoChunk))
+        return None;
     }
-}
-
-impl<'d> Control<'d> for Exhausted<'d> {
-    const EXHAUSTED: bool = true;
-
-    fn result(&self) -> Result<Len, Errno> {
-        Err(Errno::NO_BUFFER_SPACE)
-    }
-
-    fn buffered(self, token: Target<'d>, flow: Flow) -> Buffered<'d> {
-        Buffered(token, flow, Deferred::Exhausted(self))
-    }
-
-    fn apply<'w, const FRESH: bool, ID: Identity + 'w, W: wire::Spec + 'w + 'd>(
-        self,
-        token: Target<'d>,
-        flow: Flow,
-        (native, (_, fields)): &mut crate::Control<'w, 'd, ID, W, impl Native<'d>>,
-        rearm: &mut Rearm<'_, 'd, ID>,
-        (arm, end): (bool, bool),
-        driver: &mut Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) -> Result<Option<ControlRecv>, Disposition>
-    where
-        'd: 'w,
-    {
-        let engine = &mut fields.engine;
-        if engine.recv.arm.has_waiter() || (!FRESH && !end) {
-            if arm {
-                rearm.queue();
-            }
-            return Ok(None);
-        }
-        if !arm {
-            driver.received(token, flow, self.result());
-            return Ok(None);
-        }
-        let entry = match Registration::try_acquire(native.receiver()) {
-            Ok(entry) => entry,
-            Err(Absent) => {
-                driver.received(token, flow, self.result());
-                return Ok(None);
-            }
-        };
-        match entry.exhausted(self) {
-            Ok(Poll::Ready(trial)) => {
-                if engine.recv.arm.probe().is_needed() {
-                    trial.commit();
-                    rearm.queue();
+    if FRESH {
+        let eof = fields.terminal.has_eof();
+        let paused = eof || (!stop && engine.recv.is_paused());
+        if let ControlFlow::Break(slot) = recv.storage.park::<true>(paused, !close || eof) {
+            let parked = match slot {
+                Ok(vacant) => {
+                    vacant.append(Completion::Control(Buffered(token, flow, value)));
+                    recv.rearm.queue_if(engine.recv.has_cancel());
+                    ParkRecv::Deferred
                 }
-            }
-            Ok(Poll::Pending) => engine.recv.arm.wait(),
-            Err((failed, stale)) => {
-                driver.received(token, flow, failed.result());
-                return Err(Disposition::Stale(stale));
-            }
+                Err(cause) => {
+                    driver.received(token, flow, value.result());
+                    ParkRecv::Failed(cause)
+                }
+            };
+            return Some(Disposition::Parked(parked));
         }
-        Ok(Some(ControlRecv::NoChunk))
     }
+    let next = match value {
+        Control::Eof => {
+            <<W::Receive as Policy<W>>::Eof as Capture<W>>::capture(source);
+            ControlRecv::Eof
+        }
+        Control::Cancelled => {
+            recv.rearm.queue_if(arm);
+            ControlRecv::NoChunk
+        }
+        Control::Failed(cause) => {
+            source.discard(Cause::transport(cause));
+            ControlRecv::Failed(cause)
+        }
+        Control::Starved(_) => {
+            recv.rearm.queue_if(arm);
+            driver.received(token, flow, value.result());
+            ControlRecv::NoChunk
+        }
+        Control::Exhausted(proof) => {
+            if engine.recv.arm.has_waiter() || (!FRESH && !end) {
+                recv.rearm.queue_if(arm);
+                return None;
+            }
+            if arm && let Ok(entry) = Registration::try_acquire(native.receiver()) {
+                match entry.exhausted(proof) {
+                    Ok(Poll::Ready(trial)) => {
+                        if engine.recv.arm.probe().is_needed() {
+                            trial.commit();
+                            recv.rearm.queue();
+                        }
+                    }
+                    Ok(Poll::Pending) => engine.recv.arm.wait(),
+                    Err((_, stale)) => {
+                        driver.received(token, flow, Err(Errno::NO_BUFFER_SPACE));
+                        return Some(Disposition::Stale(stale));
+                    }
+                }
+            } else {
+                driver.received(token, flow, Err(Errno::NO_BUFFER_SPACE));
+                return None;
+            }
+            ControlRecv::NoChunk
+        }
+    };
+    Some(Disposition::Control(next))
 }

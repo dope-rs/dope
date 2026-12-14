@@ -1,49 +1,36 @@
 use dope_sys::{
     io::Close,
-    memory::{
-        self,
-        buffer::{Receive, provided},
-    },
+    memory::{self, Receive},
 };
 use o3::{buffer::storage::provided::native, depot};
 
-use crate::reactor::{
-    buffers::cleanup::{Cleanup, Create},
-    mappings,
-};
+use crate::reactor::{buffers::cleanup::Create, mappings};
 
 #[derive(Debug)]
-pub struct Context<L: Receive>(pub(crate) native::raw::Offered<L>);
+pub struct Context(pub(crate) native::raw::Offered<Receive>);
 
-impl<L: Receive> provided::Context for Context<L> {
-    type Error = Create;
-    type Cleanup = Cleanup;
-
-    fn new(layout: L) -> Result<Self, Self::Error> {
-        let bytes = usize::from(layout.entries().get()) * layout.capacity().get() as usize;
+impl Context {
+    pub fn try_new(layout: Receive) -> Result<Self, Create> {
+        let bytes =
+            usize::from(layout.slots.nonzero().get()) * layout.width.nonzero().get() as usize;
         let buffers = mappings::Buffer::<u8>::allocate(bytes)?;
         let region = (buffers.base(), buffers.bytes(), layout);
         Ok(Self(native::raw::Offered::new(unsafe {
             depot::raw::Proof::initialized(region)
         })))
     }
-}
-
-impl<L: Receive> Context<L> {
     pub(in crate::reactor) fn into_region(self) -> mappings::Region {
         mappings::Region::mapped(self.0.into_mapped())
     }
 }
 
-impl<L: Receive> memory::Context for Context<L> {
-    type Layout = L;
-
-    fn layout(&self) -> L {
+impl memory::Context for Context {
+    fn layout(&self) -> Receive {
         *self.0.mapping().geometry()
     }
 }
 
-impl<L: Receive> Close for Context<L> {
+impl Close for Context {
     type State = <mappings::Region as Close>::State;
 
     fn try_close(self) -> Result<(), Self::State> {

@@ -31,32 +31,11 @@ pub(in crate::client) enum Rejection {
     Settled,
 }
 
-#[repr(u8)]
-pub(in crate::client) enum Queue {
-    Empty,
-    Pending,
-}
-
 pub(in crate::client) struct Pending {
     pub ready: bool,
     pub deferred: bool,
     pub cancel: bool,
 }
-
-impl Pending {
-    pub(in crate::client) fn intake(&self) -> Queue {
-        if self.ready || self.deferred {
-            Queue::Pending
-        } else {
-            Queue::Empty
-        }
-    }
-}
-
-const _: () = {
-    assert!(mem::size_of::<Queue>() == mem::size_of::<bool>());
-    assert!(mem::align_of::<Queue>() == mem::align_of::<bool>());
-};
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum Cause<'d, ID: Identity = KeyTag<0>> {
@@ -119,25 +98,24 @@ impl<'d, B: data::StableOwner<'d> + 'd, ID: Identity> Table<'d, B, ID> {
 impl<'d, B: data::StableOwner<'d> + 'd, ID: Identity> Table<'d, B, ID> {
     pub fn try_reserve(
         &self,
-        target: conn::Id<'d, ID>,
+        id: conn::Id<'d, ID>,
         payload: B,
         waiter: wake::Address<'d>,
     ) -> Result<(), Rejected<'d, B, ID>> {
         let (payload, cause) = if self.ready.get().is_some() {
-            let key = target.key();
-            match self.slots.enqueue(key.stamp(), payload, waiter) {
+            match self.slots.enqueue(id.stamp(), payload, waiter) {
                 Ok(()) => return Ok(()),
                 Err(refusal) => {
                     let (payload, cause) = refusal.into_parts();
                     let cause = match cause {
                         exact::Refusal::Outside { index, limit, .. } => exact::Refusal::Outside {
-                            key: target,
+                            key: id,
                             index,
                             limit,
                         },
                         exact::Refusal::Held { stored, .. } => exact::Refusal::Held {
-                            key: target,
-                            stored: conn::Id::from_stamp(key.target().space(), stored),
+                            key: id,
+                            stored: conn::Id::from_stamp(id.target().space(), stored),
                         },
                     };
                     (payload, Cause::Slot(cause))
@@ -147,7 +125,7 @@ impl<'d, B: data::StableOwner<'d> + 'd, ID: Identity> Table<'d, B, ID> {
             (payload, Cause::Stale)
         };
         Err(Rejected {
-            target,
+            target: id,
             payload,
             waiter,
             cause,
@@ -160,12 +138,12 @@ impl<'d, B: data::StableOwner<'d> + 'd, ID: Identity> Table<'d, B, ID> {
         waiter: wake::Address<'d>,
     ) -> task::Poll<Result<(), side::Error>> {
         self.slots
-            .poll(target.key().stamp(), waiter)
+            .poll(target.stamp(), waiter)
             .unwrap_or(task::Poll::Ready(Err(side::Error::Stale)))
     }
 
     pub fn abandon(&self, target: conn::Id<'d, ID>) {
-        drop(self.slots.abandon(target.key().stamp()));
+        drop(self.slots.abandon(target.stamp()));
     }
 
     pub(in crate::client) fn pending(&self) -> Pending {
@@ -191,7 +169,7 @@ impl<'d, B: data::StableOwner<'d> + 'd, ID: Identity> Table<'d, B, ID> {
         ticket: side::Ticket<'d, ID>,
         result: Result<(), side::Error>,
     ) {
-        if let Some(waiter) = self.slots.complete(ticket.target().key().stamp(), result) {
+        if let Some(waiter) = self.slots.complete(ticket.target().stamp(), result) {
             waiter.wake();
         }
     }
@@ -222,7 +200,7 @@ impl<'d, B: data::StableOwner<'d> + 'd, ID: Identity> Table<'d, B, ID> {
             Ok(_) => None,
             Err(cause) => Some(Err(side::Error::Route(*cause))),
         };
-        self.slots.settle(target.key().stamp(), error);
+        self.slots.settle(target.stamp(), error);
         if let Ok(oneshot::Progress::Complete {
             authority: ticket, ..
         }) = done
@@ -270,9 +248,9 @@ impl<'d, B: data::StableOwner<'d> + 'd, ID: Identity> Table<'d, B, ID> {
         let Some(offer) = self.slots.offer() else {
             return quota::Admission::Empty;
         };
-        let target = conn::Id::from_stamp(driver.driver_ref().targets(), offer.key());
+        let id = conn::Id::from_stamp(driver.driver_ref().targets(), offer.key());
         drop(lease.commit());
-        let params = match links.destination(target.key()) {
+        let params = match links.destination(id.target()) {
             Some(dest) => {
                 let now = driver.driver_ref().clock().now();
                 match now.try_add(<E::Timing as timing::Policy>::CONNECT_DEADLINE) {
@@ -286,16 +264,16 @@ impl<'d, B: data::StableOwner<'d> + 'd, ID: Identity> Table<'d, B, ID> {
             Ok(params) => params,
             Err(cause) => {
                 drop(offer.submit());
-                self.complete(side::Ticket { target }, Err(cause));
+                self.complete(side::Ticket { target: id }, Err(cause));
                 return quota::Admission::Item(Ok(()));
             }
         };
-        let before = <side::Enabled<&Self> as liveness::Schedule<'d, ID, _>>::earliest(liveness);
+        let before = liveness.io.io.earliest();
         let mut storage = mem::MaybeUninit::uninit();
         let request = slot::Vacant::new(&mut storage).insert(oneshot::Request {
             address,
             options,
-            authority: side::Ticket { target },
+            authority: side::Ticket { target: id },
             offer,
             connect_deadline: until,
             send_window: <E::Timing as timing::Policy>::SEND_DEADLINE,

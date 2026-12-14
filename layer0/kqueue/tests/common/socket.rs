@@ -7,10 +7,7 @@ use std::{
 };
 
 use dope_kqueue::Backend;
-use dope_kqueue::{
-    reactor::ready::Poll as _,
-    table::{self, Files as _, change},
-};
+use dope_kqueue::table::change;
 use dope_sys::{
     Errno, Nonblock,
     io::{
@@ -26,7 +23,7 @@ use crate::common::{
     slots::{Slots, inputs::Physical},
 };
 
-type Handle = <Files as table::Files<Slots>>::Handle;
+type Handle = <Backend as socket::Prepare>::Handle;
 type Index = <Slots as change::Slots>::Index;
 type Pair = (Option<Peer>, Peer);
 

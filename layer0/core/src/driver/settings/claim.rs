@@ -73,9 +73,7 @@ impl Needs {
     }
 
     pub fn include(mut self, next: Claim) -> Result<Self, errors::Claim> {
-        if let Some(route) = self.claim.routes.overlap(next.routes) {
-            return Err(errors::Claim::DuplicateRoute(route));
-        }
+        self.claim.routes.try_add(next.routes)?;
         if next.streams != Slots::ZERO {
             let Some(span) = next.routes.span() else {
                 return Err(errors::Claim::StreamRoute);
@@ -85,7 +83,6 @@ impl Needs {
             }
             self.streams[span.first as usize] = next.streams.raw();
         }
-        self.claim.routes = self.claim.routes.join(next.routes);
         self.claim.files = self.claim.files.merge(next.files)?;
         self.claim.streams = self
             .claim

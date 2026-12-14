@@ -1,7 +1,7 @@
 use dope_test::quic::wire::ShortHeader;
 
 #[test]
-fn observes_cid_width() {
+fn check_width() {
     let mut plain = *b"\x4011111111protected";
     let routed = b"\x5f\x07BBBBBBBB";
     for (packet, cid) in [

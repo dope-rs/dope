@@ -5,10 +5,7 @@ use std::{mem, num::NonZero, time};
 
 use dope_sys::io::socket::option::{Kind, Value};
 
-use crate::{
-    driver::{self, retained::flight},
-    io::{fd::handles, socket::pending},
-};
+use crate::io::{fd::handles, socket::pending};
 
 mod kinds;
 
@@ -276,25 +273,3 @@ const _: () = {
     assert!(mem::size_of::<Option<Retries>>() == mem::size_of::<Retries>());
     assert!(mem::size_of::<Set>() == 24);
 };
-
-impl<'d> From<(handles::Descriptor<'d>, driver::Invariant<'d>)> for Tuning<'d> {
-    fn from((fd, _): (handles::Descriptor<'d>, driver::Invariant<'d>)) -> Self {
-        Self::Applied(fd)
-    }
-}
-
-impl<'d>
-    From<(
-        (handles::Descriptor<'d>, driver::Invariant<'d>),
-        flight::Flight<'d, kind::Tuning>,
-    )> for Tuning<'d>
-{
-    fn from(
-        ((fd, _), flight): (
-            (handles::Descriptor<'d>, driver::Invariant<'d>),
-            flight::Flight<'d, kind::Tuning>,
-        ),
-    ) -> Self {
-        Self::Pending(pending::Owner::new(fd, flight))
-    }
-}

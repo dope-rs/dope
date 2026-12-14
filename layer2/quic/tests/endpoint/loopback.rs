@@ -34,7 +34,7 @@ use crate::common::runtime::loopback::{
 };
 
 #[test]
-fn saturated_progress() {
+fn fill_batches() {
     for (lane, bytes) in [(Lane::Plain, 3600), (Lane::Gso, 3600), (Lane::Gso, 1200)] {
         let endpoint = Config {
             outgoing_bytes_capacity: bytes,

@@ -49,14 +49,15 @@ impl<'d, ID: Identity> Watchdog<'d, ID> {
     pub fn new(config: Config, driver: &mut driver::Local<'d>) -> Result<Self, creation::Error> {
         let period = config.period();
         let deadline = config.deadline;
-        let now = driver.driver_ref().clock().now();
+        let owner = driver.driver_ref();
+        let now = owner.clock().now();
         let next = now
             .try_add(period)
             .map_err(crate::ConfigError::WatchdogRange)
             .map_err(creation::Error::Config)?;
-        let route = timer::Timer::new(driver)?;
-        let kernel = watchdog::Timer::try_new(deadline, driver.driver_ref())
-            .map_err(creation::Error::Watchdog)?;
+        let route = timer::Timer::new(owner)?;
+        let kernel =
+            watchdog::Timer::try_new(deadline, owner).map_err(creation::Error::Watchdog)?;
         Ok(Self {
             route,
             kernel,

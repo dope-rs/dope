@@ -10,7 +10,7 @@ use o3::base::cell::region;
 use o3::base::num::Epoch;
 use std::task::Poll;
 
-use crate::common::runtime::profile::Tasks;
+use crate::common::runtime::profile::TASKS;
 
 use std::{cell::Cell, num, pin, rc::Rc};
 
@@ -37,8 +37,8 @@ use crate::common::{
 
 #[test]
 #[deny(unsafe_code)]
-fn preserves_batch_child() {
-    Executor((), Config::for_profile::<Tasks>())
+fn keep_child() {
+    TASKS
         .try_clean::<()>(|session, (), _| {
             let count = PROPAGATE
                 .run(session, (), scenario::TIMEOUT, |app| {
@@ -65,8 +65,8 @@ fn preserves_batch_child() {
 
 #[test]
 #[deny(unsafe_code)]
-fn binds_exact_waker() {
-    Executor((), Config::for_profile::<Tasks>())
+fn bind_waker() {
+    TASKS
         .try_clean::<()>(|sess, (), _| {
             let [first, second] = sess.driver().driver_ref().try_roots().expect("root slots");
             let stored = Cell::new(Some(Waker::from(RootWaker::from(first.target()))));
@@ -81,9 +81,9 @@ fn binds_exact_waker() {
 
 #[test]
 #[deny(unsafe_code)]
-fn admits_one_task() {
+fn admit_one() {
     for (live, counts) in [(false, &[0, 3, 16385][..]), (true, &[3][..])] {
-        Executor((), Config::for_profile::<Tasks>())
+        TASKS
             .try_clean::<()>(|core, (), _| {
                 let (_, context, schedule) = core.split();
                 let turn = (!live).then(|| schedule.begin());
@@ -142,7 +142,7 @@ fn admits_one_task() {
 
 #[test]
 #[deny(unsafe_code)]
-fn consumes_exact_wake() {
+fn wake_once() {
     Executor((), Config::for_profile::<WakeProfile>())
         .try_clean::<()>(|session, (), _| {
             let wake = Slot::empty();

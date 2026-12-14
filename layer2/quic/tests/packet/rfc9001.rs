@@ -6,7 +6,7 @@ use dope_quic::security::crypto::error::Error;
 use peer::sealer;
 
 #[test]
-fn server_initial_vector() {
+fn match_server() {
     let opener = initial_key(bytes::RFC_DCID, rustls::Side::Client).expect("server key admission");
     let mut sealer = sealer::Raw::initial(bytes::RFC_DCID, rustls::Side::Server, 1)
         .expect("packet number one is inside QUIC's packet-number domain");
@@ -29,7 +29,7 @@ fn server_initial_vector() {
 }
 
 #[test]
-fn errors_in_order() {
+fn order_errors() {
     let opener = initial_key(&[], rustls::Side::Server).expect("client key");
     let mut sealer = sealer::Raw::initial(&[], rustls::Side::Client, 0).expect("Initial keys");
     let header = [0xcc, 0, 0, 0, 1, 0, 0, 0, 49, 0];

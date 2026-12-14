@@ -1,4 +1,4 @@
-use dope_core::driver::settings::Config;
+use crate::common::UDP_CFG;
 
 use crate::common::driver::Native as _;
 use crate::common::driver::tuning::Connected;
@@ -14,12 +14,12 @@ use dope_core::{
         socket::{Inet, install::Install, option},
     },
 };
-use dope_test::setup::{profile, support::Targets as _};
-use dope_test::{harness::Executor, reclaim::Reports};
+use dope_test::harness::Executor;
+use dope_test::setup::support::Targets as _;
 use std::{array, mem::MaybeUninit, net::UdpSocket, os::fd::AsFd as _, time::Duration};
 
 #[test]
-fn completed_connect_cancel() {
+fn cancel_late() {
     let dest = UdpSocket::bind(crate::common::LOCALHOST).expect("dest");
     let peer = dest.local_addr().expect("dest address");
     let address = Inet::from(&peer);
@@ -39,10 +39,10 @@ fn completed_connect_cancel() {
     let sndbuf = |socket: &UdpSocket| {
         Backend::get_option::<{ libc::SO_SNDBUF }, Errno>(socket.as_fd()).expect("send buffer")
     };
-    let config = Config::for_profile::<profile::Datagram<2, 8>>();
-    let mut reports = Reports::new(config, [crate::common::FRAMEWORK]);
-    Executor((), config)
-        .try_run(&mut reports, |core, group: &mut crate::common::Udp, _| {
+    Executor::audit(
+        UDP_CFG,
+        [crate::common::FRAMEWORK],
+        |core, group: &mut crate::common::Udp, _| {
             let (source, lease) = group.try_bind().expect("UDP group");
             let error = Backend::set(source.as_fd(), Kind::KEEP_ALIVE_IDLE, &Value::new(1))
                 .err()
@@ -86,20 +86,19 @@ fn completed_connect_cancel() {
             }
             assert_eq!(source.peer_addr().expect("connected source"), peer);
             core.split().1.release(current);
-        })
-        .expect("native retirement");
-    reports.assert_empty();
+        },
+    );
 }
 
 #[test]
-fn matches_native_flight() {
+fn match_flight() {
     let dest = UdpSocket::bind(crate::common::LOCALHOST).expect("dest");
     let address = Inet::from(&dest.local_addr().expect("dest address"));
     let options = option::Set::default();
-    let config = Config::for_profile::<profile::Datagram<2, 8>>();
-    let mut reports = Reports::new(config, [crate::common::FRAMEWORK]);
-    Executor((), config)
-        .try_run(&mut reports, |core, _: &mut (), _| {
+    Executor::audit(
+        UDP_CFG,
+        [crate::common::FRAMEWORK],
+        |core, _: &mut (), _| {
             let driver = core.driver();
             let flights = driver.try_slots::<KeyTag<1>, 2>().expect("connect flights");
             let target = driver
@@ -145,7 +144,6 @@ fn matches_native_flight() {
                 rejected,
                 "same-target completion from another native flight was accepted"
             );
-        })
-        .expect("native retirement");
-    reports.assert_empty();
+        },
+    );
 }

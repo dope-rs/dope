@@ -12,7 +12,7 @@ use std::task::Poll;
 use crate::common::storage::replies::support::{Cause, Counted, Drops, Setup, capacity};
 
 #[test]
-fn retains_rows_after_tags() {
+fn keep_rows() {
     let tags = Drops::new();
     let rows = Drops::new();
     let layout = Layout::bounded(capacity(2, 4, 3, 3, 3)).expect("layout");
@@ -80,7 +80,7 @@ fn retains_rows_after_tags() {
 }
 
 #[test]
-fn returns_lane_credit() {
+fn refund_lane() {
     let layout = Layout::bounded(capacity(2, 2, 2, 4, 4)).expect("layout");
     region::Seed::scope(&mut (), |seed, ()| {
         let Setup(mut token, mut issue, seed) = Setup::new(seed);

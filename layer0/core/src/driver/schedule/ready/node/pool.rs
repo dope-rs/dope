@@ -59,13 +59,8 @@ impl<'d> Chain<'d> {
         root: Root<'d>,
     ) -> Result<binding::Lease<'lease, 'd>, node::Error> {
         let entries = &self.driver.ready().arena().entries;
-        let Some((child, chain)) = self.chain.try_claim(&entries.slots) else {
-            return Err(node::Error::Capacity {
-                requested: num::NonZero::<usize>::MIN,
-                available: 0,
-            });
-        };
-        Ok(binding::Lease::new(self.parent(root), child, chain))
+        let child = self.chain.try_node(&entries.slots)?;
+        Ok(binding::Lease::new(self.parent(root), child, &self.chain))
     }
 
     fn waker(&self, key: ready::Key<'d>) -> node::Parent<'d> {

@@ -19,9 +19,9 @@ use dope_quic::{
 use std::time::Duration;
 
 #[test]
-fn opens_prior_streams() {
+fn open_lower() {
     let config = Config::default();
-    gso::Pair::try_run(
+    gso::try_run(
         config.try_build().expect("server options"),
         config.try_build().expect("client options"),
         Duration::from_secs(5),
@@ -137,7 +137,7 @@ fn opens_prior_streams() {
 }
 
 #[test]
-fn retired_fin_and_resend() {
+fn resend_fin() {
     let options = Config::default().try_build().expect("transport options");
     relay::Events::try_run::<receive::Adaptive>(
         options,

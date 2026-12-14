@@ -5,8 +5,7 @@ use dope_sys::{
     engine::admit,
     io::{
         fd::Fd as _,
-        reactor::event::kind,
-        request::Source,
+        reactor::{event::kind, submit::Slot},
         socket::{Prepare as _, Setup, accept::Batch, addr, option::Cursor as _},
     },
 };
@@ -260,7 +259,7 @@ pub trait Endpoint<'d>: socket::Sealed {
         let payload = input.prepare();
         match self.grant().0 {
             Either::Left(fd) => {
-                let slot = <Backend as Source<Context>>::target(fd.slot());
+                let slot = Slot::from_le(fd.slot().into());
                 match payload {
                     Either::Left(bytes) => {
                         admit::Retain::<Context>::send(flight.issue(native, Grant((slot, bytes))))

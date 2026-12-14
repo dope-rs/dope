@@ -32,7 +32,7 @@ use o3::buffer::write::consume::Consume as _;
 use crate::common::network::{fair::*, rounds::client::Runtime as _};
 
 #[test]
-fn hoarder_yields_to_peer() {
+fn yield_credit() {
     let bound = socket::Listener::bind(([127, 0, 0, 1], 0).into()).expect("reserve listener");
     let addr = bound.local_addr();
     let seen = Gate::new();
@@ -124,7 +124,7 @@ fn hoarder_yields_to_peer() {
 }
 
 #[test]
-fn retains_both_failures() {
+fn keep_errors() {
     use crate::common::network::rounds::client::fault::{
         Context, Error,
         read::{BUFFER_CAP, Buffered, TERMINAL_AFTER_BUFFER_CAP, Wire},

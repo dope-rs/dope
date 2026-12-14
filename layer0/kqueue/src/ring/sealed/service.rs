@@ -1,21 +1,15 @@
-use crate::reactor::ready::Poll as _;
 use dope_sys::{
     Errno,
     engine::{admit, register},
     io::{
-        reactor::{
-            complete::{self, Vacancy as _},
-            ready::Fault,
-        },
+        reactor::{complete, ready::Fault},
         socket,
     },
-    memory::buffer,
 };
 
 use crate::ring::{Slot, event::Event, queue::Vacancy};
 
-impl<T: complete::Token, L: buffer::Receive> admit::Service<T> for Vacancy<'_, T, L> {
-    type Slot = Slot;
+impl<T: complete::Token> admit::Service<T> for Vacancy<'_, T> {
     type Reject = Fault;
 
     fn cancel<const ALL: bool>(self, target: T, complete: T) -> Result<(), Self::Reject> {

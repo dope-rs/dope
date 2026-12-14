@@ -23,7 +23,7 @@ use dope_test::{
 };
 
 #[test]
-fn eof_on_data() {
+fn end_on_data() {
     run::<false>();
     run::<true>();
 }

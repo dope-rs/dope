@@ -618,6 +618,6 @@ fn observe_lifecycle(trial: Trial, case: Case) -> Vec<Step> {
 }
 
 #[test]
-fn lifecycle() {
-    Child::try_main::<Scenario>("workers::lifecycle").expect("isolated process");
+fn run_and_join() {
+    Child::try_main::<Scenario>("workers::run_and_join").expect("isolated process");
 }

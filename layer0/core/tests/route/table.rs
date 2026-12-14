@@ -1,3 +1,4 @@
+use crate::common::UDP_CFG;
 use dope_core::driver::life::domain::Place;
 use o3::base::num::Epoch;
 use std::array;
@@ -23,7 +24,7 @@ use dope_core::driver::{
 };
 
 #[test]
-fn tokens_preserve_identity() {
+fn keep_id() {
     let parts = Parts::<KeyTag<ROUTE>>::new(SlotIndex::ZERO, Epoch::INITIAL);
     let target = Token::from_parts(parts);
     assert!((target.epoch()) == (Epoch::INITIAL));
@@ -35,7 +36,7 @@ fn tokens_preserve_identity() {
 }
 
 #[test]
-fn slots_enforce_raw_bounds() {
+fn bound_slots() {
     let base = Edge::from(conn::Capacity::try_from(1).expect("one connection"));
     let capacity = FileSlots::fixed::<0, 2>().outbound();
     let segment = bounds::Segment::try_new(base, capacity).expect("bounded segment");
@@ -95,7 +96,7 @@ fn slots_enforce_raw_bounds() {
 }
 
 #[test]
-fn skips_preserve_bounds() {
+fn bound_skips() {
     let indices: [_; 7] = array::from_fn(|raw| SlotIndex::try_from(raw).expect("small slot"));
     for count in 0..=indices.len() {
         let capacity = Capacity::try_from(count).expect("small capacity");
@@ -117,7 +118,7 @@ fn skips_preserve_bounds() {
 }
 
 #[test]
-fn file_layout_resolves() {
+fn size_files() {
     let base = FileSlots::fixed::<0, 1>();
     let one = Files::accept(Accept::from(Slots::fixed::<1>()));
     assert!(base.resolve(one) == Ok(FileSlots::fixed::<1, 1>()));
@@ -147,7 +148,7 @@ fn file_layout_resolves() {
 }
 
 #[test]
-fn queue_layout_resolves() {
+fn size_queue() {
     let base = QueueLayout::fixed::<8, 8>();
     let large = QueueLayout::fixed::<32_768, 65_536>();
     for (layout, need, expected) in [
@@ -169,13 +170,12 @@ fn queue_layout_resolves() {
 }
 
 #[test]
-fn profile_defaults() {
+fn use_defaults() {
     let base = settings::Config::default();
-    let udp = settings::Config::for_profile::<profile::Datagram<2, 8>>();
     assert_eq!(base.queue_layout(), QueueLayout::fixed::<1024, 2048>());
-    assert_eq!(udp.queue_layout(), QueueLayout::fixed::<256, 1024>());
-    assert!(udp.schedule() == Schedule::DEFAULT);
-    for config in [base, udp, settings::Config::for_profile::<Prompt>()] {
+    assert_eq!(UDP_CFG.queue_layout(), QueueLayout::fixed::<256, 1024>());
+    assert!(UDP_CFG.schedule() == Schedule::DEFAULT);
+    for config in [base, UDP_CFG, settings::Config::for_profile::<Prompt>()] {
         assert!(config.progress() == Progress::Prompt);
     }
     assert!(
@@ -184,7 +184,7 @@ fn profile_defaults() {
 }
 
 #[test]
-fn keeps_schedule_capacity() {
+fn keep_slots() {
     assert_eq!(Slots::ZERO.count().get(), 0);
     let base = Schedule::fixed::<0, 0>();
     let maximum = base.resolve(Schedule::new(Slots::MAX, Slots::ZERO));
@@ -207,7 +207,7 @@ fn keeps_schedule_capacity() {
 }
 
 #[test]
-fn rejects_ready_overflow() {
+fn reject_extra() {
     use std::cell::Cell;
 
     use dope_core::{

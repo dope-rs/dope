@@ -102,15 +102,3 @@ impl<I, P, const ID: u8> events::Certificate<I, P> for Pin<&mut &mut Events<'_, 
         Error::certificate(&mut self.as_mut().get_mut().failure, error);
     }
 }
-
-#[pin_project::pin_project]
-#[derive(dope::Application)]
-#[dispatcher(driver = 'd)]
-pub struct Pair<'a, 'd> {
-    #[pin]
-    #[app(control)]
-    pub server: crate::Host<'d, 0, &'a mut Events<'d, 0>>,
-    #[pin]
-    #[app(control)]
-    pub client: crate::Host<'d, 1, &'a mut Events<'d, 1>>,
-}

@@ -42,7 +42,7 @@ use crate::common::{
 };
 
 #[test]
-fn retained_input_progress() {
+fn resume_input() {
     use crate::common::manifold::client::switch::terminal::plain::{Burst, Event, Plaintext};
 
     let peer = peer::TcpAcceptor::bind((net::Ipv4Addr::LOCALHOST, 0).into()).expect("bind peer");
@@ -107,7 +107,7 @@ fn retained_input_progress() {
 }
 
 #[test]
-fn exhaustion_keeps_timeout() {
+fn keep_timeout() {
     use std::time::Instant;
 
     use dope_core::{driver::route::table::conn::Capacity, io::socket};
@@ -261,7 +261,7 @@ fn assert_eof(server: &peer::TcpAcceptor<'_>) {
 }
 
 #[test]
-fn close_controls_redial() {
+fn gate_redial() {
     redial::<1>(Mode::Reconnect);
     redial::<1>(Mode::Permanent);
     for cause in [
@@ -354,7 +354,7 @@ fn redial<const N: usize>(kind: Mode) {
 }
 
 #[test]
-fn quiesce_before_retire() {
+fn drain_first() {
     use dope_core::driver::{route::table::conn::Capacity, settings};
     use dope_manifold::client::attempt::StreamTarget;
     use dope_net::Transport as _;

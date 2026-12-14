@@ -1,6 +1,6 @@
 [package]
 name = "dope-kqueue"
-version = "0.79.1"
+version = "0.80.0"
 edition.workspace = true
 rust-version.workspace = true
 description = "Owned kqueue syscall boundary"

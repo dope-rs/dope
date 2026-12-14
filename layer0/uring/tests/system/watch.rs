@@ -1,7 +1,7 @@
 use std::{io, mem, num::NonZero};
 
 #[test]
-fn terminal_masks() {
+fn end_watch() {
     use dope_sys::io::file::{
         native::Dir,
         watch::{Event, Records},
@@ -36,7 +36,7 @@ fn terminal_masks() {
 }
 
 #[test]
-fn watches_descriptors() -> io::Result<()> {
+fn watch_fds() -> io::Result<()> {
     use dope_sys::{Errno, io::file::native::Dir};
     use dope_uring::Backend;
     use std::{

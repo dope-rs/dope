@@ -11,7 +11,7 @@ use dope_core::driver::schedule::ready::{
 use dope_test::alloc::Tracker;
 
 #[test]
-fn registries_use_backing() {
+fn use_backing() {
     const CAPACITY: usize = 257;
     const LANE_COUNT: usize = 17;
     const LANES: num::NonZero<usize> = num::NonZero::<usize>::MIN.saturating_add(LANE_COUNT - 1);

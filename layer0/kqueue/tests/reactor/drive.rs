@@ -2,7 +2,7 @@ use dope_core::executor::session::PROPAGATE;
 use o3::base::{cell::region, num::Epoch};
 
 #[test]
-fn blocked_receive_progress() {
+fn resumes_recv() {
     use std::{
         array,
         cell::Cell,

@@ -1,66 +1,61 @@
+use crate::common::UDP_CFG;
 use std::{cell::Cell, time::Duration};
 
 use dope_core::{
     driver::{
         route::{KeyTag, indices::SlotIndex},
         schedule::{self, LIMIT, app::step},
-        settings,
     },
     executor::session::PROPAGATE,
 };
 use dope_test::harness::Executor;
-use dope_test::setup::profile;
 use o3::base::num::Epoch;
 
 use crate::common::wake::Manual;
 
 #[test]
-fn is_atomic() {
-    Executor(
-        (),
-        settings::Config::for_profile::<profile::Datagram<2, 8>>(),
-    )
-    .try_clean(|core, _: &mut (), _| {
-        {
-            let (_, _, schedule) = core.split();
+fn spend_once() {
+    Executor((), UDP_CFG)
+        .try_clean(|core, _: &mut (), _| {
             {
-                let active = schedule.begin();
-                let work = active.turn().app();
-                let lease = work.lease().expect("application lease");
-                assert_eq!(work.remaining(), schedule::LIMIT - 1);
-                drop(lease);
-                assert_eq!(work.remaining(), schedule::LIMIT);
-
-                for _ in 0..schedule::LIMIT {
+                let (_, _, schedule) = core.split();
+                {
+                    let active = schedule.begin();
+                    let work = active.turn().app();
                     let lease = work.lease().expect("application lease");
-                    let direct = step::Receipt::direct(lease.commit());
-                    assert!((direct.settle(step::Flow::Batch)) == (step::Flow::Batch));
+                    assert_eq!(work.remaining(), schedule::LIMIT - 1);
+                    drop(lease);
+                    assert_eq!(work.remaining(), schedule::LIMIT);
+
+                    for _ in 0..schedule::LIMIT {
+                        let lease = work.lease().expect("application lease");
+                        let direct = step::Receipt::direct(lease.commit());
+                        assert!((direct.settle(step::Flow::Batch)) == (step::Flow::Batch));
+                    }
+                    assert_eq!(work.remaining(), 0);
+                    assert!(work.permit().is_none());
+                    assert!(work.lease().is_none());
                 }
-                assert_eq!(work.remaining(), 0);
-                assert!(work.permit().is_none());
-                assert!(work.lease().is_none());
-            }
 
-            {
-                let active = schedule.begin();
-                let work = active.turn().app();
-                assert_eq!(work.remaining(), schedule::LIMIT);
+                {
+                    let active = schedule.begin();
+                    let work = active.turn().app();
+                    assert_eq!(work.remaining(), schedule::LIMIT);
 
-                let permit = work.permit().expect("application permit");
-                let receipt = step::Receipt::direct(permit);
-                let yielded = receipt.settle(step::Flow::Yield);
-                assert!((yielded) == (step::Flow::Yield));
-                assert_eq!(work.remaining(), schedule::LIMIT - 1);
-            }
-        };
-    })
-    .expect("native retirement");
+                    let permit = work.permit().expect("application permit");
+                    let receipt = step::Receipt::direct(permit);
+                    let yielded = receipt.settle(step::Flow::Yield);
+                    assert!((yielded) == (step::Flow::Yield));
+                    assert_eq!(work.remaining(), schedule::LIMIT - 1);
+                }
+            };
+        })
+        .expect("native retirement");
 }
 
 #[test]
-fn installed_grant() {
-    let config = settings::Config::for_profile::<profile::Datagram<2, 8>>();
-    Executor((), config)
+fn grant_turn() {
+    Executor((), UDP_CFG)
         .try_clean(|core, _: &mut (), _| {
             let driver = core.driver().driver_ref();
             for (id, expected) in [(0, (LIMIT, 0)), (1, (1, LIMIT))] {

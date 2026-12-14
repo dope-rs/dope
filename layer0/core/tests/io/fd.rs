@@ -6,22 +6,18 @@ use dope_core::{
         complete::flags::Flow,
         event::{Reclaimed, kind},
     },
-    driver::{
-        route::{FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind::Any},
-        settings,
-    },
+    driver::route::{FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind::Any},
     executor::{root::Runner as _, session},
     io::{fd::handles::Descriptor, socket::install::Install},
 };
 use dope_test::{
     harness::Executor,
     reclaim::{Matches as _, Reports},
-    setup::profile,
 };
 use o3::base::num::Epoch;
 
 use crate::common::{
-    DATAGRAM, LOCALHOST,
+    DATAGRAM, LOCALHOST, UDP_CFG,
     contract::reclaim::Canceled,
     driver::{Native as _, Received, SYNC_CLOSE},
     wake::Seen,
@@ -42,11 +38,10 @@ fn descriptors() -> impl Iterator<Item = libc::c_int> {
 }
 
 #[test]
-fn close_before_fd_reuse() {
-    let config = settings::Config::for_profile::<profile::Datagram<2, 8>>();
-    let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
+fn close_first() {
+    let mut reports = Reports::<_>::new(UDP_CFG, [<FrameworkTag<Any> as Tag>::ROUTE]);
 
-    Executor((), config)
+    Executor((), UDP_CFG)
         .try_run(&mut reports, |core, _: &mut (), _| {
             let peer = UdpSocket::bind(LOCALHOST).expect("datagram peer");
             let (_, driver, schedule) = core.split();

@@ -1,7 +1,8 @@
 pub mod buffer;
-pub(crate) mod change;
+pub mod change;
 pub mod done;
 pub(crate) mod permit;
+pub mod record;
 pub mod table;
 
 pub(crate) fn hash(key: usize) -> u64 {

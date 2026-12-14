@@ -1,24 +1,10 @@
-use std::{iter::FusedIterator, ops::Range};
+use std::{hash, iter::FusedIterator, marker, ops::Range};
 
-use crate::driver::route::indices;
-pub mod borrows;
+use crate::driver::route::{self, indices};
+
 pub mod bounds;
 mod capacity;
 pub mod conn;
-pub mod entries;
-mod slab;
-
-use std::{hash, marker};
-
-use o3::depot::arena::slab::{external, sibling};
-
-use crate::driver::route;
-
-const PARTITIONS: usize = 2;
-const MAX: u32 = route::SLOT_MASK as u32;
-
-type Storage<T, Tag> = external::Exclusive<T, route::Epoch, Tag, PARTITIONS>;
-type Paired<'d, P, F, C> = (F, (sibling::Shared<'d, P, MAX>, C));
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Invalid {
@@ -61,10 +47,6 @@ impl<Tag: route::Tag> Parts<Tag> {
     pub const fn epoch(self) -> route::Epoch {
         self.epoch
     }
-
-    pub(in crate::driver::route::table) fn external(self) -> external::Key<route::Epoch, Tag> {
-        external::Key::new(self.slot().raw(), self.epoch())
-    }
 }
 
 impl<Tag: route::Tag> PartialEq for Parts<Tag> {
@@ -83,7 +65,6 @@ impl<Tag: route::Tag> hash::Hash for Parts<Tag> {
 }
 
 pub use capacity::Capacity;
-pub use slab::Slab;
 
 const _: () = {
     assert!(std::mem::size_of::<Parts<route::KeyTag<1>>>() == 2 * std::mem::size_of::<u64>());

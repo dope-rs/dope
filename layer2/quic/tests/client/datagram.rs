@@ -1,8 +1,8 @@
 use crate::assert_live;
 use crate::common::suite::drive::{Step, WAIT, until, wait_for};
 use crate::common::{
-    peer,
-    receive::client::{DatagramApp, Pull, Server, is_datagram_idle},
+    Peers, peer,
+    receive::client::{Pull, Server, is_datagram_idle},
     recovery,
     retry::{BIND, ENDPOINT, Events, Zero, budget},
     suite::peers::tls,
@@ -30,7 +30,7 @@ use dope_test::harness::scenario::TIMEOUT;
 use std::time::Duration;
 
 #[test]
-fn retains_datagram_sources() {
+fn hold_srcs() {
     let (signing, public) = peer::raw(0x75).expect("identity");
     let params = param::Set::builder()
         .idle_ms(30_000)
@@ -80,136 +80,130 @@ fn retains_datagram_sources() {
                 .expect("client");
                 (server, client, bound)
             };
-            let outcome =
-                session::PROPAGATE.run(core, DatagramApp { server, client }, TIMEOUT, |app| {
-                    let handles = until(app, bound, WAIT, |Step(mut ends, step)| {
-                        if ends.client.protocol().connected == 0b111
-                            && ends.server.handler().connected.len() == 3
-                        {
+            let outcome = session::PROPAGATE.run(core, Peers { server, client }, TIMEOUT, |app| {
+                let handles = until(app, bound, WAIT, |Step(mut ends, step)| {
+                    if ends.client.protocol().connected == 0b111
+                        && ends.server.handler().connected.len() == 3
+                    {
+                        assert!(
+                            ends.client
+                                .datagram(step.now())
+                                .expect("empty pull")
+                                .is_none()
+                        );
+                        let handles = ends.server.handler().connected.clone();
+                        for (source, handle) in handles.iter().copied().enumerate() {
+                            assert_live(ends.server.connections(step.now()), handle, |mut conn| {
+                                for sequence in 0..2 {
+                                    conn.packets()
+                                        .try_datagram(vec![source as u8, sequence])
+                                        .expect("datagram admission");
+                                }
+                                let stream = conn.sender().open_bidi().expect("stream admission");
+                                conn.sender()
+                                    .send(stream.send(), b"stream")
+                                    .expect("stream send");
+                            });
+                        }
+                        Some(handles)
+                    } else {
+                        None
+                    }
+                })?;
+                wait_for(app, bound, WAIT, |Step(mut ends, step)| {
+                    ends.client.protocol().streams == 3
+                        && handles.iter().all(|handle| {
+                            ends.server.connections(step.now()).run(*handle, |conn| {
+                                let (_, conn) = conn.expect("retained server connection");
+                                is_datagram_idle(conn.view().output())
+                            })
+                        })
+                })?;
+                let mut closed = None;
+                loop {
+                    let mut turn = app.turn(bound)?;
+                    let finished = if let Some((mut ends, step)) = turn.step() {
+                        let client = &mut ends.client;
+                        let (attempt, data) = client
+                            .datagram(step.now())
+                            .expect("live pull")
+                            .expect("retained native head");
+                        assert_eq!(data.len(), 2);
+                        assert_eq!(attempt.generation(), 1);
+                        if received.len() < 3 {
+                            assert_eq!(data[1], 0);
                             assert!(
-                                ends.client
+                                received
+                                    .iter()
+                                    .all(|(seen, bytes)| seen.slot() != attempt.slot()
+                                        && bytes[0] != data[0]),
+                                "one head per source before its second packet"
+                            );
+                        } else {
+                            assert_eq!(data[1], 1);
+                            assert_ne!(Some(attempt), closed);
+                            assert_eq!(
+                                received
+                                    .iter()
+                                    .rfind(|(seen, _)| *seen == attempt)
+                                    .map(|(_, bytes)| bytes.as_slice()),
+                                Some([data[0], 0].as_slice()),
+                                "each surviving source supplies its second datagram once"
+                            );
+                        }
+                        received.push((attempt, data));
+                        if received.len() == 3 {
+                            let attempt = received[0].0;
+                            client.seal();
+                            let now = step.now();
+                            let (life, state) = client.connections();
+                            let handle = life
+                                .resolve(state.domain().identity(), attempt)
+                                .expect("live source");
+                            Set::new(state, now.into_raw()).run(handle, |conn| {
+                                conn.expect("selected source")
+                                    .1
+                                    .close(errors::Code::ZERO, Vec::new());
+                            });
+                            let result = life.resolve(state.domain().identity(), attempt).and_then(
+                                |handle| {
+                                    Set::new(state, now.into_raw())
+                                        .run(handle, |conn| conn.map(|_| ()))
+                                },
+                            );
+                            assert_eq!(result, Err(errors::Access::Closed));
+                            closed = Some(attempt);
+                        }
+                        if received.len() == 5 {
+                            assert!(
+                                client
                                     .datagram(step.now())
-                                    .expect("empty pull")
+                                    .expect("drained ready queue")
                                     .is_none()
                             );
-                            let handles = ends.server.handler().connected.clone();
-                            for (source, handle) in handles.iter().copied().enumerate() {
-                                assert_live(
-                                    ends.server.connections(step.now()),
-                                    handle,
-                                    |mut conn| {
-                                        for sequence in 0..2 {
-                                            conn.packets()
-                                                .try_datagram(vec![source as u8, sequence])
-                                                .expect("datagram admission");
-                                        }
-                                        let stream =
-                                            conn.sender().open_bidi().expect("stream admission");
-                                        conn.sender()
-                                            .send(stream.send(), b"stream")
-                                            .expect("stream send");
-                                    },
-                                );
-                            }
-                            Some(handles)
-                        } else {
-                            None
-                        }
-                    })?;
-                    wait_for(app, bound, WAIT, |Step(mut ends, step)| {
-                        ends.client.protocol().streams == 3
-                            && handles.iter().all(|handle| {
-                                ends.server.connections(step.now()).run(*handle, |conn| {
-                                    let (_, conn) = conn.expect("retained server connection");
-                                    is_datagram_idle(conn.view().output())
-                                })
-                            })
-                    })?;
-                    let mut closed = None;
-                    loop {
-                        let mut turn = app.turn(bound)?;
-                        let finished = if let Some((mut ends, step)) = turn.step() {
-                            let client = &mut ends.client;
-                            let (attempt, data) = client
-                                .datagram(step.now())
-                                .expect("live pull")
-                                .expect("retained native head");
-                            assert_eq!(data.len(), 2);
-                            assert_eq!(attempt.generation(), 1);
-                            if received.len() < 3 {
-                                assert_eq!(data[1], 0);
-                                assert!(
-                                    received
-                                        .iter()
-                                        .all(|(seen, bytes)| seen.slot() != attempt.slot()
-                                            && bytes[0] != data[0]),
-                                    "one head per source before its second packet"
-                                );
-                            } else {
-                                assert_eq!(data[1], 1);
-                                assert_ne!(Some(attempt), closed);
-                                assert_eq!(
-                                    received
-                                        .iter()
-                                        .rfind(|(seen, _)| *seen == attempt)
-                                        .map(|(_, bytes)| bytes.as_slice()),
-                                    Some([data[0], 0].as_slice()),
-                                    "each surviving source supplies its second datagram once"
-                                );
-                            }
-                            received.push((attempt, data));
-                            if received.len() == 3 {
-                                let attempt = received[0].0;
-                                client.seal();
-                                let now = step.now();
-                                let (life, state) = client.connections();
-                                let handle = life
-                                    .resolve(state.domain().identity(), attempt)
-                                    .expect("live source");
-                                Set::new(state, now.into_raw()).run(handle, |conn| {
-                                    conn.expect("selected source")
-                                        .1
-                                        .close(errors::Code::ZERO, Vec::new());
-                                });
-                                let result = life
-                                    .resolve(state.domain().identity(), attempt)
-                                    .and_then(|handle| {
-                                        Set::new(state, now.into_raw())
-                                            .run(handle, |conn| conn.map(|_| ()))
-                                    });
-                                assert_eq!(result, Err(errors::Access::Closed));
-                                closed = Some(attempt);
-                            }
-                            if received.len() == 5 {
-                                assert!(
-                                    client
-                                        .datagram(step.now())
-                                        .expect("drained ready queue")
-                                        .is_none()
-                                );
-                                client.close_all(step.now());
-                                assert!(
-                                    client
-                                        .datagram(step.now())
-                                        .expect("closed ready queue")
-                                        .is_none()
-                                );
-                                true
-                            } else {
-                                false
-                            }
+                            client.close_all(step.now());
+                            assert!(
+                                client
+                                    .datagram(step.now())
+                                    .expect("closed ready queue")
+                                    .is_none()
+                            );
+                            true
                         } else {
                             false
-                        };
-                        if finished {
-                            stop.fire().expect("shutdown signal");
-                            let _ = turn.finish()?;
-                            break;
                         }
-                        turn.wait(bound, Duration::from_millis(10))?;
+                    } else {
+                        false
+                    };
+                    if finished {
+                        stop.fire().expect("shutdown signal");
+                        let _ = turn.finish()?;
+                        break;
                     }
-                    app.run(TIMEOUT).map(|_| ())
-                });
+                    turn.wait(bound, Duration::from_millis(10))?;
+                }
+                app.run(TIMEOUT).map(|_| ())
+            });
             assert!(srv_obs.error.is_none(), "{:?}", srv_obs.error);
             assert!(protocol.error.is_none(), "{:?}", protocol.error);
             assert!(protocol.terminal.is_none(), "unexpected stream event");

@@ -1,23 +1,23 @@
 use std::{cell::Cell, mem, num, ops::ControlFlow, task::Poll};
 
 use crate::{
-    Backend, Errno,
-    ring::{Terminal, Violation},
+    Backend, Errno, Token,
+    driver::{life::native::Context, route::indices::SlotIndex},
+    ring::{Terminal, Tune, Violation},
 };
 use dope_sys::{
     engine::{self, Port, Queue, admit},
     io::{
         reactor::{
             event::{Connect, fault},
-            submit::{Control, Target as _},
+            submit::{Control, Slot},
         },
         socket,
     },
-    memory::buffer,
     ring::cqe::outcome::Outcome,
     table::{
         reclaim::Kind,
-        token::{self, Close as _, Codec, Tuning as _, host},
+        token::{self, Closing, Encoded, host},
     },
 };
 use o3::{alloc, base::num::bounded, depot::queue::indexed::fifo::forward};
@@ -28,16 +28,8 @@ pub(crate) fn errno(error: Connect) -> Errno {
     }
 }
 
-type Slot = <Backend as engine::raw::Native>::Slot;
-
-pub(super) fn target<T: Codec>(slot: Slot) -> T::Tuning {
-    from_index::<T>(slot.index())
-}
-
-fn from_index<T: Codec>(index: u32) -> T::Tuning {
-    let index: <T::Context as token::Context>::Slot =
-        bounded::raw::U32::clamp(index as usize).into();
-    T::Tuning::new(index)
+fn from_index<C: token::Context>(index: u32) -> token::Tune<C::Slot> {
+    token::Tune::new(bounded::raw::U32::clamp(index as usize).into())
 }
 
 type State<E, const N: usize> = forward::Row<Record<E>, Values<N>>;
@@ -88,28 +80,22 @@ pub struct Table<E: Copy, const N: usize> {
     states: forward::Store<Record<E>, Values<N>>,
 }
 
-pub(in crate::ring) enum Ready<V, T> {
-    Submit(V, socket::Deferred<Slot>, T),
-    Cancelled(T),
+pub(in crate::ring) enum Ready<V> {
+    Submit(V, socket::Deferred<Slot>, Tune),
+    Cancelled(Tune),
 }
 
-type Next<V, T, E> = Result<Option<Ready<V, T>>, E>;
-type Native<T, L> = <Backend as engine::raw::Native>::Ring<T, L>;
-type Retirement<T, L> = <Native<T, L> as Port<T>>::Retirement;
+type Next<V, E> = Result<Option<Ready<V>>, E>;
+type Native<C> = <Backend as engine::Native>::Ring<Encoded<C>>;
+type Retirement<C> = <Native<C> as Port<Encoded<C>>>::Retirement;
 
 impl<E: Copy, const N: usize> Table<E, N> {
-    pub fn retire<'d, T: Codec, L: buffer::Receive>(
+    pub fn retire<'d, C: host::Context<Key = E>>(
         &mut self,
-        ring: &mut <Backend as engine::raw::Native>::Ring<T, L>,
+        ring: &mut Native<C>,
         slot: Slot,
-        entry: &Kind<
-            <T::Context as host::Context>::Close<'d>,
-            <T::Context as host::Context>::Retire<'d>,
-        >,
-    ) -> Result<Poll<Retirement<T, L>>, crate::ring::Reject>
-    where
-        T::Context: host::Context<Key = E>,
-    {
+        entry: &Kind<C::Close<'d>, C::Retire<'d>>,
+    ) -> Result<Poll<Retirement<C>>, crate::ring::Reject> {
         if let Some(state) = self.states.get(slot.index())
             && state.target.is_some()
         {
@@ -118,8 +104,12 @@ impl<E: Copy, const N: usize> Table<E, N> {
                     Ok(vacancy) => vacancy,
                     Err(error) => return error.pending(),
                 };
-                let target = target::<T>(slot);
-                admit::Service::cancel::<true>(vacancy, T::tuning(target), T::cancel_tune(target))?;
+                let target = from_index::<C>(slot.index());
+                admit::Service::cancel::<true>(
+                    vacancy,
+                    Encoded::<C>::tuning(target),
+                    Encoded::cancel_tune(target),
+                )?;
                 state.status.retiring.set(true);
                 state.status.stopped.set(true);
             }
@@ -128,12 +118,12 @@ impl<E: Copy, const N: usize> Table<E, N> {
         let queue = ring.submission();
         let result = match entry {
             Kind::Close(close) => queue.try_submit(&[
-                Backend::shutdown(slot, T::prepare()),
-                Backend::close(slot, T::close(T::Close::new(close))),
+                Backend::shutdown(slot, Encoded::<C>::prepare()),
+                Backend::close(slot, Encoded::<C>::close(Closing::new(close))),
             ]),
             Kind::Retire(retire) => queue.try_retire(
                 slot,
-                Backend::close(slot, T::close(T::Close::retire(retire))),
+                Backend::close(slot, Encoded::<C>::close(Closing::retire(retire))),
             ),
         };
         match result {
@@ -233,19 +223,16 @@ impl<E: Copy, const N: usize> Table<E, N> {
         Ok(Some((target, result)))
     }
 
-    pub(in crate::ring) fn next<'q, T: Codec, Q: Queue<'q, T, Slot = Slot>>(
+    pub(in crate::ring) fn next<'q, Q: Queue<'q, Token>>(
         &mut self,
         queue: Q,
-    ) -> Next<Q::Vacancy, T::Tuning, Q::Reject>
-    where
-        T::Context: host::Context<Key = E>,
-    {
+    ) -> Next<Q::Vacancy, Q::Reject> {
         let Some(front) = self.states.front() else {
             return Ok(None);
         };
         if front.get().status.stopped.get() {
             let index = front.pop().index();
-            return Ok(Some(Ready::Cancelled(from_index::<T>(index))));
+            return Ok(Some(Ready::Cancelled(from_index::<Context>(index))));
         }
         let vacancy = match queue.try_acquire() {
             Ok(vacancy) => vacancy,
@@ -255,7 +242,7 @@ impl<E: Copy, const N: usize> Table<E, N> {
         let Some(entry) = front.pop().get_mut().connect.take() else {
             unreachable!("connect");
         };
-        let tune = target::<T>(entry.slot());
+        let tune = from_index::<Context>(entry.slot().index());
         Ok(Some(Ready::Submit(vacancy, entry, tune)))
     }
 
@@ -273,8 +260,8 @@ impl<E: Copy, const N: usize> Table<E, N> {
 }
 
 impl<E: Copy + Eq, const N: usize> Table<E, N> {
-    pub(in crate::ring) fn cancel_at(&mut self, slot: Slot, target: E) -> ControlFlow<()> {
-        if let Some(state) = self.states.get(slot.index())
+    pub(in crate::ring) fn cancel_at(&mut self, slot: SlotIndex, target: E) -> ControlFlow<()> {
+        if let Some(state) = self.states.get(slot.raw())
             && state.target == Some(target)
         {
             state.status.stopped.set(true);

@@ -86,8 +86,10 @@ impl<'s, 'i, 'd, Tag: route::Tag> Submit<'s, 'i, 'd, Tag> {
         Tag: route::Select<kind::Read>,
     {
         let (mut grant, slot, reserved) = self.admit(driver, grant, target)?;
-        let Read(file, output, offset) = grant.get_mut();
-        let (entry, host) = reserved.retain(Grant(slot, (file.as_fd(), output.suffix(), offset.0)));
+        let Read(request) = grant.get_mut();
+        let file = request.file.as_fd();
+        let offset = request.offset.0;
+        let (entry, host) = reserved.retain(Grant(slot, (file, request.output.suffix(), offset)));
         admit::Retain::<Context>::read_at(entry);
         Ok(Pending::new(reserved, host, grant))
     }
@@ -102,8 +104,8 @@ impl<'s, 'i, 'd, Tag: route::Tag> Submit<'s, 'i, 'd, Tag> {
         Tag: route::Select<kind::Read>,
     {
         let (mut grant, slot, reserved) = self.admit(driver, grant, target)?;
-        let Read(watch, output, ()) = grant.get_mut();
-        let (entry, host) = reserved.retain(Grant(slot, (&*watch, output.suffix())));
+        let Read(request) = grant.get_mut();
+        let (entry, host) = reserved.retain(Grant(slot, (&request.file, request.output.suffix())));
         admit::Retain::<Context>::watch(entry);
         Ok(Pending::new(reserved, host, grant))
     }

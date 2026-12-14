@@ -14,7 +14,7 @@ use o3::base::num::Epoch;
 const HEADER: usize = 4 * size_of::<usize>();
 
 #[test]
-fn allocation_reuses_group() {
+fn reuse_group() {
     Executor((), settings::Config::default())
         .try_clean(|core, _: &mut (), _| {
             let schedule = core.driver().driver_ref().scheduler();
@@ -35,7 +35,7 @@ fn allocation_reuses_group() {
 }
 
 #[test]
-fn bounds_growth() {
+fn bound_growth() {
     Executor((), settings::Config::default())
         .try_clean(|core, _: &mut (), _| {
             let schedule = core.driver().driver_ref().scheduler();
@@ -64,7 +64,7 @@ fn bounds_growth() {
 }
 
 #[test]
-fn release_order_pins() {
+fn pin_order() {
     for (detached, before, release) in [
         (false, false, false),
         (false, false, true),

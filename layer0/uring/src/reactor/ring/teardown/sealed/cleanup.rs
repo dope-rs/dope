@@ -1,6 +1,6 @@
 use dope_sys::{
     io::{Close, Retry as _, reactor::complete},
-    memory::{self, buffer::Canary},
+    memory,
     probe::cleanup::Failure,
     ring::{create, map},
 };
@@ -11,8 +11,8 @@ use crate::{
     reactor::ring::teardown::{Closed, Open, Pending, Resources, State, close_buffers},
 };
 
-impl<T: complete::Token, L: Canary, P: Copy + From<Primary> + From<memory::Error>>
-    memory::Cleanup<P> for Resources<T, L, P>
+impl<T: complete::Token, P: Copy + From<Primary> + From<memory::Error>> memory::Cleanup<P>
+    for Resources<T, P>
 {
     type Error = Fault<T>;
 

@@ -7,7 +7,7 @@ use dope_core::Errno;
 use dope_test::harness::support::file::{Directory, Error, Root};
 
 #[test]
-fn preserves_targets() {
+fn keep_targets() {
     let base = Root::try_new()
         .expect("fixture root")
         .path()
@@ -45,7 +45,7 @@ fn preserves_targets() {
 }
 
 #[test]
-fn cleans_failed_scope() {
+fn clean_failed() {
     let base = Root::try_new().expect("fixture root");
     for explicit in [false, true] {
         let mut report = None;
@@ -84,7 +84,7 @@ fn cleans_failed_scope() {
 }
 
 #[test]
-fn keeps_cleanup_owner() {
+fn retain_owner() {
     let parent = Directory::try_new("directory_owner", cleanup).expect("parent fixture");
     let path = parent.path().to_owned();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o300))

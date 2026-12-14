@@ -1,11 +1,12 @@
 use crate::common::{
+    UDP_CFG,
     driver::{
         Quiesce as _, SYNC_CLOSE,
         tuning::{Notified, Shutdown},
     },
     wake::Seen,
 };
-use dope_core::driver::{route::SHUTDOWN, settings::Config};
+use dope_core::driver::route::SHUTDOWN;
 use dope_core::executor::root::Runner as _;
 use dope_core::executor::session::PROPAGATE;
 use dope_sys::{
@@ -13,7 +14,6 @@ use dope_sys::{
     ring::cqe::outcome::Outcome,
 };
 use dope_test::harness::Executor;
-use dope_test::setup::profile;
 use std::{
     cell::Cell,
     io::{Read as _, Write as _},
@@ -28,7 +28,7 @@ enum Signal {
 }
 
 #[test]
-fn reports_pending() {
+fn report_poll() {
     for signal in [Signal::Pending, Signal::Resumed, Signal::Reset] {
         let (source, mut notify) = UnixStream::pair().expect("shutdown pair");
         let observed = Cell::new(0);
@@ -42,7 +42,7 @@ fn reports_pending() {
                 selected: Cell::new(false),
                 observed: &observed,
             },
-            Config::for_profile::<profile::Datagram<2, 8>>(),
+            UDP_CFG,
         )
         .try_run(&mut &seen, |core, _: &mut (), _| {
             if matches!(signal, Signal::Resumed) {

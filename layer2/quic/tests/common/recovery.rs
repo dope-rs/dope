@@ -51,10 +51,9 @@ impl<const N: usize> Teardown<N> {
         let (source, stop) = shutdown::Pair::new()
             .map_err(runtime::Error::Shutdown)?
             .split();
-        self.try_run(Executor(source, config), |core, domains, seeds| {
+        self.run(Executor(source, config), |core, domains, seeds| {
             body(core, stop, domains, seeds)
-        })?
-        .map_err(runtime::Error::Retire)
+        })
     }
 
     pub(crate) fn try_finish<'d, D: executor::raw::App<'d>>(
@@ -65,7 +64,7 @@ impl<const N: usize> Teardown<N> {
         app.run(TIMEOUT).map(drop).map_err(runtime::Error::Drive)
     }
 
-    pub fn try_run<'env, B: Build, R>(
+    pub fn run<'env, B: Build, R>(
         mut self,
         Executor(source, config): Executor<B>,
         body: impl 'env
@@ -74,7 +73,7 @@ impl<const N: usize> Teardown<N> {
             &'d mut [Domains; N],
             Routes<'d>,
         ) -> R,
-    ) -> Result<Result<R, Error>, runtime::Error>
+    ) -> Result<R, runtime::Error>
     where
         B::Shutdown: 'env,
         [Domains; N]: Default,
@@ -90,7 +89,8 @@ impl<const N: usize> Teardown<N> {
                 &mut self,
             )
             .map_err(|error| runtime::Error::from(Cause::Domain(error.cause())))?;
-        Ok(self.verify().map(|()| output))
+        self.verify().map_err(runtime::Error::Retire)?;
+        Ok(output)
     }
 
     pub fn verify(self) -> Result<(), Error> {

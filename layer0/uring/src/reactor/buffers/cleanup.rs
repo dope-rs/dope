@@ -1,11 +1,6 @@
-use std::marker;
-
 use dope_sys::{
     io::{Close, Retry},
-    memory::{
-        Error, Failure,
-        buffer::{Receive, provided},
-    },
+    memory::{Error, Failure},
 };
 use o3::mem::Rejected;
 
@@ -21,12 +16,6 @@ pub struct Cleanup {
 pub struct Create {
     primary: Error,
     cleanup: Option<Cleanup>,
-}
-
-#[derive(Debug)]
-pub struct Open<L> {
-    state: mappings::Open,
-    layout: marker::PhantomData<fn(L) -> L>,
 }
 
 /// Live mappings after a failure has been returned to their owning caller.
@@ -82,44 +71,16 @@ impl Cleanup {
     }
 }
 
-impl<L> From<mappings::Open> for Open<L> {
-    fn from(state: mappings::Open) -> Self {
-        Self {
-            state,
-            layout: marker::PhantomData,
-        }
-    }
-}
-
-impl<L: Receive> provided::Failure for Open<L> {
-    type Cleanup = Cleanup;
-
-    fn into_parts(self) -> (Error, Option<Self::Cleanup>) {
-        provided::Failure::into_parts(Create::from(self.state))
-    }
-}
-
-impl<L: Receive> provided::Open for Open<L> {
-    type Context = buffers::Context<L>;
-
-    fn close(self, context: buffers::Context<L>) -> Create {
+impl Create {
+    pub(super) fn close(mut self, context: buffers::Context) -> Self {
         let context = context.into_region();
-        match self.state {
-            mappings::Open::Failure(primary) => Create {
-                primary,
-                cleanup: context.try_close().err().map(Cleanup::region),
-            },
-            mappings::Open::Cleanup { primary, current } => Create {
-                primary,
-                cleanup: Some(Cleanup {
-                    current,
-                    context: Some(context),
-                }),
-            },
+        match &mut self.cleanup {
+            Some(cleanup) => cleanup.context = Some(context),
+            None => self.cleanup = context.try_close().err().map(Cleanup::region),
         }
+        self
     }
 }
-
 impl From<mappings::Open> for Create {
     fn from(state: mappings::Open) -> Self {
         match state {
@@ -135,10 +96,8 @@ impl From<mappings::Open> for Create {
     }
 }
 
-impl provided::Failure for Create {
-    type Cleanup = Cleanup;
-
-    fn into_parts(self) -> (Error, Option<Cleanup>) {
+impl Create {
+    pub fn into_parts(self) -> (Error, Option<Cleanup>) {
         (self.primary, self.cleanup)
     }
 }

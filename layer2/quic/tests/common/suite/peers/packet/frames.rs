@@ -90,21 +90,13 @@ impl<'a> Item<'a> {
             frame::TYPE_PING => Self::Ping,
             frame::TYPE_HANDSHAKE_DONE => Self::Done,
             frame::TYPE_ACK | frame::TYPE_ACK_ECN => {
-                let largest = fields.varint()?;
-                fields.skip()?;
-                let count = fields.varint()?;
-                let first = fields.varint()?;
-                fields.ranges(count, largest, first)?;
-                if tag == frame::TYPE_ACK_ECN {
-                    for _ in 0..3 {
-                        fields.skip()?;
-                    }
-                }
+                let ecn = tag == frame::TYPE_ACK_ECN;
+                let (largest, count, first) = ack(fields, ecn)?;
                 Self::Ack {
-                    largest: largest.get(),
-                    count: count.get(),
-                    first: first.get(),
-                    ecn: tag == frame::TYPE_ACK_ECN,
+                    largest,
+                    count,
+                    first,
+                    ecn,
                 }
             }
             frame::TYPE_CRYPTO => Self::Crypto {
@@ -137,11 +129,7 @@ impl<'a> Item<'a> {
             },
             0x08..=0x0f => Self::Stream {
                 id: fields.varint()?.get(),
-                offset: if tag & frame::STREAM_FLAG_OFF != 0 {
-                    fields.varint()?.get()
-                } else {
-                    0
-                },
+                offset: stream_offset(fields, tag)?,
                 fin: tag & frame::STREAM_FLAG_FIN != 0,
                 data: payload(fields, tag & frame::STREAM_FLAG_LEN != 0)?,
             },
@@ -237,4 +225,78 @@ fn payload<'a>(fields: &mut Cursor<'a>, has_len: bool) -> Result<&'a [u8], Fault
     }
     let len = fields.rest().len();
     fields.bytes(len, len)
+}
+
+fn ack(fields: &mut Cursor<'_>, ecn: bool) -> Result<(u64, u64, u64), Fault> {
+    let largest = fields.varint()?;
+    fields.skip()?;
+    let count = fields.varint()?;
+    let first = fields.varint()?;
+    fields.ranges(count, largest, first)?;
+    if ecn {
+        for _ in 0..3 {
+            fields.skip()?;
+        }
+    }
+    Ok((largest.get(), count.get(), first.get()))
+}
+
+fn stream_offset(fields: &mut Cursor<'_>, tag: u8) -> Result<u64, Fault> {
+    if tag & frame::STREAM_FLAG_OFF != 0 {
+        Ok(fields.varint()?.get())
+    } else {
+        Ok(0)
+    }
+}
+
+pub(super) fn handshake(peer: &mut Session, epoch: Epoch, mut rest: &[u8]) -> Result<bool, Error> {
+    let mut elicits = false;
+    while let Some((&tag, tail)) = rest.split_first() {
+        let mut fields = Cursor::new(tail);
+        match tag {
+            frame::TYPE_PADDING => {}
+            frame::TYPE_PING => elicits = true,
+            frame::TYPE_ACK | frame::TYPE_ACK_ECN => {
+                ack(&mut fields, tag == frame::TYPE_ACK_ECN).map_err(Error::Frame)?;
+            }
+            frame::TYPE_CRYPTO => {
+                elicits = true;
+                let offset = fields.varint().map_err(Error::Frame)?;
+                peer.crypto_data(
+                    epoch,
+                    offset.get(),
+                    prefixed(&mut fields).map_err(Error::Frame)?,
+                )?;
+            }
+            frame::TYPE_CONNECTION_CLOSE => {
+                fields.skip().map_err(Error::Frame)?;
+                fields.skip().map_err(Error::Frame)?;
+                prefixed(&mut fields).map_err(Error::Frame)?;
+            }
+            value => return Err(Error::Frame(Fault::BadType { value })),
+        }
+        rest = fields.rest();
+    }
+    Ok(elicits)
+}
+
+pub(super) fn early(mut rest: &[u8], expected: &[u8], taken: &mut usize) -> Result<(), Fault> {
+    while let Some((&tag, tail)) = rest.split_first() {
+        let mut fields = Cursor::new(tail);
+        match tag {
+            frame::TYPE_PADDING => {}
+            0x08..=0x0f => {
+                assert_eq!(fields.varint()?.get(), 0);
+                assert_eq!(stream_offset(&mut fields, tag)?, *taken as u64);
+                assert_eq!(tag & frame::STREAM_FLAG_FIN, 0);
+                let bytes = payload(&mut fields, tag & frame::STREAM_FLAG_LEN != 0)?;
+                let end = *taken + bytes.len();
+                assert_eq!(expected.get(*taken..end), Some(bytes));
+                *taken = end;
+            }
+            value => return Err(Fault::BadType { value }),
+        }
+        rest = fields.rest();
+    }
+    Ok(())
 }

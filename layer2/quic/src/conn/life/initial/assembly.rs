@@ -39,38 +39,14 @@ impl<const DOMAIN: u8> Assembly<'_, DOMAIN> {
             tokens,
             valid,
         } = self;
-        let options::Options {
-            transport: cfg,
-            datagrams: dgram,
-            streams: opts,
-            journals: logs,
-            security: _,
-        } = input;
-        let tp = cfg.params();
-        let timer = tp.timing();
-        let flow = cfg.flow();
-        let pkt = logs.packet;
-        let ctrl = logs.control;
-        let strm = logs.stream;
-        let (route, side) = path::State::bind(setup::Setup {
-            identities: ids,
-            tokens,
-            stateless_reset_secret: reset,
-            options: cfg.identity(),
-        });
-        let egress = output::Egress::new(output::Setup {
-            packet_journal_capacity: pkt,
-            control_journal_capacity: ctrl,
-            stream_journal_capacity: strm,
-            max_pmtu: cfg.max_pmtu(),
-            pending_datagrams_capacity: dgram.pending(),
-            peer_address_validated: valid,
-        });
-        let stream = Streams::try_new(side, strm, flow, *opts).map_err(errors::Connect::Stream)?;
+        let timer = input.params().timing();
+        let (route, side) = path::State::bind(ids, tokens, reset, &input.transport);
+        let egress = output::Egress::new(input, valid);
+        let stream = Streams::try_new(side, input).map_err(errors::Connect::Stream)?;
         let mut conn = conn::Machine {
             protocol: conn::Protocol {
                 egress,
-                control: control::State::new(ctrl),
+                control: control::State::new(input.journals.control),
                 handshake: wire,
                 path: route,
             },
@@ -79,8 +55,8 @@ impl<const DOMAIN: u8> Assembly<'_, DOMAIN> {
                 packet_numbers: numbers::Spaces::new(timer.ack_ms(), timer.ack_exponent()),
                 crypto: record::Spaces::new(),
                 datagrams: collections::VecDeque::new(),
-                datagram_capacity: dgram.incoming(),
-                local_max_datagram_frame_size: flow.datagram(),
+                datagram_capacity: input.datagrams.incoming(),
+                local_max_datagram_frame_size: input.params().flow().datagram(),
             },
             scratch: conn::Scratch {
                 frames: Global.try_vec(pmtud::BASE_PMTU as usize)?,

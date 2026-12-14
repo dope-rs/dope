@@ -3,7 +3,7 @@ mod cleanup;
 pub(crate) use attempt::Attempt;
 pub(crate) use cleanup::Cleanup;
 use dope_sys::{
-    io::{pipe, reactor::submit::Target as _},
+    io::{pipe, reactor::submit::Slot},
     kernel,
     ring::register,
 };
@@ -15,10 +15,7 @@ use std::{mem, os::fd, ptr};
 use o3::base::{marker::ThreadBound, num::bounded};
 pub(crate) use probe::Probe;
 
-use crate::{
-    error,
-    reactor::{ring, sq},
-};
+use crate::{error, reactor::ring};
 
 #[derive(Debug)]
 pub struct Authority(u32);
@@ -140,7 +137,7 @@ impl<'a> Register<'a> {
     }
     pub fn install(
         &mut self,
-        slot: sq::Fixed,
+        slot: Slot,
         file: fd::BorrowedFd<'_>,
     ) -> Result<(), kernel::Errno<error::Register<6>>> {
         self.update(slot, Some(file))
@@ -153,14 +150,14 @@ impl<'a> Register<'a> {
 
         let [a, b, c, _] = index.to_le_bytes();
         let (reader, writer) = Backend::open().map_err(Sentinel::Pipe)?;
-        self.install(sq::Fixed::new([a, b, c]), writer.as_fd())
+        self.install(Slot::from_le([a, b, c]), writer.as_fd())
             .map_err(Sentinel::Install)?;
         Backend::close(writer).map_err(Sentinel::Close)?;
         Ok(reader)
     }
     fn update(
         &mut self,
-        slot: sq::Fixed,
+        slot: Slot,
         file: Option<fd::BorrowedFd<'_>>,
     ) -> Result<(), kernel::Errno<error::Register<6>>> {
         use fd::AsRawFd as _;
@@ -177,7 +174,7 @@ impl<'a> Register<'a> {
     }
     pub fn occupy(
         &mut self,
-        slot: sq::Fixed,
+        slot: Slot,
         file: fd::BorrowedFd<'_>,
     ) -> Result<owned::Occupied, kernel::Errno<error::Register<6>>> {
         self.install(slot, file)?;

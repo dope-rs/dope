@@ -1,17 +1,11 @@
-use crate::common::runtime::relay;
 use dope_quic::runtime::mux::handler::Delivery;
 use dope_quic::runtime::mux::handler::writable;
 use dope_quic::stream::release;
 use dope_quic::{
     conn::{id, scope::Access, wire::ingress::events},
-    runtime::{
-        endpoint::{self, owner},
-        mux::handler,
-        routing,
-    },
-    stream,
+    runtime::mux::handler,
 };
-use o3::buffer::{hold::evidence, pool::borrowed::Frozen};
+use o3::buffer::hold::evidence;
 use std::{net::SocketAddr, pin::Pin};
 
 #[pin_project::pin_project]
@@ -40,23 +34,3 @@ impl<'d> release::Sink<id::Handle<id::Driver<'d>, 1>> for Pin<&mut Client<'d>> {
 }
 
 impl<'d> events::Sink<id::Handle<id::Driver<'d>, 1>, &SocketAddr> for Pin<&mut Client<'d>> {}
-
-#[pin_project::pin_project]
-#[derive(dope::Application)]
-#[dispatcher(driver = 'd)]
-pub struct App<'events, 'd, 'tls, 'pool> {
-    #[pin]
-    #[app(control)]
-    pub server: crate::Host<
-        'd,
-        0,
-        &'events mut relay::Events<'d>,
-        stream::RecvBuffer<'d>,
-        endpoint::Idle,
-        owner::Pooled<'tls, routing::SingleRoute>,
-        Frozen<'pool>,
-    >,
-    #[pin]
-    #[app(control)]
-    pub client: crate::Host<'d, 1, Client<'d>>,
-}

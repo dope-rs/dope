@@ -332,7 +332,8 @@ impl<'d> Seen<'d> {
                 self.arm(1)?;
             }
             Case::Failed => {
-                let mut bad = peers[0].seal(b"bad")?;
+                let mut bad = Vec::new();
+                peers[0].seal(b"bad", &mut bad)?;
                 *bad.last_mut().ok_or(Error::Tag)? ^= 1;
                 peers[0].socket.write_all(&bad)?;
                 TEST.try_wait(running, &self.failures.handle(), 1)?;
@@ -396,22 +397,24 @@ impl<'d> Seen<'d> {
                 .map_err(|cause| Error::Wait(Wait::Pressure, cause))?;
             }
             Case::Scoped => {
-                let mut first = peers[0].seal(FIRST)?;
-                let last = first.pop().ok_or(Error::Suffix)?;
+                let mut wire = Vec::new();
+                peers[0].seal(FIRST, &mut wire)?;
+                let last = wire.pop().ok_or(Error::Suffix)?;
                 let prior = primary.native.bytes.get();
-                peers[0].socket.write_all(&first)?;
+                peers[0].socket.write_all(&wire)?;
                 primary
                     .native
-                    .wait(running, prior + first.len(), first.len(), Error::Receive)?;
+                    .wait(running, prior + wire.len(), wire.len(), Error::Receive)?;
                 if self.scoped.staged.handle().hits() != 0 {
                     return Err(Error::Staging);
                 }
-                let mut suffix = vec![last];
-                suffix.extend_from_slice(&peers[0].seal(SIBLING)?);
-                if suffix.len() >= FIRST.len() {
+                wire.clear();
+                wire.push(last);
+                peers[0].seal(SIBLING, &mut wire)?;
+                if wire.len() >= FIRST.len() {
                     return Err(Error::Suffix);
                 }
-                peers[0].socket.write_all(&suffix)?;
+                peers[0].socket.write_all(&wire)?;
                 TEST.try_wait(running, &self.scoped.staged.handle(), 1)?;
                 if self.scoped.replayed.handle().hits() != 0 {
                     return Err(Error::Staging);

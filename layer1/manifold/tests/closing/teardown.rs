@@ -72,7 +72,7 @@ use {
 };
 
 #[test]
-fn forced_releases_owner() {
+fn drop_owner() {
     forced_owner::<native::Fixed>();
     if Backend::batch().is_some() {
         forced_owner::<native::Ordinary>();
@@ -193,7 +193,7 @@ fn forced_owner<N: native::Listen<Tcp>>() {
 }
 
 #[test]
-fn forced_detaches_credit() {
+fn shed_credit() {
     let cfg = config::Prepared::<Tcp> {
         connections: Capacity::fixed::<8>(),
         per_ip: None,
@@ -289,7 +289,7 @@ fn forced_detaches_credit() {
 }
 
 #[test]
-fn shutdown_scans_capacity() {
+fn scan_all() {
     let setup = Listener::new::<4096>(Default::default());
     setup
         .run::<Bundle<Tcp, Identity, Throughput>, _, _, _>(
@@ -304,7 +304,7 @@ fn shutdown_scans_capacity() {
 }
 
 #[test]
-fn reply_drains_first() {
+fn drain_reply() {
     let want = Pattern(12_000).bytes();
     let gate = Gate::new();
     let setup = Listener::new::<64>(Default::default());
@@ -334,7 +334,7 @@ fn reply_drains_first() {
 }
 
 #[test]
-fn control_closes_idle() {
+fn close_idle() {
     for reuse in [false, true] {
         let config = One::driver().expect("settings");
         Executor::audit(
@@ -419,7 +419,7 @@ fn control_closes_idle() {
 }
 
 #[test]
-fn buffers_resume_peer() {
+fn resume_peer() {
     use o3::buffer::{
         Residency as _, View,
         hold::{self, raw::Retain},

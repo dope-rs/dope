@@ -2,16 +2,12 @@ use crate::assert_live;
 use crate::common::peer::udp;
 use crate::common::routes;
 use crate::common::suite::drive::{Step, WAIT, once};
-use dope::core::executor::Build as _;
 
 use crate::common::{retry, runtime::gso};
 
 use crate::common::{
     peer, recovery,
-    runtime::relay::{
-        self,
-        output::{App, Client},
-    },
+    runtime::relay::{self, output::Client},
     suite::peers::tls,
 };
 use dope::{
@@ -19,7 +15,7 @@ use dope::{
         driver::route::Id,
         executor::{
             drive::clock::{Bound, Span},
-            session,
+            session::PROPAGATE,
         },
     },
     runtime::shutdown,
@@ -46,17 +42,17 @@ use dope_quic::{
     },
     security::relay::{Key, Ticket},
 };
-use dope_test::harness::{peer::udp::Socket, scenario::TIMEOUT};
+use dope_test::harness::{Executor, peer::udp::Socket, scenario::TIMEOUT};
 use o3::buffer::{Residency as _, pool::borrowed};
 use std::{io::Read, num::NonZero, time::Duration};
 
 const PAYLOAD: usize = 1169;
 
 #[test]
-fn frames_pooled_segments() {
+fn frame_batch() {
     const REPLY: usize = 7;
-    const STREAM_PAYLOAD: [u8; 8192] = {
-        let mut bytes = [0; 8192];
+    const STREAM_PAYLOAD: [u8; 16_384] = {
+        let mut bytes = [0; _];
         let mut index = 0;
         while index < bytes.len() {
             bytes[index] = (index * 31) as u8;
@@ -103,290 +99,266 @@ fn frames_pooled_segments() {
     let small = Arena::try_new(1, 1200).expect("inner slot");
     let arena = Arena::try_new(1, 1231).expect("outer slot");
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()]);
-    source
-        .try_build(settings, &mut Default::default())
-        .map_err(|e| format!("{:?}", e.kind()))
-        .expect("native driver creation")
-        .run(
-            (),
-            (&small, &arena),
-            |(small, arena), _, core, [d0, d1]: &mut [_; 2], seed| {
-                let seeds = routes(seed);
-                let mut events = relay::Events::default();
-                let (server, client, bound) = {
-                    let driver = core.driver();
-                    let bound: Bound<Span> = Duration::from_secs(2).into();
-                    let server = plan
-                        .bind(bind, &pool, &mut events, driver, seeds.0, d0)
-                        .expect("native relay endpoint");
-                    let client = client
-                        .bind(Client { handle: None }, driver, seeds.1, d1)
-                        .expect("native client");
-                    (server, client, bound)
-                };
-                let (remote, local) = (server.local_addr(), client.local_addr());
-                let run = session::PROPAGATE.run(core, App { server, client }, TIMEOUT, |app| {
-                    once(app, bound, WAIT, |Step(mut ends, step)| {
-                        ends.client
-                            .connect(step.now(), physical, &auth, params, vec![0x64; 8])
-                            .expect("client connection");
-                        drop(auth);
-                    })
-                    .expect("relay connect");
-                    let mut stream = None;
-                    let mut body = Vec::new();
-                    let mut streamed = false;
-                    let mut rejected = false;
-                    let mut length = 0;
-                    let mut settled = 0;
-                    let mut pending = None;
-                    let mut pointer = 0;
-                    let mut sent = false;
-                    let mut received = false;
-                    'output: loop {
-                        let mut buffer = [0; 2048];
-                        if let Some((packet, from)) =
-                            udp::recv_from(&socket, &mut buffer[Ticket::LEN..])
-                                .expect("relay receive")
-                        {
-                            let (target, wire) = if from == remote {
-                                let inner = packet
-                                    .strip_prefix(&ticket.as_bytes()[..])
-                                    .expect("relay ticket");
-                                assert!(
-                                    !inner.is_empty() && inner.len() <= 1200,
-                                    "inner QUIC extent"
-                                );
-                                (local, inner)
-                            } else {
-                                assert_eq!(from, local);
-                                let len = packet.len();
-                                buffer[..Ticket::LEN].copy_from_slice(ticket.as_bytes());
-                                (remote, &buffer[..Ticket::LEN + len])
-                            };
-                            udp::send(&socket, target, wire).expect("relay forwarding");
-                        }
-                        let mut turn = app.turn(bound).expect("relay output turn");
-                        'pending: {
-                            let Some((mut ends, step)) = turn.step() else {
-                                break 'pending;
-                            };
-                            let now = step.now();
-                            let Some(cli) = ends.client.handler().handle else {
-                                break 'pending;
-                            };
-                            let Some(&handle) = ends.server.handler().established.first() else {
-                                break 'pending;
-                            };
-                            if stream.is_none() {
-                                assert_eq!(ends.server.enable_gso(), gso::NATIVE);
-                                stream = Some(assert_live(
-                                    ends.server.connections(now),
-                                    handle,
-                                    |mut conn| {
-                                        assert!(
-                                            conn.view().output().activity.peer_address_validated
-                                        );
-                                        assert!(
-                                            8192 > 3 * conn
+    Executor(source, settings)
+        .try_run(&mut teardown, |core, [d0, d1]: &mut [_; 2], seed| {
+            let seeds = routes(seed);
+            let mut events = relay::Events::default();
+            let (server, client, bound) = {
+                let driver = core.driver();
+                let bound: Bound<Span> = Duration::from_secs(2).into();
+                let server = plan
+                    .bind(bind, &pool, &mut events, driver, seeds.0, d0)
+                    .expect("native relay endpoint");
+                let client = client
+                    .bind(Client { handle: None }, driver, seeds.1, d1)
+                    .expect("native client");
+                (server, client, bound)
+            };
+            let (remote, local) = (server.local_addr(), client.local_addr());
+            let run = PROPAGATE.run(core, crate::NativePair { server, client }, TIMEOUT, |app| {
+                once(app, bound, WAIT, |Step(mut ends, step)| {
+                    ends.client
+                        .connect(step.now(), physical, &auth, params, vec![0x64; 8])
+                        .expect("client connection");
+                    drop(auth);
+                })
+                .expect("relay connect");
+                let mut stream = None;
+                let mut body = Vec::new();
+                let mut streamed = false;
+                let mut rejected = false;
+                let mut length = 0;
+                let mut settled = 0;
+                let mut pending = None;
+                let mut pointer = 0;
+                let mut sent = false;
+                let mut received = false;
+                'output: loop {
+                    let mut buffer = [0; 2048];
+                    if let Some((packet, from)) =
+                        udp::recv_from(&socket, &mut buffer[Ticket::LEN..]).expect("relay receive")
+                    {
+                        let (target, wire) = if from == remote {
+                            let inner = packet
+                                .strip_prefix(&ticket.as_bytes()[..])
+                                .expect("relay ticket");
+                            assert!(
+                                !inner.is_empty() && inner.len() <= 1200,
+                                "inner QUIC extent"
+                            );
+                            (local, inner)
+                        } else {
+                            assert_eq!(from, local);
+                            let len = packet.len();
+                            buffer[..Ticket::LEN].copy_from_slice(ticket.as_bytes());
+                            (remote, &buffer[..Ticket::LEN + len])
+                        };
+                        udp::send(&socket, target, wire).expect("relay forwarding");
+                    }
+                    let mut turn = app.turn(bound).expect("relay output turn");
+                    'pending: {
+                        let Some((mut ends, step)) = turn.step() else {
+                            break 'pending;
+                        };
+                        let now = step.now();
+                        let Some(cli) = ends.client.handler().handle else {
+                            break 'pending;
+                        };
+                        let Some(&handle) = ends.server.handler().established.first() else {
+                            break 'pending;
+                        };
+                        if stream.is_none() {
+                            assert_eq!(ends.server.enable_gso(), gso::NATIVE);
+                            stream = Some(assert_live(
+                                ends.server.connections(now),
+                                handle,
+                                |mut conn| {
+                                    assert!(conn.view().output().activity.peer_address_validated);
+                                    assert!(
+                                        STREAM_PAYLOAD.len() as u64
+                                            > 3 * conn
                                                 .view()
                                                 .output()
                                                 .activity
                                                 .amplification_received
-                                        );
-                                        let stream =
-                                            conn.sender().open_uni().expect("stream credit");
-                                        conn.sender()
-                                            .send(stream, &STREAM_PAYLOAD)
-                                            .expect("stream payload");
-                                        conn.sender().finish(stream).expect("stream FIN");
-                                        stream.id()
-                                    },
-                                ));
-                            }
-                            if !streamed {
-                                let stream = stream.expect("opened stream");
-                                streamed =
-                                    assert_live(ends.client.connections(now), cli, |mut conn| {
-                                        let receive = conn
-                                            .registry()
-                                            .resolve_recv(stream)
-                                            .expect("receive direction");
-                                        conn.receiver()
-                                            .recv(receive, &mut body)
-                                            .expect("stream receive");
-                                        while let Some(event) = conn.receiver().poll_event() {
-                                            assert!(matches!(
+                                    );
+                                    let stream = conn.sender().open_uni().expect("stream credit");
+                                    conn.sender()
+                                        .send(stream, &STREAM_PAYLOAD)
+                                        .expect("stream payload");
+                                    conn.sender().finish(stream).expect("stream FIN");
+                                    stream.id()
+                                },
+                            ));
+                        }
+                        if !streamed {
+                            let stream = stream.expect("opened stream");
+                            streamed =
+                                assert_live(ends.client.connections(now), cli, |mut conn| {
+                                    let receive = conn
+                                        .registry()
+                                        .resolve_recv(stream)
+                                        .expect("receive direction");
+                                    conn.receiver()
+                                        .recv(receive, &mut body)
+                                        .expect("stream receive");
+                                    while let Some(event) = conn.receiver().poll_event() {
+                                        assert!(matches!(
                                             event,
                                             dope_quic::conn::stream::event::Item::Readable { .. }
                                                 | dope_quic::conn::stream::event::Item::Writable
                                         ));
-                                        }
-                                        conn.registry().is_recv_eof(receive)
-                                    });
-                                if !streamed {
-                                    break 'pending;
-                                }
-                                assert_eq!(body, STREAM_PAYLOAD);
-                            }
-                            if !rejected {
-                                let mut packet = small.try_acquire(PAYLOAD).expect("small owner");
-                                packet.payload_mut().fill(0xa5);
-                                let pointer = packet.payload().as_ptr();
-                                match ends.server.try_pooled(now, handle, packet) {
-                                    Err(SendFailure::Full(_)) => break 'pending,
-                                    Err(SendFailure::Admission(
-                                        packet,
-                                        Admission::Datagram(datagram::Error::Storage(
-                                            borrowed::Error::Prefix {
-                                                requested: need,
-                                                available: avail,
-                                            },
-                                        )),
-                                    )) => {
-                                        assert!(need > avail as usize);
-                                        assert_eq!(packet.payload().as_ptr(), pointer);
-                                        assert_eq!(packet.payload(), [0xa5; PAYLOAD]);
-                                        assert_eq!(small.available(), 0);
-                                        drop(packet);
-                                        assert_eq!(small.available(), 1);
-                                        rejected = true;
                                     }
-                                    _ => panic!("missing exact prefix rejection"),
-                                }
+                                    conn.registry().is_recv_eof(receive)
+                                });
+                            if !streamed {
+                                break 'pending;
                             }
-                            if !sent {
-                                if length == REPLY
-                                    && pending.is_none()
-                                    && assert_live(
-                                        ends.server.connections(now),
-                                        handle,
-                                        |mut conn| conn.packets().pop_datagram().is_none(),
-                                    )
-                                {
-                                    break 'pending;
+                            assert_eq!(body, STREAM_PAYLOAD);
+                        }
+                        if !rejected {
+                            let mut packet = small.try_acquire(PAYLOAD).expect("small owner");
+                            packet.payload_mut().fill(0xa5);
+                            let pointer = packet.payload().as_ptr();
+                            match ends.server.try_pooled(now, handle, packet) {
+                                Err(SendFailure::Full(_)) => break 'pending,
+                                Err(SendFailure::Admission(
+                                    packet,
+                                    Admission::Datagram(datagram::Error::Storage(
+                                        borrowed::Error::Prefix {
+                                            requested: need,
+                                            available: avail,
+                                        },
+                                    )),
+                                )) => {
+                                    assert!(need > avail as usize);
+                                    assert_eq!(packet.payload().as_ptr(), pointer);
+                                    assert_eq!(packet.payload(), [0xa5; PAYLOAD]);
+                                    assert_eq!(small.available(), 0);
+                                    drop(packet);
+                                    assert_eq!(small.available(), 1);
+                                    rejected = true;
                                 }
-                                let packet = match pending.take() {
-                                    Some(packet) => packet,
-                                    None => {
-                                        let mut packet =
-                                            arena.try_acquire(length.max(64)).expect("outer owner");
-                                        pointer = packet.payload().as_ptr() as usize;
-                                        let n = (&[0xa5; PAYLOAD][..length])
-                                            .read(packet.payload_mut())
-                                            .expect("packet read");
-                                        packet.truncate(n);
-                                        assert_eq!(packet.resident(), 1231);
-                                        packet
-                                    }
-                                };
-                                match ends.server.try_pooled(now, handle, packet) {
-                                    Ok(()) => sent = true,
-                                    Err(SendFailure::Full(packet)) => {
-                                        assert_eq!(packet.payload().as_ptr() as usize, pointer);
-                                        pending = Some(packet);
-                                    }
-                                    _ => panic!("outer slot admission"),
-                                }
-                            }
-                            if let Some(data) = ends.client.connections(now).run(cli, |access| {
-                                access
-                                    .expect("client connection")
-                                    .1
-                                    .packets()
-                                    .pop_datagram()
-                            }) {
-                                assert_eq!(data.as_slice(), &[0xa5; PAYLOAD][..length]);
-                                received = true;
-                            }
-                            if sent && received && arena.available() == 1 {
-                                let events = ends.server.handler();
-                                let &(_, wire) = events.settled[settled..]
-                                    .iter()
-                                    .find(|&&(start, len)| {
-                                        len >= length + 16 + Ticket::LEN
-                                            && start + len - 16 - length == pointer
-                                    })
-                                    .expect(
-                                        "kernel completion at the original pooled payload location",
-                                    );
-                                if length != REPLY {
-                                    settled = events.settled.len();
-                                    length = if length == 0 {
-                                        PAYLOAD
-                                    } else {
-                                        assert_live(
-                                            ends.client.connections(now),
-                                            cli,
-                                            |mut conn| {
-                                                conn.packets()
-                                                    .try_datagram(Vec::new())
-                                                    .expect("request");
-                                            },
-                                        );
-                                        REPLY
-                                    };
-                                    sent = false;
-                                    received = false;
-                                    break 'pending;
-                                }
-                                let cap = Arena::payload_max(
-                                    wire - Ticket::LEN,
-                                    routing::CONNECTION_ID_LEN,
-                                );
-                                assert!(
-                                    cap.is_some_and(|n| n > REPLY),
-                                    "reply must carry its pending ACK"
-                                );
-                                assert_eq!(
-                                    events
-                                        .accepted
-                                        .iter()
-                                        .any(|(_, shape)| matches!(shape, Shape::Segmented { .. })),
-                                    gso::NATIVE.is_ok()
-                                );
-                                for (bytes, shape) in &events.accepted {
-                                    if let Shape::Segmented {
-                                        segment_size: size, ..
-                                    } = shape
-                                    {
-                                        assert!(usize::from(size.get()) <= 1200 + Ticket::LEN);
-                                    } else {
-                                        assert!(
-                                            *bytes > Ticket::LEN && *bytes <= 1200 + Ticket::LEN
-                                        );
-                                    }
-                                }
-                                events.assert_io();
-                                assert_eq!(events.certificates, 0);
-                                assert_eq!(
-                                    ends.server.connections(now).run(handle, |access| access
-                                        .expect("peer route")
-                                        .1
-                                        .view()
-                                        .path()
-                                        .ingress()
-                                        .peer()),
-                                    Some(Peer::relayed(physical, ticket))
-                                );
-                                let _ = turn.finish().expect("finish relay output");
-                                break 'output;
+                                _ => panic!("missing exact prefix rejection"),
                             }
                         }
-                        turn.wait(bound, Duration::from_millis(10))
-                            .expect("relay output wait");
+                        if !sent {
+                            if length == REPLY
+                                && pending.is_none()
+                                && assert_live(ends.server.connections(now), handle, |mut conn| {
+                                    conn.packets().pop_datagram().is_none()
+                                })
+                            {
+                                break 'pending;
+                            }
+                            let packet = match pending.take() {
+                                Some(packet) => packet,
+                                None => {
+                                    let mut packet =
+                                        arena.try_acquire(length.max(64)).expect("outer owner");
+                                    pointer = packet.payload().as_ptr() as usize;
+                                    let n = (&[0xa5; PAYLOAD][..length])
+                                        .read(packet.payload_mut())
+                                        .expect("packet read");
+                                    packet.truncate(n);
+                                    assert_eq!(packet.resident(), 1231);
+                                    packet
+                                }
+                            };
+                            match ends.server.try_pooled(now, handle, packet) {
+                                Ok(()) => sent = true,
+                                Err(SendFailure::Full(packet)) => {
+                                    assert_eq!(packet.payload().as_ptr() as usize, pointer);
+                                    pending = Some(packet);
+                                }
+                                _ => panic!("outer slot admission"),
+                            }
+                        }
+                        if let Some(data) = ends.client.connections(now).run(cli, |access| {
+                            access
+                                .expect("client connection")
+                                .1
+                                .packets()
+                                .pop_datagram()
+                        }) {
+                            assert_eq!(data.as_slice(), &[0xa5; PAYLOAD][..length]);
+                            received = true;
+                        }
+                        if sent && received && arena.available() == 1 {
+                            let events = ends.server.handler();
+                            let &(_, wire) = events.settled[settled..]
+                                .iter()
+                                .find(|&&(start, len)| {
+                                    len >= length + 16 + Ticket::LEN
+                                        && start + len - 16 - length == pointer
+                                })
+                                .expect(
+                                    "kernel completion at the original pooled payload location",
+                                );
+                            if length != REPLY {
+                                settled = events.settled.len();
+                                length = if length == 0 {
+                                    PAYLOAD
+                                } else {
+                                    assert_live(ends.client.connections(now), cli, |mut conn| {
+                                        conn.packets().try_datagram(Vec::new()).expect("request");
+                                    });
+                                    REPLY
+                                };
+                                sent = false;
+                                received = false;
+                                break 'pending;
+                            }
+                            let cap =
+                                Arena::payload_max(wire - Ticket::LEN, routing::CONNECTION_ID_LEN);
+                            assert!(
+                                cap.is_some_and(|n| n > REPLY),
+                                "reply must carry its pending ACK"
+                            );
+                            assert_eq!(
+                                events
+                                    .accepted
+                                    .iter()
+                                    .any(|(_, shape)| matches!(shape, Shape::Segmented { .. })),
+                                gso::NATIVE.is_ok()
+                            );
+                            for (bytes, shape) in &events.accepted {
+                                if let Shape::Segmented {
+                                    segment_size: size, ..
+                                } = shape
+                                {
+                                    assert!(usize::from(size.get()) <= 1200 + Ticket::LEN);
+                                } else {
+                                    assert!(*bytes > Ticket::LEN && *bytes <= 1200 + Ticket::LEN);
+                                }
+                            }
+                            events.assert_io();
+                            assert_eq!(events.certificates, 0);
+                            assert_eq!(
+                                ends.server.connections(now).run(handle, |access| access
+                                    .expect("peer route")
+                                    .1
+                                    .view()
+                                    .path()
+                                    .ingress()
+                                    .peer()),
+                                Some(Peer::relayed(physical, ticket))
+                            );
+                            let _ = turn.finish().expect("finish relay output");
+                            break 'output;
+                        }
                     }
-                    recovery::Teardown::try_finish(app, stop)
-                });
-                run.expect("session retirement")
-                    .expect("native application");
-                events.assert_io();
-                drop(socket);
-                assert_eq!(arena.available(), 1);
-            },
-            &mut teardown,
-        )
-        .map_err(|e| format!("{:?}", e.cause()))
-        .expect("driver retirement");
+                    turn.wait(bound, Duration::from_millis(10))
+                        .expect("relay output wait");
+                }
+                recovery::Teardown::try_finish(app, stop)
+            });
+            run.expect("session retirement")
+                .expect("native application");
+            events.assert_io();
+            drop(socket);
+            assert_eq!(arena.available(), 1);
+        })
+        .expect("native driver creation and retirement");
     teardown.verify().expect("native retirement");
 }

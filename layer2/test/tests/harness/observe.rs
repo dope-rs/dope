@@ -4,7 +4,7 @@ use dope_core::{driver::route::Id, executor::raw::App};
 use dope_test::harness::observe::{Error, Trace};
 
 #[test]
-fn excludes_completions() {
+fn skip_done() {
     let trace = Trace::<_, 1>::new();
     assert!(!App::has_receiver(
         Pin::new(&&trace),
@@ -13,7 +13,7 @@ fn excludes_completions() {
 }
 
 #[test]
-fn retains_rejected_owner() {
+fn keep_refused() {
     let dropped = Cell::new(Vec::new());
     let trace = Rc::new(Trace::new());
     for value in [1, 2] {
@@ -30,7 +30,7 @@ fn retains_rejected_owner() {
 }
 
 #[test]
-fn keeps_borrow_failure() {
+fn keep_borrow() {
     let trace = Trace::<_, 2>::new();
     let values = trace.values().expect("empty trace");
     trace.record(7);

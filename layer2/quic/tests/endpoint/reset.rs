@@ -1,4 +1,4 @@
-use crate::common::suite::drive::{Step, WAIT, once, wait_for};
+use crate::common::suite::drive::{Step, WAIT, once, try_deadline, wait_for};
 use crate::common::suite::peers::packet::receive_open;
 use crate::common::{
     peer::{Initial, udp},
@@ -38,7 +38,7 @@ use rustls::Side;
 use std::{net::Ipv4Addr, sync::Arc};
 
 #[test]
-fn retires_client_reset() {
+fn close_client() {
     let peer_idx = |wire: &[u8]| {
         let prefix = wire[if wire[0] & 0x80 == 0 { 1 } else { 6 }];
         let base = if prefix < 0xa5 { 0x83 } else { 0xa5 };
@@ -102,12 +102,7 @@ fn retires_client_reset() {
         recovery::Teardown::new([Id::fixed::<0>()])
             .try_drive(settings, |core, stop, [d0], seeds| {
                 let mut events = relay::Events::default();
-                let deadline = core
-                    .driver_ref()
-                    .clock()
-                    .now()
-                    .try_add(TIMEOUT)
-                    .expect("deadline");
+                let deadline = try_deadline(core.driver_ref(), TIMEOUT).expect("deadline");
                 let endpoint = plan
                     .bind::<_, owner::Owned>(&mut events, core.driver(), seeds.0, d0)
                     .expect("install");
@@ -365,7 +360,7 @@ fn retires_client_reset() {
 }
 
 #[test]
-fn checks_reset_tails() {
+fn check_tails() {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Input {
         Truncated,
@@ -408,11 +403,7 @@ fn checks_reset_tails() {
         socket.nonblock(true);
         recovery::Teardown::new([Id::fixed::<0>()]).try_drive(settings, |core, stop, [d0], seeds| {
             let mut events = relay::Events::default();
-            let deadline = core
-                .driver_ref()
-                .clock()
-                .now()
-                .try_add(TIMEOUT)
+            let deadline = try_deadline(core.driver_ref(), TIMEOUT)
                 .expect("deadline");
             let endpoint = plan.bind(&mut events, core.driver(), seeds.0, d0).expect("install");
             let remote = endpoint.local_addr();

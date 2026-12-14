@@ -55,18 +55,11 @@ impl<'d> Admission<'d> {
         local: I,
     ) -> Result<Root<'d>, node::Error> {
         let endpoint = slot.try_endpoint(self.held.sink().0)?;
-        Ok(Root {
-            state: mem::Lease::new(self.bind(endpoint, local), ()),
-        })
-    }
-
-    fn bind<I: local::Index>(self, endpoint: &topology::Endpoint<'d, I>, local: I) -> State<'d> {
         let (Release(parent), held) = self.held.into_parts();
-        let slots = &parent.driver().ready().arena().entries.slots;
-        let root = endpoint.key();
-        let staged = slots.node(held, parent.key(), root, local.encode());
-        let child = ready::Root::get(slots, root).attach(staged);
-        State { parent, child }
+        let child = bind(parent, held, endpoint, local);
+        Ok(Root {
+            state: mem::Lease::new(State { parent, child }, ()),
+        })
     }
 }
 
@@ -107,8 +100,20 @@ impl<'lease, 'd> Lease<'lease, 'd> {
         index: I,
     ) -> Child<'d> {
         let (Recycle { parent, .. }, child) = self.held.into_parts();
-        Child(Admission::new(parent, child).bind(endpoint, index).child)
+        Child(bind(parent, child, endpoint, index))
     }
+}
+
+fn bind<'d, I: local::Index>(
+    parent: node::Parent<'d>,
+    held: ready::ReservedKey<'d>,
+    endpoint: &topology::Endpoint<'d, I>,
+    local: I,
+) -> ready::NodeKey<'d> {
+    let slots = &parent.driver().ready().arena().entries.slots;
+    let root = endpoint.key();
+    let staged = slots.node(held, parent.key(), root, local.encode());
+    ready::Root::get(slots, root).attach(staged)
 }
 
 impl<'d> Return for Recycle<'_, 'd> {

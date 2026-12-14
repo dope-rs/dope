@@ -2,7 +2,7 @@ use dope_quic::security::crypto::sha256::{Digest as _, Prk};
 use std::array;
 
 #[test]
-fn preserves_identity_keys() {
+fn derive_keys() {
     let root = Prk::try_extract(b"lsd/egress/identity/v1", &[7; 32]).expect("extract");
     let mut output = [0; 32];
     root.try_expand(b"lsd/egress/signing/v1", &mut output)
@@ -28,7 +28,7 @@ fn preserves_identity_keys() {
 }
 
 #[test]
-fn admits_full_context() {
+fn hash_ctx() {
     let salt = array::from_fn::<_, 256, _>(|index| index as u8);
     let root = Prk::try_extract(&salt, &[7; 32]).expect("long salt");
     let mut output = [0; 32];
@@ -45,7 +45,7 @@ fn admits_full_context() {
 }
 
 #[test]
-fn hashes_one_shot() {
+fn hash_once() {
     assert_eq!(
         b"abc".sha256(),
         [

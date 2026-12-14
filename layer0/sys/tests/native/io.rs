@@ -12,7 +12,7 @@ use dope_sys::io::socket::{
 use o3::{base::cell::region, buffer::bytes::scope};
 
 #[test]
-fn prefix_borrows() {
+fn keep_borrow() {
     let plan = PrefixPlan::fixed::<31, 0xc0, 0x14, 0x16>();
     for first in [0x40, 0x80, 0xc0] {
         let packet = [first];
@@ -68,7 +68,7 @@ fn rejected(plan: PrefixPlan, packet: &[u8], expected: PrefixError) {
 }
 
 #[test]
-fn inet_raw() {
+fn decode_ip() {
     let mut buffer = [0xa5; addr::CAPACITY + 2];
     let offset = usize::from((buffer.as_ptr() as usize).is_multiple_of(2));
     let bytes = &mut buffer[offset..][..=addr::CAPACITY];

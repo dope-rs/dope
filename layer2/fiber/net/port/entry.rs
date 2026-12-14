@@ -2,7 +2,6 @@ use crate::context::wake;
 use crate::manifold::client::app::request;
 use crate::manifold::network::conn::identity;
 use crate::net::error;
-use crate::net::port::result;
 use crate::net::port::state;
 use dope::core::driver::route::Identity;
 use dope::core::driver::schedule::ready::wake::store;
@@ -11,8 +10,13 @@ use dope::manifold::network::conn::egress::reserve::exact;
 use o3::buffer::resident;
 use o3::buffer::storage;
 use std::cell;
-use std::mem::align_of;
-use std::mem::size_of;
+
+pub(in crate::net) enum StageSend<'d> {
+    Staged,
+    Busy,
+    Failed(error::Write<'d>),
+}
+
 pub(in crate::net) enum Request<'d> {
     Idle,
     Staged(egress::NonEmpty<storage::Shared<resident::State<'d>>>),
@@ -28,11 +32,13 @@ pub(in crate::net) struct RequestState<'d> {
     pub(in crate::net) close: cell::Cell<bool>,
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-#[repr(u8)]
-pub(super) enum Presence {
-    Absent,
-    Present,
+impl Request<'_> {
+    pub(super) fn cancelled(self) -> Self {
+        match self {
+            Self::Queued(_) | Self::Inflight | Self::Cancelled => Self::Cancelled,
+            Self::Idle | Self::Staged(_) | Self::Failed(_) => Self::Idle,
+        }
+    }
 }
 
 #[must_use = "the detached send must be committed, restored, or cancelled"]
@@ -52,24 +58,16 @@ pub(in crate::net) struct Entry<'d, E, I: identity::Identity> {
 }
 
 impl<'d> RequestState<'d> {
-    pub(super) fn presence(&self) -> Presence {
-        self.pending(false)
-    }
-
     /// Shutdown retains terminal results without waiting for their consumers.
-    pub(super) fn pending(&self, shutdown: bool) -> Presence {
+    pub(super) fn is_pending(&self, shutdown: bool) -> bool {
         let state = self.state.replace(Request::Idle);
-        let presence = match state {
-            Request::Idle => Presence::Absent,
-            Request::Failed(_) if shutdown => Presence::Absent,
-            Request::Staged(_)
-            | Request::Inflight
-            | Request::Cancelled
-            | Request::Queued(_)
-            | Request::Failed(_) => Presence::Present,
+        let pending = match state {
+            Request::Idle => false,
+            Request::Failed(_) => !shutdown,
+            _ => true,
         };
         self.state.set(state);
-        presence
+        pending
     }
 
     pub(super) fn front<'a>(&'a self, wake: &'a store::Slot<'d>) -> Option<Staged<'a, 'd>> {
@@ -89,8 +87,7 @@ impl<'d> RequestState<'d> {
         })
     }
 
-    pub(super) fn try_stage(&self, bytes: &'d [u8]) -> result::StageSend<'d> {
-        use result::StageSend;
+    pub(super) fn try_stage(&self, bytes: &'d [u8]) -> StageSend<'d> {
         match self.state.replace(Request::Idle) {
             Request::Idle => {
                 let send = storage::Shared::<resident::State<'_>>::from(bytes);
@@ -105,16 +102,6 @@ impl<'d> RequestState<'d> {
             state => {
                 self.state.set(state);
                 StageSend::Busy
-            }
-        }
-    }
-
-    pub(super) fn take_failure(&self) -> Option<error::Write<'d>> {
-        match self.state.replace(Request::Idle) {
-            Request::Failed(failure) => Some(failure),
-            state => {
-                self.state.set(state);
-                None
             }
         }
     }
@@ -143,14 +130,6 @@ impl<'d> RequestState<'d> {
             Request::Failed(failure) => failure,
         };
         self.state.set(Request::Failed(failure));
-    }
-
-    pub(super) fn cancel(&self) {
-        let next = match self.state.replace(Request::Idle) {
-            Request::Queued(_) | Request::Inflight | Request::Cancelled => Request::Cancelled,
-            Request::Idle | Request::Staged(_) | Request::Failed(_) => Request::Idle,
-        };
-        self.state.set(next);
     }
 }
 
@@ -189,11 +168,6 @@ impl<'d> Staged<'_, 'd> {
         self.state.state.set(state);
     }
 }
-
-const _: () = {
-    assert!(size_of::<Presence>() == size_of::<bool>());
-    assert!(align_of::<Presence>() == align_of::<bool>());
-};
 
 impl<E, I: identity::Identity> Default for Entry<'_, E, I> {
     fn default() -> Self {

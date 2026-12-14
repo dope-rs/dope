@@ -35,7 +35,7 @@ use dope_tls::config::Ext as _;
 use rustls::{ServerConfig, pki_types::PrivatePkcs8KeyDer};
 
 #[test]
-fn verified_handshake() {
+fn verify_tls() {
     let mut args = clap::Command::new("quic-interop")
         .arg(
             arg!([program])

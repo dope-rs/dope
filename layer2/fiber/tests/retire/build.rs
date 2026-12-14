@@ -15,7 +15,7 @@ use crate::common::storage::replies::{
 };
 
 #[test]
-fn reject_skips_build() {
+fn skip_build() {
     for accepted in [Accepted::Payload, Accepted::Collected] {
         let drops = Drops::new();
         region::Seed::scope(&mut (), |seed, ()| {
@@ -99,7 +99,7 @@ fn reject_skips_build() {
 }
 
 #[test]
-fn retains_first() {
+fn keep_first() {
     for failed in [false, true] {
         let drops = Drops::new();
         let failures = Drops::new();

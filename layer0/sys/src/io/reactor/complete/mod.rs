@@ -1,5 +1,3 @@
-use o3::{alloc, depot};
-
 use crate::Errno;
 
 pub mod flags;
@@ -55,13 +53,6 @@ impl<E> Dequeued<E> {
     }
 }
 
-pub trait Event {
-    type Key: Copy + Eq;
-
-    fn token(&self) -> Option<Self::Key>;
-    fn is_terminal(&self) -> bool;
-}
-
 /// Exact native completion fields retained before semantic interpretation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(C)]
@@ -69,28 +60,6 @@ pub struct Parts<T, O, F> {
     pub token: T,
     pub outcome: O,
     pub flags: F,
-}
-
-pub trait Queue: Sized {
-    type Event: Event;
-    type Capacity: depot::raw::Count;
-    type Vacancy<'a>: Vacancy<Event = Self::Event>
-    where
-        Self: 'a;
-
-    fn try_new(capacity: Self::Capacity) -> Result<Self, alloc::Error>;
-
-    fn vacant(&mut self) -> Option<Self::Vacancy<'_>>;
-
-    fn pop_front(&mut self) -> Option<Dequeued<Self::Event>>;
-
-    fn suppress(&mut self, key: <Self::Event as Event>::Key);
-
-    fn is_terminal(&self, key: <Self::Event as Event>::Key) -> bool;
-
-    fn is_empty(&self) -> bool;
-
-    fn available(&self) -> usize;
 }
 
 impl<T, O, F> Parts<T, O, F> {
@@ -101,10 +70,4 @@ impl<T, O, F> Parts<T, O, F> {
             flags,
         }
     }
-}
-
-pub trait Vacancy: Sized {
-    type Event: Event;
-
-    fn push(self, event: Self::Event);
 }

@@ -3,7 +3,6 @@ use std::{mem::MaybeUninit, ops::ControlFlow};
 use dope_sys::{
     engine::{Drain, Port as _, Publish as _},
     io::reactor::event::fault,
-    table::token::frame::{self, Decode as _},
 };
 use o3::mem::{Lease, quota, slot};
 
@@ -13,13 +12,10 @@ use crate::{
         self,
         drive::{self, turn::modes::Handler},
     },
-    io::event::{Dispatch, Kind},
-    ring::sealed::{
-        Loan,
-        packet::{
-            Packet,
-            actions::{Action, Selection},
-        },
+    io::event::Kind,
+    ring::sealed::packet::{
+        Packet,
+        actions::{Action, Notice},
     },
 };
 
@@ -41,101 +37,52 @@ where
     let result = {
         let mut budget;
         {
-            let loan = Loan::new(mode.life());
-            loan.backend
+            let life = mode.life();
+            life.local
+                .backend
                 .ring
                 .acquire()
                 .map_err(fault::Dispatch::pending)
                 .map_err(drive::Error::Reactor)?;
             budget = quota.item().lease_up::<Kind<'d>>(usize::MAX);
-            match *loan.pending {
+            match life.pending {
                 Some(Shutdown::Observed) => {
-                    *loan.pending = None;
+                    life.pending = None;
                     status = ControlFlow::Break(());
                 }
                 Some(Shutdown::Fresh) => {
                     if let Some(take) = budget.take() {
                         take.commit();
-                        *loan.pending = None;
+                        life.pending = None;
                         status = observer.observed(executor::Requested::<Q>::new());
                     }
                 }
                 None => {}
             }
         }
-        'poll: loop {
+        loop {
             let Some(take) = budget.take() else {
                 break ControlFlow::Continue(());
             };
-            let life = mode.life();
-            let mut input = MaybeUninit::uninit();
-            let packet = match Packet::next(slot::Vacant::new(&mut input), life.local.backend)
+            let mut output = MaybeUninit::uninit();
+            match Packet::poll::<false>(mode.life(), slot::Vacant::new(&mut output))
                 .map_err(fault::Dispatch::pending)
                 .map_err(drive::Error::Reactor)
             {
-                Ok(Some(packet)) => packet,
-                Ok(None) => break ControlFlow::Continue(()),
-                Err(error) => break ControlFlow::Break(Err(error)),
-            };
-            take.commit();
-            let Some(packet) = packet else {
-                continue;
-            };
-            let reclaim = packet.is_reclaim();
-            let mut selected = Selection::default();
-            let mut loan = Loan::new(life);
-            let mut output = MaybeUninit::uninit();
-            let output = slot::Vacant::new(&mut output);
-            let event = 'route: {
-                let settled = match selected.route(packet, &mut loan) {
-                    Err(cause) => Err(cause),
-                    Ok(action) if reclaim => loan.complete::<false>(action, &mut selected),
-                    Ok(Action::Settled) => continue 'poll,
-                    Ok(Action::Flight(bound)) => {
-                        match Dispatch::resolve(bound, &mut selected, &loan, output) {
-                            Ok(event) => break 'route event,
-                            Err(cause) => Err(cause),
-                        }
+                Ok(Action::Control(Notice::Empty)) => break ControlFlow::Continue(()),
+                Ok(Action::Control(notice)) => {
+                    take.commit();
+                    if let Notice::Shutdown = notice {
+                        status = observer.observed(executor::Requested::<Q>::new());
                     }
-                    Ok(Action::Framework(mut packet, control)) => {
-                        let packet = packet.get_mut();
-                        match packet.parts.frame(control) {
-                            frame::Control::Shutdown => match packet.parts.raw.outcome.shutdown() {
-                                Ok(()) => {
-                                    *loan.source = None;
-                                    status = observer.observed(executor::Requested::<Q>::new());
-                                    continue 'poll;
-                                }
-                                Err(cause) => Err(packet.parts.reject(
-                                    fault::Subject::Control(control.control()),
-                                    fault::Violation::Outcome(cause),
-                                )),
-                            },
-                            frame::Control::Tuning(tune) => {
-                                let control = control.control();
-                                match loan.advance(&mut packet.parts, tune, control) {
-                                    Ok(Some(terminal)) => {
-                                        match packet.tuning(terminal, control, output) {
-                                            Ok(event) => break 'route event,
-                                            Err(cause) => Err(cause),
-                                        }
-                                    }
-                                    Ok(None) => continue 'poll,
-                                    Err(cause) => Err(cause),
-                                }
-                            }
-                            frame::Control::ClosePrep => packet.parts.close_prep(control),
-                            frame::Control::Unknown => Err(packet.parts.control(control)),
-                        }
-                    }
-                };
-                if let Err(cause) = settled {
-                    loan.fault(&mut selected, cause);
                 }
-                continue 'poll;
-            };
-            if let ControlFlow::Break(value) = mode.emit(event, work, pending) {
-                break ControlFlow::Break(Ok(value));
+                Ok(Action::Emit(event)) => {
+                    take.commit();
+                    if let ControlFlow::Break(held) = mode.emit(event, work, pending) {
+                        break ControlFlow::Break(Ok(held));
+                    }
+                }
+                Err(error) => break ControlFlow::Break(Err(error)),
             }
         }
     };

@@ -21,7 +21,7 @@ use engine::{
 };
 
 #[test]
-fn compile_alone() {
+fn run_renamed() {
     let text = String::from("renamed");
     let plan = Text(&text, 7);
     let needs = claim::Needs::from_tree(&plan).expect("resolve renamed storage claims");

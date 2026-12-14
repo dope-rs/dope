@@ -15,7 +15,7 @@ use {
 };
 
 #[test]
-fn preserves_directives() {
+fn keep_policy() {
     use o3::buffer::{resident, write::consume};
 
     let capacity = consume::Error::new(NonZero::<usize>::MIN.saturating_add(8), 4);
@@ -39,7 +39,7 @@ fn preserves_directives() {
 }
 
 #[test]
-fn reasons_map_to_causes() {
+fn map_causes() {
     for (reason, expected) in [
         (Reason::Local(LocalOrigin::ApiRequest), Cause::Handler),
         (Reason::Local(LocalOrigin::SideComplete), Cause::Handler),

@@ -5,7 +5,7 @@ use dope_test::alloc::Tracker;
 use o3::depot::array;
 
 #[test]
-fn accepts_endpoint_limit() {
+fn admit_limit() {
     let mut peers = array::Vec::<_, { service::MAX_ENDPOINTS }>::new();
     let mut fill = peers.fill(array::Len::MAX);
     while let Some((slot, out)) = fill.row() {
@@ -18,7 +18,7 @@ fn accepts_endpoint_limit() {
 }
 
 #[test]
-fn snapshot_no_alloc() {
+fn avoid_alloc() {
     let first = SocketAddr::from(([127, 0, 0, 1], 10_016));
     let second = SocketAddr::from(([127, 0, 0, 1], 10_017));
 

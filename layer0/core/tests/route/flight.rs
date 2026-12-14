@@ -2,7 +2,7 @@ use dope_core::driver::route::{indices, table::Parts};
 use o3::base::num::{Epoch, Step};
 
 #[test]
-fn native_route_encoding() {
+fn encode_token() {
     use dope_core::driver::route::{
         self,
         kind::{Class, Kind},

@@ -48,7 +48,7 @@ impl<'d, ID: Identity> Peers<'d, ID> {
         &mut self,
         ip: net::IpAddr,
     ) -> Result<Admission<'d, ID>, Full> {
-        let key = ByIp {
+        let key = Peer {
             hash: self.hash.hash_one(ip),
             ip,
         };
@@ -77,6 +77,7 @@ const _: () = assert!(
         == mem::size_of::<Physical<'static, KeyTag<0>>>()
 );
 
+#[derive(Clone, Copy)]
 struct Peer {
     hash: u64,
     ip: net::IpAddr,
@@ -88,13 +89,7 @@ impl keyed::Cell for Peer {
     }
 }
 
-#[derive(Clone, Copy)]
-struct ByIp {
-    hash: u64,
-    ip: net::IpAddr,
-}
-
-impl keyed::Probe<Peer> for ByIp {
+impl keyed::Probe<Peer> for Peer {
     fn hash(self) -> u64 {
         self.hash
     }
@@ -104,13 +99,10 @@ impl keyed::Probe<Peer> for ByIp {
     }
 }
 
-impl keyed::Key<Peer> for ByIp {
+impl keyed::Key<Peer> for Peer {
     type Rest = ();
 
     fn make(self, (): ()) -> Peer {
-        Peer {
-            hash: self.hash,
-            ip: self.ip,
-        }
+        self
     }
 }

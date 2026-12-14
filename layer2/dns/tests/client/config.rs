@@ -42,7 +42,7 @@ fn local(attempts: u8) -> config::Config {
 }
 
 #[test]
-fn name_is_canonical() {
+fn folds_case() {
     for (input, expected) in [
         ("API.Example.", "api.example"),
         ("API.Ex_ample.", "api.ex_ample"),
@@ -93,7 +93,7 @@ fn name_is_canonical() {
 }
 
 #[test]
-fn target_kinds_differ() {
+fn split_kinds() {
     let hostname = Target::parse("api.example:443").expect("hostname target");
     assert!(hostname.is_name());
     let name = hostname.as_ref();
@@ -123,7 +123,7 @@ fn target_kinds_differ() {
 }
 
 #[test]
-fn parts_preserve_ipv6() {
+fn keep_ipv6() {
     let target = Target::try_new("2001:db8::1", 443).expect("IPv6 target");
     assert!(!target.is_name());
     let view = target.as_ref();
@@ -141,7 +141,7 @@ fn parts_preserve_ipv6() {
 }
 
 #[test]
-fn bad_ports() {
+fn reject_ports() {
     for input in ["::1", "2001:db8::1:443", "api.example:443:53"] {
         assert_eq!(Target::parse(input), Err(TargetError::BracketedPort));
     }
@@ -157,7 +157,7 @@ fn bad_ports() {
 }
 
 #[test]
-fn servers_are_bounded() {
+fn cap_servers() {
     let addrs = (1..=5).map(|last| net::SocketAddr::from(([127, 0, 0, last], 53)));
     assert_eq!(
         config::Servers::try_new(addrs).err(),
@@ -185,7 +185,7 @@ fn rejects<const L: usize, const A: usize>(cfg: config::Config, expected: config
 }
 
 #[test]
-fn bad_config() {
+fn reject_cfg() {
     use config::Error::*;
 
     let server = net::SocketAddr::from((net::Ipv6Addr::LOCALHOST, 53));
@@ -219,7 +219,7 @@ fn bad_config() {
 }
 
 #[test]
-fn lane_bounds_are_checked() {
+fn bound_lanes() {
     let config = local(2);
     rejects::<0, 4>(
         config,
@@ -239,7 +239,7 @@ fn lane_bounds_are_checked() {
 }
 
 #[test]
-fn rejects_foreign_extent() {
+fn check_extent() {
     use o3::depot::Bounds;
     let config = local(1);
     let source = Plan::new(config).expect("source plan");
@@ -270,7 +270,7 @@ fn rejects_foreign_extent() {
 }
 
 #[test]
-fn literal_uses_clock() {
+fn read_clock() {
     let refresh = fixture::configure(config::Servers::empty(), 2).refresh;
     let storage = literal::Plan::new(refresh).expect("literal storage");
     let address = net::SocketAddr::V6(net::SocketAddrV6::new(
@@ -357,7 +357,7 @@ fn assert_stop<'d, B>(
 }
 
 #[test]
-fn stops_on_clock_failure() {
+fn fail_clock() {
     let mut refresh = fixture::configure(config::Servers::empty(), 2).refresh;
     refresh.minimum = Duration::MAX;
     refresh.maximum_ttl = Duration::MAX;
@@ -388,7 +388,7 @@ fn stops_on_clock_failure() {
 }
 
 #[test]
-fn stops_on_query_deadline() {
+fn expire_query() {
     let mut config = local(1);
     config.query.total_timeout = Duration::MAX;
     let mut received = Vec::new();
@@ -436,7 +436,7 @@ fn stops_on_query_deadline() {
 }
 
 #[test]
-fn refresh_is_nominal() {
+fn refresh_idle() {
     assert!(<refresh::Transport as refresh::Policy>::reason(health::Cause::Idle).is_none());
     assert!(matches!(
         <refresh::Availability as refresh::Policy>::reason(health::Cause::Idle),

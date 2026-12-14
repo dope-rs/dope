@@ -8,7 +8,7 @@ async fn original<'a>(mut value: usize, (ref mut first, _): (Order<'a>, Order<'a
 }
 
 #[test]
-fn retains_arguments() {
+fn keeps_guards() {
     let drops = Cell::new(0);
     let named = Guard::named(Guard(&drops));
     let pair = Guard::destructured((Guard(&drops), Guard(&drops)));
@@ -19,7 +19,7 @@ fn retains_arguments() {
 }
 
 #[test]
-fn unpolled_order() {
+fn drop_in_turn() {
     let order = Cell::new(0);
     let values = || (1, (Order(&order, 1), Order(&order, 2)), Order(&order, 3));
     let (value, pair, last) = values();

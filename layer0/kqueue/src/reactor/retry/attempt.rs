@@ -1,4 +1,4 @@
-use crate::{Backend, reactor::retry::Context};
+use crate::{Backend, Count};
 use dope_sys::{
     Errno,
     io::socket::{self, option::Source as _},
@@ -11,18 +11,17 @@ pub enum Attempt<T> {
     Blocked(Errno),
 }
 
-impl<T> Attempt<T> {
-    pub fn send<C: Context<Outcome = T>, B>(
-        write: &socket::Pending<C::Extent, B>,
-        file: fd::BorrowedFd<'_>,
-    ) -> Self {
+impl Attempt<Result<Count, Errno>> {
+    pub fn send<B>(write: &socket::Pending<B>, file: fd::BorrowedFd<'_>) -> Self {
         match write.send::<Backend, Errno, { libc::MSG_NOSIGNAL }>(file) {
             Err(errno) if errno.is_block() => Attempt::Blocked(errno),
-            result => Attempt::Ready(C::sent(result)),
+            result => Attempt::Ready(result),
         }
     }
+}
 
-    pub fn connected<C: Context<Unit = T>>(file: fd::BorrowedFd<'_>) -> Self {
+impl Attempt<Result<(), Errno>> {
+    pub fn connected(file: fd::BorrowedFd<'_>) -> Self {
         let result = match Backend::take_error(file) {
             Ok(None) => Ok(()),
             Ok(Some(error)) if matches!(error.code().get(), libc::EINPROGRESS | libc::EALREADY) => {
@@ -30,6 +29,6 @@ impl<T> Attempt<T> {
             }
             Ok(Some(error)) | Err(error) => Err(error),
         };
-        Attempt::Ready(C::connected(result))
+        Attempt::Ready(result)
     }
 }

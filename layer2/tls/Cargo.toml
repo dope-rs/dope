@@ -19,7 +19,7 @@ o3.workspace = true
 webpki-roots = "1.0.12"
 
 [dev-dependencies]
-rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs"] }
 dope-fiber.workspace = true
 dope-test.workspace = true
 pin-project.workspace = true

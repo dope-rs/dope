@@ -14,7 +14,7 @@ use dope_manifold::{client::session::codec::staging, network::client::topology::
 use crate::common::manifold::{Topology, profile::domains};
 
 #[test]
-fn connector_claims_shape() {
+fn claim_dial() {
     let spec = plan::Spec::new(Duration::from_millis(1), Duration::from_secs(1)).expect("retry");
     let node = plan::Plan::<KeyTag<7>, 3>::new(3, spec).expect("connector");
     let side = plan::Plan::<KeyTag<8>, 3, plan::Side>::new(3, spec).expect("side");
@@ -33,7 +33,7 @@ fn connector_claims_shape() {
 }
 
 #[test]
-fn inputs_claim_domains() {
+fn claim_input() {
     assert!(Topology::try_domains::<plan::Local>() == Ok(2));
     assert!(Topology::try_domains::<plan::Local<staging::Direct>>() == Ok(1));
     assert!(Topology::try_domains::<plan::External>() == Ok(1));
@@ -41,7 +41,7 @@ fn inputs_claim_domains() {
 }
 
 #[test]
-fn capacity_fails_early() {
+fn fail_early() {
     let node = plan::Plan::<KeyTag<7>, 1>::new(
         2,
         plan::Spec::new(Duration::from_millis(1), Duration::from_secs(1))

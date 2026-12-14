@@ -9,12 +9,7 @@ use dope_core::driver::{
 };
 
 use crate::network::{
-    conn::{
-        Cause,
-        pool::{self, recv::storage},
-        setup::Native as _,
-        slot::types::Access as _,
-    },
+    conn::{Cause, pool::recv::storage, setup::Native as _, slot::types::Access as _},
     listener::{
         self, conn,
         handler::{self, Application},
@@ -47,7 +42,7 @@ pub(in crate::network::listener) fn sweep<
             return;
         };
         let this = root.as_mut().project();
-        let capacity = this.owner.pool.slab.capacity();
+        let capacity = this.accept.capacity();
         let index = if SEAL {
             this.schedule.take_seal(capacity)
         } else {
@@ -104,7 +99,7 @@ pub(in crate::network::listener) fn expire<'watch, 'w, 'd: 'w, P: listener::Spec
 
 fn expired<'watch, 'w, 'd: 'w, P: listener::Spec<'w, 'd>>(
     root: pin::Pin<&mut listener::Listener<'watch, 'w, 'd, P>>,
-    key: pool::Parsed<'d, P::Id>,
+    key: route::Target<'d, P::Id>,
     kind: Kind,
     now: clock::Moment<'d>,
     turn: schedule::Turn<'_, 'd>,
@@ -228,17 +223,16 @@ pub(in crate::network::listener) fn admit_deadline<
     let Some(target) = target else {
         return ControlFlow::Continue(());
     };
-    let key = pool::Parsed::from_target(target);
     {
         let listener::Owner {
             pool,
             deadlines: timers,
             ..
         } = root.as_mut().project().owner;
-        let Ok(mut entry) = pool.slab.access().try_occupied(key.parts()) else {
+        let Some((source, _)) = pool.slab.get(target.parts()) else {
             return ControlFlow::Continue(());
         };
-        if !timers.is_due(&entry.get_mut().0, now) {
+        if !timers.is_due(source, now) {
             return ControlFlow::Continue(());
         }
     }
@@ -248,11 +242,10 @@ pub(in crate::network::listener) fn admit_deadline<
         deadlines: timers,
         ..
     } = root.project().owner;
-    if let Ok(mut entry) = pool.slab.access().try_occupied(key.parts()) {
-        let (source, _) = entry.get_mut();
-        if timers.is_due(source, now) {
-            return ControlFlow::Break(source.0.wake_target());
-        }
+    if let Some((source, _)) = pool.slab.get(target.parts())
+        && timers.is_due(source, now)
+    {
+        return ControlFlow::Break(source.0.wake_target());
     }
     ControlFlow::Continue(())
 }

@@ -2,7 +2,7 @@ use dope_quic::conn::Workspace;
 use dope_test::alloc::Tracker;
 
 #[test]
-fn workspace_recovery() {
+fn retry_alloc() {
     let (work, acquired) = Tracker::activity(Workspace::try_new);
     let work = work.expect("receive workspace allocation");
     let ((), released) = Tracker::activity(|| drop(work));

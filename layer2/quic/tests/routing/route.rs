@@ -9,7 +9,7 @@ const BIND: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
 const ENTROPY: [u8; 8] = [0xc1, 1, 0x7f, 0x80, 0xff, 2, 0xfe, 3];
 
 #[test]
-fn cid_shape() {
+fn encode_cid() {
     let count = Count::try_from(4).expect("four workers");
     let group: Group<Direct, Plain> = Group::bind(BIND, count, Direct).expect("hash group");
     let mut sockets = Storage::new(());
@@ -29,7 +29,7 @@ fn cid_shape() {
 }
 
 #[test]
-fn classic_pin_width() {
+fn pin_classic() {
     let home = Shard::from_index(1);
     let route = Classic.prepare(home, None).expect("classic route");
     let id = route.encode(ENTROPY, [0; 8]);
@@ -44,7 +44,7 @@ fn classic_pin_width() {
 }
 
 #[test]
-fn rotated_bindings() {
+fn rotate_key() {
     use dope_quic::runtime::routing::lb::{Cipher, Config, Key};
     use std::os::fd::AsRawFd;
 
@@ -100,7 +100,7 @@ fn rotated_bindings() {
 }
 
 #[test]
-fn projection_domain() {
+fn bound_shards() {
     assert!(matches!(Count::try_from(0), Err(error) if error.actual() == 0));
     assert!(Count::try_from(1).expect("one shard is the minimum") == Count::MIN);
     assert!(matches!(Count::try_from(257), Err(error) if error.actual() == 257));

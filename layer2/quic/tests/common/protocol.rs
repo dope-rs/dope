@@ -1,7 +1,4 @@
-use crate::common::{
-    peer,
-    suite::{mux::dispatch::Capture, peers::packet::Error},
-};
+use crate::common::{peer, suite::peers::packet::Error};
 use dope_quic::{
     proto::cid::Rotation,
     runtime::endpoint::config::Config,
@@ -38,18 +35,6 @@ pub const INSTALL: Config = Config {
     opening_lifetime: None,
 };
 
-#[pin_project::pin_project]
-#[derive(dope::Application)]
-#[dispatcher(driver = 'd)]
-pub struct Dispatch<'d> {
-    #[pin]
-    #[app(control)]
-    pub(crate) server: crate::Host<'d, 0, Capture<'d, 0>>,
-    #[pin]
-    #[app(control)]
-    pub(crate) client: crate::Host<'d, 1, Capture<'d, 1>>,
-}
-
 pub(crate) fn push(out: &mut Vec<u8>, id: VarInt, value: &[u8]) -> Result<(), Error> {
     let length = VarInt::try_from(value.len() as u64).map_err(Error::VarInt)?;
     out.write_slices([id.pack().as_ref(), length.pack().as_ref(), value])
@@ -83,6 +68,9 @@ pub(crate) fn suite(
     suite: SupportedCipherSuite,
 ) -> Result<(), rustls::Error> {
     let mut provider = config.crypto_provider().as_ref().clone();
+    provider
+        .kx_groups
+        .retain(|group| group.name() == rustls::NamedGroup::X25519);
     provider.cipher_suites = vec![suite];
     if suite.suite() != TLS13_AES_128_GCM_SHA256.suite() {
         provider.cipher_suites.push(TLS13_AES_128_GCM_SHA256);

@@ -6,13 +6,7 @@ use std::{
 
 use o3::mem::{Lease, quota};
 
-use crate::{
-    reactor::ready::{self, Poll as _, delivery::Event as _},
-    table::{
-        self, Files as _,
-        change::{Changes as _, Tail as _},
-    },
-};
+use crate::{reactor::ready, table};
 use dope_sys::{
     Errno,
     io::reactor::{
@@ -28,6 +22,8 @@ use crate::{
     store::{change::Batch, table::Files},
 };
 
+type Storage = [mem::MaybeUninit<Event>; CAPACITY];
+
 pub struct Poll<S, F> {
     kq: Queue,
     failure: Option<F>,
@@ -41,17 +37,12 @@ impl<S, F> fd::AsFd for Poll<S, F> {
     }
 }
 
-impl<S, F> ready::Poll<S> for Poll<S, F>
+impl<S, F> Poll<S, F>
 where
     S: table::Slots,
     F: Failure<Index = S::Index, Missing = S::Missing>,
 {
-    type Failure = F;
-    type Files = Files<S>;
-    type Storage = [mem::MaybeUninit<Event>; CAPACITY];
-    type Event<'a> = &'a Event;
-    type Events<'a> = slice::Iter<'a, Event>;
-    fn try_new() -> Result<Self, reactor::Create> {
+    pub fn try_new() -> Result<Self, reactor::Create> {
         Ok(Self {
             kq: Queue::new()?,
             failure: None,
@@ -60,18 +51,18 @@ where
         })
     }
 
-    fn storage() -> Self::Storage {
+    pub fn storage() -> Storage {
         [const { mem::MaybeUninit::uninit() }; CAPACITY]
     }
 
-    fn next_lane(&mut self) -> usize {
+    pub(crate) fn next_lane(&mut self) -> usize {
         let cursor = self.cursor as usize;
         self.cursor = (self.cursor + 1) % LANES;
         cursor
     }
 
     /// The first retained failure leaves at most RECEIPTS - 1 additional receipts.
-    fn revoke(&mut self, files: &mut Self::Files) -> Result<(), ready::Failures<F>> {
+    pub fn revoke(&mut self, files: &mut Files<S>) -> Result<(), ready::Failures<F>> {
         self.check()?;
         while !files.changes().is_empty() {
             let mut tail = files.edit().tail(ready::RECEIPTS);
@@ -81,29 +72,29 @@ where
         Ok(())
     }
 
-    fn is_failed(&self) -> bool {
+    pub(crate) fn is_failed(&self) -> bool {
         self.failure.is_some()
     }
 
-    fn check(&self) -> Result<(), F> {
+    pub fn check(&self) -> Result<(), F> {
         match self.failure {
             Some(error) => Err(error),
             None => Ok(()),
         }
     }
 
-    fn fail(&mut self, error: F) -> F {
+    pub fn fail(&mut self, error: F) -> F {
         *self.failure.get_or_insert(error)
     }
 
-    fn wait<'a, Tag>(
+    pub fn wait<'a, Tag>(
         &mut self,
-        files: &mut Self::Files,
-        events: &'a mut Self::Storage,
+        files: &mut Files<S>,
+        events: &'a mut Storage,
         limit: usize,
         timeout: Option<time::Duration>,
         changes: &mut Lease<quota::Return<'_, Tag, usize>>,
-    ) -> Result<Self::Events<'a>, F> {
+    ) -> Result<slice::Iter<'a, Event>, F> {
         use crate::table::change::Batch as _;
         use libc::time_t;
 
@@ -149,7 +140,7 @@ where
     }
 
     /// EV_CLEAR consumes readiness once, preventing repeated shutdown completions.
-    fn arm_shutdown(&self, fd: impl fd::AsRawFd, data: S::Data) -> Result<(), Errno> {
+    pub fn arm_shutdown(&self, fd: impl fd::AsRawFd, data: S::Data) -> Result<(), Errno> {
         let event = libc::kevent {
             ident: fd.as_raw_fd() as libc::uintptr_t,
             filter: libc::EVFILT_READ,
@@ -160,13 +151,6 @@ where
         };
         self.kq.submit(&[event])
     }
-}
-
-impl<S, F> Poll<S, F>
-where
-    S: table::Slots,
-    F: Failure<Index = S::Index, Missing = S::Missing>,
-{
     /// Each bounded change owns one receipt slot, so no application readiness
     /// can be consumed. Only an absent deletion is an already completed change.
     fn receipts(&mut self, changes: Batch<'_, S>) -> Result<(), ready::Failures<F>> {

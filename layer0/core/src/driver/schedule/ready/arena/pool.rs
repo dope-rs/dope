@@ -2,143 +2,84 @@ use std::{cell, num};
 
 use crate::driver::{
     route,
-    schedule::ready::{self, key, node},
+    schedule::ready::{self, Chain, key, node},
 };
 
 /// Counts terminate free chains; every tail retains its own nonzero index.
 /// Splitting and restoring transfer the exact count with the corresponding links.
 #[derive(Clone, Copy)]
+#[repr(C)]
+struct Available<T> {
+    head: ready::FreeIndex,
+    count: num::NonZero<u32>,
+    tail: T,
+}
+
 #[repr(transparent)]
-struct State(Option<Available>);
+pub(in crate::driver::schedule::ready) struct Pool<T>(cell::Cell<Option<Available<T>>>);
 
-#[derive(Clone, Copy)]
-#[repr(C)]
-struct Available {
-    head: ready::FreeIndex,
-    count: num::NonZero<u32>,
-}
-
-#[derive(Clone, Copy)]
-#[repr(C)]
-struct Detached {
-    head: ready::FreeIndex,
-    tail: ready::FreeIndex,
-    count: num::NonZero<u32>,
-}
-
-#[repr(C)]
-pub(in crate::driver::schedule::ready) struct Chain {
-    state: cell::Cell<Option<Detached>>,
-}
-
-impl Chain {
-    fn new(head: ready::FreeIndex, tail: ready::FreeIndex, count: num::NonZero<u32>) -> Self {
-        Self {
-            state: cell::Cell::new(Some(Detached { head, tail, count })),
-        }
-    }
-
-    pub(in crate::driver::schedule::ready) fn try_claim<'a, 'd>(
-        &'a self,
+impl<T: Copy> Pool<T> {
+    pub(in crate::driver::schedule::ready) fn claim<'d>(
+        &self,
         slots: &'d ready::Slots,
-    ) -> Option<(ready::ReservedKey<'d>, &'a Chain)> {
-        let state = self.state.get()?;
+    ) -> Option<ready::ReservedKey<'d>> {
+        let state = self.0.get()?;
         let (key, head) = slots.reserve(state.head);
         let rest = num::NonZero::new(state.count.get() - 1);
-        self.state.set(rest.map(|count| Detached {
+        self.0.set(rest.map(|count| Available {
             head,
             count,
             ..state
         }));
-        Some((key, self))
+        Some(key)
     }
 
+    pub(in crate::driver::schedule::ready) fn try_node<'d>(
+        &self,
+        slots: &'d ready::Slots,
+    ) -> Result<ready::ReservedKey<'d>, node::Error> {
+        self.claim(slots).ok_or(node::Error::Capacity {
+            requested: num::NonZero::<usize>::MIN,
+            available: 0,
+        })
+    }
+
+    fn push<'d>(
+        &self,
+        slots: &'d ready::Slots,
+        key: ready::ReservedKey<'d>,
+        head: ready::FreeIndex,
+        tail: T,
+    ) {
+        let (next, tail, count) = match self.0.get() {
+            None => (head, tail, num::NonZero::<u32>::MIN),
+            Some(old) => (old.head, old.tail, old.count.saturating_add(1)),
+        };
+        slots.publish(key, next);
+        self.0.set(Some(Available { head, count, tail }));
+    }
+}
+
+impl Pool<ready::FreeIndex> {
     pub(in crate::driver::schedule::ready) fn restore<'d>(
         &self,
         slots: &'d ready::Slots,
         key: ready::ReservedKey<'d>,
     ) {
-        let index = ready::FreeIndex::from_key(key.key());
-        let (head, tail, count) = match self.state.get() {
-            None => (index, index, num::NonZero::<u32>::MIN),
-            Some(state) => (state.head, state.tail, state.count.saturating_add(1)),
-        };
-        slots.publish(key, head);
-        self.state.set(Some(Detached {
-            head: index,
-            tail,
-            count,
-        }));
-    }
-
-    fn take(&self) -> Option<Detached> {
-        self.state.replace(None)
+        let index = ready::FreeIndex::from(key.key());
+        self.push(slots, key, index, index);
     }
 }
 
-impl State {
-    fn from_layout(layout: ready::Layout) -> Self {
-        match layout.available() {
-            Some((head, count)) => Self::occupied(head, count),
-            None => Self::empty(),
-        }
-    }
-
-    const fn empty() -> Self {
-        Self(None)
-    }
-
-    const fn occupied(head: ready::FreeIndex, count: num::NonZero<u32>) -> Self {
-        Self(Some(Available { head, count }))
-    }
-
-    const fn available(self) -> usize {
-        match self.0 {
-            Some(state) => state.count.get() as usize,
-            None => 0,
-        }
-    }
-
-    const fn link(self, tail: ready::FreeIndex) -> ready::FreeIndex {
-        match self.0 {
-            Some(state) => state.head,
-            None => tail,
-        }
-    }
-
-    fn prepend(self, head: ready::FreeIndex, count: num::NonZero<u32>) -> Self {
-        let count = match self.0 {
-            None => count,
-            Some(state) => state.count.saturating_add(count.get()),
-        };
-        Self(Some(Available { head, count }))
-    }
-}
-
-#[repr(transparent)]
-pub(in crate::driver::schedule::ready) struct Pool {
-    state: cell::Cell<State>,
-}
-
-impl Pool {
+impl Pool<()> {
     pub(in crate::driver::schedule::ready) fn new(layout: ready::Layout) -> Self {
-        Self {
-            state: cell::Cell::new(State::from_layout(layout)),
-        }
-    }
-
-    pub(in crate::driver::schedule::ready) fn claim<'d>(
-        &self,
-        slots: &'d ready::Slots,
-    ) -> Option<ready::ReservedKey<'d>> {
-        let state = self.state.get().0?;
-        let (key, head) = slots.reserve(state.head);
-        let rest = match num::NonZero::<u32>::new(state.count.get() - 1) {
-            None => State::empty(),
-            Some(count) => State::occupied(head, count),
-        };
-        self.state.set(rest);
-        Some(key)
+        Self(cell::Cell::new(layout.available().map(|(head, count)| {
+            Available {
+                head,
+                count,
+                tail: (),
+            }
+        })))
     }
 
     pub(in crate::driver::schedule::ready) fn try_dispatch<'d>(
@@ -150,37 +91,16 @@ impl Pool {
         Ok(slots.dispatch(held, target))
     }
 
-    pub(in crate::driver::schedule::ready) fn try_topology<'d>(
-        &'d self,
-        slots: &'d ready::Slots,
-    ) -> Result<ready::TopologyKey<'d>, ready::Capacity> {
-        let held = self.claim(slots).ok_or(ready::Capacity::new(0))?;
-        Ok(slots.topology(held))
-    }
-
-    pub(in crate::driver::schedule::ready) fn try_node<'d>(
-        &'d self,
-        slots: &'d ready::Slots,
-    ) -> Result<ready::ReservedKey<'d>, node::Error> {
-        self.claim(slots).ok_or(node::Error::Capacity {
-            requested: num::NonZero::<usize>::MIN,
-            available: 0,
-        })
-    }
-
     pub(in crate::driver::schedule::ready) fn try_take(
         &self,
         slots: &ready::Slots,
         count: num::NonZero<usize>,
     ) -> Result<Chain, node::Error> {
-        let state = self.state.get();
-        let Some(state) = state
-            .0
-            .filter(|state| count.get() <= state.count.get() as usize)
-        else {
+        let state = self.0.get();
+        let Some(state) = state.filter(|state| count.get() <= state.count.get() as usize) else {
             return Err(node::Error::Capacity {
                 requested: count,
-                available: state.available(),
+                available: state.map_or(0, |state| state.count.get() as usize),
             });
         };
         let wanted = num::NonZero::<u32>::MIN.saturating_add((count.get() - 1) as u32);
@@ -188,17 +108,18 @@ impl Pool {
         for _ in 1..wanted.get() {
             tail = slots.next(tail);
         }
-        let rest = state.count.get() - wanted.get();
-        let next = match num::NonZero::<u32>::new(rest) {
-            None => State::empty(),
-            Some(left) => {
-                let head = slots.next(tail);
-                State::occupied(head, left)
-            }
-        };
-        slots.link(tail, tail);
-        self.state.set(next);
-        Ok(Chain::new(state.head, tail, wanted))
+        let head = slots.link(tail, tail);
+        let rest = num::NonZero::new(state.count.get() - wanted.get());
+        self.0.set(rest.map(|count| Available {
+            head,
+            count,
+            tail: (),
+        }));
+        Ok(Pool(cell::Cell::new(Some(Available {
+            head: state.head,
+            tail,
+            count: wanted,
+        }))))
     }
 
     pub(in crate::driver::schedule::ready) fn free_node<'d>(
@@ -228,31 +149,33 @@ impl Pool {
         slots: &'d ready::Slots,
         held: ready::ReservedKey<'d>,
     ) {
-        let key = match slots.renew(held) {
-            ready::Renewal::Reusable(key) => key,
-            ready::Renewal::Retired => return,
-        };
-        let index = ready::FreeIndex::from_key(key.key());
-        let state = self.state.get();
-        slots.publish(key, state.link(index));
-        self.state
-            .set(state.prepend(index, num::NonZero::<u32>::MIN));
+        if let Some(key) = held.renew() {
+            let index = ready::FreeIndex::from(key.key());
+            self.push(slots, key, index, ());
+        }
     }
 
     pub(in crate::driver::schedule::ready) fn restore(&self, slots: &ready::Slots, chain: &Chain) {
-        let Some(chain) = chain.take() else {
+        let Some(chain) = chain.0.take() else {
             return;
         };
-        let state = self.state.get();
-        slots.link(chain.tail, state.link(chain.tail));
-        self.state.set(state.prepend(chain.head, chain.count));
+        let (next, count) = match self.0.get() {
+            None => (chain.tail, chain.count),
+            Some(old) => (old.head, old.count.saturating_add(chain.count.get())),
+        };
+        slots.link(chain.tail, next);
+        self.0.set(Some(Available {
+            head: chain.head,
+            count,
+            tail: (),
+        }));
     }
 }
 
 const _: () = {
-    assert!(std::mem::size_of::<Pool>() == 2 * std::mem::size_of::<u32>());
-    assert!(std::mem::size_of::<State>() == 2 * std::mem::size_of::<u32>());
-    assert!(std::mem::size_of::<Detached>() == 3 * std::mem::size_of::<u32>());
-    assert!(std::mem::size_of::<Option<Detached>>() == std::mem::size_of::<Detached>());
+    assert!(size_of::<ready::Pool>() == 2 * size_of::<u32>());
+    assert!(size_of::<Option<Available<()>>>() == size_of::<Available<()>>());
+    assert!(size_of::<Available<ready::FreeIndex>>() == 3 * size_of::<u32>());
+    assert!(size_of::<Chain>() == size_of::<Available<ready::FreeIndex>>());
     assert!(std::mem::size_of::<Chain>() == 3 * std::mem::size_of::<u32>());
 };

@@ -26,7 +26,7 @@ use socket::Prepared as _;
 type Route = KeyTag<ROUTE>;
 
 #[test]
-fn native_rejects_boot() {
+fn reject_boot() {
     let polls = Cell::new(0);
     let cancel = Cell::new(0);
     let mut reports = Reports::new(PROFILE_CONFIG, [Route::ROUTE]);
@@ -86,7 +86,7 @@ fn native_rejects_boot() {
 }
 
 #[test]
-fn capacity_cancels_boot() {
+fn cancel_full() {
     let polls = Cell::new(0);
     let cancel = Cell::new(0);
     Executor((), PROFILE_CONFIG).try_clean(|core, _: &mut (), _| {

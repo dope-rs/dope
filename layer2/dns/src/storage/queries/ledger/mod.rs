@@ -1,4 +1,4 @@
-use std::{mem, net, time};
+use std::{mem, ops::ControlFlow, time};
 
 use o3::{
     alloc::Global,
@@ -9,10 +9,10 @@ use o3::{
 
 use crate::{
     config,
-    lookup::error,
+    query::family,
     storage,
-    storage::queries::{Entry, Index, Retirement, index, state, state::poll, stream, tx},
-    wire::Id,
+    storage::queries::ledger::waiting::{Action, Timed},
+    storage::queries::{Entry, Index, index, state, state::poll, stream},
 };
 
 mod registry;
@@ -24,44 +24,6 @@ pub(in crate::storage::queries) mod waiting;
 pub(in crate::storage::queries) use registry::Registry;
 type Slot<'s, const N: usize> =
     Either<([Entry<'s>; 2], Option<poll::Ready<N>>), state::Query<'s, N>>;
-
-pub(in crate::storage::queries) enum Filter {
-    Id(Id),
-    Datagram {
-        id: Id,
-        epoch: tx::Epoch,
-        server: net::SocketAddr,
-    },
-    Live {
-        id: Id,
-        now: time::Instant,
-    },
-    Stream(crate::ServerIndex),
-}
-
-impl Filter {
-    fn matches(self, req: &state::Request<'_>, lease: &tx::Lease<'_>) -> bool {
-        match self {
-            Self::Id(want) => lease.id() == want,
-            Self::Datagram { id, epoch, server } => {
-                let tx::Lease::Udp {
-                    removed,
-                    epoch: issued,
-                    ..
-                } = lease
-                else {
-                    return false;
-                };
-                Id::from_ordinal(removed.index()) == id
-                    && *issued == epoch
-                    && req.stream().is_none()
-                    && req.address() == server
-            }
-            Self::Live { id: want, now } => lease.id() == want && now < req.deadline,
-            Self::Stream(server) => req.stream() == Some(server),
-        }
-    }
-}
 
 pub(in crate::storage) struct Ledger<'s, const LANES: usize, const N: usize> {
     slots: Box<[Slot<'s, N>; LANES]>,
@@ -102,110 +64,50 @@ impl<'s, const LANES: usize, const N: usize> Ledger<'s, LANES, N> {
         })
     }
 
-    pub(in crate::storage::queries) fn start_udp(
-        &mut self,
-        now: time::Instant,
-    ) -> Option<starts::Candidate<'_, 's, (), N>> {
-        self.start(None, (), now)
-    }
-
-    pub(in crate::storage::queries) fn start_tcp(
-        &mut self,
-        server: crate::ServerIndex,
-        id: Id,
-        now: time::Instant,
-    ) -> Option<starts::Candidate<'_, 's, Id, N>> {
-        self.start(Some(server), id, now)
-    }
-
-    fn start<T>(
+    pub(in crate::storage::queries) fn start(
         &mut self,
         server: Option<crate::ServerIndex>,
-        link: T,
         now: time::Instant,
-    ) -> Option<starts::Candidate<'_, 's, T, N>> {
+    ) -> Option<starts::Candidate<'_, 's, N>> {
         Some(starts::Candidate {
             claim: self.reg.pending.take(server)?,
             slots: self.slots.as_mut_slice(),
             live: &mut self.reg.live,
             ids: &mut self.reg.ids,
             now,
-            transport: link,
         })
     }
 
-    pub(in crate::storage::queries) fn claim<F: state::Select>(
+    pub(in crate::storage::queries) fn apply(
         &mut self,
-        lane: Index,
-        filter: Filter,
-        step: impl FnOnce(waiting::Waiting<'_, 's>) -> Option<state::Branch<(), F, N>>,
+        branch: index::Branch,
+        action: impl Action,
     ) -> Option<&mut Slot<'s, N>> {
-        let slot = self.slots.get_mut(usize::from(lane.raw()))?;
+        let slot = self.slots.get_mut(usize::from(branch.lane().raw()))?;
         let Either::Right(query) = slot else {
             return None;
         };
         let hard = query.hard_deadline;
-        let result = F::row(query).advance(&mut self.reg, |active, grant, ids| {
-            let phase = grant.occupied()?;
-            if !filter.matches(active.request, phase.get()) {
-                return None;
-            }
-            step(waiting::Waiting {
-                active,
-                phase,
-                ids,
-                hard,
-            })
-        });
-        match result {
+        let progress = match branch.family() {
+            family::Version::Four => query.four.advance(&mut self.reg, hard, action),
+            family::Version::Six => query.six.advance(&mut self.reg, hard, action),
+        };
+        match progress {
             state::Progress::Active => None,
             state::Progress::Finished => Some(slot),
         }
     }
 
-    pub(in crate::storage::queries) fn rollback<F: state::Select>(&mut self, lane: Index, id: Id) {
-        let _ = self.claim::<F>(lane, Filter::Id(id), |wait| Some(wait.rollback()));
-    }
-
-    pub(in crate::storage::queries) fn fail<F: state::Select>(
+    pub(in crate::storage::queries) fn settle<A>(
         &mut self,
-        lane: Index,
-        filter: Filter,
-        retry: state::Retry,
+        branch: index::Branch,
         now: time::Instant,
-        cause: error::Kind,
-    ) {
-        if let Some(slot) =
-            self.claim::<F>(lane, filter, |wait| Some(wait.failed(retry, now, cause)))
-        {
-            slot::complete(slot, now);
-        }
-    }
-
-    pub(in crate::storage::queries) fn retire<F: state::Select>(
-        &mut self,
-        lane: Index,
-        server: crate::ServerIndex,
-        end: Retirement,
         retry: state::Retry,
-        now: time::Instant,
-    ) {
-        let result = self.claim::<F>(lane, Filter::Stream(server), |wait| {
-            Some(match end {
-                Retirement::Expired if wait.request().deadline <= now => {
-                    wait.failed(retry, now, error::Kind::Timeout)
-                }
-                Retirement::Resume | Retirement::Expired => wait.rollback(),
-                Retirement::Fail(error) => wait.failed(retry, now, error),
-            })
-        });
-        if let Some(slot) = result {
-            slot::complete(slot, now);
-        }
-    }
-
-    pub(in crate::storage::queries) fn complete(&mut self, lane: Index, now: time::Instant) {
-        if let Some(slot) = self.slots.get_mut(usize::from(lane.raw())) {
+        event: A,
+    ) where
+        Timed<A>: Action,
+    {
+        if let Some(slot) = self.apply(branch, Timed { event, now, retry }) {
             slot::complete(slot, now);
         }
     }
@@ -264,6 +166,11 @@ struct Restore<'a>(Entry<'a, set::Id<{ config::MAX_SERVERS + 1 }>>);
 impl Claim<'_> {
     fn branch(&self) -> index::Branch {
         index::Branch::from_ordinal(self.taken.sink().0.index())
+    }
+
+    fn discard(self) -> ControlFlow<()> {
+        self.commit();
+        ControlFlow::Break(())
     }
 
     fn commit(self) {

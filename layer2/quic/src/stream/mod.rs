@@ -14,6 +14,7 @@ use o3::{
 };
 pub(crate) use sealed::batch::Batch;
 pub use sealed::buffer::RecvBuffer;
+pub(crate) use sealed::buffer::Registered;
 use std::mem;
 use storage::range;
 
@@ -22,7 +23,6 @@ mod sealed;
 
 pub(crate) mod cache;
 pub mod release;
-pub(crate) mod retain;
 pub mod send;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]

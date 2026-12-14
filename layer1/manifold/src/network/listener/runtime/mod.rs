@@ -70,7 +70,7 @@ where
         times: handler::Timing,
     ) -> Result<Self, heap::Error> {
         let timers = timers::Schedule::try_new::<P>(
-            pool.slab.capacity().count(),
+            pool.slab.capacity(),
             life,
             times,
             pool.driver.targets(),

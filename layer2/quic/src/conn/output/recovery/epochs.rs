@@ -26,9 +26,8 @@ pub(in crate::conn) fn discard<const DOMAIN: u8>(
     } {
         recovery.probe.count.reset();
     }
-    if recovery.probe.epoch == Some(epoch) {
-        recovery.probe.allowance.clear();
-        recovery.probe.epoch = None;
+    if recovery.probe.allowance.epoch() == Some(epoch) {
+        recovery.probe.allowance = output::Allowance::Empty;
     }
     recovery.packet_journals.discard(epoch);
     tls.discard(epoch);
@@ -58,9 +57,7 @@ pub(in crate::conn) fn restart<const RETRY: bool, const DOMAIN: u8, B: stream::R
     recovery
         .packet_journals
         .requeue::<false, DOMAIN, B>(control, tls, streams);
-    recovery.probe.count.reset();
-    recovery.probe.allowance.clear();
-    recovery.probe.epoch = None;
+    recovery.probe = output::Probe::default();
     *conn::Epoch::Application.bind_mut(&mut recovery.streaks) = Default::default();
     recovery.rtt = RttTracker::default();
     egress.cc.restart_path(peer);

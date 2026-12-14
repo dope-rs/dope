@@ -22,7 +22,6 @@ use dope_fiber::net::{
 use dope_test::{
     alloc::Tracker,
     harness::{Executor, peer, scenario::TIMEOUT},
-    reclaim::Reports,
 };
 use dope_tls::tls::{
     Tls,
@@ -41,7 +40,7 @@ const INDEPENDENT: &[u8] = b"independent";
 const READY: &[u8] = b"ready";
 
 #[test]
-fn receive_credit() {
+fn spend_credit() {
     let large = Receive::fixed::<128, 4096>();
     let small = Receive::fixed::<128, 1024>();
     for (recv, prefix) in [
@@ -111,9 +110,10 @@ fn exercise<P: ReceivePool>(
     let config = Needs::from_tree(&plan)
         .and_then(|needs| needs.resolve::<Balanced>())
         .expect("listener configuration");
-    let mut reports = Reports::<1>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-    Executor((), config.with_queues(state::QUEUES).with_receive(recv))
-        .try_run(&mut reports, |scope, domains, seed| {
+    Executor::audit(
+        config.with_queues(state::QUEUES).with_receive(recv),
+        [<FrameworkTag<kind::Any> as Tag>::ROUTE],
+        |scope, domains, seed| {
             let route = seed.split().1.split().1.rank::<0>();
             let hash = random::HashState::new(scope.driver(), listener::Domain::DEFAULT);
             let store = plan
@@ -146,8 +146,9 @@ fn exercise<P: ReceivePool>(
                             assert_eq!(held.try_recv()?, READY);
                         }
                         if let Some(prefix) = joined {
-                            let mut wire = held.seal(prefix)?;
-                            wire.extend_from_slice(&held.seal(body)?);
+                            let mut wire = Vec::new();
+                            held.seal(prefix, &mut wire)?;
+                            held.seal(body, &mut wire)?;
                             held.socket.write_all(&wire).map_err(Error::Peer)?;
                         } else {
                             held.try_send(body)?;
@@ -370,7 +371,6 @@ fn exercise<P: ReceivePool>(
                 )
                 .expect("spawn TLS clients");
             assert!(rejected.is_empty(), "TLS open failed");
-        })
-        .expect("native lifecycle");
-    reports.assert_empty();
+        },
+    );
 }

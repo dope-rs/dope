@@ -1,7 +1,5 @@
 use std::os::fd;
 
-use crate::table::change;
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(C)]
 pub struct Id<S> {
@@ -9,18 +7,16 @@ pub struct Id<S> {
     fd: fd::RawFd,
 }
 
-impl<S: Copy + Eq> change::Id for Id<S> {
-    type Slot = S;
-
-    fn new(slot: S, fd: fd::RawFd) -> Self {
+impl<S: Copy> Id<S> {
+    pub fn new(slot: S, fd: fd::RawFd) -> Self {
         Self { slot, fd }
     }
 
-    fn slot(self) -> S {
+    pub fn slot(self) -> S {
         self.slot
     }
 
-    fn fd(self) -> fd::RawFd {
+    pub fn fd(self) -> fd::RawFd {
         self.fd
     }
 }

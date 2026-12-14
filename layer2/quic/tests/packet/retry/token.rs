@@ -78,7 +78,7 @@ fn assert_token(secret: &[u8; 32], addr: SocketAddr, proof: &retry::Verified<'_,
 }
 
 #[test]
-fn rfc9001_retry() {
+fn match_rfc() {
     let wire = b"\xff\0\0\0\x01\0\x08\xf0\x67\xa5\x50\x2a\x42\x62\xb5token\x04\xa2\x65\xba\x2e\xff\x4d\x82\x90\x58\xfb\x3f\x0f\x24\x96\xba";
     let mut storage = Vec::new();
     let proof = verified(wire, bytes::RFC_DCID, &[], &mut storage);
@@ -87,7 +87,7 @@ fn rfc9001_retry() {
 }
 
 #[test]
-fn validates_retry() {
+fn bind_peer() {
     const ORIGINAL: [u8; 8] = [0x11; 8];
     const CLIENT: [u8; 8] = [0xaa; 8];
     const OTHER: [u8; 8] = [0x77; 8];
@@ -210,7 +210,7 @@ fn validates_retry() {
 }
 
 #[test]
-fn retry_identity_and_limit() {
+fn bound_pkt() {
     let ordinary = b"server-issued-retry-token";
     for len in [ordinary.len(), 1109, 1110, 1151, 1200] {
         let floor = len != ordinary.len();
@@ -418,7 +418,7 @@ fn retry_identity_and_limit() {
 }
 
 #[test]
-fn retry_binds_full_route() {
+fn bind_route() {
     let (identity, _) = peer::raw(0x39).expect("server identity");
     let mut options = Options::default();
     options.security.validation = Some(peer::validation([0x9a; 32], true));

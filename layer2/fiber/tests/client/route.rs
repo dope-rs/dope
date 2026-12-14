@@ -62,7 +62,7 @@ where
 }
 
 #[test]
-fn route_claims() {
+fn claim_route() {
     const CONNECTIONS: usize = 1025;
 
     let port = Plan::<Tcp, Identity>::new(Capacity::fixed::<CONNECTIONS>(), Identity);
@@ -78,7 +78,7 @@ fn route_claims() {
 }
 
 #[test]
-fn reuses_cancelled_slot() {
+fn reuse_cancel() {
     let plan = Plan::<Tcp, Identity>::new(Capacity::fixed::<1>(), Identity);
     let setup = plan.try_config().expect("client config");
     Executor::audit(setup, [Id::fixed::<0>()], |core, _: &mut (), seed| {
@@ -134,7 +134,7 @@ fn reuses_cancelled_slot() {
 }
 
 #[test]
-fn reuses_settled_slot() {
+fn reuse_settle() {
     const RESPONSE: &[u8] = b"PONG-after-settled-cancel";
 
     AcceptScript::with(

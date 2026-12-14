@@ -16,6 +16,7 @@ use crate::{
     wire::stream::Id,
 };
 use o3::base::cell::region::Identity;
+use std::ops::ControlFlow;
 
 pub struct Receiver<'a, 'conn, 'd, B: Recv, const TRACKED: usize, Z = ()> {
     pub(super) streams: &'a mut Streams<'d, B>,
@@ -36,24 +37,33 @@ impl<'conn, B: Recv, const TRACKED: usize, Z> Receiver<'_, 'conn, '_, B, TRACKED
     }
 
     pub fn recv<D: Destination<B>>(self, id: id::Identity<'conn, 1, Z>, dst: D) -> D::Output {
-        let id = id.id();
+        self.read::<false, _>(id.id(), dst).0
+    }
+
+    pub fn recv_eof(self, id: id::Identity<'conn, 1, Z>) -> (Option<B>, bool) {
+        self.read::<true, _>(id.id(), ())
+    }
+
+    fn read<const EOF: bool, D: Destination<B>>(self, id: Id, dst: D) -> (D::Output, bool) {
+        let Streams { state, events } = self.streams;
         let result = 'read: {
             if self.closing {
-                break 'read D::EMPTY;
+                break 'read (D::EMPTY, EOF && state.has_recv_fin(id));
             }
-            let Streams { state, events } = self.streams;
+            let local = state.local();
+            let Some(mut slot) = state.receive.map.get(id, &state.resident) else {
+                break 'read (D::EMPTY, EOF && state.is_recv_done(id));
+            };
             let base = state
                 .receive
                 .initial_stream_data
-                .credit(streams::Relative::new(id, state.local()));
-            let mut slots = state.receive.map.parts();
-            let Some(mut slot) = slots.get(id, &state.resident) else {
-                break 'read D::EMPTY;
-            };
+                .credit(streams::Relative::new(id, local));
             let (value, free) = dst.transfer(slot.borrow());
-            let retired = slot.finish(base, free, self.control, &mut state.resident, events);
-            state.finish_recv::<true>(free, retired, self.control);
-            value
+            let done = slot.finish::<EOF>(base, free, self.control, &mut state.resident, events);
+            state.finish_recv::<true>(free, done.break_value(), self.control);
+            let eof =
+                EOF && (matches!(done, ControlFlow::Continue(true)) || state.is_recv_done(id));
+            (value, eof)
         };
         self.effects.insert(conn::Effects::STREAMS);
         result
@@ -65,8 +75,7 @@ impl<'conn, B: Recv, const TRACKED: usize, Z> Receiver<'_, 'conn, '_, B, TRACKED
                 break 'take (None, false);
             }
             let Streams { state, events } = &mut *self.streams;
-            let mut slots = state.receive.map.parts();
-            let Some(slot) = slots.get(id, &state.resident) else {
+            let Some(slot) = state.receive.map.get(id, &state.resident) else {
                 break 'take (None, false);
             };
             let (held, retired) = slot.hold(self.control, &mut state.resident, events);
@@ -82,8 +91,7 @@ impl<'conn, B: Recv, const TRACKED: usize, Z> Receiver<'_, 'conn, '_, B, TRACKED
     ) -> Result<(Option<Held<'conn, B, Z>>, bool), resident::Stale> {
         let outcome = 'take: {
             let Streams { state, events } = &mut *self.streams;
-            let mut slots = state.receive.map.parts();
-            let Some(slot) = slots.try_get(handle.local(), &state.resident)? else {
+            let Some(slot) = state.receive.map.try_get(handle.local(), &state.resident)? else {
                 break 'take (None, false);
             };
             if self.closing {

@@ -14,7 +14,7 @@ use dope_core::{
 use socket::Prepared as _;
 
 #[test]
-fn internet_round_trip() {
+fn round_trip() {
     let addrs = [
         SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 7), 5353)),
         SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 5353, 17, 4)),
@@ -25,7 +25,7 @@ fn internet_round_trip() {
 }
 
 #[test]
-fn stream_families() {
+fn open_strms() {
     let v4 = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9);
     let v6 = SocketAddrV6::new(Ipv6Addr::LOCALHOST, 9, 0, 0);
     let v4 = socket::Inet::from(&v4.into()).stream_spec();
@@ -39,7 +39,7 @@ fn stream_families() {
 }
 
 #[test]
-fn path_bounds() {
+fn bound_path() {
     const CAPACITY: usize =
         mem::size_of::<libc::sockaddr_un>() - mem::offset_of!(libc::sockaddr_un, sun_path);
     const MAXIMUM: usize = CAPACITY - <Backend as addr::Source>::UNIX_TERMINATED as usize;
@@ -63,7 +63,7 @@ fn path_bounds() {
 }
 
 #[test]
-fn unix_peers() {
+fn pair_unix() {
     const MAX: usize = mem::size_of::<libc::sockaddr_un>();
     const N: usize = MAX - addr::FAMILY_BYTES;
     const ABSTRACT: bool = <Backend as addr::Source>::UNIX_ABSTRACT;
@@ -109,7 +109,7 @@ fn unix_peers() {
 }
 
 #[test]
-fn unix_errors() {
+fn report_unix() {
     let mut storage = addr::Storage::empty();
     let header = addr::FAMILY_BYTES;
     for (actual, error) in [

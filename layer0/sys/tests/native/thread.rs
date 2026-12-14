@@ -7,7 +7,7 @@ use dope_sys::{
 };
 
 #[test]
-fn destruction_joins() {
+fn join_on_drop() {
     let minimum = NonZero::new(STACK_MIN).expect("native stack minimum");
     let invalid = Err(Error::Attributes(Errno::INVALID_ARGUMENT));
     let mut file = File::open("/dev/null").expect("read only");
@@ -27,7 +27,7 @@ fn destruction_joins() {
 }
 
 #[test]
-fn joins_ordered_outputs() {
+fn join_in_turn() {
     let mut first = 0;
     let mut second = 0;
     let mut builder = Builder::try_new(2).expect("worker storage");
@@ -52,7 +52,7 @@ fn joins_ordered_outputs() {
 }
 
 #[test]
-fn drops_unstarted_in_order() {
+fn drop_in_turn() {
     let order = Cell::new(0);
     let mut builder = Builder::<_, (), _>::try_new(2).expect("worker storage");
     for (task, parent) in [(1, 2), (3, 4)] {
@@ -65,7 +65,7 @@ fn drops_unstarted_in_order() {
 }
 
 #[test]
-fn failed_start_drops_input() {
+fn drop_input() {
     let mut drops = 0;
     let mut builder = Builder::try_new(1).expect("worker storage");
     builder.try_push(Owned(&mut drops), 13).expect("task");
@@ -79,7 +79,7 @@ fn failed_start_drops_input() {
 }
 
 #[test]
-fn early_return_joins() {
+fn join_early() {
     let mut result = 0;
     let mut builder = Builder::try_new(1).expect("worker storage");
     builder.try_push(write(&mut result, 17), ()).expect("task");
@@ -92,7 +92,7 @@ fn early_return_joins() {
 }
 
 #[test]
-fn drops_uncollected() {
+fn drop_outs() {
     for take in [false, true] {
         let mut counts = [0; 2];
         let mut builder = Builder::try_new(counts.len()).expect("worker storage");

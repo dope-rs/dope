@@ -4,15 +4,14 @@ use std::{marker, mem, num};
 pub(crate) use arena::Arena;
 use arena::{
     pool,
-    sealed::{Layout, Link, Renewal, Resident, Slots},
+    sealed::{Layout, Link, Resident, Slots},
 };
+use key::Staged;
 pub use key::retained::Retained;
 pub(crate) use key::{DynamicIndex, QueueIndex, Stored};
-use key::{FreeIndex, NodeIndex, RootIndex, Staged};
 use kind::Kind;
 use node::topology::Root;
 use o3::{base::num::Generation, mem::Lease};
-use pool::{Chain, Pool};
 use record::Record;
 
 use crate::{
@@ -32,6 +31,12 @@ mod arena;
 mod record;
 mod sealed;
 
+type Chain = pool::Pool<FreeIndex>;
+type Pool = pool::Pool<()>;
+type Local = key::Index<state::Any>;
+type FreeIndex = key::Index<state::Free>;
+type NodeIndex = key::Index<state::Node>;
+type RootIndex = key::Index<state::Topology>;
 type ReservedKey<'d> = key::Phase<'d, state::Reserved>;
 type DispatchKey<'d, const STREAM: bool = false> = key::Phase<'d, state::Dispatch<STREAM>>;
 type NodeKey<'d> = key::Phase<'d, state::Node>;

@@ -48,7 +48,7 @@ use crate::common::{
 };
 
 #[test]
-fn reject_skips_callbacks() {
+fn skip_hooks() {
     let server = TcpAcceptor::bind(Loopback(0).addr()).expect("bind peer");
     let addr = server.local_addr().expect("peer address");
     let signal = LocalGate::new();
@@ -91,7 +91,7 @@ fn reject_skips_callbacks() {
 }
 
 #[test]
-fn fatal_opens_report_once() {
+fn report_once() {
     failing::<1>();
     failing::<16>();
     failing::<0>();
@@ -172,7 +172,7 @@ fn failing<const QUEUED: usize>() {
 }
 
 #[test]
-fn deferred_open_retries() {
+fn retry_open() {
     let server = TcpAcceptor::bind(Loopback(0).addr()).expect("bind peer");
     let addr = server.local_addr().expect("peer address");
     let signal = LocalGate::new();
@@ -213,7 +213,7 @@ fn deferred_open_retries() {
 }
 
 #[test]
-fn rejected_credit_closes() {
+fn close_denied() {
     peer::TcpScript::with(
         |stream| {
             assert!(stream.write_all(b"park").is_ok(), "write parked payload");
@@ -275,7 +275,7 @@ fn rejected_credit_closes() {
 }
 
 #[test]
-fn owned_plan_reused() {
+fn reuse_plan() {
     let server = TcpAcceptor::bind(Loopback(0).addr()).expect("bind peer");
     let address = server.local_addr().expect("peer address");
     let identity = String::from("borrowed-service");

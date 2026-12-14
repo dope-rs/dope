@@ -399,9 +399,7 @@ impl<'watch, 'w, 'd: 'w, P: Spec<'w, 'd>> Control<'_, 'watch, 'w, 'd, P> {
 
     pub fn close_after(&mut self, id: conn::Id<'d, P::Id>, cause: Stated) {
         let this = self.inner.as_mut().project();
-        if let Some(((native, (_, fields)), _)) =
-            this.owner.pool.slab.access().get(id.key().parts())
-        {
+        if let Some(((native, (_, fields)), _)) = this.owner.pool.slab.get_mut(id.key().parts()) {
             fields.close_after(cause.into());
             native.wake_target().wake();
         }
@@ -416,13 +414,13 @@ impl<'watch, 'w, 'd: 'w, P: Spec<'w, 'd>> Control<'_, 'watch, 'w, 'd, P> {
         id: conn::Id<'d, P::Id>,
     ) -> Option<&mut <P::App as Application<'w, 'd, P::Id>>::Conn> {
         let this = self.inner.as_mut().project();
-        let (_, (conn, _)) = this.owner.pool.slab.access().get(id.key().parts())?;
+        let (_, (conn, _)) = this.owner.pool.slab.get_mut(id.key().parts())?;
         Some(conn)
     }
 
     pub fn wake(&mut self, id: conn::Id<'d, P::Id>) {
         let this = self.inner.as_mut().project();
-        let Some(((native, _), _)) = this.owner.pool.slab.access().get(id.key().parts()) else {
+        let Some(((native, _), _)) = this.owner.pool.slab.get_mut(id.key().parts()) else {
             return;
         };
         native.wake_target().wake();

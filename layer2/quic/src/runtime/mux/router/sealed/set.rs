@@ -1,5 +1,5 @@
 use crate::{
-    conn::{self, id, life::status::phase::Close, scope},
+    conn::{self, id, life::status::phase::Close, scope, wire::path::local::routes},
     errors,
     runtime::mux::{self, auth, router::State},
     stream,
@@ -21,9 +21,7 @@ where
     }
 
     pub fn has_ready(&self) -> bool {
-        self.root.table.registry.entries.state()[mux::APPLICATION_QUEUE]
-            .first()
-            .is_some()
+        !self.root.table.entries.state()[mux::APPLICATION_QUEUE].is_empty()
     }
 
     pub fn run<R>(
@@ -33,17 +31,16 @@ where
             Result<(&'view mut C, scope::Access<'view, 'd, DOMAIN, B>), errors::Access>,
         ) -> R,
     ) -> R {
-        let (index, slot) = match self.root.select(handle) {
+        let (mut row, registry, binding) = match routes::Table::select(self.root, handle) {
             Ok(row) => row,
             Err(error) => return op(Err(error)),
         };
+        let slot = row.get_mut();
         let Some(app) = slot.connection.as_mut() else {
             return op(Err(errors::Access::Closed));
         };
         let result = slot.conn.scoped(app, |conn, app| op(Ok((app, conn))));
-        self.root
-            .table
-            .settle(&mut self.root.binding, index, self.now, None);
+        registry.settle(binding, &mut row, self.now, None);
         result
     }
 
@@ -52,16 +49,14 @@ where
         handle: id::Handle<A::Identity, DOMAIN>,
         data: Vec<u8>,
     ) -> Result<(), errors::SendFailure<Vec<u8>>> {
-        let (index, slot) = match self.root.select(handle) {
+        let (mut row, registry, binding) = match routes::Table::select(self.root, handle) {
             Ok(row) => row,
             Err(errors::Access::Closed | errors::Access::InvalidHandle) => {
                 return Err(errors::SendFailure::Closed(data));
             }
         };
-        let result = conn::Packets::new(&mut slot.conn).queue(data);
-        self.root
-            .table
-            .settle(&mut self.root.binding, index, self.now, None);
+        let result = conn::Packets::new(&mut row.get_mut().conn).queue(data);
+        registry.settle(binding, &mut row, self.now, None);
         result
     }
 
@@ -69,7 +64,8 @@ where
         &mut self,
         handle: id::Handle<A::Identity, DOMAIN>,
     ) -> Result<(), errors::Access> {
-        let (index, slot) = self.root.select(handle)?;
+        let (mut row, registry, binding) = routes::Table::select(self.root, handle)?;
+        let slot = row.get_mut();
         if slot
             .conn
             .queue_close(Close::LocalApplication {
@@ -80,9 +76,7 @@ where
         {
             slot.conn.mark(conn::Effects::LIFECYCLE);
         }
-        self.root
-            .table
-            .settle(&mut self.root.binding, index, self.now, None);
+        registry.settle(binding, &mut row, self.now, None);
         Ok(())
     }
 
@@ -94,20 +88,12 @@ where
             scope::Access<'view, 'd, DOMAIN, B>,
         ) -> R,
     ) -> Option<R> {
-        let entries = &mut self.root.table.registry.entries;
-        let head = entries.head::<{ mux::APPLICATION_QUEUE }>()?;
-        if head.get().conn.view().output().lifecycle.state.is_closing() {
-            return None;
-        }
-        let mut row = head.pop_resident();
+        let (handle, mut row) = routes::Table::pop::<{ mux::APPLICATION_QUEUE }>(
+            &mut self.root.table.entries,
+            &self.root.binding,
+        )?;
         row.sync::<{ mux::STREAM_QUEUE }>(false);
         row.sync::<{ mux::DATAGRAM_QUEUE }>(false);
-        let index = row.index();
-        let handle = self
-            .root
-            .binding
-            .domain
-            .handle(index.position(), row.epoch());
         let slot = row.get_mut();
         let result = slot
             .connection
@@ -115,7 +101,8 @@ where
             .map(|app| slot.conn.scoped(app, |conn, app| op(handle, app, conn)));
         self.root
             .table
-            .settle(&mut self.root.binding, index, self.now, None);
+            .registry
+            .settle(&mut self.root.binding, &mut row, self.now, None);
         result
     }
 }

@@ -1,3 +1,4 @@
+use crate::common::suite::drive::try_deadline;
 use crate::common::{
     peer::{early, raw, udp},
     protocol, recovery,
@@ -30,7 +31,7 @@ use dope_tls::config::keys::Identity;
 use std::{num::NonZero, time::Duration};
 
 #[test]
-fn validates_ticket_change() {
+fn change_peer() {
     let params = param::Set::builder()
         .udp_max(1200)
         .datagram(Some(1200))
@@ -67,12 +68,8 @@ fn validates_ticket_change() {
     recovery::Teardown::new([Id::fixed::<0>()])
         .try_drive(settings, |core, stop, [d0], seeds| {
             let mut events = relay::Events::default();
-            let timeout = core
-                .driver_ref()
-                .clock()
-                .now()
-                .try_add(Duration::from_secs(2))
-                .expect("deadline");
+            let timeout =
+                try_deadline(core.driver_ref(), Duration::from_secs(2)).expect("deadline");
             let server = plan
                 .bind(bind, &pool, &mut events, core.driver(), seeds.0, d0)
                 .expect("relay endpoint");

@@ -4,8 +4,11 @@ use std::{
 };
 
 use dope::{
-    core::{driver::schedule::ready::wake, io::fs},
-    manifold::file::read::{Completion, Inspect, Port, Release, Request, Slot},
+    core::{
+        driver::schedule::ready::wake,
+        io::fs::{self, Release},
+    },
+    manifold::file::read::{Completion, Inspect, Port, Request, Slot},
 };
 use o3::{
     buffer::{self, resident::Budget, storage::Owned},

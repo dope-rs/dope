@@ -12,7 +12,7 @@ use crate::{
         life::{self, finish},
         route::{self, kind::Any},
         schedule,
-        settings::{self, claim, errors},
+        settings::{self, errors},
     },
     executor::{
         Observer,
@@ -135,9 +135,8 @@ pub unsafe trait App<'d>: Sized + Layout<'d> {
     }
 
     /// Accumulates the routes of the owners actually present in this pinned root.
-    fn admit(_: pin::Pin<&Self>, needs: &mut claim::Needs) -> Result<(), errors::Claim> {
-        *needs = needs.include(claim::Claim::new(Self::ROUTES))?;
-        Ok(())
+    fn admit(_: pin::Pin<&Self>, routes: &mut settings::Routes) -> Result<(), errors::Claim> {
+        routes.try_add(Self::ROUTES)
     }
 
     /// # Safety

@@ -1,8 +1,8 @@
-use dope_test::{harness::Executor, turn::Harness};
+use dope_test::turn::Harness;
 use std::{cell::Cell, mem::MaybeUninit, pin::Pin, rc::Rc};
 
-use dope::core::driver::{schedule::ready::Readiness, settings::Config};
-use dope::manifold::timing::Throughput;
+use crate::common::runtime::profile::THROUGHPUT;
+use dope::core::driver::schedule::ready::Readiness;
 use dope_fiber::task::{Ready, context::Context, context::wake::RootWaker};
 use dope_test::alloc::Tracker;
 use o3::{depot::array::Len, mem::slot::Vacant};
@@ -14,8 +14,8 @@ use dope_fiber::task::group::Group;
 use crate::common::schedule::tasks::fixtures::*;
 
 #[test]
-fn self_wake_waits_for_turn() {
-    Executor((), Config::for_profile::<Throughput>())
+fn defer_wake() {
+    THROUGHPUT
         .try_clean::<()>(|session, (), _| {
             let (_, context, control) = session.split();
             let turn = control.begin();
@@ -42,8 +42,8 @@ fn self_wake_waits_for_turn() {
 }
 
 #[test]
-fn polls_ready_members() {
-    Executor((), Config::for_profile::<Throughput>())
+fn poll_ready() {
+    THROUGHPUT
         .try_clean::<()>(|session, (), _| {
             let (_, context, control) = session.split();
             let turn = control.begin();
@@ -85,8 +85,8 @@ fn polls_ready_members() {
 }
 
 #[test]
-fn stale_wake_misses_reuse() {
-    Executor((), Config::for_profile::<Throughput>())
+fn ignore_stale() {
+    THROUGHPUT
         .try_clean::<()>(|session, (), _| {
             let (_, context, control) = session.split();
             let turn = control.begin();
@@ -156,8 +156,8 @@ fn stale_wake_misses_reuse() {
 }
 
 #[test]
-fn hot_path_allocates_none() {
-    Executor((), Config::for_profile::<Throughput>())
+fn avoid_alloc() {
+    THROUGHPUT
         .try_clean::<()>(|session, (), _| {
             let (_, context, control) = session.split();
             let turn = control.begin();

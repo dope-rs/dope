@@ -3,9 +3,10 @@ use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 
 use dope_core::driver::route::{FrameworkTag, Route, Tag, kind::Any};
-use dope_core::driver::settings::{Resource, claim, errors};
+use dope_core::driver::settings::{Config, Resource, claim, errors};
 use dope_core::{dope_sys::io::reactor::event::Report, io::socket};
 use dope_test::reclaim::Events;
+use dope_test::setup::profile;
 use o3::buffer::{
     bytes::bounded::Value,
     resident::Domain,
@@ -19,6 +20,7 @@ pub mod route;
 pub mod thread;
 pub mod wake;
 
+pub const UDP_CFG: Config = Config::for_profile::<profile::Datagram<2, 8>>();
 pub const FRAMEWORK: Route = FrameworkTag::<Any>::ROUTE;
 pub const DATAGRAM: socket::Config<false, ()> = socket::Config::for_datagram(None);
 pub const LOCALHOST: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));

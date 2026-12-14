@@ -1,5 +1,4 @@
 use crate::common::suite;
-use crate::common::{PooledClient, runtime::gso};
 use dope::{
     core::{driver::schedule::clock, io::datagram::ReceiveError},
     manifold::network::datagram::{RejectCause, send},
@@ -116,16 +115,4 @@ impl<I, P> events::Certificate<I, P> for Pin<&mut &mut Capture<'_>> {
             .certificates
             .push(format!("{error:?}"));
     }
-}
-
-#[pin_project::pin_project]
-#[derive(dope::Application)]
-#[dispatcher(driver = 'd)]
-pub struct App<'events, 'd, 'pool> {
-    #[pin]
-    #[app(control)]
-    pub server: crate::Host<'d, 0, &'events mut Capture<'d>, RecvBuffer<'d>>,
-    #[pin]
-    #[app(control)]
-    pub client: PooledClient<'d, 'pool, &'events mut gso::Events<'d, 1>>,
 }

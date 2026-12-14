@@ -6,7 +6,6 @@ use crate::conn::{
             frames::{self, record},
         },
         path::{self, address::Admission, peer, probe},
-        scratch,
     },
 };
 use crate::errors::detail::Diagnostic;
@@ -28,7 +27,7 @@ pub(super) fn packet<
 >(
     conn: &mut conn::Machine<'_, DOMAIN, B, TRACKED>,
     records: &mut record::Records<'_, '_, 'slots, '_, '_, '_, '_, '_>,
-    buffers: &mut scratch::Buffers,
+    buffers: &mut conn::Buffers,
     meta: frames::PacketMeta,
     (cid, keys): (Option<frames::PacketCid<'_>>, A::Peer),
     source: S,

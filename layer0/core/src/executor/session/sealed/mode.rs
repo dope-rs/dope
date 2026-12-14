@@ -74,96 +74,71 @@ where
         Q: executor::Startup,
         Report: event::Report<Event = crate::Reported>,
     {
-        let ((solve, disarm, ended), data) = {
+        let (outcome, disarm, ended, data) = {
             let mut owner = pin::pin!(owner);
             let head = lending::Borrowed::new(owner.as_mut());
             let (Completed { state, .. }, data) = body(core, head);
-            let pair = match state {
+            let (end, disarm) = match state {
                 State::Rejected(error) => return (Err(lending::Error::Build(error)), data),
                 State::Clock(error) => {
                     return (Err(lending::Error::Run(Error::Drive(error))), data);
                 }
-                State::Installed { end, disarm } => {
-                    let (park, parent) = match end {
+                State::Installed { end, disarm } => (end, disarm),
+            };
+            let (park, parent) = match end {
+                End::Ready {
+                    cursor: (cursor, _),
+                    output,
+                    source,
+                } => match <O::ParkPlan as executor::raw::Plan>::restore(cursor, owner.as_ref()) {
+                    Ok(park) => (
+                        park,
                         End::Ready {
-                            cursor: (cursor, _),
+                            cursor: (),
                             output,
                             source,
-                        } => match <O::ParkPlan as executor::raw::Plan>::restore(
-                            cursor,
-                            owner.as_ref(),
-                        ) {
-                            Ok(park) => (park, Parent::Ready { output, source }),
-                            Err(error) => (
-                                O::ParkPlan::default(),
-                                Parent::Forced {
-                                    output,
-                                    cause: drive::Error::ResumePlan(error),
-                                },
-                            ),
                         },
-                        End::Forced { output, cause } => {
-                            (O::ParkPlan::default(), Parent::Forced { output, cause })
-                        }
-                        End::Refused(cause) => (O::ParkPlan::default(), Parent::Refused(cause)),
-                    };
-                    let backing = pin::pin!(core.token.bind(executor::raw::Stored {
-                        app: owner.as_mut(),
-                        park,
-                    }));
-                    let mut app = retire::resume(Stopped(core, backing.as_ref()));
-                    let (solve, ended) = match parent {
-                        Parent::Ready { output, source } => {
-                            let failure = app.quiesce(source).err();
-                            let ended = retire::finish(app, failure.is_some());
-                            (Solve::Ready { output, failure }, ended)
-                        }
-                        Parent::Forced { output, cause } => {
-                            (Solve::Forced { output, cause }, retire::finish(app, true))
-                        }
-                        Parent::Refused(cause) => {
-                            (Solve::Refused(cause), retire::finish(app, true))
-                        }
-                    };
-                    (solve, disarm, ended)
+                    ),
+                    Err(error) => (
+                        O::ParkPlan::default(),
+                        End::Forced {
+                            output,
+                            cause: drive::Error::ResumePlan(error),
+                        },
+                    ),
+                },
+                End::Forced { output, cause } => {
+                    (O::ParkPlan::default(), End::Forced { output, cause })
                 }
+                End::Refused(cause) => (O::ParkPlan::default(), End::Refused(cause)),
             };
-            (pair, data)
+            let backing = pin::pin!(core.token.bind(executor::raw::Stored {
+                app: owner.as_mut(),
+                park,
+            }));
+            let mut app = retire::resume(Stopped(core, backing.as_ref()));
+            let (outcome, ended) = match parent {
+                End::Ready { output, source, .. } => {
+                    let failure = app.quiesce(source).err();
+                    let ended = retire::finish(app, failure.is_some());
+                    (Ok((output, failure)), ended)
+                }
+                End::Forced { output, cause } => {
+                    (Ok((output, Some(cause))), retire::finish(app, true))
+                }
+                End::Refused(cause) => (Err(cause), retire::finish(app, true)),
+            };
+            (outcome, disarm, ended, data)
         };
-        let cleanup = ended.complete(&mut core.lifecycle);
-        let result = match solve {
-            Solve::Ready { output, failure } => Self::closed(
+        let disarm = disarm.or(ended.complete(&mut core.lifecycle));
+        let result = match outcome {
+            Ok((output, failure)) => Self::closed(
                 output,
-                Shutdown::after(failure.or_else(|| core.active().err()), disarm.or(cleanup)),
-            )
-            .map_err(lending::Error::Run),
-            Solve::Forced { output, cause } => {
-                Self::closed(output, Shutdown::after(Some(cause), disarm.or(cleanup)))
-                    .map_err(lending::Error::Run)
-            }
-            Solve::Refused(cause) => Err(lending::Error::Run(Error::Install {
-                cause,
-                disarm: disarm.or(cleanup),
-            })),
-        };
+                Shutdown::after(failure.or_else(|| core.active().err()), disarm),
+            ),
+            Err(cause) => Err(Error::Install { cause, disarm }),
+        }
+        .map_err(lending::Error::Run);
         (result, data)
     }
-}
-
-enum Parent<R, C, X> {
-    Ready { output: R, source: C },
-    Forced { output: R, cause: drive::Error },
-    Refused(executor::InstallError<X>),
-}
-
-enum Solve<R, X> {
-    Ready {
-        output: R,
-        failure: Option<drive::Error>,
-    },
-    Forced {
-        output: R,
-        cause: drive::Error,
-    },
-    Refused(executor::InstallError<X>),
 }

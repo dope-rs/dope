@@ -5,7 +5,7 @@ use dope_test::alloc::Tracker;
 use std::time::{Duration, Instant};
 
 #[test]
-fn sparse_ack_budget() {
+fn bound_ranges() {
     use crate::common::peer::sealer::Raw;
     use crate::common::suite::peers::packet::{
         self,
@@ -76,7 +76,7 @@ fn sparse_ack_budget() {
 }
 
 #[test]
-fn ack_survives_pressure() -> Result<(), peer::Setup> {
+fn keep_ack() -> Result<(), peer::Setup> {
     let config = Config::default();
     let Connections(mut server, mut client, mut work) = Connections::try_new(
         config.try_build()?,
@@ -208,17 +208,14 @@ fn ack_survives_pressure() -> Result<(), peer::Setup> {
 }
 
 #[test]
-fn retains_probe_prefix() -> Result<(), peer::Setup> {
-    use crate::common::suite::peers::config::Parameters as _;
-    use dope_quic::conn::{
-        life::options::Options,
-        output::transmit::{Admission, Error},
-    };
+fn keep_prefix() -> Result<(), peer::Setup> {
+    use crate::common::suite::peers::config;
+    use dope_quic::conn::output::transmit::{Admission, Error};
     use o3::alloc::Error::Exhausted;
 
     let Connections(mut server, mut client, mut work) = Connections::try_new(
-        Options::try_datagram::<1200>()?,
-        Options::try_datagram::<1200>()?,
+        config::dgram::<1200>()?,
+        config::dgram::<1200>()?,
         cid::Id::try_from([0x72; 8]).map_err(peer::Setup::Id)?,
     )?;
     let mut now = Instant::now() + Duration::from_secs(1);

@@ -17,7 +17,7 @@ use o3::buffer::resident::Domain;
 type Pair = (Part<2>, Part<3>);
 
 #[test]
-fn resident_domains() {
+fn own_domains() {
     for config in [
         settings::Config::default(),
         settings::Config::for_profile::<Receive>(),
@@ -31,7 +31,7 @@ fn resident_domains() {
 }
 
 #[test]
-fn composes_demands() {
+fn join_demands() {
     let [three, four] = [3_usize, 4].map(|count| {
         Entries::try_from(count).expect("fixture entry counts must fit their representation")
     });

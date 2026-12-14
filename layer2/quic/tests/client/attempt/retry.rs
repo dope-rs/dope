@@ -22,7 +22,7 @@ use dope_quic::{
 use dope_test::harness::scenario::TIMEOUT;
 
 #[test]
-fn retains_retry_failure() {
+fn keep_error() {
     let (_, public) = peer::raw(0x6d).expect("raw identity");
     let peer = UdpSocket::bind(BIND).expect("quiet peer");
     let address = peer.local_addr().expect("peer address");

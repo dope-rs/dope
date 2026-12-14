@@ -1,7 +1,6 @@
 use dope_quic::runtime::mux::{Disposition, handler::Change};
 pub mod domains;
 pub mod failure;
-pub mod sender;
 pub mod timing;
 use dope::core::io::datagram::payload::Len;
 use dope_quic::errors::Code;
@@ -25,15 +24,11 @@ use dope::runtime::shutdown;
 use dope_quic::client;
 use dope_quic::client::AttemptId;
 use dope_quic::client::AttemptScope;
-use dope_quic::client::Dialer;
 use dope_quic::client::SlotId;
 use dope_quic::client::protocol;
 use dope_quic::conn::{
     id,
-    life::{
-        options,
-        tls::{Pool, clients},
-    },
+    life::{options, tls::clients},
     scope,
     stream::Event,
     wire::ingress::events,
@@ -351,30 +346,6 @@ impl<'d> protocol::Protocol<'d> for Events<'_> {
     fn stream_event<'scope>(self: Pin<&'scope mut Self>, _: client::SlotScope<'scope>, _: Event) {
         self.as_ref().observe();
     }
-}
-
-#[pin_project::pin_project]
-#[derive(dope::Application)]
-#[dispatcher(driver = 'd)]
-pub struct Causal<'d, 'state> {
-    #[pin]
-    #[app]
-    pub server: crate::Host<'d, SERVER_ROUTE, Close<'state>>,
-    #[pin]
-    #[app(control)]
-    pub client: Dialer<'d, 'd, CLIENT_ROUTE, Events<'state>, timing::Backoff<'state, 1>>,
-}
-
-#[pin_project::pin_project]
-#[derive(dope::Application)]
-#[dispatcher(driver = 'd)]
-pub struct Pooled<'d, 'tls> {
-    #[pin]
-    #[app]
-    pub server: crate::Host<'d, SERVER_ROUTE, Close<'tls, false>>,
-    #[pin]
-    #[app(control)]
-    pub client: Dialer<'d, 'd, CLIENT_ROUTE, Events<'tls>, Zero, &'tls Pool<clients::Authority>>,
 }
 
 pub struct Routed {

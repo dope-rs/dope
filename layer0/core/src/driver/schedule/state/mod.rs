@@ -25,8 +25,13 @@ pub(super) enum CoordLane {}
 pub(super) enum AppLane {}
 pub(super) enum MaintLane {}
 
+pub(crate) enum Deferred {
+    Empty,
+    Unknown,
+}
+
 #[derive(Clone, Copy)]
-pub(super) enum Cursor {
+enum Cursor {
     First,
     Second,
 }
@@ -39,10 +44,10 @@ impl Cursor {
         }
     }
 
-    const fn index(self) -> usize {
+    const fn allowance(self, total: usize) -> usize {
         match self {
-            Self::First => 0,
-            Self::Second => 1,
+            Self::First => total.div_ceil(2),
+            Self::Second => total / 2,
         }
     }
 }
@@ -96,8 +101,6 @@ impl<'d> Core<'d> {
     }
 }
 
-pub(in crate::driver) const REACTORS: usize = 2;
-
 #[must_use = "the active turn must remain live for the complete driver cycle"]
 pub struct Guard<'turn, 'd> {
     state: &'turn Core<'d>,
@@ -107,7 +110,7 @@ pub struct Guard<'turn, 'd> {
 pub struct Reactor<'turn, 'd> {
     pub(crate) quota:
         Lease<quota::Return<'turn, schedule::Domain<'d>, quota::Ledger<schedule::Domain<'d>>>>,
-    pub(in crate::driver::schedule) cursor: Cursor,
+    cursor: Cursor,
 }
 
 pub struct Coord<'turn, 'd> {
@@ -176,31 +179,16 @@ impl<'turn, 'd> Reactor<'turn, 'd> {
     pub(crate) fn reclaim(
         &self,
         ctx: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) {
-        const {
-            assert!(REACTORS != 0);
-            assert!(1 < REACTORS);
-            assert!(REACTORS < usize::MAX);
+    ) -> Deferred {
+        let count = sealed::reclaim(&mut ctx.local, schedule::LIMIT);
+        let quota = self.quota.item();
+        let limit = self.cursor.allowance(quota.remaining());
+        let files = drain::reclaim(ctx, quota, limit);
+        if count == schedule::LIMIT {
+            Deferred::Unknown
+        } else {
+            files
         }
-        sealed::reclaim(&mut ctx.local, schedule::LIMIT);
-        let total = self.quota.item().remaining();
-        let base = total / REACTORS;
-        let extra = total % REACTORS;
-        let span = (1 + REACTORS - (self.cursor() % REACTORS)) % REACTORS;
-        let keep = base + usize::from(span < extra);
-        let mut budget = self.budget::<drain::Lane>(total.saturating_sub(keep));
-        drain::reclaim(ctx, &mut budget);
-    }
-
-    pub(crate) const fn cursor(&self) -> usize {
-        self.cursor.index()
-    }
-
-    pub(crate) fn budget<'budget, Lane>(
-        &'budget self,
-        limit: usize,
-    ) -> Lease<quota::Return<'budget, schedule::Domain<'d, Lane>, usize>> {
-        self.quota.item().lease_up(limit)
     }
 }
 

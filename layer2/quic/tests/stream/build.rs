@@ -16,7 +16,7 @@ use o3::alloc::Error::Exhausted;
 /// Counts from the end past two connection scratch buffers to target five
 /// stream allocation failures independently of TLS allocation counts.
 #[test]
-fn allocation_returns() {
+fn free_on_fail() {
     let config = Identity::from_seed(&[0x39; 32])
         .expect("identity")
         .server()

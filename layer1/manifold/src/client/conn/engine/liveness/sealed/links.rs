@@ -18,7 +18,7 @@ use dope_core::{
         socket::{Prepared as _, option, pending::Cause},
     },
 };
-use dope_net::{ConfigError, Resource};
+use dope_net::Resource;
 use o3::{
     alloc::array,
     depot::{arena::slab, capacity},
@@ -119,20 +119,13 @@ where
         prepared: Prepared<'w, 'd, ID, N, E::Wire>,
         flights: flight::Need<ID>,
         route: lease::Claim<'d, ID>,
-        primary: Capacity,
-        files: table::Capacity,
+        caps: side::Capacities,
         driver: &mut driver::Local<'d>,
     ) -> Result<Self, Resource> {
-        let logical = prepared.capacity();
-        if files.count().get() < logical.count().get() {
-            return Err(Resource::Config(ConfigError::PhysicalBelowLogical {
-                logical,
-                physical: files,
-            }));
-        }
         let peers =
-            array::raw::Block::try_new(logical.count(), ()).map_err(Resource::Allocation)?;
-        let outbound = Reserved::try_new(driver, files).map_err(Resource::Descriptor)?;
+            array::raw::Block::try_new(prepared.capacity(), ()).map_err(Resource::Allocation)?;
+        let outbound =
+            Reserved::try_new(driver, caps.total().into()).map_err(Resource::Descriptor)?;
         let flights = driver
             .storage()
             .try_flights(flights)
@@ -143,7 +136,7 @@ where
             pool,
             outbound,
             addresses: peers,
-            primary,
+            primary: caps.primary(),
         })
     }
 
@@ -157,7 +150,7 @@ where
 
     pub(in crate::client) fn destination(
         &self,
-        key: pool::Parsed<'d, ID>,
+        key: route::Target<'d, ID>,
     ) -> Option<Destination<'_, 'd, ID, E>> {
         let (control, (state, _)) = self.pool.slab.get(key.parts())?;
         if control.0.is_connected() {
@@ -183,7 +176,7 @@ where
             slab::Vacancy::NoIdentity => Failed(open::Failure::IdentityExhausted),
         };
         let pool = &mut self.pool;
-        let lease = match pool.slab.grant(&pool.pending, self.primary) {
+        let lease = match pool.slab.grant() {
             Ok(grant) => grant.reserve(pool.keys),
             Err(cause) => return denied(cause),
         };
@@ -245,9 +238,8 @@ where
         use dope_core::io::event::net::socket::Failure;
 
         let (token, done) = Entry::<_, Result<_, _>>::consume(done);
-        let key = match self.pool.keys.parse(token) {
-            Ok(parsed) => parsed.connection(),
-            Err(_) => return,
+        let Ok(key) = self.pool.keys.parse(token) else {
+            return;
         };
         let (slab, io) = self.pool.parts();
         let Ok(mut row) = slab.try_row(key) else {
@@ -356,14 +348,12 @@ where
         let now = driver.driver_ref().clock().now();
 
         let target = drive.target();
-        let key = match self.pool.keys.parse(done.get().token()) {
-            Ok(parsed) => parsed.connection(),
-            Err(_) => return Err(done),
+        let Ok(key) = self.pool.keys.parse(done.get().token()) else {
+            return Err(done);
         };
         let (slab, io) = self.pool.parts();
-        let (mut resident, mut recv) = match slab.try_entry(key) {
-            Ok(pair) => pair,
-            Err(_) => return Err(done),
+        let Ok((mut resident, mut recv)) = slab.try_entry(key) else {
+            return Err(done);
         };
         let slot = resident.get_mut();
         let control = &mut slot.0;
@@ -442,10 +432,11 @@ where
         finish: &mut finish::Finish<'_, 'd, impl Report<Event = crate::Reported>>,
     ) {
         let pool = &mut self.pool;
-        let Some(cap) = pool.slab.finish(finish.credit()) else {
+        pool.slab.detach(finish.credit());
+        if pool.slab.is_empty() {
             return;
-        };
-        for index in cap {
+        }
+        for index in table::Capacity::from(self.primary) {
             let Some((resident, mut recv)) = finish_recv::<ID, E::Wire, _, engine::Input, _, _>(
                 &mut pool.slab,
                 index,

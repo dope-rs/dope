@@ -1,6 +1,6 @@
 //! Consuming terminal-state transitions.
 
-use crate::net::error::read;
+use crate::net::error::read::{self, Read};
 use std::cell;
 use std::mem;
 pub(in crate::net::port) enum Terminal<E> {
@@ -8,12 +8,7 @@ pub(in crate::net::port) enum Terminal<E> {
     ReadClosed,
     Closing,
     Closed,
-    LocalFailed(read::Local),
-    EdgeFailed(read::Edge<E>),
-    LocalThenEdge {
-        local: read::Local,
-        edge: read::Edge<E>,
-    },
+    Failed(Read<E>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -43,9 +38,7 @@ impl<E> TerminalCell<E> {
             Terminal::Open => Phase::Open,
             Terminal::ReadClosed => Phase::ReadClosed,
             Terminal::Closing | Terminal::Closed => Phase::Closed,
-            Terminal::LocalFailed(_) | Terminal::EdgeFailed(_) | Terminal::LocalThenEdge { .. } => {
-                Phase::Failed
-            }
+            Terminal::Failed(_) => Phase::Failed,
         };
         self.0.set(terminal);
         phase
@@ -58,10 +51,7 @@ impl<E> TerminalCell<E> {
                 self.0.set(Terminal::Open);
                 Change::Applied
             }
-            terminal @ (Terminal::Closing
-            | Terminal::LocalFailed(_)
-            | Terminal::EdgeFailed(_)
-            | Terminal::LocalThenEdge { .. }) => {
+            terminal @ (Terminal::Closing | Terminal::Failed(_)) => {
                 self.0.set(terminal);
                 Change::Retained
             }
@@ -81,10 +71,7 @@ impl<E> TerminalCell<E> {
 
     pub(super) fn close(&self) {
         let terminal = self.0.replace(Terminal::Closed);
-        if !matches!(
-            terminal,
-            Terminal::Open | Terminal::ReadClosed | Terminal::Closing | Terminal::Closed
-        ) {
+        if matches!(terminal, Terminal::Failed(_)) {
             self.0.set(terminal);
         }
     }
@@ -101,56 +88,37 @@ impl<E> TerminalCell<E> {
         match terminal {
             terminal @ (Terminal::Open | Terminal::ReadClosed | Terminal::Closing) if detached => {
                 self.0.set(terminal);
-                Change::Applied
             }
             Terminal::Open | Terminal::ReadClosed | Terminal::Closing => {
-                self.0.set(Terminal::EdgeFailed(error));
-                Change::Applied
+                self.0.set(Terminal::Failed(Read::Edge(error)));
             }
-            Terminal::LocalFailed(local) => {
-                self.0.set(Terminal::LocalThenEdge { local, edge: error });
-                Change::Applied
+            Terminal::Failed(Read::Local(local)) => {
+                self.0
+                    .set(Terminal::Failed(Read::LocalThenEdge { local, edge: error }));
             }
-            terminal @ (Terminal::Closed
-            | Terminal::EdgeFailed(_)
-            | Terminal::LocalThenEdge { .. }) => {
+            terminal => {
                 self.0.set(terminal);
-                Change::Retained
+                return Change::Retained;
             }
         }
+        Change::Applied
     }
 
     pub(super) fn fail_local(&self, error: read::Local) -> Change {
-        let terminal = self.0.replace(Terminal::Closed);
-        match terminal {
+        match self.0.replace(Terminal::Closed) {
             Terminal::Open | Terminal::ReadClosed | Terminal::Closing => {
-                self.0.set(Terminal::LocalFailed(error));
-                Change::Applied
+                self.0.set(Terminal::Failed(Read::Local(error)));
             }
-            Terminal::EdgeFailed(edge) => {
-                self.0.set(Terminal::LocalThenEdge { local: error, edge });
-                Change::Applied
+            Terminal::Failed(Read::Edge(edge)) => {
+                self.0
+                    .set(Terminal::Failed(Read::LocalThenEdge { local: error, edge }));
             }
-            terminal @ (Terminal::LocalFailed(_)
-            | Terminal::Closed
-            | Terminal::LocalThenEdge { .. }) => {
+            terminal => {
                 self.0.set(terminal);
-                Change::Retained
+                return Change::Retained;
             }
         }
-    }
-
-    pub(super) fn retire(&self) {
-        let terminal = self.0.replace(Terminal::Closed);
-        match terminal {
-            Terminal::LocalFailed(_)
-            | Terminal::EdgeFailed(_)
-            | Terminal::LocalThenEdge { .. }
-            | Terminal::Closed => {}
-            terminal @ (Terminal::Open | Terminal::ReadClosed | Terminal::Closing) => {
-                self.0.set(terminal);
-            }
-        }
+        Change::Applied
     }
 
     pub(in crate::net::port) fn receive(&self) -> Terminal<E> {

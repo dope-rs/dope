@@ -33,7 +33,7 @@ use crate::common::{
 };
 
 #[test]
-fn plaintext_before_failure() {
+fn deliver_data() {
     for mode in [Mode::Ready, Mode::Yield, Mode::Blocked, Mode::Timeout] {
         let events = run::<Fault>(mode, None);
         let events = events.values().expect("terminal events");
@@ -159,7 +159,7 @@ where
 }
 
 #[test]
-fn parse_partial_and_retry() {
+fn retry_parse() {
     let events = run::<Identity>(Mode::Ready, Some(Gate::new()));
     let events = events.values().expect("plain parse events");
     assert!(

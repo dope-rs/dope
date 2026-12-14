@@ -239,7 +239,7 @@ impl<'d> ControlRetry<'d> {
 }
 
 #[test]
-fn recycles_control_credit() {
+fn reuse_credit() {
     use crate::common::{recovery, suite::peers::tls};
     use dope::core::{driver::route::Id, executor::session};
     use dope_quic::runtime::{

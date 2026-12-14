@@ -15,7 +15,7 @@ use dope_core::{
 use dope_test::harness::Executor;
 
 #[test]
-fn drains_after_client_drop() {
+fn drain_later() {
     for external in [false, true] {
         let events = Cell::new(0);
         let address = Cell::new(ptr::null());
@@ -88,7 +88,7 @@ fn drains_after_client_drop() {
 }
 
 #[test]
-fn lends_two_providers() {
+fn lend_pair() {
     let events = [Cell::new(0), Cell::new(0)];
     let addrs = [Cell::new(ptr::null()), Cell::new(ptr::null())];
     Executor::try_stopped(PROFILE_CONFIG)
@@ -125,7 +125,7 @@ fn lends_two_providers() {
 }
 
 #[test]
-fn rejects_held_provider() {
+fn reject_held() {
     for issued in [false, true] {
         let events = Cell::new(0);
         let address = Cell::new(ptr::null());

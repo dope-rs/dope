@@ -3,10 +3,7 @@
 use std::{marker, num::NonZero, task::Poll};
 
 pub use attempt::Attempt;
-use dope_sys::{
-    io::reactor::event::kind::Recv,
-    table::{permit, permit::Queue},
-};
+use dope_sys::table::{permit, permit::Queue};
 use o3::depot::queue::{links::Index, resident::fifo::State};
 use o3::{
     base::{
@@ -16,13 +13,9 @@ use o3::{
     buffer::storage::provided::native,
 };
 
-use crate::{
-    driver::{
-        self, route,
-        schedule::ready::{self, wake::stream},
-    },
-    io::event::Member,
-    io::event::{Entry, Item},
+use crate::driver::{
+    self,
+    schedule::ready::{self, wake::stream},
 };
 
 mod attempt;
@@ -168,21 +161,6 @@ impl<'d> Exhausted<'d> {
     }
 }
 
-impl<'d, S: route::Selection> Member<'_, 'd, Entry<'d, Recv, Item<Exhausted<'d>>>, S> {
-    pub fn register(
-        self,
-        reg: Registration<impl Target<'d>>,
-    ) -> Result<Poll<Attempt<'d>>, (Self, Stale)> {
-        match reg.arm() {
-            Ok(attempt) => {
-                drop(self.into_slot());
-                Ok(attempt)
-            }
-            Err(stale) => Err((self, stale)),
-        }
-    }
-}
-
 impl<'d, K: Target<'d>, P> Registration<K>
 where
     crate::Permits: Queue<Capability = P>,
@@ -207,10 +185,6 @@ where
         self,
         proof: Exhausted<'d>,
     ) -> Result<Poll<Attempt<'d>>, (Exhausted<'d>, Stale)> {
-        self.arm().map_err(|stale| (proof, stale))
-    }
-
-    fn arm(self) -> Result<Poll<Attempt<'d>>, Stale> {
         let Self { target, permit } = self;
         let Stamp {
             driver,
@@ -219,12 +193,12 @@ where
             live,
         } = target.stamp::<true>();
         if !live {
-            return Err(Stale);
+            return Err((proof, Stale));
         }
         let store = driver.exhausted();
         match store.arm(&permit, index, epoch) {
             Ok(()) => Ok(Poll::Ready(Attempt::new(permit, driver))),
-            Err(state) => Self::admit(permit, driver, state).ok_or(Stale),
+            Err(state) => Self::admit(permit, driver, state).ok_or((proof, Stale)),
         }
     }
 

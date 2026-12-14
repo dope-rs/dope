@@ -1,71 +1,43 @@
-use std::os::fd;
-
-use dope_sys::io::poll;
-use o3::alloc;
-
 use crate::{Backend, Errno};
+use dope_sys::io::poll;
+use std::{ops::ControlFlow, time};
 
-/// Owns readiness storage while borrowing every registered descriptor.
-pub struct Set<'fd, P, const PREFIX: usize> {
-    entries: poll::Entries<'fd>,
-    parents: &'fd [P],
+pub struct Wait {
+    pub start: time::Instant,
+    pub timeout: Option<time::Duration>,
 }
 
-impl<'fd, P, const PREFIX: usize> Set<'fd, P, PREFIX> {
-    pub fn try_new(
-        prefix: [fd::BorrowedFd<'fd>; PREFIX],
-        parents: &'fd [P],
-        source: impl FnMut(&'fd P) -> fd::BorrowedFd<'fd>,
-    ) -> Result<Self, alloc::Error> {
-        let sources = prefix.into_iter().chain(parents.iter().map(source));
-        let mut entries = alloc::Global.try_vec(sources.size_hint().0)?;
-        entries.extend(sources.map(poll::Entry::readable));
-        Ok(Self {
-            entries: poll::Entries::try_new(entries)?,
-            parents,
-        })
+impl Wait {
+    pub fn millis(left: time::Duration) -> i32 {
+        let partial = u128::from(!left.subsec_nanos().is_multiple_of(1_000_000));
+        (left.as_millis() + partial).min(i32::MAX as u128) as i32
     }
 
-    pub const fn parent_count(&self) -> usize {
-        self.parents.len()
-    }
+    pub fn poll<const N: usize>(
+        self,
+        entries: &mut [poll::Entry<'_>; N],
+    ) -> Result<ControlFlow<time::Duration>, Errno> {
+        use dope_sys::io::poll::Poll as _;
 
-    pub fn poll(&mut self, timeout: i32) -> Result<Option<Ready<'_, 'fd, P>>, Errno> {
-        let Some(entries) = self.entries.wait::<Backend>(timeout)? else {
-            return Ok(None);
+        let Self { start, timeout } = self;
+        let mut elapsed = if timeout.is_some() {
+            start.elapsed()
+        } else {
+            time::Duration::ZERO
         };
-        let mut entries = entries.iter_mut();
-        for entry in entries.by_ref().take(PREFIX) {
-            if entry.is_ready() {
-                return Ok(Some(Ready {
-                    entry,
-                    parent: None,
-                }));
+        loop {
+            let ms = timeout.map_or(-1, |limit| Self::millis(limit.saturating_sub(elapsed)));
+            match Backend::wait::<_, Errno>(entries, ms) {
+                Ok(events) if events.count() != 0 => return Ok(ControlFlow::Continue(())),
+                Err(error) if !error.is_intr() => return Err(error),
+                Ok(_) | Err(_) => {}
+            }
+            if let Some(limit) = timeout {
+                elapsed = start.elapsed();
+                if elapsed >= limit {
+                    return Ok(ControlFlow::Break(elapsed));
+                }
             }
         }
-        for (entry, parent) in entries.zip(self.parents) {
-            if entry.is_ready() {
-                return Ok(Some(Ready {
-                    entry,
-                    parent: Some(parent),
-                }));
-            }
-        }
-        unreachable!("ready")
-    }
-}
-
-pub struct Ready<'set, 'fd, P> {
-    entry: &'set mut poll::Entry<'fd>,
-    parent: Option<&'fd P>,
-}
-
-impl<'fd, P> Ready<'_, 'fd, P> {
-    pub const fn parent(&self) -> Option<&'fd P> {
-        self.parent
-    }
-
-    pub fn retire(self) {
-        self.entry.retire();
     }
 }

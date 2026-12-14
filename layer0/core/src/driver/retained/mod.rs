@@ -6,14 +6,16 @@ use std::mem;
 
 use dope_sys::{
     engine::admit,
-    io::{reactor::event::kind::Send, request::Source, socket::msg},
-    table::token::Codec,
+    io::{
+        reactor::{event::kind::Send, submit::Slot},
+        socket::msg,
+    },
 };
 use flight::{GENERATION_BITS, INDEX_BITS, Target};
 use o3::{depot::arena::flight::Issuer, mem::slot};
 
 use crate::{
-    Backend, Token, Vacancy,
+    Token, Vacancy,
     driver::{self, life::native::Context, result, route},
     io::fd::handles,
 };
@@ -67,7 +69,7 @@ impl<'a, 'd> Admission<'a, 'd> {
         let mut staged = place.send(target, filled, &self.issuer);
         let key = flight::Echo::from_inner(staged.wire());
         let message = build(staged.backing());
-        let slot = <Backend as Source<Context>>::target(fd.slot());
+        let slot = Slot::from_le(fd.slot().into());
         let grant = Granted(self.native, Token::flight(key), (slot, message));
         admit::Retain::<Context>::send_msg(grant.issue(&self.authority));
         staged.commit();

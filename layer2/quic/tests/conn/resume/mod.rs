@@ -63,7 +63,7 @@ fn assert_events<const ID: u8>(events: &Events<'_, ID>) {
 }
 
 #[test]
-fn handshake() {
+fn resume_early() {
     run_handshake(None);
     run_handshake(Some(Rejection::Payload));
     for (code, before) in [(Code::ZERO, true), (Code::from(VarInt::MAX_VALUE), false)] {
@@ -152,7 +152,7 @@ fn run_handshake(reject: Option<Rejection>) {
             let cli_addr = client.local_addr();
             let result = session::PROPAGATE.run(
                 core,
-                protocol::Dispatch { server, client },
+                crate::NativePair { server, client },
                 TIMEOUT,
                 |app| {
                     let bound: Bound<Span> = TIMEOUT.into();

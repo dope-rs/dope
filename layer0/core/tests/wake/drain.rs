@@ -14,7 +14,7 @@ use o3::depot::queue::resident;
 use crate::common::wake::{FOUR_LANES, MANY_LANES, Ready};
 
 #[test]
-fn exhaustion_keeps_owner() {
+fn keep_owner() {
     const COUNT: usize = schedule::LIMIT + 1;
 
     Executor((), settings::Config::default())

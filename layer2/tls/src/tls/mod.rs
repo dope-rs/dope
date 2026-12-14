@@ -1,10 +1,7 @@
 use crate::tls::endpoint::{Bound, Pools, ReceivePool, Runtime, Sessions, layout};
 use crate::tls::output::sealed::{Storage, Vacant};
 use crate::tls::receive::{Transaction, waiters};
-use crate::{
-    Pooled, error,
-    state::{buffers::Reserve, sealed},
-};
+use crate::{Pooled, error, state::sealed};
 use dope::core::driver::{receive::Target, route, route::table::conn::Capacity};
 use dope::manifold::network::conn::pool::recv::storage;
 use dope::manifold::network::wire::{
@@ -125,7 +122,7 @@ impl<R: roles::Protocol, P: ReceivePool> reserve::Kind<Tls<R, P>> for Tls<R, P> 
         'w: 'a,
     {
         let recv = match run.buffers.recv.try_borrow() {
-            Ok(Some(recv)) => Reserve(recv),
+            Ok(Some(recv)) => recv,
             Ok(None) => {
                 return reserve::Outcome::Blocked(reserve::Waiting(waiters::Blocked {
                     waiters: &mut run.waiters,

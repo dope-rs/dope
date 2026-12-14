@@ -79,7 +79,7 @@ fn reuses_hello() -> Result<(), dope_tls::Error> {
 }
 
 #[test]
-fn loan_limits() {
+fn limit_loans() {
     let mut empty = Storage::default();
     assert!(empty.output().is_none());
     assert!(matches!(release(empty), Availability::Unchanged));
@@ -105,7 +105,7 @@ fn loan_limits() {
 }
 
 #[test]
-fn pool_return() {
+fn refund_pool() {
     let limits = common::limits::<2>();
     let slots = Tls::try_storage(limits.connections).expect("session storage");
     let config = Identity::from_seed(&[3; 32])
@@ -142,7 +142,7 @@ fn pool_return() {
 }
 
 #[test]
-fn cancelled_waiter() {
+fn wake_next() {
     Executor((), settings::Config::default())
         .try_clean::<()>(|core, (), _| {
             let (_, driver, schedule) = core.split();

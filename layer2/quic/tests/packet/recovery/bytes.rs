@@ -5,9 +5,7 @@ use crate::common::suite::peers::packet::bytes;
 use dope::core::driver::schedule::clock::{Check, Deadline};
 use dope_quic::runtime::receive;
 
-use crate::common::suite::peers::config::Parameters as _;
-
-use dope_quic::conn::life::options::Options;
+use crate::common::suite::peers::config;
 
 use crate::common::runtime::relay;
 use dope_quic::{
@@ -17,10 +15,10 @@ use dope_quic::{
 use std::time::{Duration, Instant};
 
 #[test]
-fn accounts_flight() {
+fn bill_flight() {
     let budget = Duration::from_secs(5);
     relay::Events::try_run::<receive::Adaptive>(
-        Options::try_datagram::<1200>().expect("transport options"),
+        config::dgram::<1200>().expect("transport options"),
         budget,
         |app, peer, socket, remote, handle, buffer, bound| {
             let mut acked: Option<u64> = None;

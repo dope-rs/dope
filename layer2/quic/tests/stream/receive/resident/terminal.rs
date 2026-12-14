@@ -1,8 +1,8 @@
+use crate::common::runtime;
 use crate::common::suite::drive::WAIT;
-use crate::common::{recovery, runtime, suite::owners::Pair};
+use crate::common::suite::owners::until;
 use crate::stream::receive::resident;
-use dope::core::executor::{drive::clock, session};
-use dope::runtime::shutdown;
+use dope::core::executor::drive::clock;
 use dope_quic::{
     conn::{
         Mutation, State, id,
@@ -14,13 +14,13 @@ use dope_quic::{
 use std::{ops::ControlFlow, time::Duration};
 
 pub(super) fn close<'case: 'd, 'd>(
-    app: &mut session::App<'_, '_, 'd, Pair<'case, 'd>, recovery::Teardown<2>, shutdown::Source>,
+    app: &mut crate::ResidentApp<'_, '_, 'case, 'd>,
     client: id::Handle<id::Driver<'d>, 1>,
     bound: clock::Bound<clock::Span>,
     id: Id,
 ) -> Result<(), runtime::Error> {
     let mut read = 0;
-    Pair::until(
+    until(
         app,
         client,
         bound,

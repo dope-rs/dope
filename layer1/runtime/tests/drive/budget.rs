@@ -5,7 +5,7 @@ use std::{thread, time};
 use crate::common::{runtime::executor::shutdown::budget::*, scenario::QUIC};
 
 #[test]
-fn starts_after_call() {
+fn start_later() {
     for manual in [false, true] {
         Executor((), QUIC)
             .try_clean(|sess, _: &mut (), _| {

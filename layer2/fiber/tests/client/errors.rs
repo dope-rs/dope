@@ -63,7 +63,7 @@ use crate::common::{
 const CAUSE: &str = "domain-borrowed terminal failure";
 
 #[test]
-fn failed_dial_reuses_slot() {
+fn reuse_dial() {
     let setup = Config::for_profile::<Balanced>();
     let plan = Plan::<Tcp, Identity>::new(Capacity::fixed::<1>(), Identity);
     Executor::audit(setup, [Id::fixed::<0>()], |core, _: &mut (), seed| {
@@ -89,7 +89,7 @@ fn failed_dial_reuses_slot() {
 }
 
 #[test]
-fn keeps_receive_rejection() {
+fn keep_refusal() {
     let listener = TcpAcceptor::bind((Ipv4Addr::LOCALHOST, 0).into()).expect("listener");
     let addr = listener.local_addr().expect("address");
     let state = park::State::default();
@@ -141,7 +141,7 @@ fn keeps_receive_rejection() {
 }
 
 #[test]
-fn reports_send_failure() {
+fn fail_send() {
     let listener = TcpAcceptor::bind((Ipv4Addr::LOCALHOST, 0).into()).expect("listener");
     let addr = listener.local_addr().expect("address");
     let plan = Plan::<Tcp, Identity>::new(Capacity::fixed::<1>(), Identity);
@@ -181,7 +181,7 @@ fn reports_send_failure() {
 }
 
 #[test]
-fn keeps_unread_error() {
+fn keep_unread() {
     const OPEN: &str = "permanent fiber wire open failure";
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
     let plan = Plan::<Tcp, open::Wire>::new(Capacity::fixed::<1>(), ());
@@ -224,7 +224,7 @@ fn keeps_unread_error() {
 }
 
 #[test]
-fn reuses_after_late_error() {
+fn reuse_late() {
     let listener = TcpAcceptor::bind((Ipv4Addr::LOCALHOST, 0).into()).expect("bind");
     let addr = listener.local_addr().expect("address");
     let plan = Plan::<Tcp, late::Wire>::new(Capacity::fixed::<1>(), ());
@@ -272,7 +272,7 @@ fn reuses_after_late_error() {
 }
 
 #[test]
-fn reports_failure_once() {
+fn report_once() {
     for (plain, expected) in [
         (true, Error::Protocol(CAUSE)),
         (false, Error::Truncated(CAUSE)),
@@ -317,7 +317,7 @@ fn reports_failure_once() {
 }
 
 #[test]
-fn submits_before_error() {
+fn submit_first() {
     TcpScript::with(
         |peer| {
             peer.shutdown(Shutdown::Write).expect("half close");

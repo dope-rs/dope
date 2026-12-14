@@ -24,7 +24,7 @@ use crate::common::{
 };
 
 #[test]
-fn deadline_retires_queue() {
+fn expire_queue() {
     let peer = TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("peer");
     let address = peer.local_addr().expect("address");
     let config = settings::Config::for_profile::<Throughput>();

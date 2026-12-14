@@ -1,33 +1,20 @@
-use crate::common::slots::Slots;
 use dope_core::driver::life::native;
-use dope_kqueue::{Backend, reactor::watch, ring::Slot};
+use dope_kqueue::Backend;
 
 use std::{iter, os::fd::AsRawFd as _};
 
-use dope_kqueue::output::{self, pending};
-use dope_kqueue::{
-    reactor::{
-        ready::Poll as _,
-        retry::{self, Attempt, Entry as _, Occupied as _, State as _},
-    },
-    table::{
-        Files as _,
-        change::{Changes as _, Id as _},
-    },
-};
+use dope_kqueue::reactor::retry::Attempt;
+use dope_kqueue::{output, store::change::Id};
 use dope_sys::{
     Errno,
     engine::{Install as _, Local, Port as _, Queue as _, admit},
     io::reactor::{
-        complete::{self, Queue as _},
+        complete,
         ready::Fault,
-        submit::{Control as _, Target as _},
+        submit::{Control as _, Slot},
     },
     ring::cqe::{flags::Flags, outcome},
-    table::{
-        change,
-        token::{Codec as _, Encoded},
-    },
+    table::{change, token::Encoded},
 };
 
 use crate::common::{
@@ -40,26 +27,24 @@ use crate::common::{
     socket::{try_blocked, try_pair},
 };
 
-type Poll = watch::Poll<Slots, Failure>;
 type Token = Encoded<native::Context>;
 
-type Pending<'a> = pending::Pending<&'a Context>;
-type File<'a> = <Pending<'a> as retry::Entry>::File;
-type Retry<'s, 'a> = output::Retry<'s, &'a Context, Write, Poll>;
+type File = Id<Physical>;
+type Retry<'s, 'a> = output::Retry<'s, &'a Context, Write, Failure>;
 
 #[test]
-fn socket_error() {
+fn report_error() {
     use std::{fs, os::fd::AsFd as _};
 
     let file = fs::File::open("/dev/null").expect("non-socket descriptor");
     assert!(matches!(
-        Attempt::connected::<&Context>(file.as_fd()),
+        Attempt::connected(file.as_fd()),
         Attempt::Ready(Err(error)) if error.code().get() == libc::ENOTSOCK
     ));
 }
 
 #[test]
-fn cancel_keeps_indices() {
+fn keep_indices() {
     let Blocked {
         mut files,
         mut state,
@@ -69,16 +54,15 @@ fn cancel_keeps_indices() {
         raw,
         buffered,
     } = Blocked::try_new().expect("blocked write fixture");
-    let target = state
-        .first()
-        .expect("blocked write must retain target and fd");
+    let target = Key::Active;
+    assert!(state.occupied(target).is_some());
     {
         let owner = state.occupied_fd(raw).expect("original descriptor indexes");
-        assert_eq!(Pending::file(owner.record()).fd(), raw);
+        assert_eq!(owner.file().fd(), raw);
     }
     assert!(state.occupied(Key::Other).is_none());
     assert!(state.occupied_fd(peer.as_raw_fd()).is_none());
-    assert!(state.first() == Some(target));
+    assert!(state.occupied(target).is_some());
     {
         let entries = state.files().map(|id| (id, change::Filter::Write));
         let outside = File::new(Physical::at::<3>(), peer.as_raw_fd());
@@ -89,7 +73,7 @@ fn cancel_keeps_indices() {
             if error.into_parts() == (Physical::at::<3>().index(), change::Filter::Read)
         ));
     }
-    assert!(state.first() == Some(target));
+    assert!(state.occupied(target).is_some());
     assert_eq!(files.changes().len(), 1);
     assert!(poll.check().is_ok());
     state
@@ -97,11 +81,11 @@ fn cancel_keeps_indices() {
         .expect("pending write")
         .cancel(&mut files)
         .expect("withdraw unsent write");
-    assert!(state.first().is_none());
+    assert!(state.files().next().is_none());
     assert!(state.occupied(target).is_none());
     assert!(state.occupied_fd(raw).is_none());
     assert!(files.changes().is_empty());
-    assert!(queue.is_empty());
+    assert!(queue.entries().is_empty());
     let mut received = 0;
     loop {
         let mut bytes = [0; 4096];
@@ -121,14 +105,14 @@ fn cancel_keeps_indices() {
 }
 
 #[test]
-fn write_error_completes() {
+fn finish_error() {
     let mut blocked = Blocked::try_new().expect("blocked write fixture");
     Retry::new(&mut blocked.files, &mut blocked.state, &mut blocked.poll).dispatch(
         Key::Active,
         Some(Errno::BAD_DESCRIPTOR),
         blocked.queue.vacant().expect("terminal vacancy"),
     );
-    assert!(blocked.state.first().is_none());
+    assert!(blocked.state.files().next().is_none());
     assert!(matches!(
         blocked.queue.pop_front(),
         Some(complete::Dequeued::Emit(Write {
@@ -140,7 +124,7 @@ fn write_error_completes() {
 }
 
 #[test]
-fn cancel_last_cell() {
+fn cancel_last() {
     use dope_core::driver::route::SLOT_BITS;
     use dope_sys::{engine::admit::Service as _, io::Close as _, table::token::host::Context as _};
 
@@ -188,7 +172,7 @@ fn cancel_last_cell() {
 }
 
 #[test]
-fn armed_close_order() {
+fn order_close() {
     let mut owner = Native::try_new::<4>().expect("kqueue");
     let ring = &mut owner.ring;
     let (socket, mut peer, _) = try_blocked().expect("blocked socket");
@@ -239,7 +223,7 @@ fn armed_close_order() {
 }
 
 #[test]
-fn close_prep_faults() {
+fn fail_prepare() {
     let mut owner = Native::try_new::<3>().expect("kqueue");
     let ring = &mut owner.ring;
     let (socket, _peer) = try_pair().expect("socket pair");
@@ -295,7 +279,7 @@ fn close_prep_faults() {
 }
 
 #[test]
-fn cancel_all_above_depth() {
+fn cancel_all() {
     let mut owner = Native::try_new::<1>().expect("kqueue");
     let ring = &mut owner.ring;
     let (socket, _peer, _) = try_blocked().expect("blocked socket");

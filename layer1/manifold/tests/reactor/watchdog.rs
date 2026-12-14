@@ -14,7 +14,7 @@ use crate::common::{
 };
 
 #[test]
-fn admission_and_lifecycle() {
+fn run_to_stop() {
     Executor((), Runtime::throughput().config())
         .try_clean::<()>(|session, (), _| {
             let config = Host::config::<20, 200>().expect("watchdog config");
@@ -63,7 +63,7 @@ fn admission_and_lifecycle() {
 }
 
 #[test]
-fn period_before_deadline() {
+fn order_period() {
     let period = Positive::from_millis::<100>();
     assert!(matches!(
         watchdog::Config::new(period, period),

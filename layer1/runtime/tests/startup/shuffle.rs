@@ -1,7 +1,7 @@
 use crate::common::random::Purpose;
 use dope_runtime::random::{Entropy, Process};
 #[test]
-fn permutation_is_stable() {
+fn keep_order() {
     let seed = Process::<Purpose>::random().expect("seed entropy");
     let value = 17_u64;
     let expected = seed.permute::<0x7061_7468>(value).into_bytes();

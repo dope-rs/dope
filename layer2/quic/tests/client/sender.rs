@@ -1,15 +1,11 @@
 use crate::common::routes;
 use crate::common::{
-    peer,
+    ClientRoot, peer,
     receive::client::Pull,
     recovery,
-    retry::{
-        BIND, ENDPOINT, Events, Zero, budget,
-        sender::{App, PAYLOAD},
-    },
+    retry::{BIND, ENDPOINT, Events, Zero, budget},
     suite::{mux::dispatch::Capture, peers::tls},
 };
-use dope::core::executor::Build as _;
 use dope::{
     core::{
         driver::route::Id,
@@ -32,11 +28,13 @@ use dope_quic::{
         routing::Plain,
     },
 };
-use dope_test::harness::scenario::TIMEOUT;
-use std::{rc::Rc, time::Duration};
+use dope_test::harness::{Executor, scenario::TIMEOUT};
+use std::{marker::PhantomData, rc::Rc, time::Duration};
+
+const PAYLOAD: &[u8] = b"same sender after another connection is full";
 
 #[test]
-fn reuses_sender_vacancy() {
+fn reuse_slot() {
     let (signing, pubkey) = peer::raw(0x6e).expect("raw identity");
     let auth = tls::client(pubkey).expect("client TLS authority");
     let params = param::Set::builder()
@@ -73,149 +71,140 @@ fn reuses_sender_vacancy() {
     let settings =
         Events::settings(8, (serve.as_ref(), dial.as_ref())).expect("native endpoint claims");
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()]);
-    let free = source
-        .try_build(settings, &mut Default::default())
-        .map_err(|e| format!("{:?}", e.kind()))
-        .expect("native driver creation")
-        .run(
-            (),
-            &arena,
-            |arena, _, core, [d0, d1]: &mut [_; 2], seed| {
-                let seeds = routes(seed);
-                let capture = Capture::default();
-                let observed = Rc::clone(&capture.events);
-                let mut events = Pull::default();
-                let (server, client, bound) = {
-                    let driver = core.driver();
-                    let server = serve
-                        .bind(capture, driver, seeds.0, d0)
-                        .expect("native peer endpoint");
-                    let addr = server.local_addr();
-                    let bound: Bound<Span> = Duration::from_secs(2).into();
-                    let client = build::Builder::dense(
-                        vec![addr; 2],
-                        auth,
-                        Plain,
-                        options,
-                        &mut events,
-                        Zero,
-                        budget(1),
-                    )
-                    .expect("client topology")
-                    .bind(dial, driver, seeds.1, d1)
-                    .expect("client endpoint");
-                    (server, client, bound)
-                };
-                let outcome =
-                    session::PROPAGATE.run(core, App { server, client }, TIMEOUT, |app| {
-                        let first = SlotId::from_index(0);
-                        let second = SlotId::from_index(1);
-                        loop {
-                            let mut turn = app.turn(bound)?;
-                            if let Some((ends, _)) = turn.step() {
-                                let client = &ends.client;
-                                if client.protocol().error.is_some() {
-                                    return Ok(());
+    let free = Executor(source, settings)
+        .try_run(&mut teardown, |core, [d0, d1]: &mut [_; 2], seed| {
+            let seeds = routes(seed);
+            let capture = Capture::default();
+            let observed = Rc::clone(&capture.events);
+            let mut events = Pull::<PhantomData<receive::Copied>>::default();
+            let (server, client, bound) = {
+                let driver = core.driver();
+                let server = serve
+                    .bind(capture, driver, seeds.0, d0)
+                    .expect("native peer endpoint");
+                let addr = server.local_addr();
+                let bound: Bound<Span> = Duration::from_secs(2).into();
+                let client = build::Builder::dense(
+                    vec![addr; 2],
+                    auth,
+                    Plain,
+                    options,
+                    &mut events,
+                    Zero,
+                    budget(1),
+                )
+                .expect("client topology")
+                .bind(dial, driver, seeds.1, d1)
+                .expect("client endpoint");
+                (server, client, bound)
+            };
+            let outcome =
+                session::PROPAGATE.run(core, ClientRoot { server, client }, TIMEOUT, |app| {
+                    let first = SlotId::from_index(0);
+                    let second = SlotId::from_index(1);
+                    loop {
+                        let mut turn = app.turn(bound)?;
+                        if let Some((ends, _)) = turn.step() {
+                            let client = &ends.client;
+                            if client.protocol().error.is_some() {
+                                return Ok(());
+                            }
+                            assert_eq!(client.failure(), None);
+                            if client.protocol().connected == 0b11 {
+                                turn.finish()?;
+                                break;
+                            }
+                        }
+                        turn.wait(bound, Duration::from_millis(1))?;
+                    }
+                    let mut packet = arena
+                        .try_acquire(PAYLOAD.len())
+                        .expect("original packet owner");
+                    packet.payload_mut().copy_from_slice(PAYLOAD);
+                    loop {
+                        let mut turn = app.turn(bound)?;
+                        if let Some((mut ends, step)) = turn.step() {
+                            let client = &mut ends.client;
+                            if client.protocol().error.is_some() {
+                                return Ok(());
+                            }
+                            let (life, state) = client.connections();
+                            let handle = life.handle(first).expect("first connection");
+                            Set::new(state, step.now().into_raw())
+                                .try_datagram(handle, vec![0])
+                                .expect("first connection queue");
+                            let pointer = packet.payload().as_ptr();
+                            let sender = client
+                                .try_sender(step.now())
+                                .expect("native sender vacancy");
+                            let rejected = match sender.try_send(first, packet) {
+                                Err(rejected) => rejected,
+                                Ok(()) => {
+                                    panic!("queued connection unexpectedly accepted packet")
                                 }
-                                assert_eq!(client.failure(), None);
-                                if client.protocol().connected == 0b11 {
+                            };
+                            let (sender, cause) = rejected.into_parts();
+                            let SendFailure::Full(returned) = cause else {
+                                panic!("first connection rejection was not Full");
+                            };
+                            assert_eq!(returned.payload().as_ptr(), pointer);
+                            assert_eq!(arena.available(), 0);
+                            assert_eq!(sender.protocol().connected, 0b11);
+                            match sender.try_send(second, returned) {
+                                Ok(()) => {
                                     turn.finish()?;
                                     break;
                                 }
-                            }
-                            turn.wait(bound, Duration::from_millis(1))?;
-                        }
-                        let mut packet = arena
-                            .try_acquire(PAYLOAD.len())
-                            .expect("original packet owner");
-                        packet.payload_mut().copy_from_slice(PAYLOAD);
-                        loop {
-                            let mut turn = app.turn(bound)?;
-                            if let Some((mut ends, step)) = turn.step() {
-                                let client = &mut ends.client;
-                                if client.protocol().error.is_some() {
-                                    return Ok(());
-                                }
-                                let (life, state) = client.connections();
-                                let handle = life.handle(first).expect("first connection");
-                                Set::new(state, step.now().into_raw())
-                                    .try_datagram(handle, vec![0])
-                                    .expect("first connection queue");
-                                let pointer = packet.payload().as_ptr();
-                                let sender = client
-                                    .try_sender(step.now())
-                                    .expect("native sender vacancy");
-                                let rejected = match sender.try_send(first, packet) {
-                                    Err(rejected) => rejected,
-                                    Ok(()) => {
-                                        panic!("queued connection unexpectedly accepted packet")
-                                    }
-                                };
-                                let (sender, cause) = rejected.into_parts();
-                                let SendFailure::Full(returned) = cause else {
-                                    panic!("first connection rejection was not Full");
-                                };
-                                assert_eq!(returned.payload().as_ptr(), pointer);
-                                assert_eq!(arena.available(), 0);
-                                assert_eq!(sender.protocol().connected, 0b11);
-                                match sender.try_send(second, returned) {
-                                    Ok(()) => {
-                                        turn.finish()?;
-                                        break;
-                                    }
-                                    Err(rejected) => {
-                                        let (_, cause) = rejected.into_parts();
-                                        let SendFailure::Full(returned) = cause else {
-                                            panic!("second connection rejection was not Full");
-                                        };
-                                        packet = returned;
-                                    }
+                                Err(rejected) => {
+                                    let (_, cause) = rejected.into_parts();
+                                    let SendFailure::Full(returned) = cause else {
+                                        panic!("second connection rejection was not Full");
+                                    };
+                                    packet = returned;
                                 }
                             }
-                            turn.wait(bound, Duration::from_millis(1))?;
                         }
-                        loop {
-                            let mut turn = app.turn(bound)?;
-                            if let Some((ends, _)) = turn.step() {
-                                if ends.client.protocol().error.is_some() {
-                                    return Ok(());
-                                }
-                                assert_eq!(ends.client.failure(), None);
+                        turn.wait(bound, Duration::from_millis(1))?;
+                    }
+                    loop {
+                        let mut turn = app.turn(bound)?;
+                        if let Some((ends, _)) = turn.step() {
+                            if ends.client.protocol().error.is_some() {
+                                return Ok(());
                             }
-                            let count = observed
-                                .borrow()
-                                .datagrams
-                                .iter()
-                                .filter(|(_, data)| data.as_slice() == PAYLOAD)
-                                .count();
-                            if count != 0 && arena.available() == 1 {
-                                assert_eq!(count, 1, "original payload was delivered once");
-                                let _ = turn.finish()?;
-                                break;
-                            }
-                            turn.wait(bound, Duration::from_millis(1))?;
+                            assert_eq!(ends.client.failure(), None);
                         }
-                        recovery::Teardown::try_finish(app, stop)
-                    });
-                assert!(events.error.is_none(), "{:?}", events.error);
-                let observed = observed.borrow();
-                assert!(observed.error.is_none(), "{:?}", observed.error);
-                outcome
-                    .expect("session finish")
-                    .expect("application finish");
-                assert_eq!(observed.certificates, 0);
-                assert!(
-                    observed
-                        .owners
-                        .iter()
-                        .all(|(stored, event)| stored == event)
-                );
-                arena.available()
-            },
-            &mut teardown,
-        )
-        .map_err(|e| format!("{:?}", e.cause()))
-        .expect("native driver retirement");
+                        let count = observed
+                            .borrow()
+                            .datagrams
+                            .iter()
+                            .filter(|(_, data)| data.as_slice() == PAYLOAD)
+                            .count();
+                        if count != 0 && arena.available() == 1 {
+                            assert_eq!(count, 1, "original payload was delivered once");
+                            let _ = turn.finish()?;
+                            break;
+                        }
+                        turn.wait(bound, Duration::from_millis(1))?;
+                    }
+                    recovery::Teardown::try_finish(app, stop)
+                });
+            assert!(events.error.is_none(), "{:?}", events.error);
+            let observed = observed.borrow();
+            assert!(observed.error.is_none(), "{:?}", observed.error);
+            outcome
+                .expect("session finish")
+                .expect("application finish");
+            assert_eq!(observed.certificates, 0);
+            assert!(
+                observed
+                    .owners
+                    .iter()
+                    .all(|(stored, event)| stored == event)
+            );
+            arena.available()
+        })
+        .expect("native driver creation and retirement");
     assert_eq!(free, 1,);
     teardown.verify().expect("exact native endpoint retirement");
 }

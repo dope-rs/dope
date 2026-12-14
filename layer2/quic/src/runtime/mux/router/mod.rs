@@ -25,7 +25,7 @@ use dope::core::{
 use o3::{
     alloc,
     base::time::Positive,
-    depot::{capacity, heap},
+    depot::{capacity, heap, queue::links},
     mem::quota,
 };
 use std::{net, ops::Deref, pin, time};
@@ -43,7 +43,7 @@ pub(in crate::runtime) use sealed::{reply::Image, state::Install};
 pub use sealed::{set::Set, state::State};
 
 type Place<R> = <R as LocalRoute>::Place;
-type Installed<R> = <Place<R> as Install<<R as LocalRoute>::Format>>::State;
+type Installed<R> = <Place<R> as Install>::State;
 
 pub(in crate::runtime) struct Server<'d, A: auth::Mode<'d, DOMAIN>, const DOMAIN: u8> {
     pub(in crate::runtime) authority: A::Server,
@@ -100,16 +100,10 @@ impl<'d, A: auth::Mode<'d, DOMAIN>, const DOMAIN: u8> Binding<'d, A, DOMAIN> {
     }
     pub(crate) fn next_cid<C, B: stream::Recv>(
         &mut self,
-        registry: &routes::Registry<'d, A, C, DOMAIN, B>,
+        table: &routes::Table<'d, A, C, DOMAIN, B>,
         excluded: Option<&[u8]>,
     ) -> Option<(cid::Id, u64)> {
-        routes::Registry::issue(
-            &registry.entries,
-            &registry.cids,
-            registry.active,
-            self,
-            excluded,
-        )
+        table.registry.issue(&table.entries, self, excluded)
     }
 }
 
@@ -263,7 +257,7 @@ impl<
 
     pub(crate) fn is_done(&self) -> bool {
         self.state.lifecycle.shutting_down
-            && self.state.lifecycle.cursor == self.state.table.registry.entries.len()
+            && self.state.lifecycle.cursor == self.state.table.entries.len()
             && self.state.outgoing.pending.is_empty()
             && self.state.outgoing.cache.recycled.is_empty()
             && self.state.outgoing.cache.gso.is_none()
@@ -290,7 +284,7 @@ impl<
             Ok(None) => return quota::Admission::Item(false),
             Ok(Some(Phase::Notify)) => {
                 for _ in 1..usize::from(BATCH_QUANTUM.get()) {
-                    if turn.state.table.registry.entries.state()[mux::NOTIFY_QUEUE].is_empty() {
+                    if turn.state.table.entries.state()[mux::NOTIFY_QUEUE].is_empty() {
                         break;
                     }
                     let Some(_permit) = work.permit() else {
@@ -309,10 +303,16 @@ impl<
                 {
                     observer.observe(SocketEvent::Transmit(error));
                 }
-                if let Some((index, _)) = turn.state.lookup(handle) {
-                    turn.state
-                        .table
-                        .retire(index, handle, turn.handler.as_mut(), now.into_raw());
+                if let Some(index) = turn.state.index(handle)
+                    && let Some(row) = turn.state.table.entries.resident(index)
+                    && row.epoch() == handle.generation()
+                {
+                    turn.state.table.registry.retire(
+                        row,
+                        handle,
+                        turn.handler.as_mut(),
+                        now.into_raw(),
+                    );
                 }
             }
         }
@@ -346,11 +346,19 @@ impl<
         for<'h> pin::Pin<&'h mut H>: release::Sink<id::Handle<A::Identity, DOMAIN>>,
     {
         let mut this = self.project();
-        if let Some(row) = this.state.retiring() {
-            if let Some((index, handle)) = row {
-                this.state
-                    .table
-                    .retire(index, handle, this.handler.as_mut(), now);
+        let table = &mut this.state.table;
+        let start = this.state.lifecycle.cursor as u32;
+        if let Some(index) = links::Index::positions(start..table.entries.len() as u32).next() {
+            this.state.lifecycle.cursor += 1;
+            if let Some(row) = table.entries.resident(index) {
+                let handle = this
+                    .state
+                    .binding
+                    .domain
+                    .handle(index.position(), row.epoch());
+                table
+                    .registry
+                    .retire(row, handle, this.handler.as_mut(), now);
             }
             return Step::Driven;
         }

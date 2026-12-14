@@ -47,7 +47,7 @@ type Driver<'app, 'env, 'd, 'events> = session::App<
 >;
 
 #[test]
-fn grouped_loss() {
+fn lose_group() {
     check(&[8, 7, 6, 5], 1, &[0, 3, 4, 5], 0);
     check(&[8; 8], 2, &[1150; 8], 0);
     for (packets, lost) in [(5, 1), (8, 4)] {

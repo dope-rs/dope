@@ -69,10 +69,9 @@ pub trait Capture: Sized {
     type Fixed<'d, ID: Identity>: accept::Complete<'d, ID, Self, Select = Self::Select>;
     type Scratch: for<'p> accept::Scratch<'p, Select = Self::Select>;
 
-    fn decode<'p, F>(
-        fd: F,
-        address: <Self::Scratch as accept::Scratch<'p>>::View,
-    ) -> (F, Result<Self::Peer<'p>, Self::Invalid>);
+    fn decode<'p>(
+        address: impl Into<<Self::Scratch as accept::Scratch<'p>>::View>,
+    ) -> Result<Self::Peer<'p>, Self::Invalid>;
 
     fn admit<'p, 'a: 'p, 'd, ID: Identity>(
         quota: &mut Option<Self::Book<'d, ID>>,
@@ -90,11 +89,10 @@ impl Capture for Plain {
     type Output<'d> = ();
     type Scratch = accept::NoPeer;
 
-    fn decode<'p, F>(
-        fd: F,
-        _: <Self::Scratch as accept::Scratch<'p>>::View,
-    ) -> (F, Result<Self::Peer<'p>, Self::Invalid>) {
-        (fd, Ok(()))
+    fn decode<'p>(
+        _: impl Into<<Self::Scratch as accept::Scratch<'p>>::View>,
+    ) -> Result<Self::Peer<'p>, Self::Invalid> {
+        Ok(())
     }
 
     fn admit<'p, 'a: 'p, 'd, ID: Identity>(
@@ -118,11 +116,10 @@ impl Capture for Local {
     type Output<'d> = addr::Storage;
     type Scratch = addr::Storage;
 
-    fn decode<'p, F>(
-        fd: F,
-        address: <Self::Scratch as accept::Scratch<'p>>::View,
-    ) -> (F, Result<Self::Peer<'p>, Self::Invalid>) {
-        (fd, address.unix::<Backend>())
+    fn decode<'p>(
+        address: impl Into<<Self::Scratch as accept::Scratch<'p>>::View>,
+    ) -> Result<Self::Peer<'p>, Self::Invalid> {
+        address.into().unix::<Backend>()
     }
 
     fn admit<'p, 'a: 'p, 'd, ID: Identity>(
@@ -143,11 +140,10 @@ impl Capture for Addressed {
     type Output<'d> = addr::Storage;
     type Scratch = addr::Storage;
 
-    fn decode<'p, F>(
-        fd: F,
-        address: <Self::Scratch as accept::Scratch<'p>>::View,
-    ) -> (F, Result<Self::Peer<'p>, Self::Invalid>) {
-        (fd, address.to_std())
+    fn decode<'p>(
+        address: impl Into<<Self::Scratch as accept::Scratch<'p>>::View>,
+    ) -> Result<Self::Peer<'p>, Self::Invalid> {
+        address.into().to_std()
     }
 
     fn admit<'p, 'a: 'p, 'd, ID: Identity>(
@@ -172,15 +168,13 @@ impl Capture for Dynamic {
     type Output<'d> = addr::Storage;
     type Scratch = Option<addr::Storage>;
 
-    fn decode<'p, F>(
-        fd: F,
-        address: <Self::Scratch as accept::Scratch<'p>>::View,
-    ) -> (F, Result<Self::Peer<'p>, Self::Invalid>) {
-        let peer = match address {
-            Some(address) => address.to_std().map(|peer| Some(peer.ip())),
+    fn decode<'p>(
+        address: impl Into<<Self::Scratch as accept::Scratch<'p>>::View>,
+    ) -> Result<Self::Peer<'p>, Self::Invalid> {
+        match address.into() {
+            Some(address) => Ok(Some(address.to_std()?.ip())),
             None => Ok(None),
-        };
-        (fd, peer)
+        }
     }
 
     fn admit<'p, 'a: 'p, 'd, ID: Identity>(

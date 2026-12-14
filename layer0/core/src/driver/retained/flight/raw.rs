@@ -3,8 +3,10 @@ use std::marker;
 use dope_sys::{
     engine::admit::{self, Guard},
     io::{
-        reactor::event::kind::{self, Native, Send},
-        request::Source,
+        reactor::{
+            event::kind::{self, Native, Send},
+            submit::Slot,
+        },
         socket::addr,
     },
 };
@@ -16,7 +18,7 @@ use o3::{
 };
 
 use crate::{
-    Backend, Vacancy,
+    Vacancy,
     driver::{
         self,
         life::native::Context,
@@ -45,10 +47,7 @@ pub(in crate::driver) fn prepare<'a, 'd, Tags, const GROUPS: usize, B: 'd>(
     local: &'a mut driver::Local<'d>,
     need: flight::Need<Tags, GROUPS, B>,
 ) -> Result<flight::Prepared<'a, 'd, Tags, GROUPS, B>, alloc::Error> {
-    let prepared = local
-        .flights
-        .builder
-        .try_batch::<GROUPS, B>(need.into_caps().map(flight::Capacity::get))?;
+    let prepared = local.flights.builder.try_batch::<GROUPS, B>(need.caps)?;
     Ok(flight::Prepared {
         prepared,
         driver: local.driver.brand,
@@ -210,7 +209,7 @@ impl<'d, Tag: route::Tag<Class = kind::Accept>> Slots<'d, Tag, addr::Storage> {
         let target = Target::new(target);
         let mut staged = front.fill(target, addr::Storage::empty(), &flights.port);
         let key = crate::Token::issued(flight::Echo::from_inner(staged.wire()), target.kind);
-        let slot = <Backend as Source<Context>>::target(fd.slot());
+        let slot = Slot::from_le(fd.slot().into());
         let grant = Granted(native, key, (slot, staged.backing()));
         admit::Retain::<Context>::accept(grant.issue(&flights.authority));
         Ok(flight::Flight {
@@ -262,7 +261,7 @@ impl<'d, Tag: route::Tag> Slots<'d, Tag> {
         );
         match host::connect(context, grant, options.non_empty()) {
             Ok(flight) => Ok(pending::Owner::new(fd, flight)),
-            Err(cause) => Err(((fd, self.driver), cause).into()),
+            Err(cause) => Err(pending::Rejection::new(fd, cause)),
         }
     }
 }

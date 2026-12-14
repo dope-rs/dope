@@ -4,26 +4,17 @@ use std::{
 };
 
 use dope_kqueue::{
-    output::{self, pending, state},
+    output::{self, state},
     store::done,
 };
-use dope_kqueue::{
-    reactor::{
-        ready::Poll as _,
-        retry::{self, State as _},
-    },
-    table::{Files as _, change},
+use dope_kqueue::{reactor::retry, table::change};
+use dope_sys::{Errno, io::reactor, table::Install};
+use o3::{
+    alloc,
+    base::num::bounded,
+    buffer::bytes::bounded::{MAX, Value},
+    depot::map::Plan,
 };
-use dope_sys::{
-    Errno,
-    io::reactor::{
-        self,
-        complete::{self, Queue as _},
-    },
-    memory::buffer::Extent,
-    table::Install,
-};
-use o3::{alloc, buffer::bytes::bounded::Value, depot::map::Plan};
 
 use crate::common::{
     Files, Poll,
@@ -37,9 +28,9 @@ use crate::common::{
 
 type Index = <Slots as change::Slots>::Index;
 
-type State<'a> = state::State<pending::Pending<&'a Context>>;
-type Retry<'s, 'a> = output::Retry<'s, &'a Context, Write, Poll>;
-type Queue = done::Queue<Write, NonZero<u32>>;
+type State<'a> = state::State<&'a Context>;
+type Retry<'s, 'a> = output::Retry<'s, &'a Context, Write, crate::common::Failure>;
+type Queue = done::Queue<Write>;
 
 static PAYLOAD: [u8; 4096] = [43; 4096];
 
@@ -79,7 +70,7 @@ impl Blocked<'_> {
         Retry::new(&mut files, &mut state, &mut poll).send(
             Key::Active,
             Physical::at::<1>(),
-            Pending::<()>::bytes(Value::prefix(&PAYLOAD)),
+            Pending::bytes(Value::prefix(&PAYLOAD)),
             vacant,
         );
         Ok(Self {
@@ -94,7 +85,7 @@ impl Blocked<'_> {
     }
 }
 
-type Length = <() as Extent>::Length;
+type Length = bounded::raw::U32<0, { MAX as u32 }>;
 
 #[derive(Debug)]
 pub enum Outcome {
@@ -124,16 +115,6 @@ impl From<Key> for NonZeroUsize {
 pub struct Write {
     pub key: Key,
     pub result: Outcome,
-}
-
-impl complete::Event for Write {
-    type Key = Key;
-    fn token(&self) -> Option<Key> {
-        Some(self.key)
-    }
-    fn is_terminal(&self) -> bool {
-        true
-    }
 }
 
 impl retry::Complete<&Context> for Write {

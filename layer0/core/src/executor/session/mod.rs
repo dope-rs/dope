@@ -8,7 +8,7 @@ use crate::{
         self,
         life::{self, domain::sealed::retire, finish::Ended},
         schedule::clock::Sample,
-        settings::claim::Needs,
+        settings::Routes,
     },
     executor::{
         self, InstallError,
@@ -228,7 +228,7 @@ where
         let admitted = 'admit: {
             let stored = session.core.token.pin_mut(session.stored).project();
             let owner = lending::Project::<H::Joined<T>>::exclusive(stored.app);
-            if let Err(error) = executor::raw::App::admit(owner.as_ref(), &mut Needs::new()) {
+            if let Err(error) = executor::raw::App::admit(owner.as_ref(), &mut Routes::default()) {
                 break 'admit Err(error.into());
             }
             if <H::Joined<T> as executor::raw::App<'d>>::PARK

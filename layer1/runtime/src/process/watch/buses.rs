@@ -6,7 +6,7 @@ use crate::process::{
     },
     watch::{self, Active, Cohort, Message, Poll},
 };
-use dope_core::{Backend, dope_sys::engine::Inputs, executor::drive::clock};
+use dope_core::{Backend, dope_sys::engine::Inputs, executor::drive::clock, platform::poll::Wait};
 use o3::{base::time::Positive, mem};
 use std::{ops::ControlFlow, time};
 
@@ -171,10 +171,7 @@ impl<H, I: Inputs> Clock<H, I> {
     }
 
     fn timeout(&self) -> i32 {
-        let left = self.next.saturating_duration_since(self.inputs.now());
-        let whole = left.as_millis();
-        let partial = u128::from(!left.subsec_nanos().is_multiple_of(1_000_000));
-        (whole + partial).min(i32::MAX as u128) as i32
+        Wait::millis(self.next.saturating_duration_since(self.inputs.now()))
     }
 
     fn idle<S, F, C>(&mut self) -> Result<(), execute::Cause<S, F, C>>

@@ -309,18 +309,6 @@ impl<'d> protocol::Protocol<'d> for &mut StreamPush {
 #[pin_project::pin_project]
 #[derive(dope::Application)]
 #[dispatcher(driver = 'd)]
-pub struct DatagramApp<'events, 'd, 'pool, P: protocol::Protocol<'d> = &'events mut Pull<usize>> {
-    #[pin]
-    #[app(control)]
-    pub server: crate::Host<'d, 0, &'events mut Server<'d, 0>>,
-    #[pin]
-    #[app(control)]
-    pub client: client::Dialer<'pool, 'd, 1, P, Zero>,
-}
-
-#[pin_project::pin_project]
-#[derive(dope::Application)]
-#[dispatcher(driver = 'd)]
 pub struct StreamApp<'events, 'd> {
     #[pin]
     #[app(control)]

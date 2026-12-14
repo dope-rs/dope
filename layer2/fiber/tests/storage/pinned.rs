@@ -1,17 +1,16 @@
 use std::{cell::Cell, pin::pin, ptr::NonNull, rc::Rc, task::Poll};
 
-use dope::core::driver::settings::Config;
 use dope_fiber::task::{
     context::{Context, Continue},
     storage::{Scope, fixed},
 };
-use dope_test::{alloc::Tracker, harness::Executor, turn::Harness};
+use dope_test::{alloc::Tracker, turn::Harness};
 use o3::base::cell::region;
 
 use crate::common::{runtime::profile, storage::stores::*};
 
 #[test]
-fn updates_pinned_stream() {
+fn edit_strm() {
     let observed = Rc::new(Cell::new((0, true)));
     let updated = Rc::new(Cell::new((0, true)));
     let mut stores = pin!(fixed::Slab::<'_, Pinned, 1, Domain>::new());
@@ -35,8 +34,8 @@ fn updates_pinned_stream() {
 }
 
 #[test]
-fn deferred_completion() {
-    Executor((), Config::for_profile::<profile::Tasks>())
+fn finish_later() {
+    profile::TASKS
         .try_clean::<()>(|core, (), _| {
             let (_, context, schedule) = core.split();
             let turn = schedule.begin();

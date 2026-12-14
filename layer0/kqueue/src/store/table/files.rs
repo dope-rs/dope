@@ -1,9 +1,6 @@
 use std::os::fd::{self, AsFd as _, AsRawFd as _};
 
-use crate::table::{
-    self, Error,
-    change::{self, Changes as _, Id as _},
-};
+use crate::table::{self, Error};
 use dope_sys::{
     io::{fd::Fd as _, socket::Prepare as _},
     table::{
@@ -23,7 +20,7 @@ use o3::{
 use crate::{
     Backend,
     sockets::Handle,
-    store::change::{Changes, Id, Interest},
+    store::change::{Changes, Delete, Id, Interest},
 };
 
 type Watch<'a, S, const FILTER: i16> = (fd::BorrowedFd<'a>, Interest<'a, S, FILTER>);
@@ -36,11 +33,8 @@ pub struct Files<S: table::Slots> {
     changes: Changes<S>,
 }
 
-impl<S: table::Slots> table::Files<S> for Files<S> {
-    type Handle = Handle;
-    type Changes = Changes<S>;
-
-    fn try_new(layout: S::Layout) -> Result<Self, alloc::Error> {
+impl<S: table::Slots> Files<S> {
+    pub fn try_new(layout: S::Layout) -> Result<Self, alloc::Error> {
         let (capacity, accepted) = layout.into();
         let changes = Changes::try_new(capacity)?;
         let count = depot::raw::Compact::into_raw(capacity) as usize;
@@ -55,11 +49,11 @@ impl<S: table::Slots> table::Files<S> for Files<S> {
         })
     }
 
-    fn can_accept(&self) -> bool {
+    pub fn can_accept(&self) -> bool {
         !self.available.is_empty(set::Id::at::<0>())
     }
 
-    fn establish(&mut self, handle: Handle) -> Result<S::Accepted, Handle> {
+    pub fn establish(&mut self, handle: Handle) -> Result<S::Accepted, Handle> {
         let Some(vacant) = self
             .available
             .take_from(set::Id::at::<0>(), index::Ordinal::new(0))
@@ -77,7 +71,7 @@ impl<S: table::Slots> table::Files<S> for Files<S> {
         Err(handle)
     }
 
-    fn close(&mut self, slot: S::Physical) -> closed::File<S::Missing> {
+    pub fn close(&mut self, slot: S::Physical) -> closed::File<S::Missing> {
         let index = slot.into();
         if let Some(cause) = S::excludes(self.capacity, index) {
             return closed::File::Missing(cause);
@@ -94,7 +88,7 @@ impl<S: table::Slots> table::Files<S> for Files<S> {
         closed::File::Closed(Backend::close(Backend::into_fd(handle)))
     }
 
-    fn install(&mut self, slot: S::Owned, handle: Handle) -> Result<(), Install<S::Index>> {
+    pub fn install(&mut self, slot: S::Owned, handle: Handle) -> Result<(), Install<S::Index>> {
         let physical: S::Physical = slot.into();
         let index = physical.into();
         let Some(entry) = self
@@ -111,20 +105,20 @@ impl<S: table::Slots> table::Files<S> for Files<S> {
         Ok(())
     }
 
-    fn raw(&self, slot: S::Physical) -> Option<fd::RawFd> {
+    pub fn raw(&self, slot: S::Physical) -> Option<fd::RawFd> {
         self.borrow(slot).map(|fd| fd.as_raw_fd())
     }
 
-    fn borrow(&self, slot: S::Physical) -> Option<fd::BorrowedFd<'_>> {
+    pub fn borrow(&self, slot: S::Physical) -> Option<fd::BorrowedFd<'_>> {
         self.table
             .get(<S::Index as depot::raw::Compact>::into_raw(slot.into()) as usize)
             .and_then(Option::as_ref)
             .map(fd::AsFd::as_fd)
     }
 
-    fn try_socket(&self, id: Id<S::Physical>) -> Result<&Handle, S::Missing> {
+    pub fn try_socket(&self, id: Id<S::Physical>) -> Result<&Handle, S::Missing> {
         let index = (id.slot()).into();
-        let handle = Self::handle(&self.table, self.capacity, index)?;
+        let handle = handle::<S>(&self.table, self.capacity, index)?;
         let actual = handle.as_fd().as_raw_fd();
         if actual != id.fd() {
             return Err(S::replaced(index, id.fd(), actual));
@@ -132,84 +126,50 @@ impl<S: table::Slots> table::Files<S> for Files<S> {
         Ok(handle)
     }
 
-    fn try_read(
-        &mut self,
-        slot: S::Physical,
-    ) -> Result<<Self::Changes as change::Changes>::Read<'_>, Error<S::Index, S::Missing>> {
-        Ok(self.output(slot)?.1)
-    }
-
-    fn try_write(
-        &mut self,
-        slot: S::Physical,
-    ) -> Result<<Self::Changes as change::Changes>::Write<'_>, Error<S::Index, S::Missing>> {
-        Ok(self.output(slot)?.1)
-    }
-
-    fn read(
-        &mut self,
-        id: Id<S::Physical>,
-    ) -> Result<Option<<Self::Changes as change::Changes>::Read<'_>>, Index<S::Index>> {
-        self.tracked(id, Filter::Read)
-    }
-
-    fn write(
-        &mut self,
-        id: Id<S::Physical>,
-    ) -> Result<Option<<Self::Changes as change::Changes>::Write<'_>>, Index<S::Index>> {
-        self.tracked(id, Filter::Write)
-    }
-
-    fn try_delete(
+    pub fn try_delete(
         &mut self,
         entries: impl Iterator<Item = (Id<S::Physical>, Filter)>,
-    ) -> Result<<Changes<S> as change::Changes>::Deletion<'_>, Index<S::Index>> {
+    ) -> Result<Delete<'_>, Index<S::Index>> {
         let table = &self.table;
         self.changes.try_delete(entries.map(|(id, filter)| {
             let index = (id.slot()).into();
             let error = Index::new(index, filter);
-            Ok(Self::matches(table, id, error)?.then_some((id, filter)))
+            Ok(matches::<S>(table, id, error)?.then_some((id, filter)))
         }))
     }
 
-    fn changes(&self) -> &Self::Changes {
+    pub fn changes(&self) -> &Changes<S> {
         &self.changes
     }
 
-    fn edit(&mut self) -> &mut Self::Changes {
+    pub fn edit(&mut self) -> &mut Changes<S> {
         &mut self.changes
     }
-}
 
-impl<S: table::Slots> Files<S> {
-    pub(crate) fn output<const FILTER: i16>(
+    pub fn output<const FILTER: i16>(
         &mut self,
         slot: S::Physical,
     ) -> Result<Watch<'_, S, FILTER>, Error<S::Index, S::Missing>> {
         let index = slot.into();
-        let socket = Self::handle(&self.table, self.capacity, index)
+        let socket = handle::<S>(&self.table, self.capacity, index)
             .map_err(Error::Missing)?
             .as_fd();
         let interest = self
             .changes
-            .interest(
-                Id::new(slot, socket.as_raw_fd()),
-                Interest::<S, FILTER>::KIND,
-            )
+            .interest(Id::new(slot, socket.as_raw_fd()))
             .ok_or(Error::Index(Index::new(index, Interest::<S, FILTER>::KIND)))?;
         Ok((socket, interest))
     }
 
-    fn tracked<const FILTER: i16>(
+    pub(crate) fn tracked<const FILTER: i16>(
         &mut self,
         id: Id<S::Physical>,
-        filter: Filter,
     ) -> Result<Option<Interest<'_, S, FILTER>>, Index<S::Index>> {
-        let error = Index::new(id.slot().into(), filter);
-        if !Self::matches(&self.table, id, error)? {
+        let error = Index::new(id.slot().into(), Interest::<S, FILTER>::KIND);
+        if !matches::<S>(&self.table, id, error)? {
             return Ok(None);
         }
-        self.changes.interest(id, filter).map(Some).ok_or(error)
+        self.changes.interest(id).map(Some).ok_or(error)
     }
 
     /// Records one availability transition for `index`.
@@ -228,34 +188,34 @@ impl<S: table::Slots> Files<S> {
             vacant.clear(set::Id::at::<0>());
         }
     }
+}
 
-    fn handle(
-        table: &[Option<Handle>],
-        capacity: S::Capacity,
-        index: S::Index,
-    ) -> Result<&Handle, S::Missing> {
-        if let Some(cause) = S::excludes(capacity, index) {
-            return Err(cause);
-        }
-        let Some(entry) = table.get(depot::raw::Compact::into_raw(index) as usize) else {
-            return Err(S::backing(index));
-        };
-        let Some(handle) = entry else {
-            return Err(S::vacant(index));
-        };
-        Ok(handle)
+fn handle<S: table::Slots>(
+    table: &[Option<Handle>],
+    capacity: S::Capacity,
+    index: S::Index,
+) -> Result<&Handle, S::Missing> {
+    if let Some(cause) = S::excludes(capacity, index) {
+        return Err(cause);
     }
+    let Some(entry) = table.get(depot::raw::Compact::into_raw(index) as usize) else {
+        return Err(S::backing(index));
+    };
+    let Some(handle) = entry else {
+        return Err(S::vacant(index));
+    };
+    Ok(handle)
+}
 
-    fn matches(
-        table: &[Option<Handle>],
-        id: Id<S::Physical>,
-        error: Index<S::Index>,
-    ) -> Result<bool, Index<S::Index>> {
-        let entry = table
-            .get(<S::Index as depot::raw::Compact>::into_raw(id.slot().into()) as usize)
-            .ok_or(error)?;
-        Ok(entry
-            .as_ref()
-            .is_some_and(|handle| handle.as_fd().as_raw_fd() == id.fd()))
-    }
+fn matches<S: table::Slots>(
+    table: &[Option<Handle>],
+    id: Id<S::Physical>,
+    error: Index<S::Index>,
+) -> Result<bool, Index<S::Index>> {
+    let entry = table
+        .get(<S::Index as depot::raw::Compact>::into_raw(id.slot().into()) as usize)
+        .ok_or(error)?;
+    Ok(entry
+        .as_ref()
+        .is_some_and(|handle| handle.as_fd().as_raw_fd() == id.fd()))
 }

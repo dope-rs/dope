@@ -7,7 +7,11 @@ use dope_core::{
         life::{self, finish},
         result::SubmitError,
         retained::flight,
-        route::{self, Identity, indices::Edge, table::conn::Capacity},
+        route::{
+            self, Identity,
+            indices::Edge,
+            table::{self, conn::Capacity},
+        },
         schedule::clock,
     },
     io::socket::pending::Cause,
@@ -37,10 +41,7 @@ type Tuned<C, B> = Result<(C, Poll<Result<(), Cause>>), (B, dope_core::Errno)>;
 
 type Slots<'d, ID, N, C> =
     flight::raw::Slots<'d, <N as Source>::Route<ID>, <N as Source>::Output<'d, C>>;
-type Binding<'n, 'd, ID, N, C> = (
-    Accept<'n, 'd, ID, N, C, ()>,
-    flight::Need<<N as Source>::Route<ID>, 1, <N as Source>::Output<'d, C>>,
-);
+type Binding<'n, 'd, ID, N, C> = (Accept<'n, 'd, ID, N, C>, flight::raw::Slots<'d, ID>);
 
 #[repr(transparent)]
 pub struct Admission<'d, ID: Identity>(linked::Seat<crate::Lane<'d, ID>>);
@@ -57,16 +58,10 @@ fn release<'d, ID: Identity>(
 const RETRY_DELAY: Positive = Positive::from_millis::<10>();
 
 #[pin_project::pin_project(!Unpin, project = Fields)]
-pub(in crate::network::listener) struct Accept<
-    'n,
-    'd,
-    ID: Identity,
-    N: native::Policy,
-    C: Capture,
-    F = Slots<'d, ID, N, C>,
-> {
+pub(in crate::network::listener) struct Accept<'n, 'd, ID: Identity, N: native::Policy, C: Capture>
+{
     fd: Option<N::Listener<'d, ID>>,
-    flights: F,
+    flights: Slots<'d, ID, N, C>,
     mode: N::State<'d, ID, C>,
     capacity: Capacity,
     quota: Option<C::Book<'d, ID>>,
@@ -111,56 +106,38 @@ impl<'d, ID: Identity + 'd, N: native::Policy, Q> Prepared<'d, ID, N, Q> {
         self,
         fd: N::Listener<'d, ID>,
         watch: &'n Watch<'d>,
-        driver: driver::Reference<'d>,
+        pool: flight::Need<ID>,
+        driver: &mut driver::Local<'d>,
     ) -> Result<Binding<'n, 'd, ID, N, H::Capture>, alloc::Error>
     where
         F: quota::Family<Quota<'d, ID> = Q>,
         H: handler::For<F>,
     {
         let (select, quota) = H::select::<ID>(self.quota);
-        let (mode, need) = N::prepare::<ID, H::Capture>(driver, self.capacity, select)?;
+        let (mode, need) =
+            N::prepare::<ID, H::Capture>(driver.driver_ref(), self.capacity, select)?;
+        let fd = Some(fd);
+        let (pool_ops, flights) = driver.storage().try_flights(pool.pair(need))?.slots();
         Ok((
             Accept {
-                fd: Some(fd),
-                flights: (),
+                fd,
+                flights,
                 mode,
                 capacity: self.capacity,
                 quota,
                 watch,
                 retry: None,
             },
-            need,
+            pool_ops,
         ))
     }
 }
 
-impl<'n, 'd, ID: Identity, N: native::Policy, C: Capture> Accept<'n, 'd, ID, N, C, ()> {
-    pub(in crate::network::listener) fn commit(
-        self,
-        flights: Slots<'d, ID, N, C>,
-    ) -> Accept<'n, 'd, ID, N, C> {
-        let Self {
-            fd,
-            flights: (),
-            mode,
-            capacity,
-            quota,
-            watch,
-            retry,
-        } = self;
-        Accept {
-            fd,
-            flights,
-            mode,
-            capacity,
-            quota,
-            watch,
-            retry,
-        }
-    }
-}
-
 impl<'d, ID: Identity, N: native::Policy, C: Capture> Accept<'_, 'd, ID, N, C> {
+    pub(in crate::network::listener) fn capacity(&self) -> table::Capacity {
+        self.capacity.into()
+    }
+
     pub(in crate::network::listener) fn failed(self: Pin<&mut Self>, error: AcceptError) {
         self.watch.0.record(error);
     }

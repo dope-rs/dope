@@ -124,7 +124,7 @@ where
             Err(rejected) => break 'install Either::Left(rejected),
         };
         let grant = {
-            let granted = slab.grant(call.writer.pending, *accept.capacity);
+            let granted = slab.grant();
             match granted {
                 Ok(grant) => grant,
                 Err(slab::Vacancy::Full) => {

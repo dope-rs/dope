@@ -1,7 +1,6 @@
 use dope::core::driver::{
     route::{KeyTag, indices::SlotIndex},
     schedule::{self, ready::Readiness},
-    settings::Config,
 };
 use dope_fiber::{
     reply::{
@@ -13,7 +12,7 @@ use dope_fiber::{
     },
     task::context::Context,
 };
-use dope_test::{alloc::Tracker, harness::Executor, turn::Harness};
+use dope_test::{alloc::Tracker, turn::Harness};
 use o3::base::num::Epoch;
 use std::task::Poll;
 
@@ -26,9 +25,9 @@ use crate::common::{
 };
 
 #[test]
-fn same_reply_wakes() {
+fn wake_same() {
     let drops = &Drops::new();
-    Executor((), Config::for_profile::<profile::Tasks>())
+    profile::TASKS
         .try_clean::<()>(|session, (), seed| {
             let (_, context, control) = session.split();
             let root = Harness::try_root(context.driver_ref()).expect("ready slot");
@@ -118,10 +117,10 @@ fn same_reply_wakes() {
 }
 
 #[test]
-fn waiter_rounds() {
+fn take_turns() {
     for cancel in [false, true] {
         let drops = Drops::new();
-        Executor((), Config::for_profile::<profile::Tasks>())
+        profile::TASKS
             .try_clean::<()>(|session, (), seed| {
                 let (_, context, control) = session.split();
                 let core = context.driver_ref();

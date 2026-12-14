@@ -32,7 +32,7 @@ use o3::{
         storage::inline,
     },
 };
-use resident::slot::{self, plane, store};
+use resident::slot::{self, store};
 use send::admit;
 use std::{mem, num::NonZero};
 use store::Pool;
@@ -133,7 +133,7 @@ pub(in crate::conn::stream) fn bind<'a, 'd, T: Target, const CREATE_LOCAL: bool>
                 return Ok(None);
             }
             let credit = Entry::limit(params, relative);
-            let Some(entry) = core.vacant(slot::Id::new(id)).insert(credit) else {
+            let Some(entry) = core.insert(id, credit) else {
                 vacant.release();
                 return Err(stream::Error::Capacity);
             };
@@ -157,7 +157,7 @@ impl<'d> Map<'d> {
             .map_err(queue::Error::Plan)?;
         let lanes = lanes::Lanes::try_new(plan).map_err(queue::Error::Alloc)?;
         Ok(Self {
-            core: Pool::try_new(capacity).map_err(queue::Error::Alloc)?,
+            core: Pool::try_new(capacity, ()).map_err(queue::Error::Alloc)?,
             storage: Storage {
                 lanes,
                 data: Data {
@@ -344,14 +344,11 @@ impl<'d> Map<'d> {
 const _: () = {
     assert!(mem::size_of::<Occupied<'static, 'static>>() == 3 * mem::size_of::<usize>());
     assert!(mem::size_of::<Option<Occupied<'static, 'static>>>() == 3 * mem::size_of::<usize>());
-    assert!(mem::size_of::<slot::Id<Side>>() == mem::size_of::<u64>());
-    assert!(!mem::needs_drop::<slot::Id<Side>>());
     assert!(mem::size_of::<Handle>() == mem::size_of::<u64>());
     assert!(mem::size_of::<Option<Handle>>() == mem::size_of::<u64>());
     assert!(!mem::needs_drop::<Handle>());
 };
 const _: () = assert!(
     mem::size_of::<Map<'static>>()
-        == mem::size_of::<Pool<Side, queue::Entry, (), plane::RoundRobin>>()
-            + mem::size_of::<Storage<'static>>()
+        == mem::size_of::<Pool<queue::Entry>>() + mem::size_of::<Storage<'static>>()
 );

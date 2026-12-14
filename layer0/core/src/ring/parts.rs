@@ -8,15 +8,11 @@ use dope_sys::{
     },
     ring::cqe::outcome::{Outcome, Returned},
     table::closed::File,
-    table::token::{
-        Codec, Tuning as _,
-        frame::{self, Decode as _},
-        host::Cancel,
-    },
+    table::token::{frame, host::Cancel},
 };
 
 use crate::{
-    Fault, Observed, Token,
+    Fault, Observed,
     driver::{
         receive,
         retained::flight::{self, Complete},
@@ -29,11 +25,8 @@ use crate::{
         },
         transfer::Len,
     },
-    ring::{Decoded, Subject, Table, Violation},
+    ring::{Decoded, Frame, Subject, Table, Tune, Violation},
 };
-
-type Tune = <Token as Codec>::Tuning;
-type Frame = <Token as Codec>::Frame;
 
 pub(super) struct Parts {
     pub(super) raw: Observed,
@@ -144,7 +137,7 @@ impl Parts {
         fds: &Access<'_>,
         report: &mut impl Report<Event = crate::Reported>,
     ) -> Result<(), Fault> {
-        const SYNC: bool = <crate::Backend as engine::raw::Native>::SYNC_CLOSE;
+        const SYNC: bool = <crate::Backend as engine::Native>::SYNC_CLOSE;
         let outcome = self.raw.outcome;
         let mut error = None;
         let decision = if self.plain().is_err() {

@@ -3,11 +3,11 @@ use proc_macro2::TokenStream;
 use crate::app::{Spec, output::project::Project};
 
 pub(crate) struct Dispatch<'a> {
-    application: &'a Spec,
+    application: &'a Spec<'a>,
 }
 
 impl<'a> Dispatch<'a> {
-    pub(crate) fn new(app: &'a Spec) -> Self {
+    pub(crate) fn new(app: &'a Spec<'a>) -> Self {
         Self { application: app }
     }
 
@@ -17,7 +17,7 @@ impl<'a> Dispatch<'a> {
         match self.application.owners.as_slice() {
             [] => quote::quote!(::core::convert::Infallible),
             [owner] => {
-                let inner = owner.inner();
+                let inner = owner.inner;
                 quote::quote!(<#inner as #core::executor::raw::Layout<#life>>::Scope)
             }
             _ => quote::quote!(#core::driver::route::Route),
@@ -48,7 +48,7 @@ impl<'a> Dispatch<'a> {
         .map(|name| app.brand.ident(name));
         let mut admit = TokenStream::new();
         for owner in &app.owners {
-            let inner = owner.inner();
+            let inner = owner.inner;
             admit.extend(Project::new(owner, app).shared(quote::quote! {
                 <#inner as #core::executor::raw::App<#life>>::admit(#recv, #needs)?;
             }));
@@ -59,11 +59,11 @@ impl<'a> Dispatch<'a> {
         let (declared, dispatch) = match app.owners.as_slice() {
             [] => (quote::quote!(#routes::EMPTY), quote::quote!(#routes::EMPTY)),
             [owner] => {
-                let inner = owner.inner();
+                let inner = owner.inner;
                 let child = quote::quote!(<#inner as #core::executor::raw::App<#life>>);
                 let project = Project::new(owner, app);
                 let call = quote::quote!(#child::has_receiver(#recv, #route));
-                if owner.is_optional() {
+                if owner.optional {
                     present.extend(project.shared(quote::quote!(return #call;)));
                     present.extend(quote::quote!(false));
                 } else {
@@ -86,7 +86,7 @@ impl<'a> Dispatch<'a> {
                 let mut dispatch = quote::quote!(#routes::EMPTY);
                 calls.extend(quote::quote!(let #route = #event.route();));
                 for (index, (owner, key)) in app.owners.iter().zip(&keys).enumerate() {
-                    let inner = owner.inner();
+                    let inner = owner.inner;
                     let child = quote::quote!(<#inner as #core::executor::raw::App<#life>>);
                     let scope =
                         quote::quote!(<#inner as #core::executor::raw::Layout<#life>>::Scope);
@@ -164,7 +164,7 @@ impl<'a> Dispatch<'a> {
 
             fn admit(
                 #root: ::core::pin::Pin<&Self>,
-                #needs: &mut #core::driver::settings::claim::Needs,
+                #needs: &mut #routes,
             ) -> ::core::result::Result<(), #core::driver::settings::errors::Claim> {
                 #admit
                 ::core::result::Result::Ok(())
@@ -204,7 +204,7 @@ impl<'a> Dispatch<'a> {
         let mut joins = TokenStream::new();
         let mut watchdog = quote::quote!(false);
         for owner in &app.owners {
-            let inner = owner.inner();
+            let inner = owner.inner;
             let child = quote::quote! { <#inner as #core::executor::raw::App<#life>> };
             let routes = quote::quote! { #child::WAKE_ROUTES };
             let call = Project::new(owner, app).exclusive(

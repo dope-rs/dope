@@ -15,7 +15,7 @@ use o3::buffer::{
 };
 
 #[test]
-fn charges_shared() {
+fn bill_shared() {
     let mut bytes = storage::Owned::try_with(32).expect("body allocation");
     bytes.write_slice(b"ab").expect("body prefix");
     {
@@ -66,7 +66,7 @@ fn charges_pool() {
 }
 
 #[test]
-fn nonempty_rejection() {
+fn reject_bound() {
     let shared =
         storage::Shared::try_copy(b"bound-owner").expect("the response fixture must fit storage");
     let pointer = shared.as_ref().as_ptr();

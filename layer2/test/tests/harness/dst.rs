@@ -6,7 +6,7 @@ use dope_test::dst::{Error, Worker, World};
 use o3::base::time::{Offset, Shift, Unix};
 
 #[test]
-fn replays_worker_seeds() {
+fn replay_seeds() {
     let origin = Instant::now();
     let world = World::new(3, origin);
     let first = world.lane(Worker::First);
@@ -32,7 +32,7 @@ fn replays_worker_seeds() {
 }
 
 #[test]
-fn advances_both_clocks() {
+fn tick_clocks() {
     let origin = Instant::now();
     let world = World::new(3, origin);
     let first = world.lane(Worker::First);

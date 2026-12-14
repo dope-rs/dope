@@ -1,33 +1,28 @@
+use dope_sys::io::reactor::submit::Slot;
 use std::{fmt::Debug, io, num::NonZero, os::unix::net, task, time::Duration};
 
 use dope::core::ring::tuning;
 use dope_sys::{
     Errno,
-    engine::{self, Install as _, Port as _, Rejected, ring::config::Build, shutdown},
+    engine::{self, Install as _, Port as _, Rejected, admit, ring::config::Build, shutdown},
     memory::{Cleanup as _, Receive},
-    table::{
-        reclaim::Kind,
-        token::{Codec, Tuning as _},
-    },
+    table::{reclaim::Kind, token::Tune},
 };
-use dope_uring::{
-    Backend,
-    reactor::{ring::Ready, sq::Fixed},
-};
-use o3::{alloc, base::num::bounded};
+use dope_uring::{Backend, reactor::ring::Ready};
+use o3::{alloc, base::num::bounded, depot};
 
-use crate::common::cleanup::{Echo, Token};
+use crate::common::cleanup::{self, Echo, Token};
 
-type Storage = <Backend as engine::raw::Native>::Pool<Receive>;
+type Storage = <Backend as engine::Native>::Pool;
 type Tuning = tuning::Table<NonZero<u64>, 7>;
-type Kept = <Backend as engine::raw::Native>::Kept<Token, Receive>;
-type Freed = <Backend as engine::raw::Native>::Freed<Token, Receive>;
+type Kept = <Backend as engine::Native>::Kept<Token>;
+type Freed = <Backend as engine::Native>::Freed<Token>;
 
 #[derive(Debug)]
 pub enum Open<C, R> {
     Tuning(alloc::Error),
-    Refused(<Backend as engine::raw::Native>::Refuse<Token, Receive>),
-    Removed((<Backend as engine::raw::Native>::Removed, Fixed)),
+    Refused(<Backend as engine::Native>::Refuse<Token>),
+    Removed((<Backend as engine::Native>::Removed, Slot)),
     Cleanup(C),
     Release(R),
 }
@@ -47,44 +42,45 @@ impl Open<Kept, Freed> {
 #[derive(Debug)]
 pub enum Pair {
     Socket(io::Error),
-    Install(<Backend as engine::raw::Native>::Update),
+    Install(<Backend as engine::Native>::Update),
 }
 
 pub struct Owner {
-    pub ring: Ready<Token, Receive>,
+    pub ring: Ready<Token>,
+    pub auth: admit::Authority<cleanup::Host>,
     tuning: Tuning,
     storage: Storage,
 }
 
 impl Owner {
-    pub fn config() -> Build<Receive> {
+    pub fn config() -> Build {
         Build {
             submit: NonZero::<u32>::MIN.saturating_add(15),
             complete: NonZero::<u32>::MIN.saturating_add(31),
             defer: false,
             files: bounded::raw::U32::exact::<2>(),
             range: None,
-            receivers: 2,
             receive: Receive::fixed::<2, 64>(),
         }
     }
 
-    pub fn try_open(config: Build<Receive>) -> Result<Self, Box<Open<Kept, Freed>>> {
+    pub fn try_open(config: Build) -> Result<Self, Box<Open<Kept, Freed>>> {
         let tuning =
             Tuning::try_new(NonZero::<u32>::MIN.saturating_add(1)).map_err(Open::Tuning)?;
-        let mut recovery = engine::raw::Recovery::default();
+        let mut recovery = engine::Recovery::default();
+        let opened = <Backend as engine::Native>::try_new::<Token, ()>(config, &mut recovery)
+            .map_err(|error| match error {
+                Rejected::Refused(cause) => Open::Refused(cause),
+                Rejected::Removed(cause) => Open::Removed(cause),
+                Rejected::Cleanup(state) => Open::Cleanup(state.into_inner()),
+                Rejected::Release(state) => Open::Release(state.into_inner()),
+            })?;
         // SAFETY: storage remains owned until this backend completes native shutdown.
-        let (ring, storage, _) = unsafe {
-            <Backend as engine::raw::Native>::try_new::<Token, _, ()>(config, &mut recovery)
-        }
-        .map_err(|error| match error {
-            Rejected::Refused(cause) => Open::Refused(cause),
-            Rejected::Removed(cause) => Open::Removed(cause),
-            Rejected::Cleanup(state) => Open::Cleanup(state.into_inner()),
-            Rejected::Release(state) => Open::Release(state.into_inner()),
-        })?;
+        let boot = unsafe { depot::raw::Proof::initialized((opened, cleanup::Host)) };
+        let ((ring, storage, _), auth) = admit::Authority::install(boot);
         Ok(Self {
             ring,
+            auth,
             tuning,
             storage,
         })
@@ -95,18 +91,18 @@ impl Owner {
     }
 
     pub fn try_stop(self) -> Result<(), impl shutdown::Cleanup> {
-        <Backend as engine::raw::Native>::try_stop(self.ring, self.storage)
+        <Backend as engine::Native>::try_stop(self.ring, self.storage)
     }
 
     pub fn queued(&mut self) -> u32 {
         self.ring.submission().len().get()
     }
 
-    pub const SLOT: Fixed = Fixed::new([1, 0, 0]);
+    pub const SLOT: Slot = Slot::from_le([1, 0, 0]);
 
-    pub fn tune() -> <Token as Codec>::Tuning {
+    pub fn tune() -> Tune<cleanup::Slot> {
         let index = bounded::raw::U32::<0, 0xff_ffff>::exact::<1>();
-        <Token as Codec>::Tuning::new(index.into())
+        Tune::new(index.into())
     }
 
     pub fn try_pair(&mut self) -> Result<net::UnixStream, Pair> {
@@ -126,7 +122,7 @@ impl Owner {
         &mut self,
         echo: u64,
         fill: u32,
-    ) -> Result<(), <Backend as engine::raw::Native>::Poll> {
+    ) -> Result<(), <Backend as engine::Native>::Poll> {
         self.ring.submit()?;
         let mut seen = [0; 3];
         for _ in 0..=Self::config().submit.get() {

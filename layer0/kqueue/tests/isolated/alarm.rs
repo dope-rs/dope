@@ -6,14 +6,7 @@ use dope_test::harness::scenario::process::Entry;
 
 use std::{num::NonZeroUsize, time};
 
-use dope_kqueue::{
-    Backend,
-    reactor::ready::{Poll as _, delivery::Event as _},
-    table::{
-        Files as _,
-        change::{Changes as _, Interest as _},
-    },
-};
+use dope_kqueue::Backend;
 use dope_sys::{Errno, kernel::errno::Source as _};
 use o3::mem::quota;
 
@@ -31,8 +24,9 @@ impl Entry for Scenario {
         let (handle, mut peer) = try_pair().expect("socket pair");
         let accepted = files.establish(handle).expect("accepted socket");
         files
-            .try_read(accepted.physical())
+            .output::<{ libc::EVFILT_READ }>(accepted.physical())
             .expect("socket interest")
+            .1
             .arm(libc::EV_ADD | libc::EV_CLEAR, NonZeroUsize::MIN);
         let mut storage = Poll::storage();
         let source = quota::Ledger::<()>::new(1);

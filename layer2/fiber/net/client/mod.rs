@@ -12,7 +12,6 @@ use crate::net::error::read;
 use crate::net::port;
 use crate::net::port::Activation;
 use crate::net::port::table::Table;
-use crate::net::port::table::channel::Quiescence;
 use crate::task::context::wake::RootWaker;
 use dope::core;
 use dope::core::driver::route::Identity;
@@ -212,10 +211,7 @@ impl<'w, 'd: 'w, T: net::Transport, W: wire::Spec + 'd, ID: Identity + 'd>
     type Requests = request::Enabled;
 
     fn quiesce(&self, id: conn::Id<'d, ID>, _: &mut driver::Local<'d>) -> Poll<()> {
-        match self.conns.channel().quiescence::<false>(id) {
-            Quiescence::Ready => Poll::Ready(()),
-            Quiescence::Pending => Poll::Pending,
-        }
+        self.conns.channel().quiescence::<false>(id)
     }
 
     fn eof(
@@ -288,10 +284,12 @@ impl<'w, 'd: 'w, T: net::Transport, W: wire::Spec + 'd, ID: Identity + 'd>
         _: Work<'_, 'd>,
         _: &mut driver::Local<'d>,
     ) -> egress::Cleared {
-        if let close::Reason::Receive(error) = reason {
-            self.conns.channel().fail_receive(id, error);
+        if let Some(entry) = self.conns.requests(id) {
+            if let close::Reason::Receive(error) = reason {
+                entry.state.fail_receive(error);
+            }
+            entry.state.begin_close();
         }
-        self.conns.channel().end(id, terminal::End::Both);
         egress::Cleared::Done
     }
 
@@ -303,13 +301,12 @@ impl<'w, 'd: 'w, T: net::Transport, W: wire::Spec + 'd, ID: Identity + 'd>
         transmit: &mut Option<conn::Transmit>,
         _: &mut driver::Local<'d>,
     ) {
-        let id = proof.connection();
-        if let Some(cause) = transmit.as_ref() {
-            self.conns
-                .channel()
-                .fail_edge(id, read::Edge::Transmit((*cause).into()));
+        if let Some(entry) = self.conns.requests(proof.connection()) {
+            if let Some(cause) = transmit.as_ref() {
+                entry.state.fail_edge(read::Edge::Transmit((*cause).into()));
+            }
+            entry.state.close();
         }
-        self.conns.channel().closed(id);
     }
 
     fn maintenance(&mut self) -> Option<impl Maintain<'d>> {

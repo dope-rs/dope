@@ -23,7 +23,7 @@ use o3::{
 };
 
 use crate::file::read::{
-    Buffer, CreateError, Domain, Error, MetadataError, Notice, Release, Storage,
+    Buffer, CreateError, Domain, Error, MetadataError, Notice, Storage,
     sealed::active::{Active, Refused, Running},
 };
 
@@ -31,7 +31,7 @@ type Rest<'d, ID> = region::Seed<'d, (<ID as Identity>::Path, ()), ((),)>;
 type Slot<'a, 'p, 'd, R> = resident::Slot<'a, 'p, Domain<'d, R>, Running<'p, 'd, R>>;
 
 /// The installed owner retains the port and native flight group until Finish.
-pub struct Reader<'p, 'd, ID: Identity, R: Return = Release<Buffer<'d>>> {
+pub struct Reader<'p, 'd, ID: Identity, R: Return = fs::Release<Buffer<'d>>> {
     capacity: table::Capacity,
     run: resident::Run<'p, Domain<'d, R>, Running<'p, 'd, R>>,
     flights: flight::raw::Slots<'d, ID>,

@@ -6,7 +6,6 @@ pub(in crate::conn) mod crypto;
 pub mod ingress;
 pub(crate) mod packet;
 pub mod path;
-pub(in crate::conn) mod scratch;
 pub mod tls;
 
 #[derive(Clone, Debug)]

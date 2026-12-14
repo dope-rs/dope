@@ -1,8 +1,9 @@
+use crate::common::UDP_CFG;
 use dope_core::executor::root::Runner as _;
 use dope_core::io::{fd::handles::Descriptor, socket::install::Install};
 use dope_test::harness::Executor;
 
-use dope_test::setup::{profile, support::Targets as _};
+use dope_test::setup::support::Targets as _;
 
 use std::{array, net::UdpSocket, num, time::Duration};
 
@@ -18,7 +19,7 @@ const OVER: num::NonZero<usize> = num::NonZero::<usize>::MIN.saturating_add(sche
 
 /// Returns unused resume quota before dispatching queued terminal completions.
 #[test]
-fn resume_refunds_delivery() {
+fn refund_early() {
     use crate::common::{
         driver::{Native as _, SYNC_CLOSE, Shutdown},
         wake::Seen,
@@ -27,8 +28,7 @@ fn resume_refunds_delivery() {
     use std::cell::Cell;
 
     const COUNT: usize = 200;
-    let config = settings::Config::for_profile::<profile::Datagram<2, 8>>()
-        .with_queues(settings::QueueLayout::fixed::<256, 256>());
+    let config = UDP_CFG.with_queues(settings::QueueLayout::fixed::<256, 256>());
     Executor::audit(
         config,
         [crate::common::FRAMEWORK],
@@ -84,11 +84,10 @@ fn resume_refunds_delivery() {
 }
 
 #[test]
-fn quota_refund() {
+fn refund_quota() {
     use schedule::Capacity::{Available, Exhausted};
 
-    let config = settings::Config::for_profile::<profile::Datagram<2, 8>>();
-    Executor((), config)
+    Executor((), UDP_CFG)
         .try_clean(|core, _: &mut (), _| {
             let (_, _, turn) = core.split();
             for (size, debit, limit, spent) in [

@@ -1,3 +1,5 @@
+use crate::client::attempt::Retire;
+use crate::client::conn::engine::liveness::lanes;
 use crate::client::conn::engine::ops::close::{gate, sealed::close_entry};
 use crate::client::session::Observation as _;
 use dope_core::dope_sys::io::reactor::event::Report;
@@ -5,7 +7,7 @@ use dope_core::dope_sys::io::reactor::event::Report;
 use dope_core::driver::{
     life,
     route::Identity,
-    schedule::{self, clock, ready},
+    schedule::{self, ready},
 };
 
 use dope_net::Transport;
@@ -15,13 +17,12 @@ use crate::{
     app::env,
     client::{
         app::{self, resume::Mode},
-        attempt,
         close::{Directive, Reason},
         conn::{
             self,
             engine::{self, liveness, ops::close::Finalize},
         },
-        deadline::{self, book},
+        deadline,
     },
     network::wire,
     timing,
@@ -35,8 +36,7 @@ pub(in crate::client::conn::engine) fn poll<'w, 'd: 'w, ID, N, S, E, X, F>(
 ) where
     ID: Identity + 'd,
     N: app::Application<'w, 'd, E::Wire, ID>,
-    S: attempt::Retire<'d, E::Transport, ID>,
-    S: Finalize<'w, 'd, Bundle<ID, N, S, E, X, F>>,
+    S: Retire<'d, E::Transport, ID> + Finalize<'w, 'd, Bundle<ID, N, S, E, X, F>>,
     E: env::Spec,
     E::Wire: wire::Spec + 'd,
     X: liveness::Schedule<'d, ID, <E::Transport as Transport>::Prepared>,
@@ -52,34 +52,12 @@ pub(in crate::client::conn::engine) fn poll<'w, 'd: 'w, ID, N, S, E, X, F>(
             .side
             .expire(open, &mut state.liveness, now, turn.maint(), driver);
     }
-    expire_book(peers, target, now, turn, driver);
-    peers.state.liveness.rearm(target);
-}
-
-fn expire_book<'w, 'd: 'w, ID, N, S, E, X, F>(
-    peers: &mut engine::Peers<'w, 'd, Bundle<ID, N, S, E, X, F>>,
-    target: ready::Target<'d>,
-    now: clock::Moment<'d>,
-    turn: schedule::Turn<'_, 'd>,
-    driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-) where
-    ID: Identity + 'd,
-    N: app::Application<'w, 'd, E::Wire, ID>,
-    S: attempt::Retire<'d, E::Transport, ID>,
-    S: Finalize<'w, 'd, Bundle<ID, N, S, E, X, F>>,
-    E: env::Spec,
-    E::Wire: wire::Spec + 'd,
-    X: liveness::Schedule<'d, ID, <E::Transport as Transport>::Prepared>,
-{
-    loop {
-        let Some(permit) = turn.reborrow().maint().lease() else {
-            return;
-        };
-        let Some(item) = peers.state.liveness.book.pop_expired(now) else {
-            return;
+    while let Some(permit) = turn.reborrow().maint().lease() {
+        let Some(item) = lanes::pop(&mut peers.state.liveness.book, now) else {
+            break;
         };
         let _ = permit.into_parts();
-        let kind = item.kind();
+        let kind = item.kind;
         let pool = &mut peers.links.pool;
         let (slab, io) = pool.parts();
         let Ok(mut row) = slab.try_row(item.key()) else {
@@ -98,7 +76,7 @@ fn expire_book<'w, 'd: 'w, ID, N, S, E, X, F>(
                         driver.context().region_token(),
                     )
             {
-                if item.rearm_recv(now, Some(active.last_recv), window) == book::Rearm::Future {
+                if item.rearm_recv(now, active.last_recv, window) == lanes::Rearm::Future {
                     continue;
                 }
             } else {
@@ -124,4 +102,6 @@ fn expire_book<'w, 'd: 'w, ID, N, S, E, X, F>(
             driver,
         ));
     }
+    let live = &peers.state.liveness;
+    super::set(&live.alarm, X::earliest(live), target);
 }

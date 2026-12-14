@@ -16,7 +16,7 @@ use dope_uring::Backend;
 use o3::buffer::bytes::bounded::Value;
 
 #[test]
-fn retains_source_and_port() {
+fn keep_src() {
     let any4 = V4(Ipv4Addr::UNSPECIFIED);
     let any6 = V6(Ipv6Addr::UNSPECIFIED);
     let v4 = V4(Ipv4Addr::LOCALHOST);
@@ -49,7 +49,7 @@ fn retains_source_and_port() {
         builder.name(target.as_addr());
         builder.control(source.as_ref());
         let bytes = b"source";
-        let sent = Pending::<()>::message(builder.finish(&mut iov, &Value::prefix(bytes)))
+        let sent = Pending::message(builder.finish(&mut iov, &Value::prefix(bytes)))
             .send::<Backend, Errno, 0>(sender.as_fd())
             .expect("sourced send");
         assert_eq!(sent.get() as usize, bytes.len());

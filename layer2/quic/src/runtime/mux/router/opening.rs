@@ -56,7 +56,6 @@ impl<'a, 'd, A: auth::Mode<'d, DOMAIN>, C, const DOMAIN: u8, B: stream::Recv>
         }
         let front = root
             .table
-            .registry
             .entries
             .front()
             .ok_or(errors::Preflight::Capacity)?;
@@ -66,7 +65,7 @@ impl<'a, 'd, A: auth::Mode<'d, DOMAIN>, C, const DOMAIN: u8, B: stream::Recv>
             .ok_or(errors::Preflight::InvalidConfig)?;
         let local = root
             .binding
-            .next_cid(&root.table.registry, None)
+            .next_cid(&root.table, None)
             .ok_or(errors::Preflight::IdentifierSpaceExhausted)?;
         Ok(Self::new(root, front, limit, local, now))
     }

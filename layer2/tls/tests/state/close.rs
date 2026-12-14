@@ -37,7 +37,7 @@ use crate::common::{
 type Wire = Tls<ServerConnection>;
 
 #[test]
-fn reply_order() {
+fn order_reply() {
     let body: Vec<_> = (0..LEN).map(|i| (i % 251) as u8).collect();
     for (mode, body, direct) in [
         (Mode::Close, body.as_slice(), 16),

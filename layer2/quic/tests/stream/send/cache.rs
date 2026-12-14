@@ -12,7 +12,7 @@ use o3::buffer::{segments, storage};
 use std::{convert::Infallible, time::Duration};
 
 #[test]
-fn retain_copied_cache() {
+fn hold_copy() {
     for (wire, resident, parts) in [(None, 64, None), (Some(64), 64, None), (None, 128, Some(2))] {
         let server = Config::default().try_build().expect("server transport");
         let mut options: options::Config = Config::default()
@@ -26,7 +26,7 @@ fn retain_copied_cache() {
         }
         options.streams.max_send_resident = resident;
         let settings = Options::try_from(options).expect("original send ceilings");
-        gso::Pair::try_run(
+        gso::try_run(
             server,
             settings,
             Duration::from_secs(5),

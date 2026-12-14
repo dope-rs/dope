@@ -1,20 +1,16 @@
+use crate::Length;
 use dope_sys::{
-    memory::buffer::{
-        self, canary,
-        provided::{Context as _, Open as _, Producer as _},
-    },
+    memory::{Receive, buffer::canary},
     probe::receive::{self, Receive as _},
     ring::cqe::flags::Buffer,
 };
-use o3::{
-    base::num::bounded,
-    buffer::{bytes::bounded::MAX, storage::provided::native},
-};
+use o3::buffer::storage::provided::native;
+use std::num::NonZero;
 
 use crate::reactor::{
     buffers::{
         self,
-        cleanup::{Cleanup, Create, Pending},
+        cleanup::{Create, Pending},
     },
     cq,
 };
@@ -24,13 +20,13 @@ pub use payload::Payload;
 mod payload;
 
 #[derive(Debug)]
-pub struct Canary<L: buffer::Canary> {
-    pub(in crate::reactor) producer: buffers::Producer<L>,
-    context: buffers::Context<L>,
+pub struct Canary {
+    pub(in crate::reactor) producer: buffers::Producer,
+    context: buffers::Context,
 }
 
-impl<L: buffer::Canary> From<Canary<L>> for Pending {
-    fn from(canary: Canary<L>) -> Self {
+impl From<Canary> for Pending {
+    fn from(canary: Canary) -> Self {
         Self {
             current: canary.producer.into_region(),
             context: Some(canary.context.into_region()),
@@ -38,33 +34,25 @@ impl<L: buffer::Canary> From<Canary<L>> for Pending {
     }
 }
 
-type Extent<L> = <L as buffer::Receive>::Extent;
-type Length<L> = <Extent<L> as buffer::Extent>::Length;
-type Capacity<L> = <Extent<L> as buffer::Extent>::Capacity;
-type Failure<L> =
-    canary::Failure<Buffer, Length<L>, Capacity<L>, receive::Failure<cq::Capacity, cq::Length>>;
+type Failure =
+    canary::Failure<Buffer, Length, NonZero<u32>, receive::Failure<cq::Capacity, cq::Length>>;
 
-impl<L: buffer::Canary> canary::Storage for Canary<L> {
-    type Layout = L;
-    type State = Cleanup;
+impl TryFrom<buffers::Context> for Canary {
     type Error = Create;
-
-    fn new() -> Result<Self, Create> {
-        Self::try_with(L::LAYOUT)
-    }
-}
-
-impl<L: buffer::Canary> Canary<L> {
-    pub fn try_with(layout: L) -> Result<Self, Create> {
-        let context = buffers::Context::new(layout)?;
-        let producer = match buffers::Producer::new(&context) {
+    fn try_from(context: buffers::Context) -> Result<Self, Create> {
+        let producer = match buffers::Producer::try_new(&context) {
             Ok(producer) => producer,
             Err(state) => return Err(state.close(context)),
         };
         Ok(Self { producer, context })
     }
+}
+impl Canary {
+    pub fn try_new(layout: Receive) -> Result<Self, Create> {
+        Self::try_from(buffers::Context::try_new(layout)?)
+    }
 
-    pub fn select(&mut self, index: Buffer) -> Result<Selection<'_, L>, Buffer> {
+    pub fn select(&mut self, index: Buffer) -> Result<Selection<'_>, Buffer> {
         Ok(Selection {
             selected: self.context.0.select(index.0).ok_or(index)?,
             producer: &mut self.producer,
@@ -74,10 +62,10 @@ impl<L: buffer::Canary> Canary<L> {
     pub fn inspect(
         &mut self,
         index: Buffer,
-        len: Length<L>,
+        len: Length,
         mode: receive::Mode,
         expected: &[u8],
-    ) -> Result<(), Failure<L>> {
+    ) -> Result<(), Failure> {
         let selected = self.select(index).map_err(canary::Failure::Index)?;
         let result = match selected.bytes(len) {
             Err((actual, capacity)) => Err(canary::Failure::Length { actual, capacity }),
@@ -94,17 +82,16 @@ impl<L: buffer::Canary> Canary<L> {
     }
 }
 
-pub struct Selection<'a, L: buffer::Canary> {
-    selected: native::raw::Selected<'a, L>,
-    producer: &'a mut buffers::Producer<L>,
+pub struct Selection<'a> {
+    selected: native::raw::Selected<'a, Receive>,
+    producer: &'a mut buffers::Producer,
 }
 
-impl<L: buffer::Canary> Selection<'_, L> {
-    pub fn bytes(&self, len: Length<L>) -> Result<&[u8], (Length<L>, Capacity<L>)> {
-        let count: bounded::raw::U32<0, { MAX as u32 }> = len.into();
+impl Selection<'_> {
+    pub fn bytes(&self, len: Length) -> Result<&[u8], (Length, NonZero<u32>)> {
         self.selected
-            .bytes(count.get())
-            .ok_or_else(|| (len, self.producer.layout().limit()))
+            .bytes(len.get())
+            .ok_or_else(|| (len, self.producer.layout.width.nonzero()))
     }
 
     pub fn release(self) {

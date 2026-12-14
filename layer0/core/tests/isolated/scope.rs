@@ -24,7 +24,7 @@ impl Entry for Policy {
 }
 
 #[test]
-fn rejects_worker() {
+fn deny_wrk() {
     let rejected = Join::scope(
         || {
             matches!(

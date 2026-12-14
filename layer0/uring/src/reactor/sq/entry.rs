@@ -1,3 +1,4 @@
+use dope_sys::io::reactor::submit::Slot;
 use std::{mem, ptr};
 
 use dope_sys::io::{reactor::complete, socket};
@@ -103,16 +104,12 @@ impl Entry {
         sq::Owned::new(self.with_token(token))
     }
 
-    pub(crate) fn bind<'a, T: complete::Token>(self, token: T) -> sq::Submit<'a, T> {
-        sq::Submit::new(self.with_token(token))
-    }
-
     pub(super) fn with_token<T: complete::Token>(mut self, token: T) -> Self {
         self.0.user_data = token.encode();
         self
     }
 
-    pub(crate) fn socket(slot: sq::Fixed, domain: socket::Domain) -> Self {
+    pub(crate) fn socket(slot: Slot, domain: socket::Domain) -> Self {
         let mut entry = Self::new(sockets::CREATE, sq::Descriptor::File(domain.raw()));
         let fields = entry.fields();
         fields.command.offset = (libc::SOCK_STREAM as u64).to_ne_bytes();
@@ -140,7 +137,7 @@ impl Entry {
         )
     }
 
-    pub(crate) fn recv_msg<const GROUP: u16>(datagram: sq::Fixed) -> Self {
+    pub(crate) fn recv_msg<const GROUP: u16>(datagram: Slot) -> Self {
         use crate::reactor::ring::ffi;
 
         let mut entry = Self::new(messages::RECEIVE, sq::Descriptor::Fixed(datagram))

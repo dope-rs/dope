@@ -23,7 +23,7 @@ use dope_test::harness::Executor;
 use dope_test::{harness::peer::Peer, reclaim::Reports};
 
 #[test]
-fn delivery_keeps_cause() {
+fn keep_cause() {
     keeps_cause::<receive::Delivery<receive::Borrowed, false, false>>();
     keeps_cause::<receive::Delivery<receive::Scoped, false, false>>();
 }

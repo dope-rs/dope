@@ -34,7 +34,7 @@ use dope_test::harness::{
 use dope_test::turn;
 
 #[test]
-fn payload_modes() {
+fn discard_both() {
     run::<receive::Delivery<receive::Borrowed, false, false>>();
     run::<receive::Delivery<receive::Retained, false, false>>();
 }
@@ -82,7 +82,7 @@ where
 }
 
 #[test]
-fn partial_prefix_finishes() {
+fn finish_part() {
     let expired = LocalGate::new();
     let expired = expired.handle();
     let close_at = Cell::new(None);

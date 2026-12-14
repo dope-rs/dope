@@ -34,7 +34,7 @@ type Route = KeyTag<23>;
 
 #[test]
 /// Linux-only pending creation; kqueue creates sockets synchronously.
-fn retries_creation_cancel() {
+fn retry_cancel() {
     if consts::OS != "linux" {
         return;
     }
@@ -134,7 +134,7 @@ fn retries_creation_cancel() {
 }
 
 #[test]
-fn oneshot_dial_failures() {
+fn fail_dial() {
     let interval = option::Period::try_from(Duration::from_secs(i32::MAX as u64))
         .expect("ABI-representable period");
     let invalid = option::Set::new(None, None, None, None, None, Some(interval), None);
@@ -200,7 +200,7 @@ fn oneshot_dial_failures() {
 }
 
 #[test]
-fn oneshot_rejects_outside() {
+fn deny_outside() {
     Executor((), settings::Config::for_profile::<Throughput>())
         .try_clean::<()>(|core, (), _| {
             let (_, driver, _) = core.split();

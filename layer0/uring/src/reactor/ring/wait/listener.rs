@@ -3,24 +3,23 @@ use dope_sys::{
     Errno,
     io::{
         fd::Fd,
-        reactor::{complete, submit::Control},
+        reactor::{
+            complete::{self, flags::Flow},
+            submit::{Control, Slot},
+        },
     },
-    memory::buffer,
     probe,
     probe::accept,
 };
-use o3::mem::slot;
 
 use crate::{
     Backend, Probe, ProbeFault, Ring,
     reactor::{
         op::sockets,
         ring::{
-            Stored,
-            teardown::Resources,
-            wait::{self, Range, recovery::Recovery},
+            Checked,
+            wait::{self, Range},
         },
-        sq,
     },
     sockets::probe::Loopback,
 };
@@ -33,12 +32,9 @@ pub(crate) struct Listener<T: complete::Token> {
 }
 
 impl<T: complete::Token> Listener<T> {
-    pub(in crate::reactor::ring) fn direct<P>(&mut self) -> Result<(), P>
+    pub(in crate::reactor::ring) fn verify<P>(&mut self) -> Result<(), P>
     where
-        P: Copy
-            + From<ProbeFault<T>>
-            + From<probe::Syscall<Probe, dope_sys::Errno>>
-            + From<accept::Check<Probe>>,
+        P: From<ProbeFault<T>> + From<probe::Syscall<Probe, Errno>> + From<accept::Check<Probe>>,
     {
         const {
             assert!(size_of::<Self>() == size_of::<(Ring<T>, Loopback, Range, owned::Occupied)>());
@@ -46,38 +42,61 @@ impl<T: complete::Token> Listener<T> {
                 align_of::<Self>() == align_of::<(Ring<T>, Loopback, Range, owned::Occupied)>()
             );
         }
-        let probe = Probe::DirectAccept;
+        self.check::<false, P>()?;
+        self.check::<true, P>()
+    }
+
+    fn check<const MULTI: bool, P>(&mut self) -> Result<(), P>
+    where
+        P: From<ProbeFault<T>> + From<probe::Syscall<Probe, Errno>> + From<accept::Check<Probe>>,
+    {
+        let probe = Accepted::<T, MULTI>::PROBE;
         let client = self
             .link
             .connect()
             .map_err(|error| probe::Syscall { probe, error })?;
-        let entry = sockets::accept::<false>(self.range.fixed()).user_data(probe.token::<T>());
-        let done = wait::run(&mut self.ring, &entry, probe)?;
+        let (active, done) = Accepted::<T, MULTI>::submit(&mut self.ring, self.file.slot())?;
         <Backend as Fd>::close::<Errno>(client).map_err(|error| probe::Syscall { probe, error })?;
         let result = done.success().map_err(ProbeFault::<T>::Check)?;
+        if MULTI && done.meta().flow() == Flow::Last {
+            return Err(accept::Check::Early(probe).into());
+        }
         let slot = self
             .range
             .accepted(result)
             .map_err(|cause| accept::Check::Outside { probe, cause })?;
-        self.close(slot, Probe::CloseDirectAccept).map_err(P::from)
+        active.finish(slot).map_err(P::from)
+    }
+}
+
+#[must_use = "a live accept canary must reach its terminal completion"]
+struct Accepted<'a, T, const MULTI: bool>(&'a mut Ring<T>);
+
+impl<'a, T: complete::Token, const MULTI: bool> Accepted<'a, T, MULTI> {
+    const PROBE: Probe = if MULTI {
+        Probe::DirectAcceptMultishot
+    } else {
+        Probe::DirectAccept
+    };
+
+    fn submit(ring: &'a mut Ring<T>, listener: Slot) -> Result<(Self, Checked<T>), ProbeFault<T>> {
+        let entry = sockets::accept::<MULTI>(listener).user_data(Self::PROBE.token::<T>());
+        let done = wait::run(ring, &entry, Self::PROBE)?;
+        Ok((Self(ring), done))
     }
 
-    pub(in crate::reactor::ring) fn close(
-        &mut self,
-        slot: sq::Fixed,
-        probe: Probe,
-    ) -> Result<(), ProbeFault<T>> {
+    fn finish(self, slot: Slot) -> Result<(), ProbeFault<T>> {
+        let probe = if MULTI {
+            wait::cancel(self.0, Self::PROBE)?
+                .canceled()
+                .map_err(ProbeFault::<T>::Check)?;
+            Probe::CloseDirectAcceptMultishot
+        } else {
+            Probe::CloseDirectAccept
+        };
         let entry = <Backend as Control>::close(slot, probe.token::<T>());
-        wait::run(&mut self.ring, &entry, probe)?
+        wait::run(self.0, &entry, probe)?
             .zero()
             .map_err(ProbeFault::<T>::Check)
-    }
-
-    pub(in crate::reactor::ring) fn fail<'p, L: buffer::Canary, P: Copy>(
-        self,
-        primary: P,
-        slot: slot::Vacant<'p, Resources<T, L, P>>,
-    ) -> Stored<'p, T, L, P> {
-        Recovery::file(self.ring, primary, self.file, slot)
     }
 }

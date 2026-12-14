@@ -14,14 +14,11 @@ use dope_core::{
     executor::{root::Runner as _, session},
     io::{fd::handles::Descriptor, socket::install::Install},
 };
-use dope_test::{
-    harness::Executor,
-    reclaim::Reports,
-    setup::{profile, support::Targets as _},
-};
+use dope_test::{harness::Executor, reclaim::Reports, setup::support::Targets as _};
 use o3::buffer::{self, Residency as _, raw::Freeze as _, storage::provided::raw::Paid};
 
 use crate::common::{
+    UDP_CFG,
     contract::reclaim::Canceled,
     driver::{
         Blocked, Native as _, Received,
@@ -32,13 +29,12 @@ use crate::common::{
 
 /// Releasing the final retained alias recycles its buffer while the second buffer remains live.
 #[test]
-fn account_recycles_owner() {
+fn reuse_owner() {
     type Pair = (crate::common::Part<2>, crate::common::Part<3>);
     type Domains = <Pair as settings::Resource>::Domains;
 
-    let config = settings::Config::for_profile::<profile::Datagram<2, 8>>();
-    let mut reports = Reports::new(config, [crate::common::FRAMEWORK]);
-    Executor((), config)
+    let mut reports = Reports::new(UDP_CFG, [crate::common::FRAMEWORK]);
+    Executor((), UDP_CFG)
         .try_run(&mut reports, |core, (a, b): &mut Domains, seed| {
             let (left, right) = seed.split();
             let copies = b[0].try_budget(3, right).expect("copy budget").any();
@@ -138,10 +134,9 @@ fn account_recycles_owner() {
 }
 
 #[test]
-fn accept_with_held_receive() {
+fn accept_busy() {
     type Accept = KeyTag<2, kind::Accept>;
-    let config = settings::Config::for_profile::<profile::Datagram<2, 8>>()
-        .with_files(settings::FileSlots::fixed::<1, 2>());
+    let config = UDP_CFG.with_files(settings::FileSlots::fixed::<1, 2>());
     let mut reports = Reports::new(config, [crate::common::FRAMEWORK]);
     Executor((), config)
         .try_run(&mut reports, |core, _: &mut (), _| {
@@ -217,10 +212,9 @@ fn accept_with_held_receive() {
 }
 
 #[test]
-fn dispatch_retains_blocker() {
-    let config = settings::Config::for_profile::<profile::Datagram<2, 8>>();
-    let mut reports = Reports::new(config, [crate::common::FRAMEWORK]);
-    Executor((), config)
+fn pin_blocker() {
+    let mut reports = Reports::new(UDP_CFG, [crate::common::FRAMEWORK]);
+    Executor((), UDP_CFG)
         .try_run(&mut reports, |core, _: &mut (), _| {
             let driver = core.driver();
             let (socket, address) = Install::bind_udp(

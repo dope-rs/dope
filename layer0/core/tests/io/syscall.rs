@@ -17,7 +17,7 @@ use dope_sys::{
 use dope_test::harness::{Native as _, support::file::Directory};
 
 #[test]
-fn preserves_file_ownership() {
+fn keep_file() {
     let temp = Directory::try_new("syscalls", Result::unwrap).expect("isolated directory");
     let bytes = [temp.as_ref().to_bytes(), b"/data\0"].concat();
     let path = CStr::from_bytes_with_nul(&bytes).expect("child path");
@@ -75,7 +75,7 @@ fn preserves_file_ownership() {
 }
 
 #[test]
-fn captures_before_call() {
+fn save_errno() {
     let closed = Backend::close_bad();
     let fd_fault = Backend::try_get();
     Backend::clear();
@@ -87,7 +87,7 @@ fn captures_before_call() {
 }
 
 #[test]
-fn unix_path_extent() {
+fn bound_path() {
     let offset = mem::offset_of!(libc::sockaddr_un, sun_path);
     let capacity = mem::size_of::<libc::sockaddr_un>() - offset;
     let maximum = capacity - usize::from(<Backend as addr::Source>::UNIX_TERMINATED);
@@ -102,7 +102,7 @@ fn unix_path_extent() {
 }
 
 #[test]
-fn pair_keeps_shutdown() {
+fn half_close() {
     let (left, right) = Backend::pair().expect("socket pair");
     for file in [left.as_fd(), right.as_fd()] {
         let flags = Backend::flags::<Cloexec>(file).expect("socket flags");
@@ -127,7 +127,7 @@ fn pair_keeps_shutdown() {
 }
 
 #[test]
-fn pipe_keeps_nonblocking() {
+fn keep_flags() {
     let (read, write) = Backend::nonblocking().expect("nonblocking pipe");
     for file in [read.as_fd(), write.as_fd()] {
         let flags = Backend::flags::<Cloexec>(file).expect("pipe flags");
@@ -157,7 +157,7 @@ fn pipe_keeps_nonblocking() {
 }
 
 #[test]
-fn datagram_plain() {
+fn send_udp() {
     let socket = Backend::datagram::<Errno>(socket::Domain::Inet4).expect("plain datagram socket");
     let flags = Backend::flags::<Cloexec>(socket.as_fd()).expect("socket flags");
     let status = Backend::flags::<Nonblock>(socket.as_fd()).expect("socket status");
@@ -187,7 +187,7 @@ fn datagram_plain() {
 }
 
 #[test]
-fn mkdir_keeps_failure() {
+fn fail_mkdir() {
     let temp = Directory::try_new("mkdir", Result::unwrap).expect("isolated directory");
     let bytes = [temp.as_ref().to_bytes(), b"/child\0"].concat();
     let path = CStr::from_bytes_with_nul(&bytes).expect("child path");
@@ -205,7 +205,7 @@ fn mkdir_keeps_failure() {
 }
 
 #[test]
-fn keeps_buffered_entries() {
+fn read_entries() {
     let temp = Directory::try_new("entries", Result::unwrap).expect("isolated directory");
     let data = temp.path().join("data");
     fs::write(&data, b"").expect("entry fixture");

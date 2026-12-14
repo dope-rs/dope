@@ -21,17 +21,19 @@ use rustls::{
     version,
 };
 
-fn transfer(from: &mut Connection, to: &mut Connection) -> Result<(), Error> {
-    native::input(to, &native::output(from)?)
+fn transfer(from: &mut Connection, to: &mut Connection, wire: &mut Vec<u8>) -> Result<(), Error> {
+    wire.clear();
+    native::append(from, wire)?;
+    native::input(to, wire)
 }
 
-fn pump(client: &mut Connection, server: &mut Connection) -> Result<(), Error> {
+fn pump(client: &mut Connection, server: &mut Connection, wire: &mut Vec<u8>) -> Result<(), Error> {
     for _ in 0..32 {
         if !client.wants_write() && !server.wants_write() {
             return Ok(());
         }
-        transfer(client, server)?;
-        transfer(server, client)?;
+        transfer(client, server, wire)?;
+        transfer(server, client, wire)?;
     }
     Err(Error::FlightLimit)
 }
@@ -64,12 +66,13 @@ fn try_half_closed() -> Result<HalfClosed, Error> {
         Connection::Client(ClientConnection::new(Arc::new(client), name()).map_err(Error::Tls)?);
     let mut server =
         Connection::Server(ServerConnection::new(Arc::new(server)).map_err(Error::Tls)?);
-    pump(&mut client, &mut server)?;
+    let mut wire = Vec::new();
+    pump(&mut client, &mut server, &mut wire)?;
     if client.is_handshaking() || server.is_handshaking() {
         return Err(Error::Handshake);
     }
     client.send_close_notify();
-    transfer(&mut client, &mut server)?;
+    transfer(&mut client, &mut server, &mut wire)?;
     if let Some(count) = NonZero::new(server.reader().read(&mut [0; 1]).map_err(Error::Io)?) {
         return Err(Error::Close(count));
     }
@@ -97,13 +100,13 @@ fn handshake(
         ClientConnection::new(Arc::new(config), name).expect("client opens before certificate use"),
     );
     let mut server = Connection::Server(ServerConnection::new(server.clone()).expect("server"));
-    pump(&mut client, &mut server)?;
+    pump(&mut client, &mut server, &mut Vec::new())?;
     assert!(!client.is_handshaking() && !server.is_handshaking());
     Ok(())
 }
 
 #[test]
-fn required_auth() {
+fn require_auth() {
     let identity = Identity::from_seed(&[1; 32]).expect("server key");
     let required = Identity::from_seed(&[2; 32]).expect("required client key");
     let other = Identity::from_seed(&[3; 32]).expect("other client key");
@@ -133,7 +136,7 @@ fn required_auth() {
 }
 
 #[test]
-fn supplied_time() {
+fn use_time() {
     let (roots, server) = Kind::trusted().expect("server identity");
     let server = Arc::new(server);
     let name = ServerName::try_from("host.local").expect("name");
@@ -149,7 +152,7 @@ fn supplied_time() {
 }
 
 #[test]
-fn close_keeps_reads() {
+fn keep_reads() {
     let (mut client, mut server) = try_half_closed().expect("native half-close");
     server.write_all(b"after close").expect("peer response");
     server.flush().expect("response output");

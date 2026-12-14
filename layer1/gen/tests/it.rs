@@ -8,7 +8,7 @@ pub enum r#Work {
 }
 
 #[test]
-fn generated_cycle() {
+fn runs_cycle() {
     let mut work = WorkGraph::new();
     assert_eq!(WorkGraph::SLOTS, 3);
     for expected in [

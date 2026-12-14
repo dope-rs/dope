@@ -3,7 +3,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use dope_quic::security::relay::{Key, Reject, Ticket};
 
 #[test]
-fn worker_key() {
+fn bind_wrk() {
     let key = Key::try_new().expect("worker entropy");
     let v4 = Ipv4Addr::new(192, 0, 2, 8);
     let v6 = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0x1234);

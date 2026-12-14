@@ -39,7 +39,7 @@ use {
 type Env = Bundle<Tcp, Identity, Profile<2000>>;
 
 #[test]
-fn impossible_send() {
+fn reject_send() {
     let listener = peer::TcpAcceptor::bind((net::Ipv4Addr::LOCALHOST, 0).into()).expect("listener");
     let address = listener.local_addr().expect("listener address");
     let state = LocalGate::new();
@@ -84,7 +84,7 @@ fn impossible_send() {
 }
 
 #[test]
-fn flight_flushes_input() {
+fn flush_input() {
     peer::AcceptScript::with(
         |listener| {
             let stream = listener.accept().expect("scripted peer");
@@ -154,7 +154,7 @@ fn close_send() {
 }
 
 #[test]
-fn send_policy() {
+fn apply_policy() {
     transmit::<true, true>();
     transmit::<false, false>();
     transmit::<false, true>();

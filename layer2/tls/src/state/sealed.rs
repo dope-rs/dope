@@ -7,8 +7,8 @@ use o3::{
 };
 
 use crate::{
-    Pooled, error, staging,
-    state::{buffers, staged},
+    Pooled, Span, error, staging,
+    state::staged,
     tls::{conn::Connection, roles},
 };
 
@@ -18,7 +18,7 @@ type Control<'a> = Result<slot::Vacant<'a, error::Error>, slot::Occupied<'a, err
 pub(crate) fn read<'out, 'd, B, R: roles::Protocol + 'd, ID: route::Identity + 'd>(
     state: &mut Connection<'d, R, ID>,
     bytes: &mut B,
-    recv: buffers::Reserve<'d>,
+    recv: Span<'d>,
     error: slot::Vacant<'out, error::Error>,
 ) -> (Option<Pooled<'d>>, Control<'out>)
 where

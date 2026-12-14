@@ -1,23 +1,19 @@
 use crate::conn::output::control;
 use crate::conn::output::delivery;
-use crate::conn::stream::event::queue::{self, readable};
+use crate::conn::stream::event::queue;
 use crate::conn::stream::resident::slot::store::recv::map::{
-    Handle, Held, Lane, Node, Row, Side, recycle, views,
+    Handle, Held, Lane, Node, Row, recycle, views,
 };
 use crate::conn::stream::resident::slot::store::recv::{self, state};
-use crate::conn::stream::resident::{
-    self,
-    slot::{plane, store},
-};
+use crate::conn::stream::resident::{self, slot::store};
 use crate::conn::stream::state::receive::credits::Flow;
 use crate::conn::stream::state::resident::{sides, table::Table};
 use crate::errors::{Code, detail};
 use crate::stream::Recv;
 use crate::wire::ranges::plan::{self, Plan};
 use crate::wire::{frame, stream, varint};
-use control::journal;
 use o3::depot::queue::indexed::keyed;
-use std::num::NonZero;
+use std::{num::NonZero, ops::ControlFlow};
 
 pub(in crate::conn) struct Resolved<'map, B: Recv> {
     pub(super) entry: keyed::View<'map, Row<B>, Node<B>, Lane<B>>,
@@ -50,13 +46,12 @@ pub(in crate::conn) enum Slot<'map, B: Recv> {
 }
 
 pub(in crate::conn) struct Occupied<'map, B: Recv> {
-    pub(in crate::conn::stream) entry:
-        store::Occupied<'map, Side, recv::Entry<B>, Option<readable::Handle>, plane::HeadOnly>,
+    pub(in crate::conn::stream) entry: store::Occupied<'map, recv::Entry<B>>,
 }
 
 impl<'map, B: Recv> Occupied<'map, B> {
     fn row(&mut self) -> &mut Row<B> {
-        self.entry.owner.storage.row_mut(self.entry.node)
+        self.entry.owner.row_mut(self.entry.node)
     }
 
     pub(in crate::conn::stream) fn state(&self) -> &recv::State {
@@ -69,7 +64,7 @@ impl<'map, B: Recv> Occupied<'map, B> {
 
     pub(in crate::conn) fn borrow(&mut self) -> views::Write<'_, B> {
         let index = self.entry.index();
-        let Some(row) = self.entry.owner.storage.nodes.write(index) else {
+        let Some(row) = self.entry.owner.nodes.write(index) else {
             unreachable!("row")
         };
         views::Write { row }
@@ -88,7 +83,8 @@ impl<'map, B: Recv> Occupied<'map, B> {
         });
         let eof = self.entry.get().state.is_eof();
         let retired = if held.is_none() && eof {
-            self.finish(varint::VarInt::ZERO, 0, control, registry, events)
+            self.finish::<false>(varint::VarInt::ZERO, 0, control, registry, events)
+                .break_value()
         } else {
             None
         };
@@ -108,53 +104,48 @@ impl<'map, B: Recv> Occupied<'map, B> {
     /// Outstanding receive capabilities use this terminal tombstone until the
     /// final capability returns its credit.
     pub(in crate::conn) fn retain(mut self, ctrl: &mut control::State) {
-        self.entry.get_mut().state.retire(ctrl);
+        self.entry
+            .get_mut()
+            .state
+            .replace(ctrl, state::Signal::Limit(None));
         self.borrow().clear();
         self.entry.set_active(false);
     }
 
-    pub(in crate::conn) fn finish(
+    pub(in crate::conn) fn finish<const EOF: bool>(
         mut self,
         base: varint::VarInt,
         free: u64,
         ctrl: &mut control::State,
         table: &mut Table,
         events: &mut queue::Pending,
-    ) -> Option<stream::Id> {
+    ) -> ControlFlow<stream::Id, bool> {
         let id = self.id();
         let handle = Handle::from_storage(self.entry.handle());
         let stream = &mut self.entry.get_mut().state;
-        let limit = NonZero::new(free).and_then(|free| stream.credit.release(base, free));
+        let grow =
+            NonZero::new(free).is_some_and(|free| stream.credit.release(base, free).is_continue());
         let reset = stream.is_reset();
-        let done = reset || stream.is_eof();
-        let credit = match limit {
-            None => false,
-            Some(_) if done || !stream.stop_sending.is_empty() => false,
-            Some(limit) => match ctrl.storage.revise(
-                &mut stream.max_stream_data,
-                delivery::Control::MaxStreamData(id, handle, limit),
-            ) {
-                Ok(()) => false,
-                Err(journal::Error::Vacant | journal::Error::Revision(_)) => {
-                    stream.mark_credit();
-                    true
-                }
-            },
-        };
-        if done {
-            match self.try_reclaim() {
-                Ok(reclaim) => {
-                    reclaim.remove(table, ctrl, (!reset).then_some(events));
-                    Some(id)
-                }
-                Err(_) => None,
+        let eof = (!reset || EOF) && stream.is_eof();
+        if reset || eof {
+            if let Ok(reclaim) = self.try_reclaim() {
+                reclaim.remove(table, ctrl, (!reset).then_some(events));
+                return ControlFlow::Break(id);
             }
-        } else {
-            if credit {
-                self.entry.set_active(true);
-            }
-            None
+        } else if grow
+            && let state::Signal::Limit(owner) = &mut stream.signal
+            && (owner.is_none()
+                || ctrl
+                    .storage
+                    .revise(
+                        owner,
+                        delivery::Control::MaxStreamData(id, handle, stream.credit.desired(base)),
+                    )
+                    .is_err())
+        {
+            self.entry.set_active(true);
         }
+        ControlFlow::Continue(eof)
     }
 }
 
@@ -212,9 +203,7 @@ impl<B: Recv> Attached<'_, B> {
         if state.is_reset() {
             return;
         }
-        ctrl.storage.remove(&mut state.max_stream_data);
-        state.clear_credit();
-        state.stop_sending.defer(ctrl, code);
+        state.replace(ctrl, state::Signal::Stop(code));
         self.slot.entry.set_active(true);
     }
 

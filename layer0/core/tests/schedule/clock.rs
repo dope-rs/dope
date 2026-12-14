@@ -4,7 +4,7 @@ use dope_test::setup::Clock;
 use o3::base::time::Positive;
 
 #[test]
-fn duration_overflow() {
+fn check_sum() {
     Clock::run(|scope| {
         let now = scope.now();
         let seconds = Positive::from_secs::<{ u64::MAX }>();

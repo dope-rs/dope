@@ -14,9 +14,9 @@ use std::ops::ControlFlow;
 use std::time::Duration;
 
 #[test]
-fn held_defers_credit() -> Result<(), runtime::Error> {
+fn defer_grant() -> Result<(), runtime::Error> {
     let config = Config::new(5, 1 << 20, 8, 8);
-    gso::Pair::try_run(
+    gso::try_run(
         config.try_build().expect("server options"),
         config.try_build().expect("client options"),
         Duration::from_secs(5),
@@ -68,9 +68,9 @@ fn held_defers_credit() -> Result<(), runtime::Error> {
 }
 
 #[test]
-fn split_credit_order() -> Result<(), runtime::Error> {
+fn order_split() -> Result<(), runtime::Error> {
     let config = Config::new(10, 10, 8, 1);
-    gso::Pair::try_run(
+    gso::try_run(
         config.try_build().expect("server options"),
         config.try_build().expect("client options"),
         Duration::from_secs(5),
@@ -159,9 +159,9 @@ fn split_credit_order() -> Result<(), runtime::Error> {
 }
 
 #[test]
-fn connection_credit_moves() -> Result<(), runtime::Error> {
+fn shift_credit() -> Result<(), runtime::Error> {
     let config = Config::new(5, 5, 8, 2);
-    gso::Pair::try_run(
+    gso::try_run(
         config.try_build().expect("server options"),
         config.try_build().expect("client options"),
         Duration::from_secs(5),
@@ -262,9 +262,9 @@ fn connection_credit_moves() -> Result<(), runtime::Error> {
 }
 
 #[test]
-fn reset_waits_for_credit() -> Result<(), runtime::Error> {
+fn wait_reset() -> Result<(), runtime::Error> {
     let config = Config::new(5, 5, 8, 1);
-    gso::Pair::try_run(
+    gso::try_run(
         config.try_build().expect("server options"),
         config.try_build().expect("client options"),
         Duration::from_secs(5),

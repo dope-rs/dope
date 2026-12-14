@@ -12,7 +12,7 @@ use rustls::ServerConnection;
 use std::sync::Arc;
 
 #[test]
-fn failed_binding_retries() {
+fn retry_bind() {
     let limits = common::limits::<1>();
     let pool = Tls::try_storage(limits.connections).expect("one session slot");
     let config = Arc::new(

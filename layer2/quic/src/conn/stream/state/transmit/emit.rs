@@ -47,8 +47,7 @@ where
         let params = peer.transport_params.as_ref();
         let effects = &mut peer.reconcile;
         let id = target.into();
-        let local = state.local();
-        let stream = streams::Relative::new(id, local);
+        let stream = streams::Relative::new(id, state.local());
         let registry = match target.select(&mut state.resident) {
             Ok(row) => row,
             Err(error) => break 'failed Some(error.into()),
@@ -65,7 +64,7 @@ where
         let mut storage = MaybeUninit::uninit();
         let demand;
         let (cause, plan) = 'admit: {
-            if state.closed.is_send_done(id, local) {
+            if state.closed.is_send_done(stream) {
                 break 'admit (admit::Cause::PeerRetired, None);
             }
             demand = match owner.demand(slot::Vacant::new(&mut storage)) {

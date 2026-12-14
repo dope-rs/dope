@@ -2,7 +2,7 @@ use crate::assert_live;
 use crate::common::suite::drive::{Step, WAIT, once, until, wait_for};
 use crate::common::{
     peer,
-    receive::copied::{App, Capture},
+    receive::copied::Capture,
     recovery,
     retry::{BIND, ENDPOINT, Events},
     runtime::gso,
@@ -33,7 +33,7 @@ use o3::buffer::Residency as _;
 use std::{num::NonZero, time::Duration};
 
 #[test]
-fn moves_received_owner() {
+fn move_owner() {
     let params = param::Set::builder()
         .idle_ms(30_000)
         .initial_data(4096)
@@ -75,7 +75,7 @@ fn moves_received_owner() {
             };
             let remote = server.local_addr();
             PROPAGATE
-                .run(core, App { server, client }, TIMEOUT, |app| {
+                .run(core, crate::NativePair { server, client }, TIMEOUT, |app| {
                     let client = once(app, bound, WAIT, |Step(mut peers, step)| {
                         peers
                             .client

@@ -37,7 +37,7 @@ enum Fault {
 }
 
 #[test]
-fn protection_failures() {
+fn reject_keys() {
     for (fault, suite) in [
         (
             Fault::Dimensions(15, 16),

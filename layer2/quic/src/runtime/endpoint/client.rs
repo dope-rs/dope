@@ -48,10 +48,9 @@ impl<const ID: u8, R: receive::Policy, S: routing::Socket> Plan<ID, R, S> {
         M::Mode:
             Mode<'d, ID, Random = <Owned<routing::Plain, id::Driver<'d>> as Mode<'d, ID>>::Random>,
     {
-        let routing::Parts(source, route) = self.bind.into_parts();
-        let socket = self
-            .endpoint
-            .open::<H, M, _>(source, driver, route, None, (seed, domains))?;
+        let socket =
+            self.endpoint
+                .open::<H, M, _>(self.bind.into_parts(), driver, None, (seed, domains))?;
         Ok(endpoint::Endpoint::new(
             socket,
             events,
@@ -72,11 +71,9 @@ impl<const ID: u8, R: receive::Policy, S: routing::Socket> Plan<ID, R, S> {
         H: handler::Handler<'d, ID, R::Buffer<'d>, id::Driver<'d>>,
         A: app::Driver<'d, H, ID, R::Buffer<'d>>,
     {
-        let routing::Parts(source, route) = self.bind.into_parts();
         let socket = self.endpoint.open::<H, owner::Owned<S::Route>, _>(
-            source,
+            self.bind.into_parts(),
             driver,
-            route,
             None,
             (seed, domains),
         )?;

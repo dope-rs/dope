@@ -15,10 +15,10 @@ use o3::buffer::write::Sink as _;
 use std::time::Duration;
 
 #[test]
-fn reuses_readable() {
+fn rearm_reads() {
     for recurs in [false, true] {
         let config = Config::default();
-        gso::Pair::try_run(
+        gso::try_run(
             config.try_build().expect("server options"),
             config.try_build().expect("client options"),
             Duration::from_secs(5),
@@ -72,7 +72,7 @@ false
 }
 
 #[test]
-fn repeated_ack_and_gaps() {
+fn repeat_ack() {
     for gap in [false, true] {
         relay::Events::try_run::<receive::Adaptive>(
             Config::default().try_build().expect("server options"),

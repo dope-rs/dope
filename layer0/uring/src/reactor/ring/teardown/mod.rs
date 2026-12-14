@@ -1,11 +1,10 @@
 use dope_sys::{
     io::{Close, reactor::complete},
     kernel,
-    memory::{self, Failure as _, buffer, buffer::provided},
+    memory::{self, Failure as _},
     ring::{create, map::Unmap as _},
 };
 use o3::mem::slot;
-use std::marker::PhantomData;
 
 use crate::{
     BufferBuild, Fault, Primary, Ring, error,
@@ -18,13 +17,13 @@ use crate::{
 
 mod sealed;
 
-pub struct Resources<T: complete::Token, L: buffer::Canary, P>(State<T, L, P>);
+pub struct Resources<T: complete::Token, P>(State<T, P>);
 
-pub(crate) struct Build<T, L, P>(Result<P, Pending<T, P>>, PhantomData<fn(L) -> L>);
+pub(crate) struct Build<T, P>(Result<P, Pending<T, P>>);
 
-enum State<T: complete::Token, L: buffer::Canary, P> {
+enum State<T: complete::Token, P> {
     Ring(ring::Cleanup),
-    Probe(Recovery<T, L, P>),
+    Probe(Recovery<T, P>),
     Unbound(Pending<T, P>),
     Bound {
         pending: Pending<T, P>,
@@ -49,12 +48,12 @@ struct Closed<T, P> {
     buffers: Option<mappings::Region>,
 }
 
-impl<T: complete::Token, L: buffer::Canary, P> Resources<T, L, P> {
+impl<T: complete::Token, P> Resources<T, P> {
     pub fn close_ring<'p>(
         ring: Ring<T>,
         primary: P,
         slot: slot::Vacant<'p, Self>,
-    ) -> Stored<'p, T, L, P> {
+    ) -> Stored<'p, T, P> {
         match ring.try_close() {
             Ok(()) => Ok(primary),
             Err(current) => Err(slot.insert(Self::raw(primary, current))),
@@ -70,25 +69,20 @@ impl<T: complete::Token, L: buffer::Canary, P> Resources<T, L, P> {
     }
 }
 
-impl<T: complete::Token, L: buffer::Canary, P> From<ring::Cleanup> for Resources<T, L, P> {
+impl<T: complete::Token, P> From<ring::Cleanup> for Resources<T, P> {
     fn from(state: ring::Cleanup) -> Self {
         Self(State::Ring(state))
     }
 }
 
-impl<T: complete::Token, L: buffer::Canary, P> From<Recovery<T, L, P>> for Resources<T, L, P> {
-    fn from(state: Recovery<T, L, P>) -> Self {
+impl<T: complete::Token, P> From<Recovery<T, P>> for Resources<T, P> {
+    fn from(state: Recovery<T, P>) -> Self {
         Self(State::Probe(state))
     }
 }
 
-impl<T: complete::Token, L: buffer::Canary, P: Copy + From<Primary> + From<memory::Error>>
-    Resources<T, L, P>
-{
-    pub(crate) fn open<F: provided::Failure<Cleanup = cleanup::Cleanup>>(
-        ring: Ring<T>,
-        fault: F,
-    ) -> Build<T, L, P> {
+impl<T: complete::Token, P: Copy + From<Primary> + From<memory::Error>> Resources<T, P> {
+    pub(crate) fn open(ring: Ring<T>, fault: cleanup::Create) -> Build<T, P> {
         let (error, cleanup) = fault.into_parts();
         let primary = P::from(error);
         let ring = ring.into_release(());
@@ -99,15 +93,15 @@ impl<T: complete::Token, L: buffer::Canary, P: Copy + From<Primary> + From<memor
             })),
             None => Pending::close_raw(ring, primary),
         };
-        Build(result, PhantomData)
+        Build(result)
     }
 
     pub fn canary<'p>(
         ring: Ring<T>,
         primary: P,
-        buffers: Canary<L>,
+        buffers: Canary,
         slot: slot::Vacant<'p, Self>,
-    ) -> Stored<'p, T, L, P> {
+    ) -> Stored<'p, T, P> {
         match cleanup::Pending::from(buffers).try_close() {
             Ok(()) => Self::close_ring(ring, primary, slot),
             Err(cleanup) => Err(slot.insert(Self::unmap(ring, primary, cleanup))),
@@ -124,8 +118,8 @@ impl<T: complete::Token, L: buffer::Canary, P: Copy + From<Primary> + From<memor
     pub(crate) fn provided(
         cause: kernel::Errno<error::Register<22>>,
         ring: Ring<T>,
-        buffers: buffers::Producer<L>,
-    ) -> Build<T, L, P> {
+        buffers: buffers::Producer,
+    ) -> Build<T, P> {
         let buffers = buffers.into_region();
         let primary = Primary::Provided(cause).into();
         let result = match ring.try_close() {
@@ -136,26 +130,24 @@ impl<T: complete::Token, L: buffer::Canary, P: Copy + From<Primary> + From<memor
                 buffers: Some(buffers),
             })),
         };
-        Build(result, PhantomData)
+        Build(result)
     }
 }
 
-impl<T: complete::Token, L: buffer::Canary, P: Copy + From<Primary> + From<memory::Error>>
-    Build<T, L, P>
-{
+impl<T: complete::Token, P: Copy + From<Primary> + From<memory::Error>> Build<T, P> {
     pub(crate) fn into_result<'p>(
         self,
-        slot: slot::Vacant<'p, Resources<T, L, P>>,
-    ) -> Stored<'p, T, L, P> {
+        slot: slot::Vacant<'p, Resources<T, P>>,
+    ) -> Stored<'p, T, P> {
         self.0
             .map_err(|pending| slot.insert(Resources(State::Unbound(pending))))
     }
 
     pub(crate) fn close<'p>(
         self,
-        context: buffers::Context<L>,
-        slot: slot::Vacant<'p, Resources<T, L, P>>,
-    ) -> Stored<'p, T, L, P> {
+        context: buffers::Context,
+        slot: slot::Vacant<'p, Resources<T, P>>,
+    ) -> Stored<'p, T, P> {
         let context = context.into_region();
         match self.0 {
             Ok(primary) => close_buffers(primary, context.try_close()).map_err(|buffers| {

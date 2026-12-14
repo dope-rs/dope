@@ -227,7 +227,7 @@ impl<'e, 'd, ID: Identity, C: Capture> Offer<'e, 'd, ID, C> for &'e mut C::Scrat
     {
         let fd = source.accept(ready.output())?;
         let storage: &'p C::Scratch = ready;
-        Ok(C::decode(fd, storage.view()))
+        Ok((fd, C::decode(storage.view())))
     }
 
     fn bind<'p, B>(

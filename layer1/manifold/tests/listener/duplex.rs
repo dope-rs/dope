@@ -30,7 +30,7 @@ use dope_test::{
 };
 
 #[test]
-fn send_replays_receive() {
+fn replay_input() {
     for direct in [0, 1] {
         let setting = option::Buffer::try_from(1024_usize);
         let setting = setting.expect("socket buffer size");
@@ -108,14 +108,14 @@ fn send_replays_receive() {
 }
 
 #[test]
-fn drain_keeps_receive() {
+fn drain_input() {
     for gate in [true, false] {
         receive_gated::<true>(gate);
     }
 }
 
 #[test]
-fn gated_receive_keeps_send() {
+fn keep_send() {
     receive_gated::<false>(true);
 }
 
@@ -194,7 +194,7 @@ fn receive_gated<const DRAIN: bool>(gate: bool) {
 }
 
 #[test]
-fn reservation_tracks_send() {
+fn reserve_send() {
     let setting = option::Buffer::try_from(1024_usize).expect("socket buffer size");
     let first = Gate::new();
     let second = Gate::new();

@@ -1,4 +1,4 @@
-use std::{marker, mem};
+use std::{convert::Infallible, marker, mem};
 
 use crate::client::{
     app::connect,
@@ -91,8 +91,8 @@ pub(crate) enum Transition {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Connection<R = ()> {
-    Applied(R),
+pub enum Connection<E = Infallible> {
+    Failed(E),
     Stale,
     Disabled,
     Retired,
@@ -165,7 +165,7 @@ where
         &mut self,
         key: Id<'d, ID>,
         token: &region::Token<region::Identity<'d, 1>>,
-    ) -> Result<Connection<Self::Target>, Self::Error>;
+    ) -> Result<Self::Target, Connection<Self::Error>>;
 
     fn activation<'source>(
         &'source self,

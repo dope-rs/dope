@@ -16,7 +16,7 @@ use o3::buffer::pool::{Growing, GrowingError};
 use rustls::ServerConnection;
 
 #[test]
-fn rejects_staged_overflow() {
+fn cap_staged() {
     assert!(matches!(
         layout::Staged::try_from(usize::MAX),
         Err(layout::Error::Staged { actual: usize::MAX, maximum })
@@ -25,7 +25,7 @@ fn rejects_staged_overflow() {
 }
 
 #[test]
-fn rejects_warm_over_cap() {
+fn cap_warm() {
     let warm = NonZero::<u32>::MIN.saturating_add(2);
     let config = Identity::from_seed(&[3; 32])
         .expect("server identity")

@@ -4,13 +4,13 @@ mod expiry;
 mod restore;
 
 #[test]
-fn signal_restore() {
-    Child::try_main::<restore::Policy>("isolated::signal_restore").expect("isolated process");
+fn restore_mask() {
+    Child::try_main::<restore::Policy>("isolated::restore_mask").expect("isolated process");
 }
 
 #[test]
-fn expiry_kills_owner() {
-    if Child::try_watchdog("isolated::expiry_kills_owner").expect("watchdog") {
+fn kills_owner() {
+    if Child::try_watchdog("isolated::kills_owner").expect("watchdog") {
         expiry::run();
     }
 }

@@ -1,3 +1,4 @@
+use crate::client::attempt::Retire;
 use dope_core::dope_sys::io::reactor::event::Report;
 use std::pin;
 
@@ -12,13 +13,13 @@ use dope_net::{Transport, link::egress::data};
 use crate::{
     app::env,
     client::{
-        app, attempt,
+        app,
         close::{LocalOrigin, Reason},
         conn::engine::{
             self, liveness,
             ops::close::{Finalize, sealed::close_entry},
         },
-        side::{self, mode::Mode, registry},
+        side::{self, registry},
     },
     network::conn::{oneshot, pool::recv::storage::Row},
     network::wire,
@@ -54,7 +55,7 @@ impl<'w, 'd, ID: Identity + 'd, A, S, E, F> Drain<'d>
     for Instance<'w, 'd, ID, A, S, E, side::Disabled, F>
 where
     A: app::Application<'w, 'd, E::Wire, ID>,
-    S: attempt::Retire<'d, E::Transport, ID>
+    S: Retire<'d, E::Transport, ID>
         + Finalize<'w, 'd, engine::Bundle<ID, A, S, E, side::Disabled, F>>,
     E: env::Spec,
     E::Wire: wire::Spec + 'd,
@@ -72,14 +73,8 @@ where
             let Some(permit) = turn.reborrow().maint().lease() else {
                 return;
             };
-            let step = {
-                let this = self.as_mut().project();
-                this.peers
-                    .state
-                    .shutdown
-                    .next_lane(this.peers.links.pool.slab.capacity())
-            };
-            let Some(step) = step else {
+            let peers = self.as_mut().project().peers;
+            let Some(step) = peers.state.shutdown.next_lane(peers.links.primary) else {
                 return;
             };
             let _ = permit.into_parts();
@@ -95,7 +90,7 @@ impl<'r, 'w, 'd, ID: Identity + 'd, A, S, E, I, F> Drain<'d>
     for Instance<'w, 'd, ID, A, S, E, side::Enabled<&'r registry::Table<'d, I, ID>>, F>
 where
     A: app::Application<'w, 'd, E::Wire, ID>,
-    S: attempt::Retire<'d, E::Transport, ID>
+    S: Retire<'d, E::Transport, ID>
         + Finalize<
             'w,
             'd,
@@ -122,33 +117,18 @@ where
             let Some(permit) = turn.reborrow().maint().lease() else {
                 return;
             };
-            let lane = {
-                let this = self.as_mut().project();
-                let queue = this.peers.state.side.registry.pending().intake();
-                let Some(plan) = this
-                    .peers
-                    .state
-                    .shutdown
-                    .plan(queue, this.peers.links.primary.into())
-                else {
-                    return;
-                };
-                match plan {
-                    state::Plan::Intake(cursor) => match this.peers.state.side.registry.reject() {
-                        registry::Rejection::Settled => {
-                            cursor.intake();
-                            let _ = permit.into_parts();
-                            continue;
-                        }
-                        registry::Rejection::Empty => return,
-                    },
-                    state::Plan::Lane(cursor, lane, next) => {
-                        cursor.advance(next);
-                        lane
-                    }
-                }
+            let peers = self.as_mut().project().peers;
+            let Some(step) = peers
+                .state
+                .shutdown
+                .step(peers.state.side.registry, peers.links.primary)
+            else {
+                return;
             };
             let _ = permit.into_parts();
+            let state::Step::Lane(lane) = step else {
+                continue;
+            };
             retire(self.as_mut(), lane, turn.reborrow(), driver);
             let this = self.as_mut().project();
             let mut cursor = lane.index().get();
@@ -176,8 +156,8 @@ fn retire<'w, 'd: 'w, ID, N, S, E, X, F>(
     E: env::Spec,
     E::Wire: wire::Spec + 'd,
     N: app::Application<'w, 'd, E::Wire, ID>,
-    S: attempt::Retire<'d, E::Transport, ID> + Finalize<'w, 'd, engine::Bundle<ID, N, S, E, X, F>>,
-    X: Mode<'d, ID> + liveness::Schedule<'d, ID, <E::Transport as Transport>::Prepared>,
+    S: Retire<'d, E::Transport, ID> + Finalize<'w, 'd, engine::Bundle<ID, N, S, E, X, F>>,
+    X: liveness::Schedule<'d, ID, <E::Transport as Transport>::Prepared>,
 {
     let this = machine.project();
     let pool = &mut this.peers.links.pool;

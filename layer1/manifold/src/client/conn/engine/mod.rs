@@ -59,12 +59,12 @@ impl<'w, 'd: 'w, P: Spec<'w, 'd>> Control<'_, 'w, 'd, P> {
         conn: conn::Id<'d, P::Id>,
     ) -> Active<'d, &mut <P::App as app::Application<'w, 'd, P::Wire, P::Id>>::ConnState> {
         let links = &mut self.0.links;
-        let ((native, _), (_, phase)) = links.pool.slab.access().get(conn.key().parts())?;
+        let ((native, _), (_, phase)) = links.pool.slab.get_mut(conn.target().parts())?;
         Some((phase.as_mut()?.as_mut(), native.wake_target()))
     }
 
     pub fn try_wake(&self, conn: conn::Id<'d, P::Id>) -> Result<(), conn::Id<'d, P::Id>> {
-        let Some(((native, _), _)) = self.0.links.pool.slab.get(conn.key().parts()) else {
+        let Some(((native, _), _)) = self.0.links.pool.slab.get(conn.target().parts()) else {
             return Err(conn);
         };
         native.wake_target().wake();

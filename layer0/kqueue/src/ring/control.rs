@@ -1,17 +1,10 @@
-use crate::{reactor::ready::Poll as _, table::Files as _};
 use dope_sys::{
     Errno,
     engine::Local,
     io::{
-        reactor::{
-            Full,
-            complete::{self, Queue as _},
-            ready::Fault,
-            submit,
-        },
+        reactor::{Full, complete, ready::Fault, submit},
         socket::{How, Socket as _},
     },
-    memory::buffer,
     table::closed::File,
 };
 use o3::base::marker::ThreadBound;
@@ -19,7 +12,7 @@ use std::{os::fd::RawFd, task};
 
 use crate::{
     Backend,
-    ring::{Poll, Ring, Slot, event::Event, queue::post},
+    ring::{Ring, Slot, event::Event, queue::post},
 };
 
 enum Action {
@@ -45,9 +38,7 @@ impl<T> Entry<T> {
 }
 
 impl submit::Control for Backend {
-    type Target = Slot;
     type Owned<T: complete::Token> = Entry<T>;
-    type Poll<'a, T: complete::Token> = Poll<'a, T>;
 
     fn nop<T: complete::Token>(token: T) -> Entry<T> {
         Entry::new(Action::Nop, token)
@@ -62,8 +53,8 @@ impl submit::Control for Backend {
     }
 }
 
-pub(super) fn submit<T: complete::Token, L: buffer::Receive, const N: usize>(
-    ring: &mut Ring<T, L>,
+pub(super) fn submit<T: complete::Token, const N: usize>(
+    ring: &mut Ring<T>,
     entries: &[Entry<T>; N],
 ) -> Result<(), Full> {
     let Ring { state, pending } = ring;
@@ -94,7 +85,7 @@ pub(super) fn submit<T: complete::Token, L: buffer::Receive, const N: usize>(
             },
             Action::Close(slot) => {
                 if let Some(fd) = state.files.raw(slot) {
-                    detach::<false, _, _>(state, pending, fd);
+                    detach::<false, _>(state, pending, fd);
                 }
                 match state.files.close(slot) {
                     File::Closed(result) => result,
@@ -110,12 +101,12 @@ pub(super) fn submit<T: complete::Token, L: buffer::Receive, const N: usize>(
     Ok(())
 }
 
-fn armed<T, L>(state: &crate::reactor::State<T, L>, fd: RawFd) -> usize {
+fn armed<T>(state: &crate::reactor::State<T>, fd: RawFd) -> usize {
     usize::from(state.reads.has_fd(fd)) + usize::from(state.retries.has_fd(fd))
 }
 
-fn detach<const SOLO: bool, T: complete::Token, L: buffer::Receive>(
-    state: &mut crate::reactor::State<T, L>,
+fn detach<const SOLO: bool, T: complete::Token>(
+    state: &mut crate::reactor::State<T>,
     pending: &mut super::Done<T>,
     fd: RawFd,
 ) {
@@ -139,8 +130,8 @@ fn detach<const SOLO: bool, T: complete::Token, L: buffer::Receive>(
     }
 }
 
-pub(super) fn retire<T: complete::Token, L: buffer::Receive>(
-    ring: &mut Ring<T, L>,
+pub(super) fn retire<T: complete::Token>(
+    ring: &mut Ring<T>,
     slot: Slot,
 ) -> Result<task::Poll<Option<Errno>>, Fault> {
     let Ring { state, pending } = ring;
@@ -150,7 +141,7 @@ pub(super) fn retire<T: complete::Token, L: buffer::Receive>(
         if space < 2 && space < armed(state, fd) {
             return Ok(task::Poll::Pending);
         }
-        detach::<true, _, _>(state, pending, fd);
+        detach::<true, _>(state, pending, fd);
         state.poll.check()?;
     }
     match state.files.close(slot) {

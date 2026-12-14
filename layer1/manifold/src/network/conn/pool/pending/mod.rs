@@ -7,10 +7,7 @@ use crate::network::{
     wire,
 };
 use dope_core::driver::{
-    route::{
-        Identity, KeyTag,
-        table::{self, conn},
-    },
+    route::{Identity, KeyTag},
     schedule::maint,
 };
 use node::{Node, State};
@@ -21,8 +18,6 @@ pub(super) mod node;
 pub(crate) struct Queue<'d, ID: Identity> {
     nodes: Shared<'d, ID, pool::Pending<'d, ID>>,
     topology: cell::Cell<Option<Chain<'d, ID>>>,
-    draining: cell::Cell<bool>,
-    claimed: cell::Cell<Option<pool::Physical<'d, ID>>>,
     capacity_claim: cell::Cell<Option<pool::Physical<'d, ID>>>,
 }
 
@@ -32,6 +27,8 @@ struct Chain<'d, ID: Identity> {
     tail: pool::Physical<'d, ID>,
 }
 
+pub(crate) struct Batch<'d, ID: Identity>(Chain<'d, ID>);
+
 #[derive(Clone, Copy)]
 /// Wakes the occupied slot for the duration of its loan.
 pub struct Handle<'a, 'd, ID: Identity = KeyTag<0>> {
@@ -40,19 +37,10 @@ pub struct Handle<'a, 'd, ID: Identity = KeyTag<0>> {
 }
 
 impl<'d, ID: Identity> Queue<'d, ID> {
-    pub(super) fn claimed(&self, capacity: conn::Capacity) -> Option<pool::Physical<'d, ID>> {
-        let head = self.claimed.get()?;
-        table::Capacity::from(capacity)
-            .contains(head.position().into_index().into())
-            .then_some(head)
-    }
-
     pub(super) fn new(nodes: Shared<'d, ID, pool::Pending<'d, ID>>) -> Self {
         Self {
             nodes,
             topology: cell::Cell::new(None),
-            draining: cell::Cell::new(false),
-            claimed: cell::Cell::new(None),
             capacity_claim: cell::Cell::new(None),
         }
     }
@@ -72,12 +60,18 @@ impl<'d, ID: Identity> Queue<'d, ID> {
         }
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.topology.get().is_none() && !self.draining.get()
+    pub(super) fn is_empty(&self) -> bool {
+        self.topology.get().is_none()
     }
 
-    pub(crate) fn has_waiting(&self) -> bool {
-        !self.nodes.is_empty()
+    pub(super) fn can_wake<W: wire::Spec + 'd>(&self, runtime: &W::Runtime<'_, 'd, ID>) -> bool {
+        !self.nodes.is_empty() && W::has_capacity(runtime)
+    }
+
+    pub(super) fn take(&self) -> Option<Batch<'d, ID>> {
+        let chain = self.topology.get()?;
+        self.topology.set(None);
+        Some(Batch(chain))
     }
 
     pub(crate) fn release_send(&self) {
@@ -162,7 +156,7 @@ impl<ID: Identity> Handle<'_, '_, ID> {
 }
 
 const _: () = {
-    assert!(mem::size_of::<Queue<'static, KeyTag<0>>>() == 6 * mem::size_of::<u64>());
+    assert!(mem::size_of::<Queue<'static, KeyTag<0>>>() == 5 * mem::size_of::<u64>());
     assert!(mem::size_of::<Handle<'static, 'static, KeyTag<0>>>() == 2 * mem::size_of::<usize>());
 };
 
@@ -174,6 +168,7 @@ where
 {
     queue: &'a Queue<'d, ID>,
     topology: Option<Chain<'d, ID>>,
+    claimed: Option<(pool::Physical<'d, ID>, &'a Node<'d, ID>)>,
     slab: &'a mut pool::Resident<'w, 'd, ID, W, S, M, C, N>,
 }
 
@@ -184,30 +179,22 @@ where
     M: input::Mode<W>,
 {
     pub(crate) fn new(
+        Batch(chain): Batch<'d, ID>,
         queue: &'a Queue<'d, ID>,
         slab: &'a mut pool::Resident<'w, 'd, ID, W, S, M, C, N>,
-        runtime: &W::Runtime<'w, 'd, ID>,
-    ) -> Option<Self> {
-        if queue.draining.get() {
-            return None;
-        }
-        if queue.has_waiting() && W::has_capacity(runtime) {
-            queue.release_send();
-        }
-        let chain = queue.topology.take()?;
-        queue.draining.set(true);
-        Some(Self {
+    ) -> Self {
+        Self {
             queue,
             topology: Some(chain),
+            claimed: None,
             slab,
-        })
+        }
     }
     fn finish_claim(&mut self) {
-        let Some(index) = self.queue.claimed.take() else {
+        let Some((index, node)) = self.claimed.take() else {
             return;
         };
         self.queue.end_capacity(index);
-        let node = self.queue.nodes.entry(index).state();
         if matches!(node.state.replace(State::Idle), State::Awakened) {
             self.queue.enqueue(index, node);
         }
@@ -218,7 +205,7 @@ where
         work: maint::Work<'_, 'd>,
     ) -> Option<pool::Selected<'_, 'w, 'd, ID, W, S, M, C, N>> {
         self.finish_claim();
-        let mut rows = self.slab.access();
+        let mut rows = &mut self.slab.rows;
         loop {
             let Chain { head, tail } = self.topology?;
             let _permit = work.permit()?;
@@ -227,7 +214,7 @@ where
             match rows.select(head) {
                 Ok((entry, columns)) => {
                     node.state.set(State::Claimed);
-                    self.queue.claimed.set(Some(head));
+                    self.claimed = Some((head, node));
                     return Some(storage::Row::new(entry, columns).select());
                 }
                 Err(vacant) => {
@@ -255,6 +242,5 @@ where
             }
             self.queue.topology.set(Some(chain));
         }
-        self.queue.draining.set(false);
     }
 }

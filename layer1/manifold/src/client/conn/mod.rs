@@ -6,7 +6,7 @@ use dope_core::driver::{
     schedule::{clock, ready},
 };
 use dope_core::io::socket::{self, option};
-use o3::base::num::bounded;
+use o3::{base::num::bounded, depot::queue::indexed::lanes::entry};
 
 use crate::{
     client::{app, attempt, close, session},
@@ -38,7 +38,7 @@ impl<'d, ID: Identity> Id<'d, ID> {
     }
 
     pub(in crate::client) fn from_stamp(space: route::Space<'d, ID>, stamp: crate::Stamp) -> Self {
-        Self(pool::Parsed::from_stamp(space, stamp).target())
+        Self(pool::from_stamp(space, stamp))
     }
 
     pub const fn index(self) -> bounded::raw::U32<0, { route::SLOT_MASK as u32 }> {
@@ -50,8 +50,12 @@ impl<'d, ID: Identity> Id<'d, ID> {
         Lane::new(self.0.slot())
     }
 
-    pub(in crate::client) const fn key(self) -> pool::Parsed<'d, ID> {
-        pool::Parsed::from_target(self.0)
+    pub(in crate::client) const fn target(self) -> route::Target<'d, ID> {
+        self.0
+    }
+
+    pub(in crate::client) const fn stamp(self) -> crate::Stamp {
+        entry::raw::Stamp(self.index(), self.0.epoch())
     }
 }
 
@@ -169,6 +173,12 @@ pub enum ClosePhase {
     Claimed,
 }
 
+impl ClosePhase {
+    pub(in crate::client) const fn is_final(self) -> bool {
+        matches!(self, Self::Finalized | Self::Claimed)
+    }
+}
+
 /// Observable close progress of one connection generation.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum CloseStatus {
@@ -254,7 +264,7 @@ impl Packed {
     }
 
     pub(in crate::client) fn finalize(&mut self) -> claim::Urgency {
-        let urgency = if matches!(self.phase, ClosePhase::Finalized | ClosePhase::Claimed) {
+        let urgency = if self.phase.is_final() {
             claim::Urgency::Deferred
         } else {
             self.discard()
@@ -295,6 +305,10 @@ impl Closing {
             transmit: None,
             transmit_pending: false,
         }
+    }
+
+    pub(in crate::client) fn is_final(&self) -> bool {
+        matches!(self.state.get(), Some(packed) if packed.phase.is_final())
     }
 
     pub(in crate::client) fn record(

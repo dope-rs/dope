@@ -5,24 +5,19 @@ use crate::manifold::network::wire::terminal;
 use crate::net::error;
 use crate::net::error::read;
 use crate::net::port;
-use crate::net::port::entry;
-use crate::net::port::result;
+use crate::net::port::entry::{Request, StageSend};
 use crate::net::port::state;
 use crate::net::port::table::Table;
 use dope::core::driver::route;
 use dope::manifold::client::{app, conn};
 use dope::manifold::network::conn::egress;
-use dope::manifold::network::conn::event;
 use o3::base::cell::region;
 use o3::buffer::resident;
 use o3::buffer::storage;
+use std::task::Poll;
+
 pub(crate) struct Channel<'a, 'd, R, E, I: identity::Identity> {
     pub(super) port: &'a Table<'d, R, E, I>,
-}
-
-pub(crate) enum Quiescence {
-    Pending,
-    Ready,
 }
 
 impl<'d, R, E, I: identity::Identity> Channel<'_, 'd, R, E, I> {
@@ -52,7 +47,10 @@ impl<'d, R, E, I: identity::Identity> Channel<'_, 'd, R, E, I> {
         match terminal {
             state::Terminal::Open => {
                 if let Err((chunk, cause)) = entry.push(input, region) {
-                    state.terminal.0.set(state::Terminal::LocalFailed(cause));
+                    state
+                        .terminal
+                        .0
+                        .set(state::Terminal::Failed(read::Read::Local(cause)));
                     state.recv.wake_once();
                     state.send.wake_once();
                     return state::Push::Failed(chunk);
@@ -77,21 +75,9 @@ impl<'d, R, E, I: identity::Identity> Channel<'_, 'd, R, E, I> {
         }
     }
 
-    pub(crate) fn closed(self, token: I) {
-        if let Some(entry) = self.port.bound(token) {
-            entry.state.close();
-        }
-    }
-
     pub(crate) fn fail_edge(self, token: I, error: read::Edge<E>) {
         if let Some(entry) = self.port.bound(token) {
             entry.state.fail_edge(error);
-        }
-    }
-
-    pub(crate) fn fail_receive(self, token: I, error: event::ParkError) {
-        if let Some(entry) = self.port.bound(token) {
-            entry.state.fail_receive(error);
         }
     }
 
@@ -115,27 +101,22 @@ impl<'d, R, E, I: identity::Identity> Channel<'_, 'd, R, E, I> {
             .is_some_and(|entry| entry.state.is_held())
     }
 
-    pub(crate) fn quiescence<const SERVER: bool>(self, token: I) -> Quiescence {
+    pub(crate) fn quiescence<const SERVER: bool>(self, token: I) -> Poll<()> {
         let Some(entry) = self.port.bound(token) else {
-            return Quiescence::Ready;
+            return Poll::Ready(());
         };
         if SERVER {
             if entry.state.is_held() {
-                return Quiescence::Pending;
+                return Poll::Pending;
             }
         } else {
             entry.sync_send(egress::Pending::Absent);
         }
-        match (
-            entry.member.is_empty(),
-            entry.requests.pending(self.port.shutting_down.get()),
-        ) {
-            (true, entry::Presence::Absent) => Quiescence::Ready,
-            (false, entry::Presence::Absent | entry::Presence::Present)
-            | (true, entry::Presence::Present) => {
-                entry.drain_waiting.set(true);
-                Quiescence::Pending
-            }
+        if !entry.member.is_empty() || entry.requests.is_pending(self.port.shutting_down.get()) {
+            entry.drain_waiting.set(true);
+            Poll::Pending
+        } else {
+            Poll::Ready(())
         }
     }
 
@@ -144,32 +125,25 @@ impl<'d, R, E, I: identity::Identity> Channel<'_, 'd, R, E, I> {
         token: I,
         region: &mut region::Token<region::Identity<'d>>,
         wake: wake::Address<'d>,
-    ) -> result::Recv<R, E> {
-        use crate::net::port::result::Recv;
-
+    ) -> Poll<Result<Option<R>, read::Read<E>>> {
         let Some(bound) = self.port.bound(token) else {
-            return Recv::Closed;
+            return Poll::Ready(Ok(None));
         };
         let (chunk, empty) = bound.member.pop(region);
-        let result = match chunk {
-            Some(chunk) => Recv::Ready(chunk),
-            None => match bound.state.terminal.receive() {
-                state::Terminal::Open | state::Terminal::Closing => Recv::Pending,
-                state::Terminal::ReadClosed | state::Terminal::Closed => Recv::Closed,
-                state::Terminal::LocalFailed(error) => Recv::Failed(read::Read::Local(error)),
-                state::Terminal::EdgeFailed(error) => Recv::Failed(read::Read::Edge(error)),
-                state::Terminal::LocalThenEdge { local, edge } => {
-                    Recv::Failed(read::Read::LocalThenEdge { local, edge })
-                }
-            },
-        };
-        if matches!(result, Recv::Pending) {
-            bound.state.recv.set(wake);
+        if let Some(chunk) = chunk {
+            if empty && bound.drain_waiting.take() {
+                bound.notify();
+            }
+            return Poll::Ready(Ok(Some(chunk)));
         }
-        if matches!(result, Recv::Ready(_)) && empty && bound.drain_waiting.take() {
-            bound.notify();
+        match bound.state.terminal.receive() {
+            state::Terminal::Open | state::Terminal::Closing => {
+                bound.state.recv.set(wake);
+                Poll::Pending
+            }
+            state::Terminal::ReadClosed | state::Terminal::Closed => Poll::Ready(Ok(None)),
+            state::Terminal::Failed(error) => Poll::Ready(Err(error)),
         }
-        result
     }
 
     pub(crate) fn clear_recv(self, token: I) {
@@ -178,14 +152,12 @@ impl<'d, R, E, I: identity::Identity> Channel<'_, 'd, R, E, I> {
         }
     }
 
-    pub(crate) fn try_send(
+    pub(in crate::net) fn try_send(
         self,
         token: I,
         bytes: &'d [u8],
         wake: wake::Address<'d>,
-    ) -> result::StageSend<'d> {
-        use crate::net::port::result::StageSend;
-
+    ) -> StageSend<'d> {
         if self.port.shutting_down.get() {
             return StageSend::Failed(error::Write::PortShuttingDown {
                 payload: storage::Shared::<resident::State<'_>>::from(bytes),
@@ -224,30 +196,44 @@ impl<'d, R, E, I: identity::Identity> Channel<'_, 'd, R, E, I> {
         let Some(entry) = self.port.bound(token) else {
             return;
         };
-        entry.requests.cancel();
+        let state = &entry.requests.state;
+        state.set(state.replace(Request::Idle).cancelled());
         entry.state.send.clear();
     }
 
-    pub(crate) fn send_status(self, token: I, wake: wake::Address<'d>) -> result::SendStatus<'d> {
+    pub(crate) fn send_status(
+        self,
+        token: I,
+        wake: wake::Address<'d>,
+    ) -> Poll<Result<(), error::Write<'d>>> {
+        use error::Write;
         let Some(entry) = self.port.bound(token) else {
-            use crate::net::port::result::SendStatus;
-
-            return SendStatus::Failed(error::Write::ConnectionUnavailable { payload: None });
+            return Poll::Ready(Err(Write::ConnectionUnavailable { payload: None }));
         };
-        let status = match entry.requests.take_failure() {
-            Some(error::Write::ConnectionClosed { payload })
-                if matches!(entry.state.start_send(), Err(state::SendError::Failed)) =>
-            {
-                result::SendStatus::Failed(error::Write::ConnectionFailed { payload })
-            }
-            Some(error) => result::SendStatus::Failed(error),
-            None => entry.state.send_status(entry.requests.presence()),
-        };
-        match status {
-            result::SendStatus::Pending => entry.state.send.set(wake),
-            result::SendStatus::Complete | result::SendStatus::Failed(_) => entry.requests.cancel(),
+        let state = &entry.requests.state;
+        let request = state.replace(Request::Idle);
+        if let Request::Failed(error) = request {
+            return Poll::Ready(Err(match error {
+                Write::ConnectionClosed { payload }
+                    if matches!(entry.state.start_send(), Err(state::SendError::Failed)) =>
+                {
+                    Write::ConnectionFailed { payload }
+                }
+                error => error,
+            }));
         }
-        status
+        let error = match entry.state.start_send() {
+            Err(state::SendError::Failed) => Write::ConnectionFailed { payload: None },
+            _ if matches!(request, Request::Idle) => return Poll::Ready(Ok(())),
+            Err(state::SendError::Closed) => Write::ConnectionClosed { payload: None },
+            Ok(()) => {
+                state.set(request);
+                entry.state.send.set(wake);
+                return Poll::Pending;
+            }
+        };
+        state.set(request.cancelled());
+        Poll::Ready(Err(error))
     }
 
     pub(crate) fn close(self, token: I) {

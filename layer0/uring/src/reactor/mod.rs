@@ -9,7 +9,7 @@ pub mod sq;
 pub mod types;
 
 use dope_sys::{
-    io::{Close, Retry},
+    io::{Close, Retry, reactor::submit::Slot},
     ring::map,
 };
 use o3::mem::Rejected;
@@ -35,6 +35,13 @@ impl<O: Close, K> Close for Held<O, K> {
     }
 }
 
+impl<S: Retry, K> Held<S, K> {
+    pub(in crate::reactor) fn retry(self) -> Result<(), Self> {
+        let (owner, _) = self.recover().into_parts();
+        owner.try_close()
+    }
+}
+
 impl<S: Retry, K> Retry for Held<S, K> {
     type Failure = S::Failure;
     type Owner = Held<S::Owner, K>;
@@ -55,7 +62,7 @@ impl<S: map::Unmap, K> map::Unmap for Held<S, K> {
 }
 
 impl<S> Held<S, owned::Occupied> {
-    pub fn slot(&self) -> sq::Fixed {
+    pub fn slot(&self) -> Slot {
         self.keep.slot()
     }
 }

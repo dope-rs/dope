@@ -1,11 +1,11 @@
-use dope::{core::driver::settings::Config, manifold::timing::Throughput};
+use crate::common::runtime::profile::THROUGHPUT;
 use dope_fiber::reply::{
     Work,
     recv::{Accepted, attach::Error},
     store::{LaneIndex, Pending, Push},
     usage::{InsertError, Resource},
 };
-use dope_test::{alloc::Tracker, harness::Executor, reclaim::Events};
+use dope_test::{alloc::Tracker, reclaim::Events};
 use o3::{base::cell::region, depot::arena::slab::Vacancy};
 use std::{hint, mem, ptr, task::Poll};
 
@@ -15,7 +15,7 @@ use crate::common::storage::replies::{
 };
 
 #[test]
-fn lifecycle_allocations() {
+fn avoid_alloc() {
     for phase in [
         Phase::Register,
         Phase::Retire,
@@ -79,11 +79,11 @@ fn lifecycle_allocations() {
 }
 
 #[test]
-fn lane_release_order() {
+fn free_in_turn() {
     for (rows, expected) in [(0, 0), (1, 2), (3, 12)] {
         let drops = Drops::new();
         let mut reports = Events(Vec::with_capacity(1));
-        Executor((), Config::for_profile::<Throughput>())
+        THROUGHPUT
             .try_run(&mut reports, |session, _: &mut (), seed| {
                 let limit = rows.max(1);
                 let arena = Setup::try_arena::<Scalar<&[u8]>>(
@@ -173,11 +173,11 @@ fn lane_release_order() {
 }
 
 #[test]
-fn owner_holds_credits() {
+fn hold_credit() {
     for (entries, rows, forget) in [(4, 3, false), (1, 3, true), (1, 1, false)] {
         let drops = Drops::new();
         let mut reports = Events(Vec::with_capacity(1));
-        Executor((), Config::for_profile::<Throughput>())
+        THROUGHPUT
             .try_run(&mut reports, |session, _: &mut (), seed| {
                 let (token, issue) = session.driver().regions_mut();
                 let arena =
@@ -276,7 +276,7 @@ fn owner_holds_credits() {
 }
 
 #[test]
-fn scalar_nodes_return_data() {
+fn retry_scalar() {
     let drops = &Drops::new();
     let bytes = hint::black_box(SCALAR);
     region::Seed::scope(&mut (), |seed, ()| {

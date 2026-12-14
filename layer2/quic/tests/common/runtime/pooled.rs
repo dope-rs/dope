@@ -1,4 +1,4 @@
-use crate::common::{PooledClient, runtime::Error};
+use crate::common::runtime::Error;
 use dope::core::driver::schedule::clock;
 use dope_quic::runtime::mux::handler::Delivery;
 use dope_quic::runtime::mux::handler::writable;
@@ -77,16 +77,4 @@ impl<I, P, const ID: u8> events::Certificate<I, P> for Pin<&mut &mut Peer<'_, ID
             this.handle = Err(Error::Certificate(error.clone()));
         }
     }
-}
-
-#[pin_project::pin_project]
-#[derive(dope::Application)]
-#[dispatcher(driver = 'd)]
-pub struct App<'events, 'd, 'pool> {
-    #[pin]
-    #[app(control)]
-    pub server: crate::Host<'d, 0, &'events mut Peer<'d, 0>>,
-    #[pin]
-    #[app(control)]
-    pub client: PooledClient<'d, 'pool, &'events mut Peer<'d, 1>>,
 }

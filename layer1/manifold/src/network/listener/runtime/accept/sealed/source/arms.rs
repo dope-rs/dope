@@ -245,12 +245,10 @@ where
         };
         *cursor = ordinal;
         match (retired, outcome) {
-            (Retired::Terminal(terminal), Ok(fd)) => {
-                match C::decode(fd, terminal.into_addr().into()) {
-                    (fd, Ok(address)) => Ok((fd, address)),
-                    (fd, Err(cause)) => Err(Rejected::Invalid(fd, cause)),
-                }
-            }
+            (Retired::Terminal(terminal), Ok(fd)) => match C::decode(terminal.into_addr()) {
+                Ok(address) => Ok((fd, address)),
+                Err(cause) => Err(Rejected::Invalid(fd, cause)),
+            },
             (Retired::Terminal(terminal), Err(cause)) => {
                 let defer = terminal.can_defer(&cause, driver);
                 Err(Rejected::Failed(token, flow, cause, defer))

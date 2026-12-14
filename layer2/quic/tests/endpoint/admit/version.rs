@@ -44,7 +44,7 @@ use dope_test::harness::{
 use std::{sync::Arc, time::Duration};
 
 #[test]
-fn server_negotiates() {
+fn offer_server() {
     let (identity, key) = raw(0x74).expect("server identity");
     let params = param::Set::builder()
         .idle_ms(30_000)
@@ -243,7 +243,7 @@ fn server_negotiates() {
 }
 
 #[test]
-fn negotiates_retry() {
+fn retry_client() {
     for accept in [false, true] {
         let (identity, key) = raw(if accept { 0x75 } else { 0x74 }).expect("server identity");
         let auth = tls::client(key).expect("client authority");

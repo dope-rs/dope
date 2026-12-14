@@ -2,7 +2,7 @@ use crate::network::{
     self, Shared,
     conn::{
         event,
-        pool::{Key, Keyspace, Rearms, recv},
+        pool::{Key, Keyspace, PARTITIONS, Rearms, recv},
         setup::Native,
     },
     wire::{
@@ -20,14 +20,7 @@ use dope_core::{
         receive::credit,
         result::SubmitError,
         retained::flight,
-        route::{
-            self, Identity, SLOT_MASK,
-            indices::SlotIndex,
-            table::{
-                borrows, conn,
-                entries::{occupied, vacant},
-            },
-        },
+        route::{self, Identity, SLOT_MASK, indices::SlotIndex, table::conn},
         schedule::maint,
         settings,
     },
@@ -37,7 +30,10 @@ pub use loan::Loan;
 use o3::{
     base::{cell::region, num::Epoch},
     buffer::storage::provided,
-    depot::{arena::slab::sibling, queue::pool},
+    depot::{
+        arena::slab::{entries::Exclusive, external, sibling},
+        queue::pool,
+    },
     mem::{self, slot},
 };
 pub(in crate::network::conn::pool::recv) use seal::Seal;
@@ -51,6 +47,9 @@ pub mod tail;
 
 type Stash<'w, 'd, W, P> = Chunk<'w, 'd, W, provided::raw::Paid<P>, Disabled>;
 
+type Access<'a, T, ID> = external::Grant<'a, T, Epoch, ID, PARTITIONS>;
+type Occupied<'a, T, ID> = external::Occupied<'a, T, Epoch, ID, Exclusive<true>, PARTITIONS>;
+type Vacant<'a, T, ID> = external::Vacant<'a, T, Epoch, ID, Exclusive<true>, PARTITIONS>;
 type Columns<'d, ID, S, P, R> = (Rearms, (Shared<'d, ID>, (S, <P as Mode>::Storage<'d, R>)));
 type Selected<'a, 'd, T, ID, S, P, R> = (tail::Slot<'a, T, ID, S>, recv::Borrow<'a, 'd, ID, P, R>);
 type Live<'a, 'w, 'd, ID, W, A, N, S, P, R> =
@@ -68,7 +67,7 @@ where
         table: &'a mut tail::Table<'d, network::Row<'w, 'd, ID, W, A, N>, ID, S, P, R>,
         index: SlotIndex,
     ) -> Option<Live<'a, 'w, 'd, ID, W, A, N, S, P, R>> {
-        let (entry, columns) = table.slab.access().row_at(index).ok()?;
+        let (entry, columns) = table.rows.occupied_at(index.index().get()).ok()?;
         Some(Self::new(entry, columns).select())
     }
 
@@ -244,16 +243,16 @@ impl Mode for Enabled {
 }
 
 pub(crate) struct Grant<'a, 'd, T, ID: Identity, S, P: Mode, R>(
-    pub(super) borrows::Grant<'a, T, ID, Columns<'d, ID, S, P, R>>,
+    sibling::Grant<'a, Access<'a, T, ID>, Columns<'d, ID, S, P, R>>,
 );
 
 pub(crate) struct Row<'a, 'd, T, ID: Identity, S, P: Mode, R> {
-    pub(super) entry: occupied::Entry<'a, T, ID>,
+    pub(super) entry: Occupied<'a, T, ID>,
     columns: sibling::Row<'a, Columns<'d, ID, S, P, R>>,
 }
 
 impl<'a, 'd, T, ID: Identity, S, P: Mode, R> Deref for Row<'a, 'd, T, ID, S, P, R> {
-    type Target = occupied::Entry<'a, T, ID>;
+    type Target = Occupied<'a, T, ID>;
 
     fn deref(&self) -> &Self::Target {
         &self.entry
@@ -261,7 +260,7 @@ impl<'a, 'd, T, ID: Identity, S, P: Mode, R> Deref for Row<'a, 'd, T, ID, S, P, 
 }
 
 pub(crate) struct Reserved<'a, 'd, T, ID: Identity, S, P: Mode, R> {
-    entry: vacant::Entry<'a, T, ID>,
+    entry: Vacant<'a, T, ID>,
     tail: sibling::Row<'a, S>,
     recv: Deferred<'a, 'd, ID, P, R>,
 }
@@ -295,8 +294,8 @@ impl<'a, 'd: 'a, ID: Identity, P: Mode, R: 'a> Deferred<'a, 'd, ID, P, R> {
 
 impl<'a, 'd: 'a, T, ID: Identity, S, P: Mode, R: 'a> Grant<'a, 'd, T, ID, S, P, R> {
     pub(crate) fn reserve(self, keys: Keyspace<'d, ID>) -> Reserved<'a, 'd, T, ID, S, P, R> {
-        let (entry, columns) = self.0.reserve_row();
-        let (tail, recv) = Deferred::split(columns, keys, entry.epoch());
+        let (entry, columns) = self.0.reserve();
+        let (tail, recv) = Deferred::split(columns, keys, entry.key().generation());
         Reserved { entry, tail, recv }
     }
 }
@@ -312,7 +311,7 @@ impl<'a, 'd: 'a, T, ID: Identity, S: tail::Store, P: Mode, R: 'a> Reserved<'a, '
     }
 
     pub(crate) fn insert(self, value: T) -> &'a mut T {
-        self.entry.insert(value)
+        self.entry.stage(value).commit().into_mut()
     }
 
     pub(crate) fn try_place<U, E>(
@@ -329,7 +328,7 @@ impl<'a, 'd: 'a, T, ID: Identity, S: tail::Store, P: Mode, R: 'a> Reserved<'a, '
 
 impl<'a, 'd: 'a, T, ID: Identity, S: tail::Store, P: Mode, R: 'a> Row<'a, 'd, T, ID, S, P, R> {
     pub(in crate::network::conn::pool) fn new(
-        entry: occupied::Entry<'a, T, ID>,
+        entry: Occupied<'a, T, ID>,
         columns: sibling::Row<'a, Columns<'d, ID, S, P, R>>,
     ) -> Self {
         Self { entry, columns }
@@ -374,7 +373,7 @@ where
     ID: Identity + 'd,
     W: wire::Spec + 'd,
 {
-    let mut rows = table.slab.access();
+    let mut rows = &mut table.rows;
     for _ in 0..passes.get() {
         let Some(lease) = work.lease() else { break };
         let Some(mut ready) = rows.pop() else { break };

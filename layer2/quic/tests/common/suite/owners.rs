@@ -1,13 +1,9 @@
+use crate::common::runtime::Error;
 use crate::common::suite::drive::WAIT;
-use crate::common::{recovery, runtime::Error};
 use dope::core::{
     driver::schedule::clock,
-    executor::{
-        drive::clock::{Bound, Span},
-        session,
-    },
+    executor::drive::clock::{Bound, Span},
 };
-use dope::runtime::shutdown;
 use dope_quic::runtime::mux::handler::Delivery;
 use dope_quic::runtime::mux::{Disposition, handler::Change};
 use dope_quic::{
@@ -112,18 +108,6 @@ pub(crate) fn try_release<const DOMAIN: u8, const CONNECTION: bool>(
 
 pub struct Capture<'a>(pub &'a mut Vec<(admit::Source, Charge, release::Cause)>);
 
-#[pin_project::pin_project]
-#[derive(dope::Application)]
-#[dispatcher(driver = 'd)]
-pub struct Pair<'case: 'd, 'd> {
-    #[pin]
-    #[app(control)]
-    pub server: crate::Host<'d, 0, &'case mut Events>,
-    #[pin]
-    #[app(control)]
-    pub client: crate::Host<'d, 1, Capture<'case>>,
-}
-
 impl<'case: 'd, 'd> Control<'d> for Capture<'case> {
     type View<'step>
         = &'step Self
@@ -139,45 +123,43 @@ impl<'case: 'd, 'd> Control<'d> for Capture<'case> {
     }
 }
 
-impl<'case, 'd> Pair<'case, 'd> {
-    pub fn until<R>(
-        app: &mut session::App<'_, '_, 'd, Self, recovery::Teardown<2>, shutdown::Source>,
-        client: id::Handle<id::Driver<'d>, 1>,
-        bound: Bound<Span>,
-        mut observe: impl for<'left, 'right> FnMut(
-            Access<'left, 'd, 0, Vec<u8>>,
-            Access<'right, 'd, 1, Vec<u8>>,
-            &'left mut (Held, Held<false>),
-            &Capture<'case>,
-            clock::Moment<'d>,
-        ) -> ControlFlow<R>,
-    ) -> Result<R, Error> {
-        loop {
-            let mut turn = app.turn(bound).map_err(Error::Drive)?;
-            if let Some((mut peers, step)) = turn.step() {
-                if matches!(&peers.server.handler().0, Some(Err(_))) {
-                    return Err(Error::TerminalClose);
-                }
-                if let Some(other) = peers.server.sole() {
-                    let now = step.now();
-                    let result = {
-                        let (capture, root) = peers.client.split();
-                        peers.server.connections(now).run(other, |server| {
-                            let (terminal, conn) = server.map_err(Error::Access)?;
-                            router::Set::new(root, now.into_raw()).run(client, |client| {
-                                let (_, sender) = client.map_err(Error::Access)?;
-                                Ok::<_, Error>(observe(conn, sender, terminal, capture, now))
-                            })
+pub(crate) fn until<'case: 'd, 'd, R>(
+    app: &mut crate::ResidentApp<'_, '_, 'case, 'd>,
+    client: id::Handle<id::Driver<'d>, 1>,
+    bound: Bound<Span>,
+    mut observe: impl for<'left, 'right> FnMut(
+        Access<'left, 'd, 0, Vec<u8>>,
+        Access<'right, 'd, 1, Vec<u8>>,
+        &'left mut (Held, Held<false>),
+        &Capture<'case>,
+        clock::Moment<'d>,
+    ) -> ControlFlow<R>,
+) -> Result<R, Error> {
+    loop {
+        let mut turn = app.turn(bound).map_err(Error::Drive)?;
+        if let Some((mut peers, step)) = turn.step() {
+            if matches!(&peers.server.handler().0, Some(Err(_))) {
+                return Err(Error::TerminalClose);
+            }
+            if let Some(other) = peers.server.sole() {
+                let now = step.now();
+                let result = {
+                    let (capture, root) = peers.client.split();
+                    peers.server.connections(now).run(other, |server| {
+                        let (terminal, conn) = server.map_err(Error::Access)?;
+                        router::Set::new(root, now.into_raw()).run(client, |client| {
+                            let (_, sender) = client.map_err(Error::Access)?;
+                            Ok::<_, Error>(observe(conn, sender, terminal, capture, now))
                         })
-                    }?;
-                    if let ControlFlow::Break(output) = result {
-                        turn.finish().map_err(Error::Drive)?;
-                        break Ok(output);
-                    }
+                    })
+                }?;
+                if let ControlFlow::Break(output) = result {
+                    turn.finish().map_err(Error::Drive)?;
+                    break Ok(output);
                 }
             }
-            turn.wait(bound, WAIT).map_err(Error::Drive)?;
         }
+        turn.wait(bound, WAIT).map_err(Error::Drive)?;
     }
 }
 

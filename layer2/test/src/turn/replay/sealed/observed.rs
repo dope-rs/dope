@@ -5,7 +5,7 @@ use dope_core::{
     driver::{
         life, route,
         schedule::{self, app::Work},
-        settings::{self, claim, errors},
+        settings::{self, errors},
     },
     executor::{self, session::Permit},
     io::event::{Dispatch, Retained},
@@ -177,8 +177,8 @@ where
     const COORDS: usize = M::COORDS;
     const PARK: bool = P::REPLAY || M::PARK;
 
-    fn admit(app: Pin<&Self>, needs: &mut claim::Needs) -> Result<(), errors::Claim> {
-        M::admit(app.project_ref().listener, needs)
+    fn admit(app: Pin<&Self>, routes: &mut settings::Routes) -> Result<(), errors::Claim> {
+        M::admit(app.project_ref().listener, routes)
     }
 
     fn child<'i>(app: Pin<&mut Self>) -> Option<Pin<&mut (impl executor::raw::App<'d> + 'i)>>

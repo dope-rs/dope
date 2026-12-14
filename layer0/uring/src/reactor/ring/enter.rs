@@ -34,13 +34,16 @@ impl TryFrom<time::Duration> for Timeout {
 
 impl<'a, T> Enter<'a, T> {
     pub(crate) fn new(queue: &'a mut sq::State, binding: ring::ffi::Binding<'a>) -> Self {
-        let submit = publish(queue);
-        let sq_flags = queue.flags();
+        queue.publish();
+        Self::snapshot(queue, binding)
+    }
+
+    pub(super) fn snapshot(queue: &'a mut sq::State, binding: ring::ffi::Binding<'a>) -> Self {
         Self {
             owner: marker::PhantomData,
             binding,
-            submit,
-            sq_flags,
+            submit: queue.pending(),
+            sq_flags: queue.flags(),
         }
     }
 }
@@ -68,11 +71,6 @@ impl<T> Enter<'_, T> {
             .try_enter::<false>(self.submit, progress, None)?;
         Ok(enter::Progress::Entered)
     }
-}
-
-pub(crate) fn publish(queue: &mut sq::State) -> sq::Pending {
-    queue.publish();
-    queue.pending()
 }
 
 const _: () = {

@@ -15,7 +15,7 @@ use dope_quic::{
 use std::time::Duration;
 
 #[test]
-fn manual_token_lifetime() {
+fn reuse_token() {
     const PENDING: [u8; 8] = *b"pending!";
     const CANCELED: [u8; 8] = *b"cancel!!";
     const RESPONDED: [u8; 8] = *b"reply!!!";

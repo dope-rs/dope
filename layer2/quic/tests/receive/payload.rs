@@ -14,7 +14,7 @@ use dope_test::alloc::Tracker;
 use std::time::{Duration, Instant};
 
 #[test]
-fn allocates_payload_once() {
+fn alloc_once() {
     let params = param::Set::builder()
         .datagram(Some(4))
         .try_build()
@@ -62,7 +62,7 @@ fn allocates_payload_once() {
 }
 
 #[test]
-fn queue_alloc_retry() {
+fn retry_queue() {
     const STREAM: &[u8] = b"\x0b\x02\x06stream";
     let mut frames = [0; STREAM.len() + 32 * 3];
     let (head, tail) = frames.split_at_mut(STREAM.len());
@@ -185,7 +185,7 @@ fn queue_alloc_retry() {
 }
 
 #[test]
-fn late_gap_retry() {
+fn retry_gap() {
     use dope_quic::{
         errors::detail::{Scope, Stream, Streams},
         wire::ranges,

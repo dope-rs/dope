@@ -1,4 +1,5 @@
 use crate::common::retry;
+use crate::common::suite::drive::try_deadline;
 use dope_quic::conn::life::options::capacity::Capacity;
 
 use crate::common::{
@@ -25,7 +26,7 @@ use o3::depot::capacity;
 use std::{cell::Cell, net::SocketAddr, rc::Rc, time::Duration};
 
 #[test]
-fn retains_scalar_failure() {
+fn keep_error() {
     let (signing, key) = peer::raw(0x39).expect("raw identity");
     let params = param::Set::builder()
         .idle_ms(30_000)
@@ -48,7 +49,7 @@ fn retains_scalar_failure() {
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     let stop = Rc::new(Cell::new(Some(stop)));
     recovery::Teardown::new([Id::fixed::<SERVER_ROUTE>(), Id::fixed::<CLIENT_ROUTE>()])
-        .try_run(Executor(source, config), |core, [d0, d1], seeds| {
+        .run(Executor(source, config), |core, [d0, d1], seeds| {
             let srv = Rc::new(Events::default());
             let cli = Rc::new(Events::default());
             let srv_net = Observed::default();
@@ -57,11 +58,7 @@ fn retains_scalar_failure() {
             let fairness = Rc::new(Fairness::saturated().expect("fixture scenario"));
             let app = {
                 let driver = core.driver();
-                let timeout = driver
-                    .driver_ref()
-                    .clock()
-                    .now()
-                    .try_add(Duration::from_secs(2))
+                let timeout = try_deadline(driver.driver_ref(), Duration::from_secs(2))
                     .expect("fixture deadline");
                 let socket = server.prepare(driver, seeds.0, d0).expect("bound server");
                 let server = endpoint::Endpoint::new(
@@ -129,6 +126,5 @@ fn retains_scalar_failure() {
                 "fixture or shutdown failure: {failures:?}"
             );
         })
-        .expect("driver retirement")
-        .expect("endpoint receive owners retire exactly once");
+        .expect("driver retirement and exact endpoint owner release");
 }

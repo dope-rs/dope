@@ -39,15 +39,12 @@ impl<S: Cycle> Arbiter<S> {
         at
     }
 
-    /// Finds the first ready slot without advancing the cursor.
-    pub fn find(&self, mut ready: impl FnMut(S) -> bool) -> Option<S> {
+    pub fn slots(self) -> impl Iterator<Item = S> {
         let mut at = self.cursor;
-        iter::once(at)
-            .chain((1..S::SLOTS).map(move |_index| {
-                at = at.next();
-                at
-            }))
-            .find(|&slot| ready(slot))
+        iter::once(at).chain((1..S::SLOTS).map(move |_index| {
+            at = at.next();
+            at
+        }))
     }
 
     /// Advances past work completed as part of another selected transition.

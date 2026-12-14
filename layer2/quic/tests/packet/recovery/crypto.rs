@@ -46,7 +46,10 @@ use dope_quic::{
     },
 };
 use dope_test::harness::{peer::udp::Socket, scenario::TIMEOUT};
-use rustls::{Side, crypto::aws_lc_rs::cipher_suite};
+use rustls::{
+    NamedGroup, Side, client::ClientSessionStore as _, crypto::aws_lc_rs::cipher_suite,
+    pki_types::ServerName,
+};
 use std::{
     net::{Ipv4Addr, SocketAddr},
     sync::Arc,
@@ -91,13 +94,17 @@ fn ack(peer: &mut Session, socket: &Socket<'_>, remote: SocketAddr, number: u64)
 }
 
 #[test]
-fn recovers_key_phases() {
+fn recover_keys() {
     for (packets, suite) in [
         (2, cipher_suite::TLS13_AES_128_GCM_SHA256),
         (3, cipher_suite::TLS13_AES_256_GCM_SHA384),
         (1, cipher_suite::TLS13_CHACHA20_POLY1305_SHA256),
     ] {
-        let (client, mut server, _) = protocol::configs::<0x39, 16>().expect("TLS config");
+        let (client, mut server, cache) = protocol::configs::<0x39, 16>().expect("TLS config");
+        cache.set_kx_hint(
+            ServerName::IpAddress(Ipv4Addr::LOCALHOST.into()),
+            NamedGroup::X25519,
+        );
         protocol::suite(&mut server, suite).expect("cipher suite");
         let auth = clients::Authority::try_new((client.clone(), Ipv4Addr::LOCALHOST))
             .expect("client authority");

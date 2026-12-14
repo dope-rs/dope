@@ -27,7 +27,7 @@ use {
 
 use o3::base::num::Epoch;
 #[test]
-fn charges_complete_slot() {
+fn charge_slot() {
     const PAYLOAD_BYTES: u32 = 2048;
 
     let state = group::State::default();
@@ -67,7 +67,7 @@ fn charges_complete_slot() {
 }
 
 #[test]
-fn completion_releases() {
+fn refund_send() {
     let errors = Cell::new(Vec::new());
     let receiver =
         net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0)).expect("receiver bind failed");
@@ -124,7 +124,7 @@ fn completion_releases() {
 }
 
 #[test]
-fn returns_allocation() {
+fn reuse_buf() {
     use crate::common::manifold::datagram::senders::App;
     use dope_core::driver::settings::claim::Needs;
     use dope_test::harness::signals::LocalGate;

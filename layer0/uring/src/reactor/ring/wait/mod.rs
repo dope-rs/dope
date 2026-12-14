@@ -15,8 +15,6 @@ use crate::{
     },
 };
 
-mod accepted;
-pub(in crate::reactor::ring) use accepted::Accepted;
 mod listener;
 mod range;
 pub(super) mod recovery;

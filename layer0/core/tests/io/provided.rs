@@ -1,4 +1,4 @@
-use dope_core::driver::settings::Config;
+use crate::common::UDP_CFG;
 use dope_core::executor::root::Runner as _;
 
 use std::{cell, mem::MaybeUninit, net, time};
@@ -24,7 +24,7 @@ use crate::common::contract::reclaim::Canceled;
 use dope_test::setup::profile;
 
 #[test]
-fn retires_send_before_drop() {
+fn retire_first() {
     use crate::common::contract::provided::{
         Event::{Canceled, Dropped, Sent},
         IoReport, Payload,
@@ -37,7 +37,6 @@ fn retires_send_before_drop() {
     let mut arena = Arena::try_allocate(NonZeroU32::MIN)
         .expect("slot")
         .initialize(());
-    let config = Config::for_profile::<profile::Datagram<2, 8>>();
     let peer = net::UdpSocket::bind(crate::common::LOCALHOST).expect("peer");
     peer.set_read_timeout(Some(time::Duration::from_secs(1)))
         .expect("read timeout");
@@ -49,7 +48,7 @@ fn retires_send_before_drop() {
         order: &order,
     };
     let outcome = arena.scope(&mut Domain::new(), |seed, Roots(root), domain| {
-        Executor((), config).try_run(
+        Executor((), UDP_CFG).try_run(
             &mut IoReport(&order),
             |core, group: &mut crate::common::Udp, _| {
                 let (socket, lease) = group.try_bind().expect("UDP group");
@@ -130,13 +129,12 @@ fn retires_send_before_drop() {
 }
 
 #[test]
-fn forgotten_account() {
+fn track_leak() {
     use crate::common::{contract::provided::Forgotten, driver::Native as _, wake::Seen};
     use dope_test::setup::support::Targets as _;
 
-    let config = Config::for_profile::<profile::Datagram<2, 8>>();
-    let mut reports = Reports::new::<route::Route>(config, []);
-    Executor((), config)
+    let mut reports = Reports::new::<route::Route>(UDP_CFG, []);
+    Executor((), UDP_CFG)
         .try_run(&mut reports, |core, domain: &mut Domain, seed| {
             let context = core.driver();
             let bytes = context.receive().buffer_len().into_nonzero().get() as usize;
@@ -186,7 +184,7 @@ fn forgotten_account() {
 }
 
 #[test]
-fn resumes_owned_receive() {
+fn resume_read() {
     use crate::common::driver::accept::{Capture, Next};
     use dope_core::{
         dope_sys::io::{reactor::event::kind, socket::addr},
@@ -209,9 +207,7 @@ fn resumes_owned_receive() {
     let config = claim::Needs::new()
         .include(claim::Claim::new(Routes::singleton::<Route>()).streams(Slots::fixed::<1>()))
         .expect("stream claim")
-        .apply_to(
-            Config::for_profile::<profile::Datagram<2, 8>>().with_files(FileSlots::fixed::<0, 1>()),
-        )
+        .apply_to(UDP_CFG.with_files(FileSlots::fixed::<0, 1>()))
         .expect("stream config");
     Executor::audit(
         config,
@@ -312,12 +308,15 @@ fn resumes_owned_receive() {
                             buffer
                         });
                         peer.write_all(b"qrstuvwx").expect("last input");
-                        let event::Kind::RecvExhausted(empty) =
+                        let event::Kind::RecvControl(empty) =
                             app.run_turns(timeout, Next(&captured)).expect("exhaustion")
                         else {
                             unreachable!("exhausted");
                         };
-                        let (token, _, proof) = empty.into_batch();
+                        let (token, _, event::Control::Exhausted(proof)) = empty.into_batch()
+                        else {
+                            unreachable!("exhausted");
+                        };
                         assert!(recv.matches(token));
                         let old = || Registration::try_acquire(stale).expect("stale permit");
                         let Err((proof, Stale)) = old().exhausted(proof) else {
@@ -330,13 +329,16 @@ fn resumes_owned_receive() {
                         assert!(matches!(reg().resume(), Ok(Poll::Pending)));
 
                         udp.send_to(b"fixed", addr).expect("datagram");
-                        let event::Kind::RecvExhausted(empty) = app
+                        let event::Kind::RecvControl(empty) = app
                             .run_turns(timeout, Next(&captured))
                             .expect("fixed exhaustion")
                         else {
                             unreachable!("exhausted");
                         };
-                        let (token, _, proof) = empty.into_batch();
+                        let (token, _, event::Control::Exhausted(proof)) = empty.into_batch()
+                        else {
+                            unreachable!("exhausted");
+                        };
                         assert!(dgram.matches(token));
                         match fixed_rx().exhausted(proof) {
                             Ok(Poll::Ready(attempt)) => attempt.commit(),
@@ -371,7 +373,7 @@ fn resumes_owned_receive() {
 }
 
 #[test]
-fn closes_rejected_streams() {
+fn close_denied() {
     use dope_core::{
         Errno,
         dope_sys::io::socket::addr,

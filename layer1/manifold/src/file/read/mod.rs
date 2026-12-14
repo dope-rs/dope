@@ -16,11 +16,10 @@ use dope_core::{
 use o3::{
     alloc,
     base::num::bounded,
-    buffer::{self, bytes::bounded::Value, resident::Budget, storage},
+    buffer::{self, resident::Budget, storage},
     depot::queue::indexed::fifo::resident::{self, Admission, Installed, Pair, Store},
     mem::{
-        Lease, Rejected, Return, credit,
-        lease::Open,
+        Rejected, Return,
         slot::{Fork, Leaf},
     },
 };
@@ -29,11 +28,8 @@ mod reader;
 mod sealed;
 
 pub use reader::Reader;
+pub use sealed::replies::{Completion, Inspect, Poll, Slot, Ticket};
 use sealed::requests::{Domain, Input};
-pub use sealed::{
-    replies::{Completion, Inspect, Poll, Slot, Ticket},
-    requests::Batch,
-};
 
 const LAST: u32 = route::SLOT_MASK as u32;
 type Capacity = bounded::raw::NonZeroU32<1, { LAST + 1 }>;
@@ -41,110 +37,7 @@ type Capacity = bounded::raw::NonZeroU32<1, { LAST + 1 }>;
 /// Exclusive storage carrying its original resident-byte charge.
 type Buffer<'d> = storage::Owned<Budget<'d>>;
 
-#[derive(Debug)]
-pub struct Release<T>(marker::PhantomData<T>);
-
-impl<T> Default for Release<T> {
-    fn default() -> Self {
-        Self(marker::PhantomData)
-    }
-}
-
-impl<T> Return for Release<T> {
-    type Item = T;
-
-    fn return_item(self, item: Self::Item) {
-        drop(item);
-    }
-}
-
-/// A read whose nonempty buffer capacity was admitted exactly once.
-pub struct Read<R: Return, F = fs::File, O = fs::Offset> {
-    file: F,
-    output: buffer::raw::Output<R>,
-    offset: O,
-}
-
-impl<R: Return, F, O> Read<R, F, O> {
-    fn from_payload((file, output, offset): Payload<R, F, O>) -> Self {
-        Self {
-            file,
-            output,
-            offset,
-        }
-    }
-}
-
-impl<R: Return<Item: buffer::raw::Target>> Read<R> {
-    /// Reuses the admitted allocation without filling or copying it.
-    pub fn at(mut self, offset: fs::Offset) -> Self {
-        self.offset = offset;
-        self
-    }
-
-    pub const fn offset(&self) -> fs::Offset {
-        self.offset
-    }
-
-    /// Selects the left allocation without copying its initialized prefix.
-    pub fn try_append(
-        mut self,
-        offset: fs::Offset,
-    ) -> Result<Self, Rejected<Self, buffer::raw::SizeError>> {
-        if self.output.try_append().is_err() {
-            return Err(Rejected::new(self, buffer::raw::SizeError::Empty));
-        }
-        Ok(self.at(offset))
-    }
-}
-
-impl<'d> Read<Release<Buffer<'d>>> {
-    pub fn try_allocate(
-        file: fs::File,
-        budget: &Budget<'d>,
-        length: transfer::NonZero,
-        offset: fs::Offset,
-    ) -> Result<Self, storage::AllocError<credit::Error>> {
-        Ok(Self {
-            file,
-            output: buffer::raw::Output::try_allocate(Release::default(), *budget, length.bound())?,
-            offset,
-        })
-    }
-}
-
-impl<R: Return<Item: buffer::raw::Target>, F, O> Read<R, F, O> {
-    pub fn try_new(
-        file: F,
-        output: Lease<R, Open>,
-        offset: O,
-    ) -> Result<Self, Rejected<Parts<F, R, O>, buffer::raw::SizeError>> {
-        match buffer::raw::Output::try_new(output) {
-            Ok(output) => Ok(Self {
-                file,
-                output,
-                offset,
-            }),
-            Err(rejected) => {
-                let (output, cause) = rejected.into_parts();
-                Err(Rejected::new((file, output, offset), cause))
-            }
-        }
-    }
-
-    pub fn into_parts(self) -> Parts<F, R, O> {
-        (self.file, self.output.into_lease(), self.offset)
-    }
-
-    pub fn output(&self) -> Value<&[u8]> {
-        self.output.initialized()
-    }
-}
-
-type Watch<R> = Read<R, <Backend as native::Dir>::Watch, ()>;
-type Parts<F, R, O> = (F, Lease<R, Open>, O);
-
-type Payload<R, F = fs::File, O = fs::Offset> = (F, buffer::raw::Output<R>, O);
+type Watch<R> = fs::ReadRequest<R, <Backend as native::Dir>::Watch, ()>;
 type Observe<R> = fs::Read<R, <Backend as native::Dir>::Watch, ()>;
 type Notice<'d> = Option<Option<wake::Address<'d>>>;
 type Size = Result<(file::Kind, fs::Len), MetadataError>;
@@ -208,7 +101,7 @@ pub enum CreateError {
     Allocation(alloc::Error),
 }
 
-pub struct Storage<'d, ID: Identity, R: Return = Release<Buffer<'d>>> {
+pub struct Storage<'d, ID: Identity, R: Return = fs::Release<Buffer<'d>>> {
     port: Port<'d, R>,
     capacity: table::Capacity,
     route: crate::Family<ID>,
@@ -260,7 +153,7 @@ impl<ID: Identity> settings::Resource for Layout<ID> {
 ///
 /// Slots bound queued, native, and uncollected operations together. Buffer
 /// residency remains charged by each supplied owner, including after completion.
-pub struct Port<'d, R: Return = Release<Buffer<'d>>> {
+pub struct Port<'d, R: Return = fs::Release<Buffer<'d>>> {
     slots: Store<Domain<'d, R>>,
 }
 
@@ -276,6 +169,6 @@ impl<'d, R: Return<Item: buffer::raw::Target>> Port<'d, R> {
             Ok(vacant) => vacant,
             Err(cause) => return Err(Rejected::new(request, cause)),
         };
-        Ok(Ticket(vacant.insert::<O::Path>(request.prepare(), waiter)))
+        Ok(Ticket(vacant.insert::<O::Path>(request.into(), waiter)))
     }
 }

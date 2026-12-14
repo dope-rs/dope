@@ -1,8 +1,5 @@
-mod target;
-
-pub use target::Target;
 mod control;
-mod poll;
+mod slot;
 
 pub use control::Control;
-pub use poll::Poll;
+pub use slot::Slot;

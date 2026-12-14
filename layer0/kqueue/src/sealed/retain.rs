@@ -1,13 +1,13 @@
+use dope_sys::io::reactor::submit::Slot;
 use std::os::fd::BorrowedFd;
 
 use dope_sys::{
     engine::admit::{self, Issued},
     io::{
         file::{self, File as _, metadata::Metadata},
-        reactor::complete::{self, Vacancy as _},
+        reactor::complete,
         socket::{self, addr, msg},
     },
-    memory::buffer,
 };
 
 use o3::{
@@ -18,18 +18,17 @@ use o3::{
 use crate::{
     Backend, Unsupported,
     file::Options,
-    ring::{Slot, event::Event, queue::Vacancy},
+    ring::{event::Event, queue::Vacancy},
     sealed::{Peer, sync_data},
 };
 
 type Input<'a> = Value<&'a [u8]>;
 type Output<'a> = Value<&'a mut write::Output>;
 
-impl<C, T, L> admit::Retain<C> for Vacancy<'_, T, L>
+impl<C, T> admit::Retain<C> for Vacancy<'_, T>
 where
     C: admit::Context<Native = Backend, Key = T>,
     T: complete::Token,
-    L: buffer::Receive,
 {
     fn send(issued: Issued<Self, T, (Slot, Input<'_>)>) {
         let (vacancy, key, slot, write) = socket::Pending::from_bytes(issued);

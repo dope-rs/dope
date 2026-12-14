@@ -9,7 +9,7 @@ use dope_sys::{
     io::{
         fd::Fd as _,
         file::{File, Kind, Offset, metadata},
-        pipe, request, socket,
+        pipe, socket,
         socket::{Setup, accept, addr, gso, msg::source, option, option::fast, record, route},
     },
     kernel,
@@ -17,11 +17,23 @@ use dope_sys::{
     table::{Install, permit},
     thread::{Thread, affinity},
 };
-use o3::{base::num::Step, depot};
+use o3::{
+    base::num::{Step, bounded},
+    buffer::bytes::bounded::MAX,
+    depot::{
+        self,
+        map::keyed::{Dense, linked},
+    },
+};
+
+type Count = bounded::raw::U32<0, { MAX as u32 }>;
+type Links = Box<[Option<linked::Link>]>;
+type Table<R> = linked::Table<Dense<R>, Links, (), 1>;
+type Held<'a, R> = linked::Occupied<'a, Dense<R>, Links, (), 1>;
 
 use crate::{
     file::Options,
-    ring::{Slot, sealed::slots::Slots},
+    ring::sealed::slots::Slots,
     sockets::{Handle, control::Control},
     store::permit::Queue,
     table::change,
@@ -286,8 +298,4 @@ impl socket::Prepare for Backend {
     fn set_fast(_: BorrowedFd<'_>, fast: Self::Fast) -> Result<(), Errno> {
         match fast {}
     }
-}
-
-impl<C: request::Context> request::Source<C> for Backend {
-    type Target = Slot;
 }

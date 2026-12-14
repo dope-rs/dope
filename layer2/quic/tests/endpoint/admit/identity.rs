@@ -1,5 +1,5 @@
 use crate::common::peer::udp::{self, recv};
-use crate::common::suite::drive::{Step, WAIT, wait_for};
+use crate::common::suite::drive::{Step, WAIT, try_deadline, wait_for};
 use crate::common::{
     peer::raw,
     recovery,
@@ -82,11 +82,7 @@ fn authenticate(kind: Kind, corrupt: bool) {
         .try_drive(settings, |core, stop, [d0], seeds| {
             let (endpoint, timeout) = {
                 let driver = core.driver();
-                let timeout = driver
-                    .driver_ref()
-                    .clock()
-                    .now()
-                    .try_add(Duration::from_secs(2))
+                let timeout = try_deadline(driver.driver_ref(), Duration::from_secs(2))
                     .expect("certificate deadline");
                 (
                     plan.bind(Auth::default(), driver, seeds.0, d0)
@@ -171,14 +167,14 @@ fn authenticate(kind: Kind, corrupt: bool) {
 }
 
 #[test]
-fn certificates() {
+fn verify_keys() {
     for (kind, corrupt) in [(Kind::Raw, true), (Kind::X509, true), (Kind::X509, false)] {
         authenticate(kind, corrupt);
     }
 }
 
 #[test]
-fn schedules_initial_close() {
+fn close_alpn() {
     let (signing, key) = raw(0x60).expect("server identity");
     let mut server = signing.server().expect("server TLS configuration");
     server.alpn_protocols = vec![b"h3".to_vec()];
@@ -196,11 +192,7 @@ fn schedules_initial_close() {
         .try_drive(settings, |core, stop, [d0], seeds| {
             let (endpoint, timeout) = {
                 let driver = core.driver();
-                let timeout = driver
-                    .driver_ref()
-                    .clock()
-                    .now()
-                    .try_add(Duration::from_secs(2))
+                let timeout = try_deadline(driver.driver_ref(), Duration::from_secs(2))
                     .expect("ALPN deadline");
                 (
                     plan.bind(Auth::default(), driver, seeds.0, d0)

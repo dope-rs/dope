@@ -1,7 +1,7 @@
 use dope::core::driver::route;
 
 use crate::{
-    state::buffers,
+    Span,
     tls::{self, Buffered, endpoint, roles},
 };
 
@@ -16,5 +16,5 @@ where
     pub(super) wire: &'a mut tls::Connection<'w, R, ID>,
     pub(super) send: Option<Buffered<'a, 'w>>,
     pub(super) run: &'a mut endpoint::Runtime<'w, 'd, R, ID, P>,
-    pub(super) recv: buffers::Reserve<'w>,
+    pub(super) recv: Span<'w>,
 }

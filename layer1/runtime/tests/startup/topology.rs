@@ -17,7 +17,7 @@ use dope_test::{
 };
 
 #[test]
-fn installs_earlier_clock() {
+fn start_early() {
     Executor((), PROFILE_CONFIG)
         .try_clean(|core, _: &mut (), _| {
             let clock = core.driver_ref().clock();
@@ -38,7 +38,7 @@ fn installs_earlier_clock() {
 }
 
 #[test]
-fn yields_before_publish() {
+fn yield_first() {
     let dropped = [Cell::new(None), Cell::new(None)];
     let [left, right] = dropped.each_ref().map(|cell| Value(Pinned::new(cell)));
     Executor::stored::<_, Route, 0, ()>(

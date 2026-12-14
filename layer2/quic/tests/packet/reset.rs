@@ -1,4 +1,4 @@
-use crate::common::suite::drive::{Step, WAIT, until, wait_for};
+use crate::common::suite::drive::{Step, WAIT, try_deadline, until, wait_for};
 use crate::common::{
     peer::udp,
     protocol, recovery,
@@ -17,7 +17,7 @@ use dope_test::harness::{peer::udp::Socket, scenario::TIMEOUT};
 use std::time::Duration;
 
 #[test]
-fn reset_identity_and_reuse() {
+fn reuse_token() {
     let mut issued: Option<(cid::Id, [u8; 16])> = None;
     for secret in [None, Some([0xa5; 32]), Some([0xa5; 32]), Some([0x5a; 32])] {
         let (client, server, _) = protocol::configs::<0x39, 16>().expect("TLS configuration");
@@ -49,11 +49,7 @@ fn reset_identity_and_reuse() {
         recovery::Teardown::new([Id::fixed::<0>()])
             .try_drive(settings, |core, stop, [d0], seeds| {
                 let mut events = relay::Events::default();
-                let deadline = core
-                    .driver_ref()
-                    .clock()
-                    .now()
-                    .try_add(Duration::from_secs(2))
+                let deadline = try_deadline(core.driver_ref(), Duration::from_secs(2))
                     .expect("reset deadline");
                 let endpoint = plan
                     .bind(&mut events, core.driver(), seeds.0, d0)

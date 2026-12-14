@@ -4,17 +4,10 @@ use dope_core::driver::{life::native::Context, route::SLOT_BITS};
 use dope_kqueue::{
     Backend,
     reactor::{
-        input,
-        ready::{Poll as _, delivery},
+        input::{self, sealed::registry::Query},
         watch,
     },
-    ring::Slot,
     store::table,
-    table::{
-        Files as _,
-        change::{Changes as _, Interest as _},
-        registry::Query,
-    },
 };
 use dope_sys::{
     Errno,
@@ -23,15 +16,15 @@ use dope_sys::{
         admit::{self, Service as _},
     },
     io::reactor::{
-        complete::{Parts, Queue as _, Token as _},
+        complete::{Parts, Token as _},
         event::kind,
         ready::Fault,
-        submit::{Control as _, Target as _},
+        submit::{Control as _, Slot},
     },
     ring::cqe::{flags::Flags, outcome::Outcome},
     table::{
         closed,
-        token::{Codec as _, Encoded, host::Context as _},
+        token::{Encoded, host::Context as _},
     },
 };
 use o3::mem::quota;
@@ -50,7 +43,7 @@ type Files = table::Files<Slots>;
 type Poll = watch::Poll<Slots, Failure>;
 
 #[test]
-fn full_keeps_owner() {
+fn keep_full() {
     let (mut owner, mut peer, target, _) = Native::try_reading().expect("read");
     let ring = &mut owner.ring;
     let filler = Encoded::<Context>::prepare();
@@ -69,7 +62,7 @@ fn full_keeps_owner() {
 }
 
 #[test]
-fn poll_keeps_owner() {
+fn keep_on_fail() {
     let (mut owner, _peer, target, cancel) = Native::try_reading().expect("read");
     let ring = &mut owner.ring;
     let empty = Slot::from_le([1, 0, 0]);
@@ -89,7 +82,7 @@ fn poll_keeps_owner() {
 }
 
 #[test]
-fn stale_completes() {
+fn finish_stale() {
     let mut pending = Pending::try_new().expect("pending fixture");
     assert!(matches!(
         pending.files.close(Physical::at::<1>()),
@@ -98,11 +91,11 @@ fn stale_completes() {
     let key = NonZeroUsize::MIN;
     pending
         .reads
-        .occupied(key)
+        .occupied(Query::Echo(key))
         .expect("stale read")
         .cancel(&mut pending.files)
         .expect("stale owner retires");
-    assert!(pending.reads.get(Query::Echo(key)).is_none());
+    assert!(pending.reads.occupied(Query::Echo(key)).is_none());
     assert!(pending.files.changes().is_empty());
 }
 
@@ -136,7 +129,7 @@ fn matches_key() {
 }
 
 #[test]
-fn cancels_unpublished_full() {
+fn cancel_full() {
     let (mut owner, _peer, target, cancel) = Native::try_reading().expect("read");
     let ring = &mut owner.ring;
     ring.try_one()
@@ -157,7 +150,7 @@ fn cancels_unpublished_full() {
 }
 
 #[test]
-fn cancels_persistent_read() {
+fn disarm_read() {
     let mut pending = Pending::try_new().expect("pending fixture");
     let source = quota::Ledger::<()>::new(2);
     let mut budget = source.lease_up::<()>(usize::MAX);
@@ -174,12 +167,12 @@ fn cancels_persistent_read() {
         .expect("install persistent dispatch filter");
     pending
         .reads
-        .occupied(NonZeroUsize::MIN)
+        .occupied(Query::Echo(NonZeroUsize::MIN))
         .expect("first read")
         .cancel(&mut pending.files)
         .expect("retire first read");
     let next = NonZeroUsize::MIN.saturating_add(1);
-    input::Arm::<cancel::Context, Event, Poll>::new(
+    input::Arm::<cancel::Context, Event, Failure>::new(
         &mut pending.files,
         &mut pending.reads,
         &mut pending.poll,
@@ -191,7 +184,7 @@ fn cancels_persistent_read() {
     );
     pending
         .reads
-        .occupied(next)
+        .occupied(Query::Echo(next))
         .expect("replacement read")
         .cancel(&mut pending.files)
         .expect("retire replacement");
@@ -220,13 +213,11 @@ fn cancels_persistent_read() {
             .next()
             .is_none()
     );
-    assert!(pending.reads.get(Query::Echo(next)).is_none());
+    assert!(pending.reads.occupied(Query::Echo(next)).is_none());
 }
 
 #[test]
-fn receipts_keep_readiness() {
-    use delivery::Event as _;
-
+fn keeps_ready() {
     let mut files = Files::try_new(Layout).expect("file table");
     let mut poll = Poll::try_new().expect("reactor owner");
     let (handle, _peer) = try_pair().expect("first socket");
@@ -234,8 +225,9 @@ fn receipts_keep_readiness() {
         .install(Physical::at::<0>(), handle)
         .expect("first owner");
     files
-        .try_read(Physical::at::<0>())
+        .output::<{ libc::EVFILT_READ }>(Physical::at::<0>())
         .expect("absent first filter")
+        .1
         .delete();
     let (handle, mut peer) = try_pair().expect("second socket");
     files
@@ -243,8 +235,9 @@ fn receipts_keep_readiness() {
         .expect("second owner");
     let key = NonZeroUsize::MIN.saturating_add(1);
     files
-        .try_read(Physical::at::<1>())
+        .output::<{ libc::EVFILT_READ }>(Physical::at::<1>())
         .expect("second interest")
+        .1
         .arm(libc::EV_ADD | libc::EV_DISPATCH, key);
     peer.write_all(b"x").expect("second peer write");
     let source = quota::Ledger::<()>::new(2);

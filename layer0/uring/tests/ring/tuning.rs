@@ -18,7 +18,7 @@ use dope_sys::{
 };
 use dope_uring::Backend;
 use dope_uring::reactor::ring::enter::Timeout;
-use o3::{base::num::bounded, depot::raw::Proof};
+use o3::{base::num::bounded, depot};
 
 use crate::common::{
     cleanup::{Host, backend::Owner, try_create},
@@ -29,7 +29,7 @@ use crate::common::{
 type HostToken = Encoded<Host>;
 
 #[test]
-fn reserves_exact_cells() {
+fn reserve_rows() {
     use std::{
         array,
         os::{fd::AsFd as _, unix::net},
@@ -43,11 +43,9 @@ fn reserves_exact_cells() {
     };
     use o3::depot::capacity;
 
-    type Target = <Backend as submit::Control>::Target;
-
     let sockets = net::UnixStream::pair().expect("unix stream pair");
     let mut ring = try_create::<u64, 8, 16>(false).expect("ring fixture");
-    let slot = <Target as submit::Target>::ZERO;
+    let slot = submit::Slot::ZERO;
     assert!(
         ring.registry()
             .sparse_files(bounded::raw::U32::<1, { u32::MAX }>::exact::<1>())
@@ -55,8 +53,9 @@ fn reserves_exact_cells() {
     );
     assert!(ring.registry().install(slot, sockets.0.as_fd()).is_ok());
 
-    let (mut ring, auth) =
-        admit::Authority::install(unsafe { Proof::initialized(admit::Boot(ring, Host)) });
+    let (mut ring, auth) = admit::Authority::install(unsafe {
+        depot::raw::Proof::initialized((admit::Boot::new(ring), Host))
+    });
     assert!(Set::EMPTY.prepare().is_none());
     assert!(ring.sq().is_empty());
     let fd = sockets.0.as_fd();
@@ -148,8 +147,8 @@ fn reserves_exact_cells() {
 }
 
 #[test]
-fn split_options_complete() {
-    use dope_sys::{kernel::raw::Status, table::token::Codec as _};
+fn submit_split() {
+    use dope_sys::kernel::raw::Status;
     use o3::{depot::capacity, mem::slot::Vacant};
     use std::time::Instant;
 
@@ -163,8 +162,9 @@ fn split_options_complete() {
             let ring = ring
                 .try_register(Vacant::new(&mut place))
                 .expect("registered ring");
-            let (mut ring, auth) =
-                admit::Authority::install(unsafe { Proof::initialized(admit::Boot(ring, Host)) });
+            let (mut ring, auth) = admit::Authority::install(unsafe {
+                depot::raw::Proof::initialized((admit::Boot::new(ring), Host))
+            });
             let token = HostToken::tuning(Owner::tune());
             let calls = Cell::new(0);
             let values = [const { Cell::new(-1) }; 3];
