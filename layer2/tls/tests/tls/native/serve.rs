@@ -1,6 +1,10 @@
 use crate::native::peer;
 use dope::{queue, random, timer, wake};
-use dope_manifold::{conn, desk, io, worker};
+use dope_manifold::{
+    conn, desk,
+    io::{self, layer},
+    worker,
+};
 use o3::{data::bytes, proof::region};
 use rustls::pki_types;
 use std::{mem, num, os::unix};
@@ -41,6 +45,7 @@ impl Start {
     pub(super) fn run(self) {
         use dope::limit::Purse;
         use dope_sys::ring::{Depth, Plan};
+        use dope_test::HOUSE;
         let plan = Plan {
             entries: Depth::fixed::<2048>(),
             returns: Depth::fixed::<4096>(),
@@ -52,7 +57,7 @@ impl Start {
             wake::Bell::new().expect("bell"),
             conn::Purse::new(
                 Purse {
-                    seats: 1024,
+                    house: HOUSE,
                     line: count(1024),
                     tails: 1024,
                     windows: 256,
@@ -147,7 +152,7 @@ pub(super) enum Door {
     Http(Http),
 }
 
-impl<'d> dope_tls::Secure<'d, dope_tls::Server<'d>> for Door {
+impl<'d> layer::Secure<'d, dope_tls::Server<'d>> for Door {
     fn tls(host: &mut Host<'d>, _: &mut (), door: u8) -> Option<dope_tls::Server<'d>> {
         (door == 0).then(|| host.server.clone())
     }

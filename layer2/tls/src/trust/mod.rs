@@ -1,3 +1,4 @@
+use dope_manifold::io::layer::peer;
 use rustls::{
     client::{self, danger},
     crypto, pki_types,
@@ -27,6 +28,25 @@ struct Loose {
 impl From<sync::Arc<rustls::RootCertStore>> for Trust {
     fn from(roots: sync::Arc<rustls::RootCertStore>) -> Self {
         Self::Full(roots)
+    }
+}
+
+impl TryFrom<&peer::Trust<'_>> for Trust {
+    type Error = crate::Invalid;
+
+    fn try_from(trust: &peer::Trust<'_>) -> Result<Self, crate::Invalid> {
+        let (peer::Trust::Full(roots) | peer::Trust::Chain(roots)) = trust else {
+            return Ok(Self::Any);
+        };
+        use dope_manifold::io::layer::peer::Roots;
+        let roots = match *roots {
+            Roots::Public(more) => Self::public(more)?,
+            Roots::Own(file) => Self::roots(Some(file))?,
+        };
+        Ok(match trust {
+            peer::Trust::Full(_) => Self::Full(roots),
+            _ => Self::Chain(roots),
+        })
     }
 }
 

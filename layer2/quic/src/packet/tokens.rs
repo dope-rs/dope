@@ -1,27 +1,24 @@
 use crate::{app, codec, packet};
+use aws_lc_rs::hmac;
 use dope::timer;
-use dope_tls::{aws_lc_rs::error, crypto};
 
 const LIFE: timer::Span = timer::Span::ms(15_000);
 
 /// address validation tokens (RFC 9000, 8.1.2)
-pub(crate) struct Tokens(crypto::Key);
+pub(crate) struct Tokens(hmac::Key);
 
 impl Tokens {
-    pub(crate) fn new(secret: &[u8; 32]) -> Result<Self, error::Unspecified> {
-        use dope_tls::crypto::Sha256;
-        Ok(Self(Sha256::hmac().try_key(secret)?))
+    pub(crate) fn new(secret: &[u8; 32]) -> Self {
+        use aws_lc_rs::hmac::HMAC_SHA256;
+        Self(hmac::Key::new(HMAC_SHA256, secret))
     }
 
     fn mac(&self, bytes: &[u8], path: &impl app::Path) -> [u8; packet::TAG] {
-        use dope_tls::crypto::Slot;
-        let address = path.address();
-        let mut slot = Slot::EMPTY;
-        let mut mac = self.0.start(&mut slot);
+        let mut mac = hmac::Context::with_key(&self.0);
         mac.update(bytes);
-        mac.update(address.as_addr().as_bytes());
+        mac.update(path.address().as_addr().as_bytes());
         mac.update(path.head());
-        *mac.prefix()
+        mac.sign().as_ref().as_chunks().0[0]
     }
 
     pub(crate) fn write(
@@ -53,7 +50,7 @@ impl Tokens {
         token: &[u8],
         now: timer::Tick,
     ) -> Option<packet::Cid> {
-        use dope_tls::aws_lc_rs::constant_time::verify_slices_are_equal;
+        use aws_lc_rs::constant_time::verify_slices_are_equal;
         let (body, tag) = token.split_last_chunk::<{ packet::TAG }>()?;
         let (time, rest) = body.split_first_chunk()?;
         let (&len, id) = rest.split_first()?;

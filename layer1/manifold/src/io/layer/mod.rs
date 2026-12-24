@@ -1,5 +1,20 @@
 use crate::io;
 
+mod client;
+mod fault;
+mod lend;
+pub mod peer;
+mod refused;
+mod secure;
+mod server;
+
+pub use client::Client;
+pub use fault::Fault;
+pub use lend::Lend;
+pub use refused::Refused;
+pub use secure::Secure;
+pub use server::Server;
+
 /// what the next record of the window held
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Look {
@@ -75,4 +90,16 @@ pub trait Records: Sized {
     where
         O: io::Out<'w, L>,
         L: AsRef<[u8]> + Clone + 't;
+}
+
+/// whose records stand behind a handshake that ends with a `C`
+pub trait Maker<C>: 'static {
+    /// whether the handshake has to hand its secrets over
+    const SECRETS: bool = true;
+    /// whether there are records of TLS 1.2 too; without them the handshake offers 1.3 alone
+    const OLD: bool = false;
+    type Records: Records;
+
+    /// takes over where the handshake has ended
+    fn make(conn: C) -> Result<Self::Records, <Self::Records as Records>::Error>;
 }

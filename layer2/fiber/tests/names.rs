@@ -5,7 +5,7 @@ use dope_fiber::{
     resource::{self, names},
     time,
 };
-use dope_manifold::{conn, desk};
+use dope_manifold::{conn, desk, io::layer};
 use dope_test::play;
 use std::{marker, net, num, pin, task};
 
@@ -247,15 +247,18 @@ impl resource::Remote for Client {
     type Config = dope_dns::Target;
     type Error = Bad;
     type Pool = dope_dns::Lookup<names::Path>;
-    type Link<'d, H, I> = Link<H, I>;
+    type Link<'d, H, I, T: layer::Client> = Link<H, I>;
 
     fn most(_: &dope_dns::Target) -> Option<num::NonZeroU32> {
         None
     }
 
-    fn open(peer: &dope_dns::Target) -> Result<resource::Address<Self::Pool>, Bad> {
+    fn open<T: layer::Client>(
+        peer: &dope_dns::Target,
+    ) -> Result<resource::Address<Self::Pool, T>, Bad> {
         Ok(resource::Address {
             peer: peer.clone(),
+            tls: None,
             own: (),
         })
     }

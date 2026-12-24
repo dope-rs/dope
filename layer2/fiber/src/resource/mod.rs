@@ -30,7 +30,7 @@ pub use mount::Mount;
 pub use next::Next;
 pub use opened::Opened;
 pub use part::Part;
-pub use remote::Remote;
+pub use remote::{Remote, far::Far, gives::Gives, over::Over, reach::Reach};
 pub use site::Site;
 
 /// something that a worker opens once and lends to its fibers
@@ -146,40 +146,46 @@ impl<A: Resource, B: Resource> Resource for (A, B) {
     }
 }
 
-impl<R: Remote> Resource for R {
-    const POOLS: usize = 1;
-    type Config<'a> = &'a R::Config;
-    type Error = R::Error;
-    type Store = Option<conn::Rooms>;
-    type Bed<'d> = mem::MaybeUninit<ask::Port<'d, R::Pool>>;
-    type Part<'d> = &'d ask::Port<'d, R::Pool>;
-    type Door<'d, I> = Lanes<'d, R::Pool, I>;
-    type Asks<'d, I, const J: usize> = [ask::Place<'d, R::Pool, I>; J];
+/// the questions of a pool
+type Desk<X> = <<X as Reach>::Pool as Remote>::Pool;
+/// what a worker has of its server
+type Own<'d, X> = Far<'d, Desk<X>, <X as Reach>::Tls>;
 
-    fn rows(config: &R::Config, workers: num::NonZeroUsize) -> Result<u32, Few> {
+impl<X: Reach> Resource for X {
+    const POOLS: usize = 1;
+    type Config<'a> = &'a <X::Pool as Remote>::Config;
+    type Error = <X::Pool as Remote>::Error;
+    type Store = Option<conn::Rooms>;
+    type Bed<'d> = mem::MaybeUninit<Own<'d, X>>;
+    type Part<'d> = &'d Own<'d, X>;
+    type Door<'d, I> = Lanes<'d, Desk<X>, I>;
+    type Asks<'d, I, const J: usize> = [ask::Place<'d, Desk<X>, I>; J];
+
+    fn rows(config: Self::Config<'_>, workers: num::NonZeroUsize) -> Result<u32, Few> {
         use dope_runtime::Share;
-        if let Some(most) = R::most(config)
+        if let Some(most) = X::Pool::most(config)
             && (most.get() as usize) < workers.get()
         {
             return Err(Few { most, workers });
         }
-        let first = remote::first::<R>(config, Share::first(workers));
-        Ok(remote::all::<R>(first).get())
+        let first = remote::first::<X::Pool>(config, Share::first(workers));
+        Ok(remote::all::<X::Pool>(first).get())
     }
 
-    fn judge<L: log::Log>(config: &R::Config, faults: &mut Faults) {
-        <R as Remote>::judge::<L>(config, faults);
+    fn judge<L: log::Log>(config: Self::Config<'_>, faults: &mut Faults) {
+        <X::Pool as Remote>::judge::<X::Tls, L>(config, faults);
     }
 
     fn open<'d, P, I>(
-        config: &R::Config,
+        config: Self::Config<'_>,
         site: Site<'_, 'd, P>,
         rooms: &'d mut Self::Store,
         bed: &'d mut Self::Bed<'d>,
     ) -> Result<Opened<'d, Self, I>, Self::Error> {
+        use crate::ask::Port;
         use dope_dns::Target;
-        use dope_manifold::desk::Desk;
-        let Address { peer, own } = <R as Remote>::open(config)?;
+        use dope_manifold::desk;
+        let Address { peer, tls, own } = <X::Pool as Remote>::open::<X::Tls>(config)?;
         let peer = match (peer, &site.names) {
             (Target::Peer(peer), _) => Some(peer),
             (name, Some(names)) => {
@@ -192,10 +198,10 @@ impl<R: Remote> Resource for R {
                 Some((&peer).into())
             }
         };
-        let first = remote::first::<R>(config, site.share);
-        let groups = R::GROUPS.get() as usize;
+        let first = remote::first::<X::Pool>(config, site.share);
+        let groups = X::Pool::GROUPS.get() as usize;
         let salt = site.salt();
-        let (mut pool, dial) = Desk::<R::Pool>::open(site.region, groups, salt, own);
+        let (mut pool, dial) = desk::Desk::open(site.region, groups, salt, own);
         let mut at = 0;
         while let Some(group) = pool.group(at) {
             group.aim(&mut pool, peer.as_slice(), None);
@@ -206,13 +212,16 @@ impl<R: Remote> Resource for R {
             }
             at += 1;
         }
-        let port = &*bed.write(ask::Port::new(site.gate, pool));
+        let far = &*bed.write(Far {
+            port: Port::new(site.gate, pool),
+            side: tls,
+        });
         Ok(Opened {
-            handle: port.handle(site.at).into(),
-            part: port,
+            handle: X::new(far.port.handle(site.at).into()),
+            part: far,
             door: Lanes {
                 dial: dial.at(),
-                count: remote::all::<R>(first),
+                count: remote::all::<X::Pool>(first),
                 rooms,
             },
         })
@@ -224,7 +233,7 @@ impl<R: Remote> Resource for R {
         gate: &mut crate::Gate<'d>,
         news: dope_dns::News<'_, 'd>,
     ) {
-        let pool = part.desk(gate);
+        let pool = part.port.desk(gate);
         let mut at = 0;
         while let Some(group) = pool.group(at) {
             match news {

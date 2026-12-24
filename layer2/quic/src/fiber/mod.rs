@@ -3,7 +3,7 @@
 use crate::{app, codec, endpoint};
 use dope::{socket::install, timer};
 use dope_fiber::time;
-use dope_tls::{aws_lc_rs, rustls, rustls::pki_types, zeroize};
+use dope_tls::{rustls, rustls::pki_types};
 use std::{fmt, net};
 
 mod board;

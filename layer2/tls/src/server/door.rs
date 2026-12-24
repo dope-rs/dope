@@ -1,3 +1,6 @@
+use crate::{server, side};
+use dope_manifold::log;
+use rustls::crypto;
 use std::{marker, rc, sync};
 
 /// server configs of one worker: the preferred groups, then all for a client that shares none of them
@@ -22,20 +25,57 @@ pub struct Door {
     home: marker::PhantomData<rc::Rc<()>>,
 }
 
+fn build<L: log::Log>(
+    (provider, versions): (crypto::CryptoProvider, crate::Versions),
+    certs: sync::Arc<server::certs::Own<L>>,
+    alpn: &[&[u8]],
+    ca: Option<sync::Arc<rustls::RootCertStore>>,
+) -> Result<rustls::ServerConfig, crate::Invalid> {
+    let builder = rustls::ServerConfig::builder_with_provider(provider.into())
+        .with_protocol_versions(versions)?;
+    let builder = match ca {
+        Some(roots) => {
+            use rustls::server::WebPkiClientVerifier;
+            let provider = builder.crypto_provider().clone();
+            let verifier = WebPkiClientVerifier::builder_with_provider(roots, provider)
+                .build()
+                .map_err(|e| rustls::Error::Other(rustls::OtherError(sync::Arc::new(e))))?;
+            builder.with_client_cert_verifier(verifier)
+        }
+        None => builder.with_no_client_auth(),
+    };
+    let mut config = builder.with_cert_resolver(certs);
+    config.ignore_client_order = true;
+    config.alpn_protocols = side::offers(alpn);
+    Ok(config)
+}
+
 fn offer(config: &rustls::ServerConfig, alpn: &[&[u8]]) -> sync::Arc<rustls::ServerConfig> {
-    use crate::side::offers;
     let mut config = config.clone();
-    config.alpn_protocols = offers(alpn);
+    config.alpn_protocols = side::offers(alpn);
     config.into()
 }
 
 impl Door {
-    pub(crate) fn new(first: rustls::ServerConfig, last: rustls::ServerConfig) -> Self {
-        let last = Some(Self::from(last).first);
-        Self {
-            last,
+    /// with a `ca`, clients must present a certificate issued by it
+    pub(crate) fn open<L: log::Log>(
+        versions: crate::Versions,
+        certs: crate::Certs<L>,
+        alpn: &[&[u8]],
+        ca: Option<sync::Arc<rustls::RootCertStore>>,
+    ) -> Result<Self, crate::Invalid> {
+        use crate::Server;
+        use rustls::crypto::aws_lc_rs::ALL_KX_GROUPS;
+        let certs: sync::Arc<server::certs::Own<L>> = sync::Arc::new(certs.into());
+        let own = Server::provider();
+        let mut all = own.clone();
+        all.kx_groups = ALL_KX_GROUPS.to_vec();
+        let last = build((all, versions), certs.clone(), alpn, ca.clone())?;
+        let first = build((own, versions), certs, alpn, ca)?;
+        Ok(Self {
+            last: Some(Self::from(last).first),
             ..first.into()
-        }
+        })
     }
 
     /// the same certificates for other protocols

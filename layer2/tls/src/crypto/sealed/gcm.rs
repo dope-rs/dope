@@ -1,4 +1,3 @@
-use crate::crypto::sealed;
 use aws_lc_rs::{aead, error};
 use std::ptr;
 
@@ -22,6 +21,13 @@ enum Step<'a> {
     Label(&'a [u8]),
     Here(&'a mut [u8]),
     Last,
+}
+
+fn status(result: std::ffi::c_int) -> Result<(), error::Unspecified> {
+    match result {
+        1 => Ok(()),
+        _ => Err(error::Unspecified),
+    }
 }
 
 impl Gcm {
@@ -51,7 +57,7 @@ impl Gcm {
             Set::Nonce(nonce) => (ptr::null(), nonce.as_ptr()),
         };
         // SAFETY: key and nonce have the sizes of their cipher, null keeps the current setting
-        sealed::status(unsafe {
+        status(unsafe {
             let cipher = match set {
                 Set::Short(_) => aws_lc_sys::EVP_aes_128_gcm(),
                 Set::Long(_) => aws_lc_sys::EVP_aes_256_gcm(),
@@ -108,12 +114,11 @@ impl Run<'_> {
         mut self,
         tag: &mut [u8; aead::MAX_TAG_LEN],
     ) -> Result<(), error::Unspecified> {
-        use std::ffi::c_int;
-        const SIZE: c_int = aead::MAX_TAG_LEN as c_int;
+        const SIZE: std::ffi::c_int = aead::MAX_TAG_LEN as std::ffi::c_int;
         self.pass(Step::Last)?;
         let (context, tag) = (self.0.0.as_ptr(), tag.as_mut_ptr().cast());
         // SAFETY: writes `SIZE` bytes, the size of `tag`
-        sealed::status(unsafe {
+        status(unsafe {
             use aws_lc_sys::{EVP_CIPHER_CTX_ctrl, EVP_CTRL_AEAD_GET_TAG};
             EVP_CIPHER_CTX_ctrl(context, EVP_CTRL_AEAD_GET_TAG, SIZE, tag)
         })

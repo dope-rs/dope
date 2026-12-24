@@ -1,6 +1,6 @@
 use crate::resource;
 use dope::queue;
-use dope_manifold::{chore, conn, desk, worker};
+use dope_manifold::{chore, conn, desk, io::layer, worker};
 use dope_sys::ring;
 use o3::proof;
 
@@ -53,22 +53,22 @@ where
     }
 }
 
-impl<'d, R, L, N, H, I> Mount<'d, N, H, I> for R
+impl<'d, X, L, N, H, I> Mount<'d, N, H, I> for X
 where
-    R: resource::Remote<Link<'d, H, I> = L>,
+    X: resource::Reach<Pool: resource::Remote<Link<'d, H, I, X::Tls> = L>>,
     L: conn::Kind<
             'd,
-            Door = desk::Dial<'d, R::Pool, I>,
-            Protocol: desk::Carry<'d, R::Pool, Host = H>,
+            Door = desk::Dial<'d, resource::Desk<X>, I>,
+            Protocol: desk::Carry<'d, resource::Desk<X>, Host = H>,
         >,
     N: worker::Nat + 'd,
-    H: desk::Lend<'d, R::Pool, I>,
+    H: layer::Lend<'d, resource::Desk<X>, X::Tls, I>,
 {
     type Place = conn::Bed<'d, L, N>;
     type Kinds = conn::Conns<'d, L, N>;
 
     fn mount<K: ring::raw::Kernel>(
-        lanes: resource::Lanes<'d, R::Pool, I>,
+        lanes: resource::Lanes<'d, resource::Desk<X>, I>,
         place: &'d mut Self::Place,
         ring: &mut queue::Ring<'d, K>,
         host: &mut H,

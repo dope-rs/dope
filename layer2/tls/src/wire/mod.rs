@@ -1,15 +1,17 @@
 use dope::timer;
-use dope_manifold::{desk, io, keep};
+use dope_manifold::{
+    desk,
+    io::{self, layer},
+    keep,
+};
 use dope_sys::socket::addr;
 use std::{mem, ops};
 
-pub(crate) mod ask;
 pub(crate) mod error;
-pub(crate) mod fault;
+mod fault;
 mod hello;
 mod link;
 pub(crate) mod record;
-pub(crate) mod secure;
 
 pub(crate) use hello::Hello;
 pub(crate) use link::Link;
@@ -57,7 +59,7 @@ impl Guest {
 impl<'d, S, P> io::Protocol<'d> for Wire<'d, S, P>
 where
     S: crate::Side<'d>,
-    P: crate::Secure<'d, S>,
+    P: layer::Secure<'d, S>,
 {
     type Host = P::Host;
     type Hold = P::Hold;
@@ -65,7 +67,7 @@ where
     type Load = P::Load;
     type Error = error::Error<P::Error, S::Cause>;
 
-    const RX: usize = most(P::RX + record::MOST + io::Joined::GAP, WINDOW);
+    const RX: usize = most(P::PIECE + record::MOST + io::Joined::GAP, WINDOW);
     const TX: usize = {
         use crate::wire::record::{RENEW, REST, TAIL};
         let records = P::TX / record::PLAIN + 2;
@@ -161,7 +163,7 @@ where
             _ => None,
         };
         if let Some(error) = told.or(kept) {
-            P::broken(host, error.into());
+            P::broken(host, fault::fault(error));
         }
         match self.0 {
             State::Plain(inner) => inner.end(host, error::Error::above(cause)),
@@ -171,7 +173,7 @@ where
     }
 }
 
-impl<'d, S: crate::Side<'d>, P: crate::Secure<'d, S>> Wire<'d, S, P> {
+impl<'d, S: crate::Side<'d>, P: layer::Secure<'d, S>> Wire<'d, S, P> {
     /// the handshake failed
     #[cold]
     fn broken(&mut self, cause: rustls::Error) -> error::Error<P::Error, S::Cause> {
@@ -311,13 +313,13 @@ impl<'d, S: crate::Side<'d>, P: crate::Secure<'d, S>> Wire<'d, S, P> {
 impl<'d, U, P, R> desk::Carry<'d, U> for Wire<'d, crate::Client<R>, P>
 where
     U: desk::Pool,
-    U::Fault: From<fault::Fault>,
-    P: desk::Carry<'d, U> + crate::Secure<'d, crate::Client<R>>,
+    U::Fault: From<layer::Fault>,
+    P: desk::Carry<'d, U> + layer::Secure<'d, crate::Client<R>>,
     crate::Client<R>: crate::Side<'d, Cause = Box<rustls::Error>>,
 {
     fn blame(cause: io::Cause<&Self::Error>) -> U::Fault {
         match cause {
-            io::Cause::Protocol(error::Error::Tls(error)) => fault::Fault::from(&**error).into(),
+            io::Cause::Protocol(error::Error::Tls(error)) => fault::fault(error).into(),
             io::Cause::Protocol(error::Error::Protocol(error)) => {
                 P::blame(io::Cause::Protocol(error))
             }

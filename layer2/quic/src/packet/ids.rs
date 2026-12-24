@@ -204,7 +204,7 @@ impl Peer {
     pub(crate) fn is_reset(&self, bytes: &[u8; 16]) -> bool {
         let mut found = false;
         for token in self.tokens() {
-            use dope_tls::aws_lc_rs::constant_time::verify_slices_are_equal;
+            use aws_lc_rs::constant_time::verify_slices_are_equal;
             found |= verify_slices_are_equal(token, bytes).is_ok();
         }
         found

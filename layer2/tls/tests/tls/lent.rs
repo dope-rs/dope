@@ -1,4 +1,4 @@
-use dope_manifold::io;
+use dope_manifold::io::{self, layer};
 use o3::data::bytes;
 use std::{collections, convert};
 
@@ -15,7 +15,7 @@ struct Plan {
     left: Option<collections::VecDeque<bytes::Rest<Vec<u8>>>>,
 }
 
-impl<'d> dope_tls::Secure<'d, dope_tls::Server<'d>> for Mux {
+impl<'d> layer::Secure<'d, dope_tls::Server<'d>> for Mux {
     fn tls(host: &mut crate::Host<'d>, _: &mut Plan, _: u8) -> Option<dope_tls::Server<'d>> {
         host.server.clone()
     }

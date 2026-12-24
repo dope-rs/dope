@@ -1,12 +1,15 @@
 use crate::native::serve;
 use dope::timer;
-use dope_manifold::{conn, desk, io};
+use dope_manifold::{
+    conn, desk,
+    io::{self, layer},
+};
 use std::{fmt, net, num, sync};
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Fault {
     Desk(desk::Miss),
-    Tls(dope_tls::Fault),
+    Tls(layer::Fault),
 }
 
 impl fmt::Display for Fault {
@@ -24,8 +27,8 @@ impl From<desk::Miss> for Fault {
     }
 }
 
-impl From<dope_tls::Fault> for Fault {
-    fn from(fault: dope_tls::Fault) -> Self {
+impl From<layer::Fault> for Fault {
+    fn from(fault: layer::Fault) -> Self {
         Self::Tls(fault)
     }
 }
@@ -72,7 +75,7 @@ impl<'d> desk::Carry<'d, Lane> for Caller<'d> {
     }
 }
 
-impl<'d> dope_tls::Secure<'d, dope_tls::Client> for Caller<'d> {
+impl<'d> layer::Secure<'d, dope_tls::Client> for Caller<'d> {
     fn tls(
         host: &mut serve::Host<'d>,
         _: &mut desk::Lane<'d, Lane>,

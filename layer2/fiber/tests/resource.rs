@@ -1,9 +1,18 @@
 use dope::{queue, timer};
 use dope_fiber::{Service as _, ask, mutex, resource, time};
-use dope_manifold::{conn, desk, io, keep, log, worker};
+use dope_manifold::{
+    conn, desk,
+    io::{self, layer},
+    keep, log, worker,
+};
 use dope_sys::{kernel, ring};
 use dope_test::play;
-use std::{collections, convert, fmt, marker, mem, net, num, pin, task};
+use std::{cell, collections, convert, fmt, marker, mem, net, num, pin, task};
+
+thread_local! {
+    /// of each connection of this thread, whether it was given settings of a TLS
+    static SIDES: cell::RefCell<Vec<bool>> = const { cell::RefCell::new(Vec::new()) };
+}
 
 const ASIDE: u8 = 9;
 
@@ -23,12 +32,15 @@ impl desk::Pool for Echo {
     const WARM: bool = false;
 }
 
-struct Link<'d, H, I> {
+struct Link<'d, H, I, T> {
     tags: collections::VecDeque<desk::Tag<'d, Echo>>,
-    peer: marker::PhantomData<(H, I)>,
+    peer: marker::PhantomData<(H, I, T)>,
 }
 
-impl<'d, H: desk::Lend<'d, Echo, I>, I> io::Protocol<'d> for Link<'d, H, I> {
+impl<'d, H, I, T: layer::Client> io::Protocol<'d> for Link<'d, H, I, T>
+where
+    H: layer::Lend<'d, Echo, T, I>,
+{
     type Host = H;
     type Hold = desk::Lane<'d, Echo>;
     type Work = desk::Wait<'d, Echo, I>;
@@ -39,7 +51,8 @@ impl<'d, H: desk::Lend<'d, Echo, I>, I> io::Protocol<'d> for Link<'d, H, I> {
     const DUPLEX: bool = true;
     const FIRST: bool = true;
 
-    fn open(_: &mut H, _: &mut Self::Hold, _: io::Origin) -> Self {
+    fn open(host: &mut H, _: &mut Self::Hold, _: io::Origin) -> Self {
+        SIDES.with_borrow_mut(|sides| sides.push(host.side().is_some()));
         Self {
             tags: collections::VecDeque::new(),
             peer: marker::PhantomData,
@@ -95,13 +108,25 @@ impl<'d, H: desk::Lend<'d, Echo, I>, I> io::Protocol<'d> for Link<'d, H, I> {
     }
 }
 
-impl<'d, H: desk::Lend<'d, Echo, I>, I> desk::Carry<'d, Echo> for Link<'d, H, I> {
+impl<'d, H, I, T: layer::Client> layer::Secure<'d, T::Side> for Link<'d, H, I, T>
+where
+    H: layer::Lend<'d, Echo, T, I>,
+{
+    fn tls(host: &mut H, _: &mut Self::Hold, _: u8) -> Option<T::Side> {
+        host.side()
+    }
+}
+
+impl<'d, H, I, T: layer::Client> desk::Carry<'d, Echo> for Link<'d, H, I, T>
+where
+    H: layer::Lend<'d, Echo, T, I>,
+{
     fn blame(_: io::Cause<&()>) -> Bad {
         Bad::Miss(desk::Miss::Lost)
     }
 }
 
-impl<H, I> io::Pace for Link<'_, H, I> {
+impl<H, I, T> io::Pace for Link<'_, H, I, T> {
     const READ: timer::Span = timer::Span::NEVER;
     const WAIT: timer::Span = timer::Span::NEVER;
     const SEND: timer::Span = timer::Span::NEVER;
@@ -109,8 +134,11 @@ impl<H, I> io::Pace for Link<'_, H, I> {
     const UNITS: u32 = 4;
 }
 
-impl<'d, H: desk::Lend<'d, Echo, I>, I> conn::Kind<'d> for Link<'d, H, I> {
-    type Protocol = Self;
+impl<'d, H, I, T: layer::Client> conn::Kind<'d> for Link<'d, H, I, T>
+where
+    H: layer::Lend<'d, Echo, T, I>,
+{
+    type Protocol = T::Wire<'d, Echo, Self>;
     type Intake = conn::Own<4>;
     type Pace = Self;
     type Door = desk::Dial<'d, Echo, I>;
@@ -143,6 +171,12 @@ impl fmt::Display for Bad {
 impl From<desk::Miss> for Bad {
     fn from(miss: desk::Miss) -> Self {
         Self::Miss(miss)
+    }
+}
+
+impl From<layer::Fault> for Bad {
+    fn from(_: layer::Fault) -> Self {
+        Self::Late
     }
 }
 
@@ -209,18 +243,27 @@ impl resource::Remote for Base {
     type Config = Config;
     type Error = Open;
     type Pool = Echo;
-    type Link<'d, H, I> = Link<'d, H, I>;
+    type Link<'d, H, I, T: layer::Client> = Link<'d, H, I, T>;
     const EACH: num::NonZeroU32 = num::NonZeroU32::new(2).expect("two");
 
     fn most(config: &Config) -> Option<num::NonZeroU32> {
         config.most
     }
 
-    fn open(config: &Config) -> Result<resource::Address<Echo>, Open> {
+    fn open<T: layer::Client>(config: &Config) -> Result<resource::Address<Echo, T>, Open> {
         use dope_dns::Target;
+        use dope_manifold::io::layer::peer::Trust;
         let peer = config.addr.as_ref().ok_or(Open::Name)?;
+        let to = layer::peer::Peer {
+            name: "server",
+            trust: Trust::Any,
+            identity: None,
+            alpn: &[],
+            ask: None,
+        };
         Ok(resource::Address {
             peer: Target::Peer(peer.into()),
+            tls: T::side(&to).map_err(|_refused| Open::Name)?,
             own: (),
         })
     }
@@ -239,14 +282,14 @@ impl resource::Remote for Twin {
     type Config = Config;
     type Error = Open;
     type Pool = Echo;
-    type Link<'d, H, I> = Link<'d, H, I>;
+    type Link<'d, H, I, T: layer::Client> = Link<'d, H, I, T>;
     const GROUPS: num::NonZeroU32 = num::NonZeroU32::new(2).expect("two");
 
     fn most(config: &Config) -> Option<num::NonZeroU32> {
         config.most
     }
 
-    fn open(config: &Config) -> Result<resource::Address<Echo>, Open> {
+    fn open<T: layer::Client>(config: &Config) -> Result<resource::Address<Echo, T>, Open> {
         <Base as resource::Remote>::open(config)
     }
 }
@@ -337,6 +380,45 @@ fn pair() {
     let (config, service) = ((&config(1), &config(1)), Pair(play::Net::new()));
     let done = service.run::<play::Engine, (), 1>(config);
     assert_eq!(done.expect("program"), Ok(()));
+}
+
+/// a TLS that changes no byte, to see who is given its settings
+struct Mark;
+
+impl layer::Client for Mark {
+    type Side = u8;
+    type Wire<'d, U, P>
+        = P
+    where
+        U: desk::Pool<Fault: From<layer::Fault>>,
+        P: desk::Carry<'d, U> + layer::Secure<'d, u8>;
+
+    fn side(_: &layer::peer::Peer<'_>) -> Result<Option<u8>, layer::Refused> {
+        Ok(Some(1))
+    }
+}
+
+struct Sealed(play::Net);
+
+#[dope_fiber::service]
+impl Sealed {
+    async fn serve(&mut self, secret: resource::Over<Base, Mark>, clear: Base) -> Result<(), Bad> {
+        for (base, want) in [(*secret, 13), (clear, 23)] {
+            use dope_fiber::several::Join;
+            let both = (echo(base, 3), Peer::new(&self.0, 1)).join().await;
+            assert_eq!(both, (Ok(want), ()));
+        }
+        Ok(())
+    }
+}
+
+/// each pool has its own TLS or none, and who asks does not see it
+#[test]
+fn over() {
+    let (config, service) = ((&config(1), &config(1)), Sealed(play::Net::new()));
+    let done = service.run::<play::Engine, (), 1>(config);
+    assert_eq!(done.expect("program"), Ok(()));
+    assert_eq!(SIDES.take(), [true, false]);
 }
 
 #[derive(Clone, Copy)]

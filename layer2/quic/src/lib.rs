@@ -9,3 +9,4 @@ pub mod stream;
 mod tls;
 
 pub use error::Error;
+pub use tls::Tls;

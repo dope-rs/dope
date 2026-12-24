@@ -1,6 +1,6 @@
 use crate::peer;
 use dope::wake;
-use dope_manifold::io;
+use dope_manifold::io::{self, layer};
 use o3::data::bytes;
 use std::{convert, io::Write as _};
 
@@ -22,7 +22,7 @@ struct Plan {
     runs: Vec<(usize, bool)>,
 }
 
-impl<'d> dope_tls::Secure<'d, dope_tls::Server<'d>> for Files {
+impl<'d> layer::Secure<'d, dope_tls::Server<'d>> for Files {
     fn tls(host: &mut crate::Host<'d>, _: &mut Plan, _: u8) -> Option<dope_tls::Server<'d>> {
         host.server.clone()
     }

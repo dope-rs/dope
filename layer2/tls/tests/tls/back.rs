@@ -1,4 +1,4 @@
-use dope_manifold::io;
+use dope_manifold::io::{self, layer};
 use std::convert;
 
 const SIZES: [usize; 9] = [0, 1, 4095, 4096, 10_240, 16_384, 3, 40_000, 5000];
@@ -12,7 +12,7 @@ struct Plan {
     asked: usize,
 }
 
-impl<'d> dope_tls::Secure<'d, dope_tls::Server<'d>> for Back {
+impl<'d> layer::Secure<'d, dope_tls::Server<'d>> for Back {
     fn tls(host: &mut crate::Host<'d>, _: &mut Plan, _: u8) -> Option<dope_tls::Server<'d>> {
         host.server.clone()
     }

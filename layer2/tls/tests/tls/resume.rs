@@ -38,7 +38,7 @@ fn other(seals: bool) -> sync::Arc<rustls::ServerConfig> {
     config.into()
 }
 
-fn dial(
+pub(crate) fn dial(
     trust: sync::Arc<rustls::RootCertStore>,
     provider: crypto::CryptoProvider,
     version: &'static rustls::SupportedProtocolVersion,

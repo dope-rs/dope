@@ -1,3 +1,4 @@
+use dope_manifold::io::layer;
 use rustls::pki_types::pem;
 use std::{error, fmt, path};
 
@@ -12,6 +13,12 @@ pub enum Invalid {
 impl From<rustls::Error> for Invalid {
     fn from(error: rustls::Error) -> Self {
         Self::Tls(error)
+    }
+}
+
+impl From<Invalid> for layer::Refused {
+    fn from(cause: Invalid) -> Self {
+        Self::new(cause)
     }
 }
 

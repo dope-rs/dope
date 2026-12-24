@@ -1,6 +1,6 @@
 use crate::wire::record;
 use dope_manifold::{conn, io, io::layer};
-use rustls::{client, server, unbuffered};
+use rustls::{server, unbuffered};
 
 mod go;
 mod plain;
@@ -9,7 +9,7 @@ pub(super) use go::Go;
 pub(super) use plain::Plain;
 
 /// records by rustls itself, which keeps the secrets
-pub struct Library<C> {
+pub struct Library<C = server::UnbufferedServerConnection> {
     conn: C,
     /// a message of the handshake that has not come whole; rustls looks at its bytes again
     kept: conn::Kept,
@@ -111,19 +111,13 @@ impl<C: crate::Conn> Library<C> {
     }
 }
 
-impl TryFrom<server::UnbufferedServerConnection> for Library<server::UnbufferedServerConnection> {
-    type Error = rustls::Error;
+impl<C: crate::Conn> layer::Maker<C> for Library {
+    const SECRETS: bool = false;
+    const OLD: bool = true;
+    type Records = Library<C>;
 
-    fn try_from(conn: server::UnbufferedServerConnection) -> Result<Self, rustls::Error> {
-        Self::new(conn)
-    }
-}
-
-impl TryFrom<client::UnbufferedClientConnection> for Library<client::UnbufferedClientConnection> {
-    type Error = rustls::Error;
-
-    fn try_from(conn: client::UnbufferedClientConnection) -> Result<Self, rustls::Error> {
-        Self::new(conn)
+    fn make(conn: C) -> Result<Library<C>, rustls::Error> {
+        Library::new(conn)
     }
 }
 

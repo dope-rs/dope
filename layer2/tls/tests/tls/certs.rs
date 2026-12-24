@@ -297,19 +297,20 @@ fn trust() {
 
 #[test]
 fn issuer() {
-    use dope_tls::Fault;
+    use crate::{ends::hears, peer::Pair};
     use rcgen::{BasicConstraints, IsCa};
     let dir = dope_test::Dir::new(env!("CARGO_TARGET_TMPDIR"), "issuer");
-    let mut params = crate::names(["first.test"]);
+    let mut params = crate::names(["localhost"]);
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     let base = dir.join("ca");
     fs::create_dir(&base).expect("pair");
     crate::save(&base, crate::issue(params, &rcgen::PKCS_ECDSA_P256_SHA256));
-    let client = dial(dope_tls::Trust::roots(Some(&base.join("cert"))).expect("roots"));
-    let error = leaf(&server(&dir, &["ca"], None), &client.into(), "first.test").err();
-    let fault = error.as_ref().map(|error| Fault::from(error).to_string());
+    let pair = Pair {
+        client: dial(dope_tls::Trust::roots(Some(&base.join("cert"))).expect("roots")),
+        server: server(&dir, &["ca"], None).as_ref().clone(),
+    };
     assert_eq!(
-        fault.as_deref(),
-        Some("the certificate is one of an authority, not of a host")
+        hears(&pair),
+        ["the certificate is one of an authority, not of a host"]
     );
 }

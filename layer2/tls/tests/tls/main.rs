@@ -1,6 +1,5 @@
 mod back;
 mod certs;
-mod crypto;
 mod dial;
 mod doors;
 mod ends;
@@ -14,9 +13,13 @@ mod peer;
 mod pin;
 mod records;
 mod resume;
+mod server;
 
 use dope::wake;
-use dope_manifold::{io, keep};
+use dope_manifold::{
+    io::{self, layer},
+    keep,
+};
 use dope_test::play;
 use std::{convert, fmt, sync};
 
@@ -28,22 +31,22 @@ struct Host<'d> {
     broken: Vec<String>,
 }
 
-impl<'d> dope_tls::Secure<'d, dope_tls::Server<'d>> for Echo {
+impl<'d> layer::Secure<'d, dope_tls::Server<'d>> for Echo {
     fn tls(host: &mut Host<'d>, _: &mut Plan, _: u8) -> Option<dope_tls::Server<'d>> {
         host.server.clone()
     }
 
-    fn broken(host: &mut Host<'d>, fault: dope_tls::Fault) {
+    fn broken(host: &mut Host<'d>, fault: layer::Fault) {
         host.broken.push(fault.to_string());
     }
 }
 
-impl<'d> dope_tls::Secure<'d, dope_tls::Client> for Echo {
+impl<'d> layer::Secure<'d, dope_tls::Client> for Echo {
     fn tls(host: &mut Host<'d>, _: &mut Plan, _: u8) -> Option<dope_tls::Client> {
         (!host.plain).then(|| host.client.clone())
     }
 
-    fn broken(host: &mut Host<'d>, fault: dope_tls::Fault) {
+    fn broken(host: &mut Host<'d>, fault: layer::Fault) {
         host.broken.push(fault.to_string());
     }
 }

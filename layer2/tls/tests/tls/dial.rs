@@ -44,6 +44,13 @@ fn over() {
     talk(&mut lane, &mut host, &mut pair.peer(true));
 }
 
+/// `words` go first, in the clear
+fn ask(client: &mut dope_tls::Client, words: &'static [u8], no: Option<u8>) {
+    use dope_manifold::io::layer::peer::Ask;
+    let yes = b'S';
+    client.ask = Some(Ask { words, yes, no });
+}
+
 #[test]
 fn asks() {
     const ASK: &[u8] = b"\0\0\0\x08\x04\xd2\x16\x2f";
@@ -51,7 +58,7 @@ fn asks() {
     let pair = peer::Pair::aes();
     for answer in [&b"S"[..], b"N", b"SS", b"E"] {
         let mut host = pair.host(None);
-        host.client = host.client.clone().after(ASK, b'S', None);
+        ask(&mut host.client, ASK, None);
         let mut lane = crate::Dial::new(&mut host, bell.wake(0), 40_000, crate::Plan::new(4));
         assert_eq!(lane.step(&mut host), io::Step::Read);
         assert_eq!(lane.wire.output.send(usize::MAX), ASK);
@@ -64,14 +71,11 @@ fn asks() {
             peer::read(&mut conn, &lane.wire.output.send(usize::MAX));
             talk(&mut lane, &mut host, &mut conn);
         } else {
-            use dope_tls::{Error, Fault};
-            let Err(Error::Tls(cause)) = lane.run(&mut host) else {
+            let Err(error) = lane.run(&mut host) else {
                 panic!("{answer:?}")
             };
-            assert_eq!(
-                Fault::from(&*cause).to_string(),
-                "the peer does not speak TLS here"
-            );
+            lane.tls.end(&mut host, io::Cause::Protocol(error));
+            assert_eq!(host.broken, ["the peer does not speak TLS here"]);
         }
     }
 }
@@ -82,7 +86,7 @@ fn refused() {
     let pair = peer::Pair::aes();
     for (no, plain) in [(Some(b'N'), true), (Some(b'X'), false)] {
         let mut host = pair.host(None);
-        host.client = host.client.clone().after(b"TLS?", b'S', no);
+        ask(&mut host.client, b"TLS?", no);
         let mut lane = crate::Dial::new(&mut host, bell.wake(0), 40_000, crate::Plan::new(4));
         assert_eq!(lane.step(&mut host), io::Step::Read);
         assert_eq!(lane.wire.output.send(usize::MAX), b"TLS?");
@@ -93,12 +97,11 @@ fn refused() {
             (plain, plain)
         );
         if plain {
-            use dope_manifold::io::Cause;
             lane.wire.input.land(b"ping");
             assert_eq!(lane.step(&mut host), io::Step::Rest);
             assert_eq!(lane.wire.output.send(usize::MAX), b"ping");
-            lane.tls.end(&mut host, Cause::Spare);
-            assert_eq!(host.ends, [Cause::Spare]);
+            lane.tls.end(&mut host, io::Cause::Spare);
+            assert_eq!(host.ends, [io::Cause::Spare]);
         }
     }
 }

@@ -152,7 +152,7 @@ impl<'d, A: app::App<'d>, const N: usize, const ROWS: u32> Endpoint<'d, A, N, RO
         let mut names = Names::new::<ROWS>(plan.worker, reset, plan.seed).map_err(Start::Memory)?;
         let mut door = None;
         if let Some(tls) = tls {
-            door = Some(door::Door::new(tls, &mut names).map_err(Start::Crypto)?);
+            door = Some(door::Door::new(tls, &mut names));
         }
         let (mut most, mut purse) = (ROWS, conn::Ranks::NONE);
         if let Some(own) = plan.purse {

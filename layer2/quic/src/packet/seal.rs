@@ -1,5 +1,5 @@
 use crate::{codec, packet};
-use dope_tls::aws_lc_rs::{aead, error};
+use aws_lc_rs::{aead, error};
 
 const KEY: &[u8; 16] = b"\xbe\x0c\x69\x0b\x9f\x66\x57\x5a\x1d\x76\x6b\x54\xe3\x68\xc8\x4e";
 const NONCE: &[u8; 12] = b"\x46\x15\x99\xd3\x5d\x63\x2b\xf2\x23\x98\x25\xbb";
@@ -9,7 +9,7 @@ pub(crate) struct Seal(aead::LessSafeKey);
 
 impl Seal {
     pub(crate) fn new() -> Result<Self, error::Unspecified> {
-        use dope_tls::aws_lc_rs::aead::AES_128_GCM;
+        use aws_lc_rs::aead::AES_128_GCM;
         let key = aead::UnboundKey::new(&AES_128_GCM, KEY)?;
         Ok(Self(aead::LessSafeKey::new(key)))
     }
@@ -47,7 +47,7 @@ impl Seal {
     }
 
     pub(crate) fn is_right(&self, first: &packet::Cid, packet: &[u8]) -> bool {
-        use dope_tls::aws_lc_rs::constant_time::verify_slices_are_equal;
+        use aws_lc_rs::constant_time::verify_slices_are_equal;
         let Some((body, tag)) = packet.split_last_chunk::<{ crate::packet::TAG }>() else {
             return false;
         };

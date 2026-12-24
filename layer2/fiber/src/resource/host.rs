@@ -3,7 +3,7 @@ use crate::{
     resource::{self, names},
 };
 use dope::queue;
-use dope_manifold::{conn, desk, log, worker};
+use dope_manifold::{conn, desk, io::layer, log, worker};
 use dope_sys::ring;
 use std::marker;
 
@@ -63,22 +63,35 @@ where
 
 impl<'d, R, L, U, I> desk::Lend<'d, U, I> for Host<'d, R, L>
 where
-    R: resource::Resource<Part<'d>: resource::Part<I, Out = &'d ask::Port<'d, U>>>,
+    R: resource::Resource<Part<'d>: resource::Part<I, Out: resource::Gives<'d, ask::Port<'d, U>>>>,
     L: log::Log,
     U: desk::Pool + 'd,
 {
     fn desk(&mut self) -> &mut desk::Desk<'d, U> {
+        use resource::{Gives as _, Part as _};
+        self.parts.part().give().desk(&mut self.gate)
+    }
+}
+
+impl<'d, R, L, U, T, I> layer::Lend<'d, U, T, I> for Host<'d, R, L>
+where
+    R: resource::Resource<Part<'d>: resource::Part<I, Out = &'d resource::Far<'d, U, T>>>,
+    L: log::Log,
+    U: desk::Pool + 'd,
+    T: layer::Client,
+{
+    fn side(&self) -> Option<T::Side> {
         use resource::Part as _;
-        self.parts.part().desk(&mut self.gate)
+        self.parts.part().side.clone()
     }
 }
 
 impl<'d, R, L, P: 'd, I> ask::Ports<'d, P, I> for Host<'d, R, L>
 where
-    R: resource::Resource<Part<'d>: resource::Part<I, Out = &'d P>>,
+    R: resource::Resource<Part<'d>: resource::Part<I, Out: resource::Gives<'d, P>>>,
 {
     fn port(&self) -> &'d P {
-        use resource::Part as _;
-        self.parts.part()
+        use resource::{Gives as _, Part as _};
+        self.parts.part().give()
     }
 }

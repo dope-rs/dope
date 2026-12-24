@@ -1,4 +1,4 @@
-use dope_tls::{aws_lc_rs, rustls};
+use dope_tls::rustls;
 use o3::store::layout;
 use std::fmt;
 

@@ -1,29 +1,18 @@
-use std::fmt;
+use dope_manifold::io::layer;
 
-/// why TLS ended a connection, for logs
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Fault(&'static str);
-
-impl fmt::Display for Fault {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        out.write_str(self.0)
-    }
-}
-
-impl From<&rustls::Error> for Fault {
-    fn from(cause: &rustls::Error) -> Self {
-        Self(match cause {
-            rustls::Error::InvalidCertificate(cause) => certificate(cause),
-            rustls::Error::AlertReceived(alert) => refusal(*alert),
-            rustls::Error::PeerIncompatible(_) => "no version, cipher or signature in common",
-            rustls::Error::NoApplicationProtocol => "no application protocol in common",
-            rustls::Error::NoCertificatesPresented => "the peer has shown no certificate",
-            rustls::Error::DecryptError => "a record was changed on its way",
-            rustls::Error::InvalidMessage(_) => "the peer does not speak TLS here",
-            rustls::Error::General(_) | rustls::Error::EncryptError => "TLS has failed on our side",
-            _ => "the peer has broken the rules of TLS",
-        })
-    }
+/// why TLS has ended a connection, for logs
+pub(crate) fn fault(cause: &rustls::Error) -> layer::Fault {
+    layer::Fault::from(match cause {
+        rustls::Error::InvalidCertificate(cause) => certificate(cause),
+        rustls::Error::AlertReceived(alert) => refusal(*alert),
+        rustls::Error::PeerIncompatible(_) => "no version, cipher or signature in common",
+        rustls::Error::NoApplicationProtocol => "no application protocol in common",
+        rustls::Error::NoCertificatesPresented => "the peer has shown no certificate",
+        rustls::Error::DecryptError => "a record was changed on its way",
+        rustls::Error::InvalidMessage(_) => "the peer does not speak TLS here",
+        rustls::Error::General(_) | rustls::Error::EncryptError => "TLS has failed on our side",
+        _ => "the peer has broken the rules of TLS",
+    })
 }
 
 fn certificate(cause: &rustls::CertificateError) -> &'static str {

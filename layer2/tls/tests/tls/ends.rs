@@ -126,13 +126,10 @@ fn limit() {
     assert!(host.broken.is_empty());
 }
 
-#[test]
-fn faults() {
+/// what the host of a client hears that does not take the certificate
+pub(crate) fn hears(pair: &peer::Pair) -> Vec<String> {
     use crate::Dial;
     let bell = wake::Bell::new().expect("bell");
-    let mut pair = peer::Pair::aes();
-    pair.client = dope_tls::Client::config(dope_tls::Trust::roots(None).expect("roots"), &[], None)
-        .expect("client");
     let mut host = pair.host(None);
     let mut row = Dial::new(&mut host, bell.wake(0), 65536, crate::Plan::new(0));
     let mut conn = pair.peer(true);
@@ -145,8 +142,18 @@ fn faults() {
         panic!("trusted")
     };
     row.tls.end(&mut host, io::Cause::Protocol(error));
-    let told = "the certificate is signed by nobody we trust";
-    assert_eq!(host.broken, [told]);
+    host.broken
+}
+
+#[test]
+fn faults() {
+    let mut pair = peer::Pair::aes();
+    pair.client = dope_tls::Client::config(dope_tls::Trust::roots(None).expect("roots"), &[], None)
+        .expect("client");
+    assert_eq!(
+        hears(&pair),
+        ["the certificate is signed by nobody we trust"]
+    );
 }
 
 #[test]

@@ -5,7 +5,6 @@ use crate::{
 };
 use dope::timer;
 use dope_manifold::{conn, post};
-use dope_tls::aws_lc_rs::error;
 use std::ops;
 
 /// admission of new connections
@@ -39,19 +38,16 @@ impl Door {
     const RESETS: u32 = 8;
     const RESET: usize = packet::SMALL - 1;
 
-    pub(super) fn new(
-        tls: tls::Fit<dope_tls::Door>,
-        names: &mut names::Names,
-    ) -> Result<Self, error::Unspecified> {
+    pub(super) fn new(tls: tls::Fit<dope_tls::Door>, names: &mut names::Names) -> Self {
         let mut secret = [0; 32];
         for word in secret.as_chunks_mut::<8>().0 {
             *word = names.random().to_be_bytes();
         }
-        Ok(Self {
+        Self {
             tls,
-            tokens: packet::Tokens::new(&secret)?,
+            tokens: packet::Tokens::new(&secret),
             guests: Vec::new(),
-        })
+        }
     }
 
     pub(super) fn welcome<'d, A: app::App<'d>, const N: usize>(

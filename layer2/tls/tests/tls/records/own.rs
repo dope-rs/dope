@@ -39,10 +39,10 @@ impl Key {
     }
 }
 
-impl TryFrom<server::UnbufferedServerConnection> for Own {
-    type Error = rustls::Error;
+impl layer::Maker<server::UnbufferedServerConnection> for Own {
+    type Records = Self;
 
-    fn try_from(conn: server::UnbufferedServerConnection) -> Result<Self, rustls::Error> {
+    fn make(conn: server::UnbufferedServerConnection) -> Result<Self, rustls::Error> {
         let (secrets, _) = conn.dangerous_into_kernel_connection()?;
         let [come, gone] = [secrets.rx, secrets.tx].map(|(seq, secret)| {
             use crate::records;
@@ -197,7 +197,7 @@ impl<'w, 's, L: AsRef<[u8]> + Clone, O: io::Out<'w, L>> layer::Way<'s, L> for Go
     }
 }
 
-impl<'d> dope_tls::Secure<'d, Tls<'d>> for Back {
+impl<'d> layer::Secure<'d, Tls<'d>> for Back {
     fn tls(host: &mut Tls<'d>, (): &mut (), _: u8) -> Option<Tls<'d>> {
         Some(host.clone())
     }
@@ -250,7 +250,7 @@ fn outside() {
     let pair = Pair::aes();
     let mut config = pair.server.clone();
     config.enable_secret_extraction = false;
-    let mut host = Tls::over(config, &line);
+    let mut host = Tls::new(config, &line);
     type Wire<'d> = dope_tls::Wire<'d, Tls<'d>, Back>;
     let mut row = Row::<Wire<'_>>::new(&mut host, bell.wake(0), 65536, ());
     let mut conn = pair.peer(false);

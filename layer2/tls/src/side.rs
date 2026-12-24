@@ -1,6 +1,5 @@
-use crate::wire::ask;
 use dope::timer;
-use dope_manifold::io::layer;
+use dope_manifold::io::layer::{self, peer};
 use rustls::{client, server};
 
 /// default time limit for a handshake
@@ -10,16 +9,19 @@ pub(crate) fn offers(names: &[&[u8]]) -> Vec<Vec<u8>> {
     names.iter().map(|name| name.to_vec()).collect()
 }
 
+/// who makes the records of a connection after its handshake
+pub(crate) type Records<'d, S> =
+    <<S as Side<'d>>::Maker as layer::Maker<<S as Side<'d>>::Conn>>::Records;
+
 pub trait Side<'d>: Clone {
     type Conn: crate::Conn;
-    /// who makes the records after the handshake
-    type Layer: layer::Records<Error = rustls::Error> + TryFrom<Self::Conn, Error = rustls::Error>;
+    type Maker: layer::Maker<Self::Conn, Records: layer::Records<Error = rustls::Error>>;
     /// the part of a failure that travels in the error
     type Cause;
     const SERVER: bool;
 
     fn limit(&self) -> timer::Span;
-    fn ask(&self) -> Option<ask::Ask> {
+    fn ask(&self) -> Option<peer::Ask> {
         None
     }
     fn line(&self) -> Option<&'d crate::Line<'d>> {
@@ -37,11 +39,13 @@ pub trait Side<'d>: Clone {
 
 impl<'d, R> Side<'d> for crate::Server<'d, R>
 where
-    R: layer::Records<Error = rustls::Error>
-        + TryFrom<server::UnbufferedServerConnection, Error = rustls::Error>,
+    R: layer::Maker<
+            server::UnbufferedServerConnection,
+            Records: layer::Records<Error = rustls::Error>,
+        >,
 {
     type Conn = server::UnbufferedServerConnection;
-    type Layer = R;
+    type Maker = R;
     type Cause = ();
     const SERVER: bool = true;
 
@@ -72,11 +76,13 @@ where
 
 impl<'d, R> Side<'d> for crate::Client<R>
 where
-    R: layer::Records<Error = rustls::Error>
-        + TryFrom<client::UnbufferedClientConnection, Error = rustls::Error>,
+    R: layer::Maker<
+            client::UnbufferedClientConnection,
+            Records: layer::Records<Error = rustls::Error>,
+        >,
 {
     type Conn = client::UnbufferedClientConnection;
-    type Layer = R;
+    type Maker = R;
     type Cause = Box<rustls::Error>;
     const SERVER: bool = false;
 
@@ -84,7 +90,7 @@ where
         self.limit
     }
 
-    fn ask(&self) -> Option<ask::Ask> {
+    fn ask(&self) -> Option<peer::Ask> {
         self.ask
     }
 

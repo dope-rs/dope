@@ -1,14 +1,14 @@
 use crate::common::{far, wire};
 use dope_tls::{
     rustls,
-    rustls::{client, crypto, crypto::aws_lc_rs},
+    rustls::{client, crypto},
 };
 
 /// a client that supports only these groups, with a key share for the first
 fn knows<const N: usize>(names: [rustls::NamedGroup; N]) -> crypto::CryptoProvider {
     use dope_tls::Client;
     let mut provider = Client::provider();
-    let all = aws_lc_rs::ALL_KX_GROUPS.iter();
+    let all = crypto::aws_lc_rs::ALL_KX_GROUPS.iter();
     let known = names.map(|name| all.clone().find(|group| group.name() == name));
     provider.kx_groups = known.into_iter().flatten().copied().collect();
     provider
@@ -82,7 +82,7 @@ impl<const N: usize> wire::Play for Meet<N> {
 
 #[test]
 fn alone() {
-    for group in aws_lc_rs::ALL_KX_GROUPS {
+    for group in crypto::aws_lc_rs::ALL_KX_GROUPS {
         for (mute, parts) in [(false, false), (false, true), (true, false), (true, true)] {
             let groups = [group.name()];
             wire::door(Meet {

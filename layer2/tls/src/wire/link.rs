@@ -1,4 +1,4 @@
-use crate::wire::error;
+use crate::{side, wire::error};
 use dope_manifold::{
     io::{
         self,
@@ -8,7 +8,7 @@ use dope_manifold::{
 };
 
 pub(crate) struct Link<'d, S: crate::Side<'d>> {
-    layer: S::Layer,
+    layer: side::Records<'d, S>,
     /// received text, at the front of the window
     text: io::Joined,
     /// while a message is unfinished: input length at the last look
@@ -34,8 +34,9 @@ enum Past {
 
 impl<'d, S: crate::Side<'d>> Link<'d, S> {
     pub(crate) fn new(conn: S::Conn) -> Result<Self, rustls::Error> {
+        use dope_manifold::io::layer::Maker as _;
         Ok(Self {
-            layer: S::Layer::try_from(conn)?,
+            layer: S::Maker::make(conn)?,
             text: io::Joined::default(),
             flows: None,
             is_over: false,
@@ -151,7 +152,7 @@ impl<'d, S: crate::Side<'d>> Link<'d, S> {
         wire: &mut io::Io<'w, 'd, O>,
     ) -> Result<io::Pause, error::Error<P::Error, S::Cause>>
     where
-        P: io::Protocol<'d>,
+        P: layer::Secure<'d, S>,
         O: io::Out<'w, P::Load>,
     {
         if !matches!(self.last, Last::None) {
@@ -163,7 +164,7 @@ impl<'d, S: crate::Side<'d>> Link<'d, S> {
             }
         }
         use dope_manifold::io::layer::Records;
-        let mut page = <S::Layer as Records>::Page::default();
+        let mut page = <side::Records<'d, S> as Records>::Page::default();
         let mut dry = false;
         let left = self.flows;
         let mut moved = left.is_some_and(|left| wire.input.bytes().len() > left);
@@ -171,7 +172,7 @@ impl<'d, S: crate::Side<'d>> Link<'d, S> {
             use crate::wire::record::MARGIN;
             use dope_manifold::io::layer::Went;
             let mut full = false;
-            while !dry && !full && !self.is_over && self.text.len() < P::RX {
+            while !dry && !full && !self.is_over && self.text.len() < P::PIECE {
                 use dope_manifold::io::layer::Look;
                 match self.layer.next(wire, &mut self.text, &mut page) {
                     Ok(Look::None) => {
@@ -192,7 +193,7 @@ impl<'d, S: crate::Side<'d>> Link<'d, S> {
                     Err(cause) => return Err(self.broken(cause)),
                 }
             }
-            let seen = self.text.len().min(P::RX);
+            let seen = self.text.len().min(P::PIECE);
             let is_last = self.is_over && seen == self.text.len();
             let (io::Pause { step, due }, went, end) = {
                 use dope_manifold::io::{Seen, Turn, layer::Way as _};
@@ -251,7 +252,7 @@ impl<'d, S: crate::Side<'d>> Link<'d, S> {
                 io::Step::Read if took != 0 && !full && (hidden || !dry && !self.is_over) => {
                     continue;
                 }
-                io::Step::Read if took == 0 && seen == P::RX => io::Step::Room.into(),
+                io::Step::Read if took == 0 && seen == P::PIECE => io::Step::Room.into(),
                 io::Step::Room if wrote && wire.out.space().spare() > MARGIN => continue,
                 io::Step::Room if wire.out.widen(&wire.seen).is_ok() => continue,
                 _ => {
