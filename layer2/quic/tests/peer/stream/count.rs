@@ -129,9 +129,9 @@ fn below() {
 struct Part;
 impl wire::Play for Part {
     fn play(self, net: &mut wire::Wire<'_, '_, '_>) {
-        use dope_manifold::keep::Stock;
+        use crate::common::echo::Slot;
         let mut peer = far::dial(net, 0);
-        net.drive.work.host.stock = Stock::new(1);
+        net.drive.drain(Slot::SIZE);
         let steps = vec![
             data(2, 0, b"c", false, come::Want::Lost),
             data(1, 0, b"b", false, come::Want::Turn(b"b", false)),

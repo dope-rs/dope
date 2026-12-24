@@ -1,11 +1,12 @@
 use crate::stream;
+use dope_manifold::conn;
 use o3::data::bytes;
 
 /// sending side of a stream (RFC 9000, 3.1)
 #[derive(Debug)]
 pub(crate) struct Go {
     pub(crate) cap: stream::Cap,
-    kept: Option<bytes::Rest<Vec<u8>>>,
+    kept: Option<bytes::Rest<conn::Kept>>,
     end: stream::End,
 }
 
@@ -41,8 +42,9 @@ impl Go {
         }
     }
 
-    pub(crate) fn keep(&mut self, bytes: &[u8]) {
-        self.kept.get_or_insert_default().put(bytes);
+    /// keeps what no packet has taken
+    pub(crate) fn keep(&mut self, rest: conn::Kept) {
+        self.kept = Some(bytes::Rest::from(rest));
     }
 
     /// buffered bytes must go first
@@ -50,13 +52,13 @@ impl Go {
         self.kept.is_some()
     }
 
-    pub(crate) fn pull(&mut self) -> bytes::Rest<Vec<u8>> {
+    pub(crate) fn pull(&mut self) -> bytes::Rest<conn::Kept> {
         use std::mem::take;
         self.kept.as_mut().map(take).unwrap_or_default()
     }
 
     /// returns the buffer after `count` bytes were sent
-    pub(crate) fn back(&mut self, mut rest: bytes::Rest<Vec<u8>>, count: usize) {
+    pub(crate) fn back(&mut self, mut rest: bytes::Rest<conn::Kept>, count: usize) {
         rest.take(count);
         if rest.as_ref().is_empty() {
             self.kept = None;
@@ -67,10 +69,6 @@ impl Go {
 
     pub(crate) fn last(&mut self) {
         self.end = stream::End::Last;
-    }
-
-    pub(crate) fn held(&self) -> usize {
-        self.kept.as_ref().map_or(0, |kept| kept.capacity())
     }
 
     pub(crate) fn cut(&mut self, number: u64) -> u64 {

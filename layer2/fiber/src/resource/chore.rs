@@ -45,7 +45,11 @@ fn turn<'d, H: crate::Gated<'d>, W: ask::Asks<'d, H>, P, O>(
     poll: impl FnOnce(&mut P, &mut crate::Turn<'_>) -> task::Poll<O>,
 ) -> ops::ControlFlow<O, timer::Due> {
     use crate::Lent;
-    use dope_manifold::keep::Use;
+    use dope_manifold::{
+        conn::Ranks,
+        io::{Pass, Seen},
+        keep::Use,
+    };
     let (asks, place) = work;
     let mut used = Use::Live;
     let none;
@@ -58,7 +62,14 @@ fn turn<'d, H: crate::Gated<'d>, W: ask::Asks<'d, H>, P, O>(
     let mut end = 0;
     let lent = Lent::alone(&mut end);
     let places = (table, &mut *asks);
-    let mut turn = crate::Turn::new((now, wake), lent, host.gate(), places, &mut used);
+    let pass = Pass {
+        now,
+        bell: wake.bell,
+        bells: wake.at.rows(0),
+        purse: Ranks::NONE,
+    };
+    let seen = Seen::from(&pass);
+    let mut turn = crate::Turn::new(&seen, lent, host.gate(), places, &mut used);
     let result = poll(place, &mut turn);
     let rest = turn.rest();
     asks.back(host);

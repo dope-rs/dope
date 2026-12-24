@@ -299,11 +299,11 @@ struct Acks {
 
 impl wire::Play for Acks {
     fn play(self, net: &mut wire::Wire<'_, '_, '_>) {
-        use crate::common::far::connect;
+        use crate::common::far::{connect, part};
         let seed = self.seed;
         let mut dice = wire::dice(seed);
         let mut peer = connect(net, far::params());
-        peer.send(net, &[far::part(0, 0, b"L256", true)]);
+        peer.send(net, &[part(0, 0, b"L256", true)]);
         let mut wrong = false;
         for _ in 0..100 {
             use crate::common::rfc::Ack;
@@ -463,46 +463,4 @@ impl wire::Play for Flood {
 #[test]
 fn flood() {
     wire::run(Flood, None);
-}
-
-struct Gaps;
-impl wire::Play for Gaps {
-    const MEMORY: usize = 2 << 20;
-
-    fn play(self, net: &mut wire::Wire<'_, '_, '_>) {
-        let mut all = Vec::new();
-        for n in 0..50 {
-            use crate::common::far::guest;
-            let mut peer = guest(far::params(), n);
-            peer.meet::<4>(net);
-            peer.heard.clear();
-            all.push(peer);
-        }
-        let bytes = [7; 1000];
-        let mut taken = 0;
-        for peer in &mut all {
-            for index in 0..8 {
-                for offset in [1u32, 1001, 2001, 3001] {
-                    peer.send(net, &[far::part(index, offset, &bytes, false)]);
-                }
-            }
-            net.after(30);
-            peer.pass(net);
-            let last = far::frames(peer).filter_map(|frame| match frame {
-                rfc::Frame::Ack(ack) => Some(ack),
-                _ => None,
-            });
-            let runs = last.last().map_or(0, |ack| {
-                ack.runs.iter().map(|run| run.end - run.start).sum::<u64>()
-            });
-            taken += runs;
-        }
-        assert!(taken < 1100, "{taken} packets of 1,000 bytes were kept");
-        assert!(taken > 900, "{taken}");
-    }
-}
-
-#[test]
-fn gaps() {
-    wire::run(Gaps, Some(stream::Side::Client));
 }

@@ -1,4 +1,5 @@
 use crate::codec;
+use dope_manifold::io;
 
 mod cap;
 mod come;
@@ -13,6 +14,9 @@ pub(crate) use credit::Credit;
 pub use flow::Flow;
 pub(crate) use go::Go;
 pub(crate) use table::Table;
+
+/// the datagram that brings bytes, and who sent it
+pub(crate) type Came<'a, 'w, 'd> = (&'a io::Input<'w>, &'a io::Seen<'a, 'd>);
 
 /// the peer's next stream, not yet counted: finish it at once or give it a slot
 #[must_use]

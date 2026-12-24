@@ -28,7 +28,7 @@ pub(super) fn wholes<'b, 'd, A: app::App<'d>, I: post::Post<'d>, const N: usize>
     mut rest: &'b mut [u8],
 ) -> Result<(link::Took, &'b mut [u8]), fault::Fault<A::Error>> {
     use crate::endpoint::link::frames::take;
-    const { assert!(A::MTU as u32 <= A::DATA[0]) }
+    const { assert!(A::MTU as u32 <= A::DATA[0] && A::MTU as u32 <= A::DIAL.data[0]) }
     let link::Seat {
         core,
         table,
@@ -38,7 +38,7 @@ pub(super) fn wholes<'b, 'd, A: app::App<'d>, I: post::Post<'d>, const N: usize>
     } = seat;
     let mut vacant = None;
     if core.own.stuck == 0 {
-        vacant = streams.vacant(core.host);
+        vacant = streams.vacant(core.host, &(&core.wire.pass).into());
     }
     let Some(mut vacant) = vacant else {
         use crate::codec::Part;
@@ -47,7 +47,7 @@ pub(super) fn wholes<'b, 'd, A: app::App<'d>, I: post::Post<'d>, const N: usize>
         let (part, rest) = Part::read(rest).map_err(short)?;
         return Ok((take(seat, part)?, rest));
     };
-    let (room, now) = (core.room.0, core.wire.pass.now);
+    let now = core.wire.pass.now;
     let (top, mut way) = link::top::Top::split(core, window);
     let end = loop {
         use crate::{
@@ -63,11 +63,7 @@ pub(super) fn wholes<'b, 'd, A: app::App<'d>, I: post::Post<'d>, const N: usize>
             return Err(fault::Fault::Wire(codec::Code::Frame, kind));
         };
         rest = next;
-        let mut first = None;
-        if bytes.len() <= room {
-            first = table.first(id);
-        }
-        let Some(first) = first else {
+        let Some(first) = table.first(id) else {
             break Ok(Some(Whole { id, bytes }));
         };
         let size = bytes.len() as u64;
@@ -86,9 +82,6 @@ pub(super) fn wholes<'b, 'd, A: app::App<'d>, I: post::Post<'d>, const N: usize>
             input: io::Input::new(&mut *bytes, 0),
             out: spout::Spout::new(&mut way, (id, &mut go)),
         };
-        if top.is_short {
-            wire.out.narrow();
-        }
         let (said, turned) = vacant
             .turn((&mut *top.app, &mut *top.hold), top.host, &mut wire)
             .map_err(fault::Fault::App)?;
@@ -121,12 +114,16 @@ pub(super) fn wholes<'b, 'd, A: app::App<'d>, I: post::Post<'d>, const N: usize>
                 break told.and(way.out.net.take(size)).and(Ok(None));
             }
         };
-        let come = Come::whole(bytes, told.count, A::DATA[0], now);
+        let mut came = io::Input::new(bytes, 0);
+        let bytes = came.take(came.bytes().len()).unwrap_or_default();
+        let from = (&came, &top.pass.into());
+        let window = app::Limits::of::<A>(top.hold.side).data[0];
+        let come = Come::whole(bytes, told.count, window, from);
         let own = stream::Flow { come, go };
         let place = turned.goes::<A::Pace>(own, (&said, now));
         let at = place.at;
         first.stay(at);
-        let said = settle(core, place.own, (at, id, 0), told)?;
+        let said = settle(core, place.own, (at, id), told)?;
         done(seat, at, &said);
         return Ok((link::Took::Whole, rest));
     };
@@ -146,11 +143,10 @@ pub(super) fn turn<'d, A: app::App<'d>, I: post::Post<'d>>(
 ) -> Result<Said, fault::Fault<A::Error>> {
     use crate::endpoint::link::piece::Piece;
     let flow = place.own;
-    let held = flow.held();
     let stream::Flow { come, go } = flow;
     let (top, mut way) = link::top::Top::split(core, window);
     top.hold.id = id;
-    top.hold.window = A::DATA[0];
+    top.hold.window = app::Limits::of::<A>(top.hold.side).data[0];
     let mut came = Piece { come, from };
     let mut wire = io::Io {
         seen: io::Seen {
@@ -162,9 +158,6 @@ pub(super) fn turn<'d, A: app::App<'d>, I: post::Post<'d>>(
         input: io::Input::new(came.front(), 0),
         out: spout::Spout::new(&mut way, (id, go)),
     };
-    if top.is_short {
-        wire.out.narrow();
-    }
     let step = match place
         .live
         .turn::<A::Pace, _>(top.app, top.hold, top.host, &mut wire)
@@ -180,23 +173,23 @@ pub(super) fn turn<'d, A: app::App<'d>, I: post::Post<'d>>(
     };
     let io::Io { input, out, .. } = wire;
     let count = input.at() as usize;
-    let read = came.read(count, top.pass.now);
+    let read = came.read(count, &top.pass.into());
     let told = out.end((step, count, read), top.hold.say.take())?;
-    settle(core, flow, (place.at, id, held), told)
+    settle(core, flow, (place.at, id), told)
 }
 
 fn settle<'d, A: app::App<'d>, I: post::Post<'d>>(
     core: &mut link::Core<'_, 'd, A, I>,
     flow: &mut stream::Flow,
-    (at, id, held): (usize, stream::Id, usize),
+    (at, id): (usize, stream::Id),
     told: spout::Told,
 ) -> Result<Said, fault::Fault<A::Error>> {
     use crate::app::Say;
     let bit = 1u128 << at;
     let own = &mut *core.own;
     let Say {
-        reset: cut,
-        stop: code,
+        reset: mut cut,
+        stop: mut code,
     } = told.say.unwrap_or_default();
     let mut said = Said {
         block: told.block,
@@ -208,13 +201,13 @@ fn settle<'d, A: app::App<'d>, I: post::Post<'d>>(
     }
     if cut.is_none() && flow.is_over() {
         own.stuck &= !bit;
-        core.settle(held, flow.held());
         return Ok(said);
     }
     let waits = matches!(told.step, io::Step::Room) && !told.is_ended;
-    if waits && told.block.is_none() && core.room.is_short(A::TX) {
-        let all = &mut *core.all;
-        all.store.wait(&mut all.links, own.net.row);
+    if waits && told.block.is_none() && told.is_short {
+        // the packets are open, only memory is missing: it hears so at once
+        let spare = A::code(io::Cause::Spare);
+        (cut, code) = (cut.or(Some(spare)), code.or(Some(spare)));
     }
     let holds = flow.go.is_behind() || flow.go.end() == stream::End::Last;
     if (waits || holds) && cut.is_none() {
@@ -227,7 +220,6 @@ fn settle<'d, A: app::App<'d>, I: post::Post<'d>>(
         let limit = Limit::Stream(id, codec::Varint::most(limit));
         own.net.draft.owe(codec::Frame::Max(limit))?;
     }
-    core.settle(held, flow.held());
     if let Some(code) = cut {
         reset(core, flow, (at, id), code)?;
     }
@@ -275,7 +267,6 @@ pub(super) fn reset<'d, A: app::App<'d>, I>(
     if matches!(go.end(), stream::End::Over | stream::End::Cut(_)) {
         return Ok(());
     }
-    core.settle(go.held(), 0);
     core.own.stuck &= !(1 << at);
     let net = &mut core.own.net;
     let size = codec::Varint::most(go.cut(net.packets.next));
@@ -294,7 +285,6 @@ pub(super) fn stop<'d, A: app::App<'d>, I>(
         return Ok(());
     }
     let is_whole = come.is_ended(0);
-    core.settle(come.held(), 0);
     let net = &mut core.own.net;
     net.take(come.quit())?;
     if !is_whole {
@@ -314,13 +304,11 @@ pub(super) fn again<'d, A: app::App<'d>, I: post::Post<'d>, const N: usize>(
     let flow = &mut *place.own;
     let ended = flow.go.end() == stream::End::Last;
     if flow.go.is_behind() || ended {
-        let held = flow.held();
         let kept = flow.go.pull();
         let mut rest = kept.as_ref();
         let sent = core.out().stream(&mut flow.go, id, &mut rest, ended);
         let count = kept.as_ref().len() - rest.len();
         flow.go.back(kept, count);
-        core.settle(held, flow.held());
         use crate::endpoint::net::Stop;
         if let Err(block) = Stop::block(sent)? {
             return Ok(Some(block));

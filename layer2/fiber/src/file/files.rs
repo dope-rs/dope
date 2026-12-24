@@ -134,6 +134,38 @@ impl<const JOBS: usize, const PAGE: usize> Files<JOBS, PAGE> {
         self.act(disk::Work::Write { file, offset }, [bytes])
     }
 
+    /// what comes next, waited for, at most one page: of a tun one packet, nothing at the end
+    pub fn next(
+        self,
+        device: &crate::file::Device,
+        most: u32,
+    ) -> ask::Asked<ask::Ask<crate::file::Jobs<JOBS, PAGE>, crate::file::Bytes, ask::Any>> {
+        self.read(&device.0, 0, most)
+    }
+
+    /// `bytes` of one page at most, until the device has taken all of them
+    pub fn put<'n>(
+        self,
+        device: &crate::file::Device,
+        bytes: &'n [u8],
+    ) -> Act<'n, (), ask::Noted, 1, JOBS, PAGE> {
+        self.write(&device.0, 0, bytes)
+    }
+
+    /// the same for a part of a message that is held by the question alone
+    pub(super) fn part(
+        self,
+        device: &crate::file::Device,
+        whole: crate::file::Whole,
+    ) -> part::Values<
+        ask::Asked<ask::Ask<crate::file::Jobs<JOBS, PAGE>, crate::file::Whole, ask::Any>>,
+    > {
+        let file = device.0.clone();
+        self.0
+            .ask(disk::Work::Write { file, offset: 0 }, whole)
+            .into_owned()
+    }
+
     /// a line for the worker's log
     pub fn warn<'n>(self, line: String) -> Bare<'n, (), JOBS, PAGE> {
         self.act(disk::Work::Warn(line), [])

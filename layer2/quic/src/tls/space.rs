@@ -1,5 +1,6 @@
 use crate::{codec, packet, path, stream, tls};
 use dope::timer;
+use dope_manifold::io;
 use dope_sys::ring;
 use dope_tls::rustls::quic;
 use std::{collections, mem, ops};
@@ -19,29 +20,20 @@ impl Input {
         ready: false,
     };
 
-    pub(super) fn hear(
+    pub(super) fn hear<'w>(
         &mut self,
         offset: codec::Varint,
-        bytes: &[u8],
-        room: usize,
-        now: timer::Tick,
-    ) -> Result<Result<usize, ring::Full>, crate::Error> {
+        bytes: &'w [u8],
+        came: stream::Came<'_, 'w, '_>,
+    ) -> Result<Result<(), ring::Full>, crate::Error> {
         use crate::stream::News;
         let heard = self.come.hear(offset, bytes, false);
         let (news, _) = heard.or(Err(crate::Error::Wire(codec::Code::Crypto, 6)))?;
         if news == News::Old {
-            return Ok(Ok(room));
+            return Ok(Ok(()));
         }
-        let most = self.come.held().saturating_add(room);
-        let kept = self.come.keep(offset.get(), bytes, room, now);
-        Ok(kept.map(|more| {
-            self.ready |= more;
-            most - self.come.held()
-        }))
-    }
-
-    pub(super) fn held(&self) -> usize {
-        self.come.held()
+        let kept = self.come.keep(offset.get(), bytes, came);
+        Ok(kept.map(|more| self.ready |= more))
     }
 
     pub(super) fn quit(&mut self) {
@@ -159,15 +151,11 @@ impl Space {
         }
     }
 
-    pub(super) fn held(&self) -> usize {
-        self.input.held() + self.output.bytes.capacity()
-    }
-
-    pub(super) fn packet(
+    pub(super) fn packet<'w>(
         &mut self,
-        (bytes, at): (&mut [u8], usize),
-        (pace, now): (&mut path::Pace, timer::Tick),
-        mut room: usize,
+        (bytes, at): (&'w mut [u8], usize),
+        pace: &mut path::Pace,
+        peer: &io::Seen<'_, '_>,
     ) -> Result<tls::Got, crate::Error> {
         use crate::codec::Reader;
         let keys = &self.keys.remote;
@@ -184,18 +172,20 @@ impl Space {
             self.copy = true;
             return Ok(tls::Got::Junk);
         }
-        let mut input = Reader::new(&bytes[body]);
+        let (frames, rest) = bytes.split_at_mut(body.end);
+        let came = io::Input::new(rest, 0);
+        let frames: &'w [u8] = frames;
+        let mut input = Reader::new(&frames[body.start..]);
         let mut asks = false;
         while !input.is_empty() {
             let frame = codec::Frame::early(&mut input)?;
             asks |= frame.is_asking();
             match frame {
-                codec::Frame::Ack(ack) => self.acked(ack, pace, now.ns())?,
+                codec::Frame::Ack(ack) => self.acked(ack, pace, peer.now.ns())?,
                 codec::Frame::Crypto { offset, bytes } => {
-                    let Ok(left) = self.input.hear(offset, bytes, room, now)? else {
+                    if self.input.hear(offset, bytes, (&came, peer))?.is_err() {
                         return Ok(tls::Got::Junk);
-                    };
-                    room = left;
+                    }
                 }
                 codec::Frame::Close { app, code, reason } => {
                     let reason = reason.to_vec();
@@ -204,7 +194,7 @@ impl Space {
                 _ => {}
             }
         }
-        self.seen.note(mask.number, asks, now);
+        self.seen.note(mask.number, asks, peer.now);
         Ok(tls::Got::Fine)
     }
 

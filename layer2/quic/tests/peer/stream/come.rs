@@ -385,83 +385,16 @@ fn quit() {
     wire::run(Quit, Some(stream::Side::Client));
 }
 
-/// a connection may buffer 16 KiB here
-struct Tight(Vec<Step>);
-impl wire::Play for Tight {
-    const MEMORY: usize = 65_536;
-
-    fn play(self, net: &mut wire::Wire<'_, '_, '_>) {
-        let mut peer = far::dial(net, 0);
-        run(net, &mut peer, self.0);
-    }
-}
-
-/// `count` pieces of 1,000 bytes with a gap before each, 1,064 bytes of memory each
-fn holes(first: u64, count: u32) -> impl Iterator<Item = Step> {
-    let place = move |n| (first + u64::from(n / 3), 1 + n % 3 * 1001);
-    (0..count).map(move |n| on(place(n).0, place(n).1, &[7; 1000], Want::Kept))
-}
-
+/// the first bytes come last, and all of it is read at once
 #[test]
-fn room() {
-    let (kept, lost) = (Want::Kept, Want::Lost);
-    let mut fresh: Vec<_> = holes(0, 15).collect();
-    fresh.extend([
-        on(5, 1, &[7; 785], lost),
-        on(5, 1, &[7; 784], kept),
-        on(6, 1, b"a", lost),
-    ]);
-    let mut longer: Vec<_> = holes(0, 15).collect();
-    longer.extend([on(0, 3003, &[7; 849], lost), on(0, 3003, &[7; 848], kept)]);
-    let mut twice = vec![on(0, 1, &[7; 1000], kept), on(0, 1001, &[7; 3], kept)];
-    twice.push(on(0, 2003, &[7; 1000], kept));
-    twice.extend(holes(1, 12));
-    twice.extend([on(5, 1, &[7; 913], lost), on(5, 1, &[7; 912], kept)]);
-    let turn = |bytes| Want::Turn(bytes, false);
-    // the buffer of unread data doubles up to its window of 4,096 bytes
-    let mut front = vec![
-        on(0, 0, &[7; 1100], turn(&[7; 1100])),
-        on(0, 1100, &[7; 1001], turn(&[7; 2101])),
-        on(0, 2101, &[7; 200], turn(&[7; 2301])),
-    ];
-    front.extend(holes(1, 11));
-    front.extend([
-        on(5, 1, &[7; 1105], lost),
-        on(5, 1, &[7; 1104], kept),
-        on(6, 1, b"a", lost),
-    ]);
-    for steps in [fresh, longer, twice, front] {
-        wire::run(Tight(steps), Some(stream::Side::Client));
-    }
+fn joins() {
+    let kept = Want::Kept;
     play([
         on(0, 1, &[7; 1000], kept),
         on(0, 1001, &[7; 3], kept),
         on(0, 1004, &[7; 3], kept),
         data(0, &[7], false, 1007, Want::Turn(&[7; 1007], false)),
     ]);
-}
-
-/// a byte after a gap costs 65 bytes: 22 pieces of 564 fit next to 64 of them
-#[test]
-fn remote() {
-    let mut steps = Vec::new();
-    for index in 0..8 {
-        for part in 0..8 {
-            steps.push(on(index, 4095 - 512 * part, b"b", Want::Kept));
-        }
-    }
-    for n in 0..23u32 {
-        let want = if n < 22 { Want::Kept } else { Want::Lost };
-        let says = rfc::Frame::Stream {
-            id: far::id(stream::Side::Client, stream::Dir::Uni, u64::from(n / 8)),
-            offset: (1 + n % 8 * 501).into(),
-            bytes: &[7; 500],
-            fin: false,
-        };
-        let takes = 0;
-        steps.push(Step { says, takes, want });
-    }
-    wire::run(Tight(steps), Some(stream::Side::Client));
 }
 
 /// a stream of the storm: its data, the unsent pieces, and the bytes read

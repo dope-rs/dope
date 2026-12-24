@@ -267,6 +267,7 @@ name = "dope-quic"
 version = "0.82.0"
 dependencies = [
  "dope",
+ "dope-fiber",
  "dope-manifold",
  "dope-sys",
  "dope-test",

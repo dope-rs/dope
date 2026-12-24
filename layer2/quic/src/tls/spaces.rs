@@ -1,5 +1,6 @@
 use crate::{codec, packet, path, tls, tls::space};
 use dope::timer;
+use dope_manifold::io;
 use dope_tls::rustls::{self, quic};
 
 /// the Initial and Handshake packet number spaces (RFC 9000, 12.3)
@@ -37,9 +38,9 @@ impl Spaces {
     pub(crate) fn packet(
         &mut self,
         level: packet::Level,
-        (bytes, at): (&mut [u8], usize),
-        (pace, now): (&mut path::Pace, timer::Tick),
-        room: usize,
+        came: (&mut [u8], usize),
+        pace: &mut path::Pace,
+        peer: &io::Seen<'_, '_>,
     ) -> Result<tls::Got, crate::Error> {
         let group = match level {
             packet::Level::Initial => self.initial.as_mut(),
@@ -49,15 +50,11 @@ impl Spaces {
         let Some(group) = group else {
             return Ok(tls::Got::Junk);
         };
-        let got = group.packet((bytes, at), (&mut *pace, now), room)?;
+        let got = group.packet(came, pace, peer)?;
         if level == packet::Level::Hand && self.first.is_none() && got != tls::Got::Junk {
             self.discard(pace);
         }
         Ok(got)
-    }
-
-    pub(super) fn held(&self) -> usize {
-        self.each().map(space::Space::held).sum()
     }
 
     pub(crate) fn is_owed(&self) -> bool {

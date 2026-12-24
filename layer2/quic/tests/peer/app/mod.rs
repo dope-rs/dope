@@ -440,45 +440,88 @@ fn early() {
     wire::run(Early, Some(stream::Side::Client));
 }
 
+/// a newcomer comes in; each hears what is sent to him
+fn joins(net: &mut wire::Wire<'_, '_, '_>, all: &mut Vec<far::Far>) {
+    let mut peer = far::guest(far::params(), all.len() as u64);
+    let [_, before] = net.drive.work.host.opened;
+    for _ in 0..3 {
+        peer.shake(net);
+        net.pass();
+        for sent in net.sent() {
+            let known = all.iter_mut().find(|other| other.from == sent.to);
+            known.unwrap_or(&mut peer).open(&sent, net);
+        }
+    }
+    assert_eq!(net.drive.work.host.opened, [0, before + 1]);
+    peer.ack(net);
+    all.push(peer);
+}
+
+/// a full house: who has rested longest goes for a newcomer; if nobody rests, one of the last eighth that came in
 struct Full;
 impl wire::Play for Full {
     fn play(self, net: &mut wire::Wire<'_, '_, '_>) {
-        let mut all: Vec<_> = (0..100).map(|n| far::guest(far::params(), n)).collect();
-        for peer in &mut all {
-            peer.shake(net);
-            flight(peer, net);
-            peer.shake(net);
-            peer.pass(net);
+        let mut all: Vec<_> = (0..100).map(|n| far::dial(net, n)).collect();
+        joins(net, &mut all);
+        assert_eq!(net.drive.work.host.closed, ["Server Spare"]);
+        for peer in &mut all[1..] {
+            peer.send(net, &[far::part(0, 0, b"fu", false)]);
             peer.ack(net);
         }
-        assert_eq!(net.drive.work.host.opened, [0, 100]);
-        let mut next = far::guest(far::params(), 100);
-        let hello = next.end.hello(net.now);
-        for page in &hello {
-            next.give(net, page);
-        }
-        net.pass();
-        assert!(net.sent().is_empty());
-        let frame = far::part(0, 0, b"full", true);
-        for peer in &mut all {
+        joins(net, &mut all);
+        assert_eq!(net.drive.work.host.closed, ["Server Spare"; 2]);
+        for peer in &mut all[1..88] {
+            use crate::common::far::heard;
             peer.heard.clear();
-            peer.send(net, slice::from_ref(&frame));
-            assert!(far::frames(peer).any(|f| f == frame));
+            peer.send(net, &[far::part(0, 2, b"ll", true)]);
             peer.ack(net);
+            assert!(heard(peer) >= 2, "a settled guest stays");
         }
-        all[0].send(net, &[close(true, 7)]);
-        net.after(10_000);
-        net.pass();
-        for page in &hello {
-            next.give(net, page);
-        }
-        flight(&mut next, net);
     }
 }
 
 #[test]
 fn full() {
     wire::run(Full, Some(stream::Side::Client));
+}
+
+/// whoever is sent away gives his row at once, also when a page of his would run on; who rests hears that he has to go
+struct Alone;
+impl wire::Play for Alone {
+    fn play(self, net: &mut wire::Wire<'_, '_, '_>) {
+        use crate::common::far::id;
+        use dope_quic::stream::Dir;
+        net.drive.work.host.mode.stays = true;
+        let mut all: Vec<_> = (0..100).map(|n| far::dial(net, n)).collect();
+        // a stream of control, as HTTP/3 has them open for good: he rests all the same
+        let control = rfc::Frame::Stream {
+            id: id(stream::Side::Client, Dir::Uni, 0),
+            offset: 0u8.into(),
+            bytes: b"c",
+            fin: false,
+        };
+        all[0].send(net, &[control]);
+        for peer in &mut all[1..] {
+            peer.send(net, &[far::part(0, 0, b"oddW", false)]);
+            peer.ack(net);
+        }
+        joins(net, &mut all);
+        let says = rfc::Frame::Close {
+            app: true,
+            code: 0u8.into(),
+            reason: &[],
+        };
+        assert!(far::frames(&all[0]).any(|frame| frame == says));
+        for _ in 0..4 {
+            joins(net, &mut all);
+        }
+        assert_eq!(net.drive.work.host.closed, ["Server Spare"; 5]);
+    }
+}
+
+#[test]
+fn alone() {
+    wire::run(Alone, Some(stream::Side::Client));
 }
 
 struct Small;

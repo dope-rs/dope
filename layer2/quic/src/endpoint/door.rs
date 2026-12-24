@@ -4,7 +4,7 @@ use crate::{
     packet, tls,
 };
 use dope::timer;
-use dope_manifold::post;
+use dope_manifold::{conn, post};
 use dope_tls::aws_lc_rs::error;
 use std::ops;
 
@@ -58,7 +58,7 @@ impl Door {
         &mut self,
         guest: &Guest,
         path: A::Path,
-        at: u32,
+        (at, purse, loan): (u32, conn::Ranks<'d>, conn::Loan),
         names: &mut names::Names,
         now: timer::Tick,
     ) -> Result<endpoint::Link<'d, A, N>, names::Taken> {
@@ -67,7 +67,6 @@ impl Door {
             codec::{Ids, Params},
             endpoint::net::{Budget, Net},
             stream::Side,
-            tls::Hand,
         };
         use dope_manifold::io::Pace;
         let id = names.issue(at)?;
@@ -78,7 +77,7 @@ impl Door {
             reset: Some(names.token(id)),
             ..Params::NONE.ids
         };
-        let said = params::<A>(ids, &path);
+        let said = params::<A>(Side::Server, ids, &path);
         let budget = if guest.first.is_some() {
             Budget::Open
         } else {
@@ -93,9 +92,9 @@ impl Door {
             (A::MTU, A::DATA[1]),
             now,
         );
-        net.crypto.hand = Some(Hand::serve(&self.tls, &guest.to, said));
+        net.crypto.hand = Some(tls::Hand::serve(&self.tls, &guest.to, said, loan));
         let limit = now.after(<A::Pace as Pace>::READ);
-        let mut link = endpoint::Link::new(Hold::new(Side::Server, 0), net, limit);
+        let mut link = endpoint::Link::new(Hold::new(Side::Server, 0), net, limit, purse);
         link.own.entry.first = first;
         link.own.entry.guest = Some(self.guests.len() as u32);
         self.guests.push(at);
@@ -127,7 +126,9 @@ impl Door {
                 ..
             } if is_wide && to.as_ref().len() >= 8 => {
                 let first = self.tokens.read(path, &bytes[token.clone()], now);
-                if first.is_some() || self.guests.len() < Self::HANDS && all.has_room() {
+                let has_room =
+                    || self.guests.len() < Self::HANDS && all.purse.is_free(tls::Hand::COST);
+                if first.is_some() || has_room() {
                     return Some(Answer::Guest(Guest {
                         to: *to,
                         first,

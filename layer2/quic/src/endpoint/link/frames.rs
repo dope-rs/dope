@@ -3,7 +3,7 @@ use crate::{
     endpoint::link::{self, fault, turn},
     stream,
 };
-use dope_manifold::post;
+use dope_manifold::{io, post};
 
 /// the slot of the stream a frame refers to
 pub(super) enum Slot<'a, 'd, A: app::App<'d>> {
@@ -28,6 +28,7 @@ pub(super) fn take<'d, A: app::App<'d>, I: post::Post<'d>, const N: usize>(
         },
         stream::News,
     };
+    use dope_manifold::io::Input;
     let core = &mut seat.core;
     let place = match slot(core, (seat.table, seat.streams), id, true)? {
         Slot::At(place) => place,
@@ -44,11 +45,8 @@ pub(super) fn take<'d, A: app::App<'d>, I: post::Post<'d>, const N: usize>(
         own.net.draft.left = 0;
     }
     let from = match news {
-        News::Next { skip } if is_free && flow.come.held() == 0 => {
-            if bytes.len() - skip > core.room.0 {
-                return Ok(link::Took::Short);
-            }
-            Source::Hand(&mut bytes[skip..])
+        News::Next { skip } if is_free && !flow.come.is_kept() => {
+            Source::Hand(Input::new(&mut bytes[skip..], 0))
         }
         News::Old => {
             own.net.take(fresh)?;
@@ -58,10 +56,11 @@ pub(super) fn take<'d, A: app::App<'d>, I: post::Post<'d>, const N: usize>(
             return Ok(link::Took::Whole);
         }
         News::Next { .. } | News::Later => {
-            let held = flow.come.held();
-            let result = (flow.come).keep(offset.get(), bytes, core.room.0, core.wire.pass.now);
-            core.settle(held, flow.come.held());
-            let Ok(is_more) = result else {
+            let seen = io::Seen::from(&core.wire.pass);
+            let mut came = Input::new(bytes, 0);
+            let bytes = came.take(came.bytes().len()).unwrap_or_default();
+            let kept = flow.come.keep(offset.get(), bytes, (&came, &seen));
+            let Ok(is_more) = kept else {
                 return Ok(link::Took::Short);
             };
             if !is_free || !is_more && !flow.come.is_ended(0) {
@@ -81,35 +80,38 @@ pub(super) fn slot<'a, 'd, A: app::App<'d>, I, const N: usize>(
     id: stream::Id,
     sends: bool,
 ) -> Result<Slot<'a, 'd, A>, codec::Code> {
-    use crate::stream::Heard;
+    use crate::{app::Limits, stream::Heard};
     let next = match table.hear(id, sends)? {
         Heard::Slot(at) => return Ok(streams.at(at).map_or(Slot::Old, Slot::At)),
         Heard::Old => return Ok(Slot::Old),
         Heard::New(next) => next,
     };
-    let limit = core.own.net.limits.go(id.dir());
+    let window = Limits::of::<A>(core.own.hold.side).data[0];
+    let limits = (window, core.own.net.limits.go(id.dir()));
+    let seen = (&core.wire.pass).into();
     for index in next..id.index() {
         let below = stream::Id::new(id.side(), id.dir(), index);
-        let place = below.and_then(|below| open((table, streams), core.host, below, limit));
+        let place =
+            below.and_then(|below| open((table, streams), (core.host, &seen), below, limits));
         if place.is_none() {
             return Ok(Slot::Short);
         }
     }
-    Ok(open((table, streams), core.host, id, limit).map_or(Slot::Short, Slot::At))
+    Ok(open((table, streams), (core.host, &seen), id, limits).map_or(Slot::Short, Slot::At))
 }
 
 fn open<'a, 'd, A: app::App<'d>, const N: usize>(
     (table, streams): (&mut endpoint::Table<N>, &'a mut endpoint::Streams<'d, A, N>),
-    host: &mut A::Host,
+    (host, seen): (&mut A::Host, &io::Seen<'_, 'd>),
     id: stream::Id,
-    limit: Option<u64>,
+    (window, limit): (u32, Option<u64>),
 ) -> Option<endpoint::Stream<'a, 'd, A>> {
     use crate::stream::{Come, Flow, Go};
     let own = Flow {
-        come: Come::new(A::DATA[0]),
+        come: Come::new(window),
         go: Go::new(limit),
     };
-    let place = streams.open(own, host)?;
+    let place = streams.open(own, host, seen)?;
     table.put(id, place.at);
     Some(place)
 }
@@ -146,9 +148,7 @@ pub(super) fn over<'d, A: app::App<'d>, I: post::Post<'d>, const N: usize>(
         if flow.come.is_over() {
             return Ok(link::Took::Whole);
         }
-        let held = flow.come.held();
         let (more, back) = flow.come.reset(size)?;
-        core.settle(held, 0);
         core.own.net.limits.credit.hear(more)?;
         core.own.net.take(back)?;
         core.open.app.reset(core.host, now, id, code)

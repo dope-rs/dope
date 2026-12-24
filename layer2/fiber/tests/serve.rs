@@ -229,10 +229,9 @@ impl<'d> io::Protocol<'d> for Talk {
             use dope_fiber::{Lent, ask::Asks as _};
             use dope_manifold::keep::Use;
             let (table, mut asks, mut used) = (<()>::table(host), (), Use::Live);
-            let time = (io.seen.now, io.seen.wake());
-            let lent = Lent::on(io);
+            let (seen, lent) = Lent::on(io);
             let mut turn =
-                dope_fiber::Turn::new(time, lent, &mut host.0, (&table, &mut asks), &mut used);
+                dope_fiber::Turn::new(seen, lent, &mut host.0, (&table, &mut asks), &mut used);
             let poll = cell.as_mut().poll(&mut turn, Write);
             let took = turn.io.input.at();
             let rest = turn.rest();

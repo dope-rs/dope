@@ -1,10 +1,9 @@
 use crate::{codec, path, tls};
 
-/// the handshake until it is confirmed, and the memory charged for it
+/// the handshake until it is confirmed
 #[derive(Default)]
 pub(in crate::endpoint) struct Crypto {
     pub(in crate::endpoint) hand: Option<Box<tls::Hand>>,
-    pub(in crate::endpoint) held: usize,
     pub(super) sure: bool,
 }
 

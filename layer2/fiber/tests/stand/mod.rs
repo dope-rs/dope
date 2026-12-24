@@ -76,9 +76,12 @@ pub fn open<S: dope_test::Stock, T>(
     store.open::<play::Engine, _>(&plan, |site| test(site, net))
 }
 
-pub fn door<'d>(ring: &mut queue::Ring<'d, play::Engine>) -> conn::Listen<'d, (), 1> {
+pub fn door<'d>(
+    ring: &mut queue::Ring<'d, play::Engine>,
+    purse: &'d conn::Purse,
+) -> conn::Listen<'d, (), 1> {
     let port = ring.files(1).expect("port").at(0);
-    conn::Listen::new([(port, 1)], (), num::NonZeroU32::MIN)
+    conn::Listen::new([(port, 1)], (), purse)
 }
 
 struct Shop<P> {
@@ -108,12 +111,13 @@ where
         let dope_test::Site {
             ring,
             bell,
+            purse,
             store,
             bed,
             ..
         } = site;
         let mut host = Host(dope_fiber::Gate::open(&mut store.lease), state);
-        let door = door(ring);
+        let door = door(ring, purse);
         let kinds = store.rooms.mount(bed, ring, door, &mut host).expect("rows");
         let work = Worker {
             ring,
@@ -168,9 +172,8 @@ impl<'d, T, F: FnOnce(&mut dope_fiber::Turn<'_>) -> T> io::Protocol<'d> for Once
             use dope_fiber::{Lent, ask::Asks as _};
             use dope_manifold::keep::Use;
             let (table, mut asks, mut used) = (<()>::table(&()), (), Use::Live);
-            let time = (io.seen.now, io.seen.wake());
-            let lent = Lent::on(io);
-            let mut turn = dope_fiber::Turn::new(time, lent, gate, (&table, &mut asks), &mut used);
+            let (seen, lent) = Lent::on(io);
+            let mut turn = dope_fiber::Turn::new(seen, lent, gate, (&table, &mut asks), &mut used);
             let out = test(&mut turn);
             let took = turn.io.input.at();
             play.out = Some((out, turn.rest().due));

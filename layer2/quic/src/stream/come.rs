@@ -1,5 +1,6 @@
 use crate::{codec, stream};
 use dope::timer;
+use dope_manifold::conn;
 use dope_sys::ring;
 
 /// receiving side of a stream, reorders data (RFC 9000, 3.2)
@@ -13,92 +14,54 @@ pub(crate) struct Come {
     kept: Option<Box<Kept>>,
 }
 
+/// the place of the stream pays for this and the first KB; all else has loans
 #[derive(Debug)]
 struct Kept {
-    ready: Vec<u8>,
-    /// bytes of `ready` already read
-    gone: usize,
+    ready: conn::Kept,
     parts: Vec<Part>,
+    /// for the table of parts
+    loan: Option<conn::Loan>,
     /// time `ready` last grew
     landed: timer::Tick,
 }
 
+/// bytes behind a gap, counted from the first one that is not read
 #[derive(Debug)]
 struct Part {
     start: usize,
-    bytes: Vec<u8>,
+    bytes: conn::Kept,
 }
 
 impl Part {
-    const COST: usize = 64;
-
-    const fn end(&self) -> usize {
+    fn end(&self) -> usize {
         self.start + self.bytes.len()
     }
-
-    const fn held(&self) -> usize {
-        self.bytes.capacity() + Self::COST
-    }
 }
 
-/// grows by doubling, up to the window
-fn grow(
-    bytes: &mut Vec<u8>,
-    more: &[u8],
-    (room, window): (&mut usize, usize),
-) -> Result<(), ring::Full> {
-    let size = bytes.capacity();
-    let need = bytes.len() + more.len();
-    if need > size {
-        let most = size.saturating_add(*room);
-        if need > most {
-            return Err(ring::Full);
-        }
-        let next = need.max((2 * size).min(window));
-        bytes.reserve_exact(next.min(most) - bytes.len());
-        *room = most.saturating_sub(bytes.capacity());
-    }
-    bytes.extend_from_slice(more);
-    Ok(())
-}
+const _: () = assert!(size_of::<Kept>() <= 128);
 
 impl Kept {
     const PARTS: usize = 8;
+    const TABLE: u32 = (Self::PARTS * size_of::<Part>()) as u32;
 
-    const fn new(ready: Vec<u8>, landed: timer::Tick) -> Self {
+    const fn new(landed: timer::Tick) -> Self {
         Self {
-            ready,
-            gone: 0,
+            ready: conn::Kept::new(),
             parts: Vec::new(),
+            loan: None,
             landed,
         }
     }
 
-    const fn is_empty(&self) -> bool {
-        self.ready.len() == self.gone && self.parts.is_empty()
+    fn is_empty(&self) -> bool {
+        self.ready.is_empty() && self.parts.is_empty()
     }
 
-    fn held(&self) -> usize {
-        self.ready.capacity() + self.parts.iter().map(Part::held).sum::<usize>()
-    }
-
-    /// drops read bytes once the buffer has no room left
-    fn pack(&mut self, more: usize) {
-        let later: usize = self.parts.iter().map(|part| part.bytes.len()).sum();
-        if self.gone != 0 && self.ready.len() + later + more > self.ready.capacity() {
-            self.ready.drain(..self.gone);
-            for part in &mut self.parts {
-                part.start -= self.gone;
-            }
-            self.gone = 0;
-        }
-    }
-
-    fn put(
+    fn put<'w>(
         &mut self,
         start: usize,
-        bytes: &[u8],
-        (mut room, window): (usize, usize),
+        bytes: &'w [u8],
+        (came, seen): stream::Came<'_, 'w, '_>,
     ) -> Result<bool, ring::Full> {
         let end = start + bytes.len();
         let grows = start == self.ready.len();
@@ -111,11 +74,8 @@ impl Kept {
             if is_near {
                 let part = &mut self.parts[at];
                 if part.end() == pos {
-                    grow(
-                        &mut part.bytes,
-                        &bytes[pos - start..next - start],
-                        (&mut room, window),
-                    )?;
+                    let piece = &bytes[pos - start..next - start];
+                    part.bytes.push(seen, came, piece);
                     at += 1;
                 }
                 pos = part.end();
@@ -123,32 +83,28 @@ impl Kept {
             }
             let piece = &bytes[pos - start..next - start];
             if pos == self.ready.len() {
-                grow(&mut self.ready, piece, (&mut room, window))?;
-                self.join(window)?;
+                self.ready.push(seen, came, piece);
+                while let Some(part) = self.parts.first()
+                    && part.start == self.ready.len()
+                {
+                    let part = self.parts.remove(0);
+                    self.ready.join(seen, part.bytes);
+                }
                 pos = self.ready.len();
                 continue;
             }
-            if self.parts.len() == Self::PARTS || piece.len() + Part::COST > room {
+            if self.parts.len() == Self::PARTS {
                 return Err(ring::Full);
             }
-            let bytes = piece.to_vec();
-            let part = Part { start: pos, bytes };
-            room = room.saturating_sub(part.held());
-            self.parts.insert(at, part);
+            if self.parts.capacity() == 0 {
+                self.parts.reserve_exact(Self::PARTS);
+                self.loan = Some(seen.pass.purse.earn(seen.row, Self::TABLE, seen.now));
+            }
+            let bytes = conn::Kept::apart(seen, came, piece);
+            self.parts.insert(at, Part { start: pos, bytes });
             pos = next;
         }
         Ok(grows)
-    }
-
-    fn join(&mut self, window: usize) -> Result<(), ring::Full> {
-        while let Some(part) = self.parts.first()
-            && part.start == self.ready.len()
-        {
-            let mut room = part.bytes.capacity();
-            grow(&mut self.ready, &part.bytes, (&mut room, window))?;
-            self.parts.remove(0);
-        }
-        Ok(())
     }
 }
 
@@ -165,17 +121,22 @@ impl Come {
     }
 
     /// a complete stream with `count` bytes read
-    pub(crate) fn whole(bytes: &[u8], count: usize, window: u32, now: timer::Tick) -> Self {
+    pub(crate) fn whole<'w>(
+        bytes: &'w [u8],
+        count: usize,
+        window: u32,
+        came: stream::Came<'_, 'w, '_>,
+    ) -> Self {
         let mut come = Self::new(window);
         come.high = bytes.len() as u64;
         come.end = Some(come.high);
-        come.take(count, Some((bytes, now)));
+        come.take(count, Some((bytes, came)));
         come
     }
 
     fn ready(&self) -> usize {
         let kept = self.kept.as_ref();
-        kept.map_or(0, |kept| kept.ready.len() - kept.gone)
+        kept.map_or(0, |kept| kept.ready.len())
     }
 
     pub(crate) fn hear(
@@ -216,27 +177,26 @@ impl Come {
         Ok((news, charge))
     }
 
-    pub(crate) fn keep(
+    /// keeps what cannot be read yet; `Full` if it has too many gaps, then it has to come again
+    pub(crate) fn keep<'w>(
         &mut self,
         offset: u64,
-        bytes: &[u8],
-        room: usize,
-        now: timer::Tick,
+        bytes: &'w [u8],
+        came: stream::Came<'_, 'w, '_>,
     ) -> Result<bool, ring::Full> {
         if bytes.is_empty() {
             return Ok(false);
         }
         let front = self.ready();
-        let new = || Box::new(Kept::new(Vec::new(), now));
+        let seen = came.1;
+        let new = || Box::new(Kept::new(seen.now));
         let kept = self.kept.get_or_insert_with(new);
-        kept.pack(bytes.len());
         let start = (offset.saturating_sub(self.base) as usize).max(front);
         let old = (self.base + start as u64 - offset) as usize;
         let more = bytes.get(old..).unwrap_or_default();
-        let window = (self.limit - self.base) as usize;
-        let result = kept.put(kept.gone + start, more, (room, window));
-        if kept.ready.len() - kept.gone != front {
-            kept.landed = now;
+        let result = kept.put(start, more, came);
+        if kept.ready.len() != front {
+            kept.landed = seen.now;
         }
         if kept.is_empty() {
             self.kept = None;
@@ -247,25 +207,34 @@ impl Come {
     /// when the ready bytes last grew, `None` if there are none
     pub(crate) fn landed(&self) -> Option<timer::Tick> {
         let kept = self.kept.as_ref()?;
-        (kept.ready.len() != kept.gone).then_some(kept.landed)
+        (!kept.ready.is_empty()).then_some(kept.landed)
     }
 
     pub(crate) fn front(&mut self) -> &mut [u8] {
         match &mut self.kept {
-            Some(kept) => &mut kept.ready[kept.gone..],
+            Some(kept) => kept.ready.as_mut(),
             None => &mut [],
         }
     }
 
-    /// consumes `count` bytes, keeps the unread rest of `lent`
-    pub(crate) fn take(&mut self, count: usize, lent: Option<(&[u8], timer::Tick)>) {
+    /// consumes `count` bytes, of the `lent` ones if some have just come, and keeps the rest of those
+    pub(crate) fn take<'w>(
+        &mut self,
+        count: usize,
+        lent: Option<(&'w [u8], stream::Came<'_, 'w, '_>)>,
+    ) {
         self.base += count as u64;
-        if let Some((bytes, now)) = lent {
+        if let Some((bytes, (came, seen))) = lent {
             if count < bytes.len() {
-                self.kept = Some(Box::new(Kept::new(bytes[count..].to_vec(), now)));
+                let mut kept = Kept::new(seen.now);
+                kept.ready.push(seen, came, &bytes[count..]);
+                self.kept = Some(Box::new(kept));
             }
         } else if let Some(kept) = &mut self.kept {
-            kept.gone += count;
+            kept.ready.leave(count);
+            for part in &mut kept.parts {
+                part.start -= count;
+            }
             if kept.is_empty() {
                 self.kept = None;
             }
@@ -311,7 +280,8 @@ impl Come {
         count
     }
 
-    pub(crate) fn held(&self) -> usize {
-        self.kept.as_ref().map_or(0, |kept| kept.held())
+    /// whether bytes wait here to be read, or for others in front of them
+    pub(crate) const fn is_kept(&self) -> bool {
+        self.kept.is_some()
     }
 }

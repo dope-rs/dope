@@ -71,9 +71,8 @@ where
         let table = W::table(host);
         use dope_manifold::keep::Use;
         let mut used = Use::Live;
-        let time = (io.seen.now, io.seen.wake());
-        let lent = Lent::on(io);
-        let mut turn = Turn::new(time, lent, &mut host.gate, (&table, asks), &mut used);
+        let (seen, lent) = Lent::on(io);
+        let mut turn = Turn::new(seen, lent, &mut host.gate, (&table, asks), &mut used);
         if !turn.io.input.is_empty() {
             turn.io.input.take(1).expect("byte");
         }
@@ -162,6 +161,7 @@ impl<'r, 'd, G: Game + 'd> World<'r, 'd, G> {
             seed,
             ring,
             bell,
+            purse,
             store,
             bed: ((ports, held), ((a, (b, c)), clients)),
         } = site;
@@ -195,7 +195,7 @@ impl<'r, 'd, G: Game + 'd> World<'r, 'd, G> {
                 rows(ring, third, c, &mut host, listen),
             ),
         );
-        let door = door(ring);
+        let door = door(ring, purse);
         let clients = store.clients.mount(clients, ring, door, &mut host);
         let work = Worker {
             ring,

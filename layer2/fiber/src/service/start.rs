@@ -55,7 +55,7 @@ where
         } = self;
         let gate = Gate::open(lease);
         let seed = Seed::new().map_err(resource::Error::Native)?;
-        let site = Site::new::<R>(Share::SINGLE, &gate, &seed, region);
+        let site = Site::new::<R>((Share::SINGLE, None), &gate, &seed, region);
         let own = R::open(config, site, store, bed).map_err(resource::Error::Open)?;
         let mut host = resource::Host::<R, L>::new(gate, own.part);
         let kinds = host

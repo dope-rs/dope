@@ -10,6 +10,8 @@ pub(crate) struct Pace {
     pub(crate) full: u64,
     recovery: Option<u64>,
     run: u64,
+    /// bytes that the peer has acknowledged since somebody asked
+    pub(crate) took: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -59,6 +61,7 @@ impl Pace {
             full: 0,
             recovery: None,
             run: 0,
+            took: 0,
         }
     }
 
@@ -93,6 +96,7 @@ impl Pace {
             return;
         }
         self.gone(sent.size);
+        self.took = self.took.saturating_add(sent.size.into());
         if sent.number < self.full && self.recovery < Some(sent.at) {
             let rate = &mut self.rate;
             let bytes = u32::from(sent.size);

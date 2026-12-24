@@ -40,6 +40,7 @@ exclude = ["tests"]
 [workspace.dependencies]
 dope = { path = "layer0/core", version = "0.82.0" }
 dope-dns = { path = "layer2/dns", version = "0.82.0" }
+dope-fiber = { path = "layer2/fiber", version = "0.82.0" }
 dope-gen = { path = "layer1/gen", version = "0.82.0" }
 dope-kqueue = { path = "layer0/kqueue", version = "0.82.0" }
 dope-manifold = { path = "layer1/manifold", version = "0.82.0" }

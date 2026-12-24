@@ -11,6 +11,8 @@ pub enum Start {
     Alpn,
     /// the TLS config cannot be used for QUIC
     Tls(rustls::Error),
+    /// its purse cannot lend a handshake
+    Room,
 }
 
 impl fmt::Display for Start {
@@ -21,6 +23,7 @@ impl fmt::Display for Start {
             Self::Alpn => f.write_str("no ALPN protocol is configured"),
             Self::Tls(rustls::Error::General(why)) => write!(f, "TLS is not fit for QUIC: {why}"),
             Self::Tls(why) => write!(f, "TLS is not fit for QUIC: {why}"),
+            Self::Room => f.write_str("the worker has no memory for a single handshake"),
         }
     }
 }

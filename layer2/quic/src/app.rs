@@ -21,6 +21,38 @@ pub trait Path: Copy + Eq {
     fn is_near(&self, other: &Self) -> bool;
 }
 
+impl Limits {
+    pub(crate) const fn guest<'d, A: App<'d>>() -> Self {
+        Self {
+            streams: A::STREAMS,
+            data: A::DATA,
+            datagram: A::DATAGRAM,
+            idle: <A::Pace as io::Pace>::IDLE,
+        }
+    }
+
+    const fn is_same(self, other: Self) -> bool {
+        self.streams[0] == other.streams[0]
+            && self.streams[1] == other.streams[1]
+            && self.data[0] == other.data[0]
+            && self.data[1] == other.data[1]
+            && self.datagram == other.datagram
+            && self.idle.get() == other.idle.get()
+    }
+
+    /// those of a connection of which we are this side; constants where both sides grant the same
+    #[inline(always)]
+    pub(crate) const fn of<'d, A: App<'d>>(side: stream::Side) -> Self {
+        if const { Self::guest::<A>().is_same(A::DIAL) } {
+            return const { Self::guest::<A>() };
+        }
+        match side {
+            stream::Side::Server => const { Self::guest::<A>() },
+            stream::Side::Client => A::DIAL,
+        }
+    }
+}
+
 impl Path for addr::Internet {
     const HEAD: usize = 0;
 
@@ -41,6 +73,18 @@ impl Path for addr::Internet {
     }
 }
 
+/// what a peer may open and send, and how long it may be silent
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Limits {
+    /// streams it may have open: bidirectional, unidirectional
+    pub streams: [u16; 2],
+    /// receive windows in bytes: per stream, per connection
+    pub data: [u32; 2],
+    /// largest DATAGRAM frame accepted, 0 for none (RFC 9221, 3)
+    pub datagram: u16,
+    pub idle: timer::Span,
+}
+
 /// the protocol of an endpoint: one value per connection, one turn per stream
 pub trait App<'d>:
     io::Protocol<
@@ -59,6 +103,15 @@ pub trait App<'d>:
     const DATAGRAM: u16;
     /// largest packet in bytes, prefix included
     const MTU: u16;
+    /// whether an open connection keeps its place when all are taken, and a newcomer is refused
+    const HELD: bool = false;
+    /// for the peers that we dial, if they may do other things than our guests
+    const DIAL: Limits = Limits {
+        streams: Self::STREAMS,
+        data: Self::DATA,
+        datagram: Self::DATAGRAM,
+        idle: <Self::Pace as io::Pace>::IDLE,
+    };
 
     /// counters for packets that no connection accepted
     fn tally<'h>(_: &'h mut Self::Host) -> Option<&'h mut endpoint::Tally>
@@ -210,6 +263,7 @@ pub struct Conn<'a, 'd, A: App<'d>, I> {
     pub(crate) out: net::Out<'a, 'd, A::Path, I>,
     pub(crate) side: stream::Side,
     pub(crate) wake: wake::Wake<'d>,
+    pub(crate) pass: &'a io::Pass<'d>,
     pub(crate) table: &'a mut stream::Table<[u64]>,
     pub(crate) opens: keep::Opens<'a, 'd, A, stream::Flow>,
     pub(crate) close: Option<codec::Varint>,
@@ -256,14 +310,14 @@ impl<'d, A: App<'d>, I: post::Post<'d>> Conn<'_, 'd, A, I> {
         let id = self.table.next(dir, self.opens.blank())?;
         let peer = &self.out.net.limits.peer;
         let (limit, window) = match dir {
-            stream::Dir::Bi => (peer.stream[1], A::DATA[0]),
+            stream::Dir::Bi => (peer.stream[1], Limits::of::<A>(self.side).data[0]),
             stream::Dir::Uni => (peer.stream[2], 0),
         };
         let own = stream::Flow {
             come: Come::new(window),
             go: Go::new(Some(limit)),
         };
-        let mut place = self.opens.open(own, host)?;
+        let mut place = self.opens.open(own, host, &self.pass.into())?;
         place.live.call();
         self.table.put(id, place.at);
         Some(id)
@@ -296,19 +350,30 @@ impl<'d, A: App<'d>, I: post::Post<'d>> Conn<'_, 'd, A, I> {
     }
 }
 
-pub(crate) fn params<'d, A: App<'d>>(ids: codec::Ids, path: &A::Path) -> codec::Params {
-    use dope::timer::Span;
-    use dope_manifold::io::Pace;
-    let idle = <A::Pace as Pace>::IDLE;
-    let idle = if idle == Span::NEVER { 0 } else { idle.get() };
+pub(crate) fn params<'d, A: App<'d>>(
+    side: stream::Side,
+    ids: codec::Ids,
+    path: &A::Path,
+) -> codec::Params {
+    let Limits {
+        streams,
+        data,
+        datagram,
+        idle,
+    } = Limits::of::<A>(side);
+    let idle = if idle == timer::Span::NEVER {
+        0
+    } else {
+        idle.get()
+    };
     codec::Params {
         ids,
         idle,
         mtu: u64::from(A::MTU) - path.head().len() as u64,
-        data: A::DATA[1].into(),
-        stream: [A::DATA[0].into(); 3],
-        count: A::STREAMS.map(u64::from),
-        datagram: A::DATAGRAM.into(),
+        data: data[1].into(),
+        stream: [data[0].into(); 3],
+        count: streams.map(u64::from),
+        datagram: datagram.into(),
         ..codec::Params::NONE
     }
 }

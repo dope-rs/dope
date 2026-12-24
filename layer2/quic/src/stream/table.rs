@@ -125,6 +125,14 @@ impl<S: AsRef<[u64]> + AsMut<[u64]> + ?Sized> Table<S> {
         Some(id)
     }
 
+    /// whether nobody asks or answers: no bidirectional stream is open
+    pub(crate) fn is_idle(&self) -> bool {
+        self.slots.as_ref().iter().all(|&slot| {
+            let id = codec::Varint::new(slot & !HELD).map(stream::Id::from);
+            slot == EMPTY || id.is_some_and(|id| id.dir() == stream::Dir::Uni)
+        })
+    }
+
     pub(crate) fn id(&self, at: usize) -> Option<stream::Id> {
         codec::Varint::new(*self.slots.as_ref().get(at)?).map(stream::Id::from)
     }

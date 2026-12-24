@@ -233,31 +233,23 @@ impl Open<'_> {
     /// reserves a frame with at least `most` bytes of data
     pub(super) fn lend(&mut self, (id, from): (stream::Id, u64), most: usize) -> Option<&mut [u8]> {
         let (start, end) = (self.spot.frames.end, self.room.goal);
-        if usize::from(end.saturating_sub(start)) < Self::FRONT {
-            return self.tight((id, from), most);
-        }
         let rest = &mut self.page.get_mut()[start as usize..end as usize];
-        let head = head(rest.first_chunk_mut()?, id, from)? + 2;
+        let head = 2 + match rest.first_chunk_mut() {
+            Some(front) => head(front, id, from)?,
+            None => tight(rest, id, from)?,
+        };
         let room = rest.get_mut(head..).filter(|room| room.len() >= most)?;
         self.tail = Tail::Lent(head as u16, Worth::Keeps);
         Some(room)
     }
 
-    /// `lend` for the last few bytes of a packet
-    #[cold]
-    fn tight(&mut self, (id, from): (stream::Id, u64), most: usize) -> Option<&mut [u8]> {
-        let (start, end) = (self.spot.frames.end, self.room.goal);
-        let rest = &mut self.page.get_mut()[start as usize..end as usize];
-        let mut out = codec::Writer::new(rest);
-        out.byte(codec::STREAM | u8::from(from != 0) << 2).ok()?;
-        out.varint(id.into()).ok()?;
-        if from != 0 {
-            out.varint(codec::Varint::most(from)).ok()?;
-        }
-        let head = out.at() + 2;
-        let room = rest.get_mut(head..).filter(|room| room.len() >= most)?;
-        self.tail = Tail::Lent(head as u16, Worth::Keeps);
-        Some(room)
+    /// the space of the last `lend`
+    pub(super) fn lent(&mut self) -> &mut [u8] {
+        let Tail::Lent(head, _) = self.tail else {
+            return &mut [];
+        };
+        let (start, end) = (self.spot.frames.end + head, self.room.goal);
+        &mut self.page.get_mut()[start as usize..end as usize]
     }
 
     pub(super) fn has_room(&self, size: usize) -> bool {
@@ -346,6 +338,18 @@ fn head([kind, place @ ..]: &mut [u8; Open::FRONT], id: stream::Id, from: u64) -
     *kind = codec::STREAM | 4;
     *place[count..].first_chunk_mut()? = word;
     Some(1 + count + more)
+}
+
+/// `head` for the last few bytes of a packet
+#[cold]
+fn tight(rest: &mut [u8], id: stream::Id, from: u64) -> Option<usize> {
+    let mut out = codec::Writer::new(rest);
+    out.byte(codec::STREAM | u8::from(from != 0) << 2).ok()?;
+    out.varint(id.into()).ok()?;
+    if from != 0 {
+        out.varint(codec::Varint::most(from)).ok()?;
+    }
+    Some(out.at())
 }
 
 /// a length as a two-byte varint

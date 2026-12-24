@@ -1,6 +1,6 @@
 use crate::{
     app, codec,
-    endpoint::{names, shared, store},
+    endpoint::{names, shared},
     packet,
     packet::ids,
     stream,
@@ -46,7 +46,6 @@ pub(crate) struct Limits {
     pub(super) credit: stream::Credit,
     pub(crate) peer: codec::Params,
     idle: timer::Span,
-    pub(super) share: store::Share,
 }
 
 /// the transport state of a connection
@@ -85,6 +84,12 @@ impl<'d> Draft<'d> {
     fn datagram(&mut self, size: usize) -> Option<queue::Space<'_>> {
         let room = self.open.as_mut()?.datagram(size)?;
         Some(queue::Space::new(room, &mut self.wrote))
+    }
+
+    /// the space that a stream has reserved in the packet
+    pub(super) fn lent(&mut self) -> &mut [u8] {
+        let open = self.open.as_mut();
+        open.map_or(&mut [], |open| open.lent())
     }
 
     /// takes back `count` bytes written into the packet
@@ -172,16 +177,17 @@ impl Limits {
         Ok(())
     }
 
-    fn span<T: io::Pace>(&self, least: u64) -> timer::Span {
+    fn span(&self, own: timer::Span, least: u64) -> timer::Span {
         match self.peer.idle {
-            0 => T::IDLE,
-            ms => T::IDLE.min(timer::Span::ms(ms.max(least))),
+            0 => own,
+            ms => own.min(timer::Span::ms(ms.max(least))),
         }
     }
 
-    pub(super) fn settle<T: io::Pace>(&mut self, peer: codec::Params) {
+    /// what the peer has said, and how long we let it be silent
+    pub(super) fn settle(&mut self, peer: codec::Params, idle: timer::Span) {
         self.peer = peer;
-        self.idle = self.span::<T>(0);
+        self.idle = self.span(idle, 0);
     }
 }
 
@@ -209,7 +215,6 @@ impl<'d, P: app::Path> Net<'d, P> {
                 credit: stream::Credit::new(data),
                 peer: codec::Params::NONE,
                 idle: timer::Span::NEVER,
-                share: store::Share::default(),
             },
             heard: now,
         }
@@ -238,9 +243,9 @@ impl<'d, P: app::Path> Net<'d, P> {
         self.after::<T>(self.limits.idle)
     }
 
-    pub(super) fn silence<T: io::Pace>(&self) -> timer::Due {
+    pub(super) fn silence<T: io::Pace>(&self, idle: timer::Span) -> timer::Due {
         let least = 3 * self.road.pace.trip.probe(true) / 1_000_000;
-        self.after::<T>(self.limits.span::<T>(least))
+        self.after::<T>(self.limits.span(idle, least))
     }
 
     pub(super) fn due(&self) -> Option<u64> {

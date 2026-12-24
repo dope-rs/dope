@@ -4,7 +4,7 @@ mod talk;
 use dope::{native, timer};
 use dope_fiber::ask;
 use dope_manifold::{conn, worker};
-use std::{mem, net, num};
+use std::{mem, net};
 
 struct Kind;
 
@@ -22,7 +22,7 @@ impl dope_manifold::io::Pace for Kind {
 
 impl<'d> conn::Kind<'d> for Kind {
     type Protocol = talk::Talk;
-    type Intake = conn::Own<4>;
+    type Intake = conn::Pick<4, 16>;
     type Pace = Self;
     type Door = conn::Listen<'d, (), 1>;
     const BESIDE: bool = false;
@@ -49,15 +49,16 @@ impl dope_test::Stock for Stock {
 fn run(rows: u32, test: impl FnOnce(Test<'_, '_>)) {
     use dope_sys::ring::{Depth, Plan};
     use dope_test::Stock as _;
+    use std::num::NonZeroU32;
     let plan = Plan {
         entries: Depth::fixed::<16>(),
         returns: Depth::fixed::<32>(),
-        files: num::NonZeroU32::new(rows + 3).expect("files"),
+        files: NonZeroU32::new(rows + 3).expect("files"),
     };
-    let rows = num::NonZeroU32::new(rows).expect("rows");
+    let rows = NonZeroU32::new(rows).expect("rows");
     let stock = Stock {
         rows: conn::Rooms::new::<Kind>(rows).expect("rows"),
-        lane: conn::Rooms::new::<lane::Link>(num::NonZeroU32::MIN).expect("lane"),
+        lane: conn::Rooms::new::<lane::Link>(NonZeroU32::MIN).expect("lane"),
         lease: dope_fiber::Lease::take().expect("lease"),
         seen: talk::Seen::default(),
     };
@@ -237,6 +238,7 @@ impl<'r, 'd> Test<'r, 'd> {
             ring,
             seed,
             bell,
+            purse,
             store,
             bed: ((clients, lanes), port),
         } = site;
@@ -246,10 +248,11 @@ impl<'r, 'd> Test<'r, 'd> {
             lease,
             seen,
         } = store;
-        let door = net::TcpListener::bind(("127.0.0.1", 0)).expect("listen");
+        use dope_test::Server;
+        let door = Server::door();
         let slot = ring.files(1).expect("port").at(0);
         ring.install(slot, door.as_fd()).expect("install");
-        let listen = conn::Listen::new([(slot, 1)], (), num::NonZeroU32::MIN);
+        let listen = conn::Listen::new([(slot, 1)], (), purse);
         let (mut host, dial) = Host::new(lease, seen, seed, port);
         let kinds = (
             rows.mount(clients, ring, listen, &mut host).expect("rows"),

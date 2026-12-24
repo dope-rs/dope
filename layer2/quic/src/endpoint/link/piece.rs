@@ -1,5 +1,6 @@
 use crate::{endpoint::link, stream};
 use dope::timer;
+use dope_manifold::io;
 
 /// received data of a stream
 pub(super) struct Piece<'a, 'b> {
@@ -8,14 +9,14 @@ pub(super) struct Piece<'a, 'b> {
 }
 
 pub(super) enum Source<'b> {
-    Hand(&'b mut [u8]),
+    Hand(io::Input<'b>),
     Kept,
 }
 
-impl Piece<'_, '_> {
+impl<'b> Piece<'_, 'b> {
     pub(super) fn front(&mut self) -> &mut [u8] {
         match &mut self.from {
-            Source::Hand(bytes) => bytes,
+            Source::Hand(came) => came.get_mut(),
             Source::Kept => self.come.front(),
         }
     }
@@ -30,17 +31,20 @@ impl Piece<'_, '_> {
 
     pub(super) fn is_ended(&self) -> bool {
         self.come.is_ended(match &self.from {
-            Source::Hand(bytes) => bytes.len(),
+            Source::Hand(came) => came.bytes().len(),
             Source::Kept => 0,
         })
     }
 
-    pub(super) fn read(&mut self, count: usize, now: timer::Tick) -> link::Took {
-        let lent = match &self.from {
-            Source::Hand(bytes) => Some((&**bytes, now)),
-            Source::Kept => None,
-        };
-        self.come.take(count, lent);
+    /// `count` bytes were read; what is left is kept
+    pub(super) fn read(self, count: usize, seen: &io::Seen<'_, '_>) -> link::Took {
+        match self.from {
+            Source::Hand(mut came) => {
+                let bytes = came.take(came.bytes().len()).unwrap_or_default();
+                self.come.take(count, Some((bytes, (&came, seen))));
+            }
+            Source::Kept => self.come.take(count, None),
+        }
         if self.come.is_over() {
             link::Took::Whole
         } else {

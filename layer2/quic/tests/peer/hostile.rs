@@ -115,6 +115,8 @@ fn full() {
 
 struct Memory;
 impl wire::Play for Memory {
+    const MEMORY: usize = 4 << 20;
+
     fn play(self, net: &mut wire::Wire<'_, '_, '_>) {
         let mut all: Vec<_> = (0..60).map(|n| far::dial(net, n)).collect();
         let mut kept = 0;
@@ -440,6 +442,9 @@ fn alone() {
 
 struct Pool;
 impl wire::Play for Pool {
+    /// the places of eight streams for each of 64 guests lie in it as well
+    const MEMORY: usize = 4 << 20;
+
     fn play(self, net: &mut wire::Wire<'_, '_, '_>) {
         let mut all: Vec<_> = (0..64).map(|n| far::dial(net, n)).collect();
         let bytes = [7; 1000];
@@ -472,7 +477,7 @@ impl wire::Play for Pool {
             kept += count(peer, first);
         }
         assert_eq!(kept, 16, "a byte behind a gap costs a byte");
-        assert!(net.drive.work.host.closed.is_empty());
+        assert_eq!(net.drive.work.host.closed, [""; 0]);
     }
 }
 

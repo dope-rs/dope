@@ -3,7 +3,7 @@ use crate::{
     endpoint::{link, link::fault, net},
     packet,
 };
-use dope_manifold::post;
+use dope_manifold::{io, post};
 
 pub(in crate::endpoint) fn hear<'d, A: app::App<'d>, I: post::Post<'d>, const N: usize>(
     seat: &mut link::Seat<'_, 'd, A, I, N>,
@@ -13,6 +13,7 @@ pub(in crate::endpoint) fn hear<'d, A: app::App<'d>, I: post::Post<'d>, const N:
 ) -> Result<link::Verdict, fault::Fault<A::Error>> {
     let core = &mut seat.core;
     let now = core.wire.pass.now;
+    let size = bytes.len() as u32;
     let state = &mut core.own.net;
     let next = state.packets.seen.next();
     let keys = &mut core.open.keys;
@@ -49,6 +50,10 @@ pub(in crate::endpoint) fn hear<'d, A: app::App<'d>, I: post::Post<'d>, const N:
         let seen = &mut seat.core.own.net.packets.seen;
         seen.note(opened.number, asks, now);
     }
+    use std::mem::take;
+    let own = &mut *seat.core.own;
+    let took = take(&mut own.net.road.pace.took);
+    own.purse.moved(0, size.saturating_add(took), now);
     Ok(link::Verdict::Heard)
 }
 
@@ -104,15 +109,20 @@ fn walk<'d, A: app::App<'d>, I: post::Post<'d>, const N: usize>(
                 (take(seat, part)?, rest)
             }
             0x30 | 0x31 => {
-                use crate::codec::datagram;
+                use crate::{app::Limits, codec::datagram};
                 let count = frames.len();
                 let (bytes, rest) = datagram(frames).map_err(short)?;
-                if count - rest.len() > usize::from(A::DATAGRAM) {
+                let link::Core {
+                    open,
+                    own,
+                    host,
+                    wire,
+                    ..
+                } = &mut seat.core;
+                let most = Limits::of::<A>(own.hold.side).datagram;
+                if count - rest.len() > usize::from(most) {
                     return Err(codec::Code::Protocol.into());
                 }
-                let link::Core {
-                    open, host, wire, ..
-                } = &mut seat.core;
                 let told = open.app.datagram(host, wire.pass.now, bytes);
                 told.map_err(fault::Fault::App)?;
                 (link::Took::Whole, rest)
@@ -153,10 +163,12 @@ fn acked<'d, A: app::App<'d>, I: post::Post<'d>>(
 #[cold]
 fn other<'d, A: app::App<'d>, I: post::Post<'d>, const N: usize>(
     seat: &mut link::Seat<'_, 'd, A, I, N>,
-    frames: &[u8],
+    frames: &mut [u8],
     away: &mut Option<net::Place<A::Path>>,
 ) -> Result<Option<(usize, bool)>, fault::Fault<A::Error>> {
     use crate::endpoint::link::frames::{over, raise};
+    let (frames, rest) = frames.split_at_mut(frames.len());
+    let came = io::Input::new(rest, 0);
     let mut input = codec::Reader::new(frames);
     let frame = codec::Frame::read(&mut input)?;
     let took = match frame {
@@ -175,7 +187,7 @@ fn other<'d, A: app::App<'d>, I: post::Post<'d>, const N: usize>(
             link::Took::Whole
         }
         frame => {
-            control(&mut seat.core, frame, away)?;
+            control(&mut seat.core, frame, &came, away)?;
             link::Took::Whole
         }
     };
@@ -195,9 +207,10 @@ fn late(bytes: &[u8]) -> crate::Error {
     crate::Error::Tls(cause, AlertDescription::UnexpectedMessage.into())
 }
 
-fn control<'d, A: app::App<'d>, I: post::Post<'d>>(
+fn control<'w, 'd, A: app::App<'d>, I: post::Post<'d>>(
     core: &mut link::Core<'_, 'd, A, I>,
-    frame: codec::Frame<'_>,
+    frame: codec::Frame<'w>,
+    came: &io::Input<'w>,
     away: &mut Option<net::Place<A::Path>>,
 ) -> Result<(), fault::Fault<A::Error>> {
     let state = &mut core.own.net;
@@ -207,8 +220,7 @@ fn control<'d, A: app::App<'d>, I: post::Post<'d>>(
         codec::Frame::Max(codec::Limit::Data(limit)) => state.limits.credit.cap.raise(limit.get()),
         codec::Frame::Crypto { offset, bytes } => {
             let hand = state.crypto.hand.as_mut().ok_or_else(|| late(bytes))?;
-            hand.crypto(offset, bytes, all.hands.room(), core.wire.pass.now)?;
-            all.hand(&mut state.crypto);
+            hand.crypto(offset, bytes, (came, &(&core.wire.pass).into()))?;
         }
         codec::Frame::Token(_) if state.crypto.hand.is_none() => {
             return Err(codec::Code::Protocol.into());
@@ -244,7 +256,6 @@ fn control<'d, A: app::App<'d>, I: post::Post<'d>>(
         }
         codec::Frame::Done => {
             state.crypto.confirm(&mut state.road.pace)?;
-            all.hand(&mut state.crypto);
         }
         codec::Frame::Close {
             app: top,

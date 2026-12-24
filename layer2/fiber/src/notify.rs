@@ -132,7 +132,7 @@ impl crate::Op for Notified<'_> {
         use std::mem::take;
         let this = self.get_mut();
         let list = &mut *this.to.0.borrow_mut();
-        let place = turn.wake.at;
+        let place = turn.wake().at;
         if let Some(at) = this.at {
             let row = &mut list.rows[at];
             if let Call::None = row.call {

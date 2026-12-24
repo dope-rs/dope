@@ -1,21 +1,25 @@
 use crate::{app, stream};
 use dope::{random, timer};
-use dope_manifold::{desk, io, keep, post};
+use dope_manifold::{conn, desk, io, keep, post};
+use dope_sys::socket::addr;
 use dope_tls::rustls::{self, pki_types};
 
+mod caller;
 mod dials;
 mod door;
+mod line;
 mod link;
 mod names;
 pub(crate) mod net;
 mod reset;
 mod rows;
+mod seats;
 mod shared;
 mod start;
-mod store;
 mod turn;
 mod worker;
 
+pub use caller::Caller;
 pub(crate) use link::Link;
 pub use reset::Reset;
 pub use start::Start;
@@ -28,8 +32,8 @@ pub struct Plan<'d, P> {
     pub worker: Worker,
     pub serve: Option<Serve>,
     pub dial: Option<Dial<'d, P>>,
-    /// bytes, half for streams and half for handshakes
-    pub memory: usize,
+    /// what its guests may fill, `None` if it only dials
+    pub purse: Option<&'d conn::Purse>,
 }
 
 /// settings for incoming connections
@@ -38,7 +42,7 @@ pub struct Serve {
     pub reset: Reset,
 }
 
-/// settings for outgoing connections
+/// whom an endpoint calls from its start on, see [`Endpoint::dial`]
 pub struct Dial<'d, P> {
     pub tls: rustls::ClientConfig,
     /// one connection is kept open to each
@@ -95,31 +99,49 @@ fn peer<'a, 'd, A: app::App<'d>, const N: usize, const ROWS: u32>(
 }
 
 impl<'d, A: app::App<'d>, const N: usize, const ROWS: u32> Endpoint<'d, A, N, ROWS> {
+    /// memory of one connection with one stream
+    pub const SEAT: u64 = {
+        use dope_manifold::keep::Slot;
+        let first = Slot::<A::Work, stream::Flow>::SIZE;
+        (size_of::<Place<'d, A, N>>() + (5 << 10) + first) as u64
+    };
+
     pub fn new(plan: Plan<'d, A::Path>) -> Result<Self, Start> {
         use crate::{
             endpoint::{
+                line::{Line, Links, Pages},
                 names::Names,
-                store::{Line, Links, Pages, Purse, Store},
+                seats::Seats,
             },
             packet::Seal,
         };
         const {
             use crate::path::Width;
             assert!(N <= 128 && N >= A::STREAMS[0] as usize + A::STREAMS[1] as usize);
+            assert!(N >= A::DIAL.streams[0] as usize + A::DIAL.streams[1] as usize);
             assert!(A::MTU as usize >= Width::LEAST as usize + <A::Path as app::Path>::HEAD);
             assert!(A::MTU as usize <= Width::MOST as usize + <A::Path as app::Path>::HEAD);
             assert!(A::TX > 0 && A::TX <= u32::MAX as usize);
             assert!(A::DATA[0] > 0 && A::DATA[0] <= A::DATA[1] && A::RX <= A::DATA[0] as usize);
+            let [stream, whole] = A::DIAL.data;
+            assert!(stream > 0 && stream <= whole && A::RX <= stream as usize);
         }
-        let serve = plan
-            .serve
-            .as_ref()
-            .map(|serve| &serve.tls.as_ref().alpn_protocols);
-        let dial = plan.dial.as_ref().map(|dial| &dial.tls.alpn_protocols);
-        if serve.into_iter().chain(dial).any(Vec::is_empty) {
+        let serve = plan.serve.as_ref();
+        if serve.is_some_and(|serve| serve.tls.as_ref().alpn_protocols.is_empty()) {
             return Err(Start::Alpn);
         }
-        let dials = dials::Dials::new(plan.dial).map_err(Start::Tls)?;
+        let mut dials = dials::Dials::NEW;
+        if let Some(Dial {
+            tls,
+            targets,
+            retry,
+        }) = plan.dial
+        {
+            let caller = Caller::try_from(tls)?;
+            for target in targets {
+                dials.call(target, caller.clone(), Some(retry));
+            }
+        }
         let (tls, reset) = match plan.serve {
             Some(Serve { tls, reset }) => {
                 use crate::tls::Fit;
@@ -132,6 +154,15 @@ impl<'d, A: app::App<'d>, const N: usize, const ROWS: u32> Endpoint<'d, A, N, RO
         if let Some(tls) = tls {
             door = Some(door::Door::new(tls, &mut names).map_err(Start::Crypto)?);
         }
+        let (mut most, mut purse) = (ROWS, conn::Ranks::NONE);
+        if let Some(own) = plan.purse {
+            use crate::tls::Hand;
+            let paid = own.buy(u64::from(ROWS) * Self::SEAT) / Self::SEAT;
+            if door.is_some() && !own.is_ample(Hand::COST) {
+                return Err(Start::Room);
+            }
+            (most, purse) = (paid.max(1) as u32, own.ranks(ROWS));
+        }
         Ok(Self {
             door,
             dials,
@@ -139,16 +170,65 @@ impl<'d, A: app::App<'d>, const N: usize, const ROWS: u32> Endpoint<'d, A, N, RO
                 names,
                 pages: Pages::default(),
                 seal: Seal::new().map_err(Start::Crypto)?,
-                store: Store::new(plan.memory / 2, 2 * usize::from(A::MTU)),
-                hands: Purse::new(plan.memory / 2),
+                purse,
                 knocks: Line::default(),
                 links: Links::NEW,
+                seats: Seats::new(most),
                 resets: 0,
             },
             window: vec![0; A::TX].into_boxed_slice(),
             now: timer::Tick::now(),
             cut: false,
         })
+    }
+
+    /// calls a target in the next turn, once or by `retry` for as long as it is lost; its number is `Hold::dial`
+    pub fn dial(
+        &mut self,
+        target: Target<'d, A::Path>,
+        caller: Caller,
+        retry: Option<desk::Retry>,
+    ) -> u32 {
+        self.dials.call(target, caller, retry)
+    }
+
+    /// gives up a call, and the connection that has come of it
+    pub fn quit<M: post::Post<'d>>(
+        &mut self,
+        (work, host): (&mut <Self as post::Courier<'d>>::Work, &mut A::Host),
+        wire: &mut post::Wire<'d, M>,
+        dial: u32,
+    ) {
+        use crate::{app::Closed, codec::Varint};
+        let Some(row) = self.dials.quit(dial) else {
+            return;
+        };
+        let own = self;
+        let mut rows = rows::Rows {
+            own,
+            work,
+            host,
+            wire,
+        };
+        rows.over(row, Closed::Local(Varint::ZERO));
+    }
+
+    /// a datagram that has come by another road than the socket
+    pub fn hear<M: post::Post<'d>>(
+        &mut self,
+        (work, host): (&mut <Self as post::Courier<'d>>::Work, &mut A::Host),
+        wire: &mut post::Wire<'d, M>,
+        (from, bytes): (addr::Internet, &mut [u8]),
+    ) {
+        self.land(host, wire.pass.now);
+        let own = self;
+        let rows = rows::Rows {
+            own,
+            work,
+            host,
+            wire,
+        };
+        turn::Turn { rows }.packet(from, bytes);
     }
 
     fn land(&mut self, host: &mut A::Host, now: timer::Tick) {
@@ -175,15 +255,7 @@ impl<'d, A: app::App<'d>, const N: usize, const ROWS: u32> post::Courier<'d>
         packet: &mut post::Packet<'_, 'd>,
         wire: &mut post::Wire<'d, M>,
     ) -> Option<post::Way> {
-        self.land(host, wire.pass.now);
-        let own = self;
-        let rows = rows::Rows {
-            own,
-            work,
-            host,
-            wire,
-        };
-        turn::Turn { rows }.packet(packet.from, packet.bytes());
+        self.hear((work, host), wire, (packet.from, packet.bytes()));
         None
     }
 
@@ -202,6 +274,10 @@ impl<'d, A: app::App<'d>, const N: usize, const ROWS: u32> post::Courier<'d>
             wire,
         };
         turn::Turn { rows }.flush()
+    }
+
+    fn ranks(&self) -> conn::Ranks<'d> {
+        self.all.purse
     }
 
     fn due(&self, work: &Self::Work) -> timer::Due {

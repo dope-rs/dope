@@ -1,30 +1,35 @@
 use crate::{
     app,
     endpoint::{self, names},
-    tls,
 };
 use dope::timer;
 use dope_manifold::desk;
-use dope_tls::rustls::{self, pki_types};
-use std::{ops, sync};
+use dope_tls::rustls::pki_types;
+use std::ops;
 
 struct Aim<'d, P> {
     target: endpoint::Target<'d, P>,
+    caller: endpoint::Caller,
+    /// `None`: it is called once
+    law: Option<desk::Retry>,
     outage: Option<desk::Outage>,
     begun: Option<timer::Tick>,
     due: timer::Due,
+    row: Option<u32>,
 }
 
 /// outgoing connections and their retries
 pub(super) struct Dials<'d, P> {
-    tls: Option<(tls::Fit<sync::Arc<rustls::ClientConfig>>, desk::Retry)>,
-    aims: Vec<Aim<'d, P>>,
+    /// by the number of the call; the place of one that is over is free again
+    aims: Vec<Option<Aim<'d, P>>>,
     pub(super) due: timer::Due,
 }
 
 pub(super) struct Attempt<'d, P> {
     pub(super) dial: u32,
-    tls: tls::Fit<sync::Arc<rustls::ClientConfig>>,
+    /// it is not called again
+    pub(super) is_once: bool,
+    caller: endpoint::Caller,
     path: P,
     name: pki_types::ServerName<'d>,
     worker: Option<endpoint::Worker>,
@@ -39,12 +44,13 @@ impl<'d, P: app::Path> Attempt<'d, P> {
         now: timer::Tick,
     ) -> Result<(endpoint::Link<'d, A, N>, Result<(), crate::Error>), names::Taken> {
         use crate::{
-            app::{Hold, params},
+            app::{Hold, Limits, params},
             codec::{Ids, Params},
             endpoint::net::{Budget, Net},
             stream::Side,
             tls::Hand,
         };
+        use dope_manifold::conn::Ranks;
         let random = names.random();
         let first = match self.worker {
             Some(worker) => worker.id(random).into(),
@@ -55,62 +61,102 @@ impl<'d, P: app::Path> Attempt<'d, P> {
             own: Some(id.into()),
             ..Params::NONE.ids
         };
-        let said = params::<A>(ids, &self.path);
-        let sizes = (A::MTU, A::DATA[1]);
+        let said = params::<A>(Side::Client, ids, &self.path);
+        let sizes = (A::MTU, Limits::of::<A>(Side::Client).data[1]);
         let mut net = Net::new(at, self.path, Budget::Open, (id, first), sizes, now);
-        let hand = Hand::dial(&self.tls, self.name, &first, &said);
+        // whom we dial is no stranger: what we keep for it asks nobody
+        let purse = Ranks::NONE;
+        let loan = purse.earn(0, Hand::COST, now);
+        let hand = Hand::dial(&self.caller.0, self.name, &first, &said, loan);
         let begun = hand.map(|hand| net.crypto.hand = Some(hand));
         let hold = Hold::new(Side::Client, self.dial);
-        Ok((endpoint::Link::new(hold, net, now.after(self.limit)), begun))
+        let link = endpoint::Link::new(hold, net, now.after(self.limit), purse);
+        Ok((link, begun))
     }
 }
 
 impl<'d, P: app::Path> Dials<'d, P> {
-    pub(super) fn new(dial: Option<endpoint::Dial<'d, P>>) -> Result<Self, rustls::Error> {
-        let Some(dial) = dial else {
-            return Ok(Self {
-                tls: None,
-                aims: Vec::new(),
-                due: timer::Due::NONE,
-            });
-        };
-        let aim = |target| Aim {
+    pub(super) const NEW: Self = Self {
+        aims: Vec::new(),
+        due: timer::Due::NONE,
+    };
+
+    /// calls a target in the next turn, once or by the law for as long as it is lost
+    pub(super) fn call(
+        &mut self,
+        target: endpoint::Target<'d, P>,
+        caller: endpoint::Caller,
+        law: Option<desk::Retry>,
+    ) -> u32 {
+        let at = self.aims.iter().position(Option::is_none);
+        let at = at.unwrap_or_else(|| {
+            self.aims.push(None);
+            self.aims.len() - 1
+        });
+        self.aims[at] = Some(Aim {
             target,
+            caller,
+            law,
             outage: None,
             begun: None,
             due: timer::Due::PAST,
-        };
-        Ok(Self {
-            tls: Some((dial.tls.try_into()?, dial.retry)),
-            aims: dial.targets.into_iter().map(aim).collect(),
-            due: timer::Due::PAST,
-        })
+            row: None,
+        });
+        self.due = timer::Due::PAST;
+        at as u32
     }
 
-    fn set(&mut self, dial: usize, due: timer::Due) {
-        self.aims[dial].due = due;
-        let first = |first: timer::Due, aim: &Aim<'_, P>| first.min(aim.due);
-        self.due = self.aims.iter().fold(timer::Due::NONE, first);
+    fn settle(&mut self) {
+        let dues = self.aims.iter().flatten().map(|aim| aim.due);
+        self.due = dues.fold(timer::Due::NONE, timer::Due::min);
     }
 
     pub(super) fn late(&mut self, now: timer::Tick, random: u32) -> Option<Attempt<'d, P>> {
-        let (tls, law) = self.tls.as_ref()?;
-        let dial = self.aims.iter().position(|aim| aim.due.is_past(now))?;
-        let aim = &mut self.aims[dial];
+        let aims = self.aims.iter_mut().zip(0..);
+        let mut aims = aims.filter_map(|(aim, dial)| Some((aim.as_mut()?, dial)));
+        let (aim, dial) = aims.find(|own| own.0.due.is_past(now))?;
         aim.begun = Some(now);
-        let outage = aim
-            .outage
-            .get_or_insert_with(|| desk::Outage::new(now, random));
+        let limit = match aim.law {
+            Some(law) => {
+                let outage = || desk::Outage::new(now, random);
+                aim.outage.get_or_insert_with(outage).limit(law)
+            }
+            None => timer::Span::NEVER,
+        };
         let attempt = Attempt {
-            dial: dial as u32,
-            tls: tls.clone(),
+            dial,
+            is_once: aim.law.is_none(),
+            caller: aim.caller.clone(),
             path: aim.target.path,
             name: aim.target.name.clone(),
             worker: aim.target.worker,
-            limit: outage.limit(*law),
+            limit,
         };
-        self.set(dial, timer::Due::NONE);
+        aim.due = timer::Due::NONE;
+        self.settle();
         Some(attempt)
+    }
+
+    fn aim(&mut self, dial: u32) -> Option<&mut Option<Aim<'d, P>>> {
+        self.aims.get_mut(dial as usize)
+    }
+
+    /// the connection to this target stands or shakes hands in `row`
+    pub(super) fn begun(&mut self, dial: u32, row: u32) {
+        if let Some(Some(aim)) = self.aim(dial) {
+            aim.row = Some(row);
+        }
+    }
+
+    /// where the connection to this target lies; one that has not begun is not called any more
+    pub(super) fn quit(&mut self, dial: u32) -> Option<u32> {
+        let place = self.aim(dial)?;
+        let row = place.as_ref()?.row;
+        if row.is_none() {
+            *place = None;
+            self.settle();
+        }
+        row
     }
 
     pub(super) fn over(
@@ -120,18 +166,26 @@ impl<'d, P: app::Path> Dials<'d, P> {
         next: ops::ControlFlow<()>,
         now: timer::Tick,
     ) {
-        let (Some((_, law)), Some(aim)) = (&self.tls, self.aims.get_mut(dial as usize)) else {
+        let Some(place) = self.aim(dial) else {
             return;
         };
-        if opened.is_some_and(|at| law.is_healed(at, now)) {
-            aim.outage = None;
-        }
-        let begun = aim.begun.unwrap_or(now);
-        let due = match &aim.outage {
-            _ if next.is_break() => timer::Due::NONE,
-            Some(outage) => outage.next(*law, begun),
-            None => begun.after(timer::Span::ZERO),
+        let Some(aim) = place else {
+            return;
         };
-        self.set(dial as usize, due);
+        aim.row = None;
+        if let Some(law) = aim.law {
+            if opened.is_some_and(|at| law.is_healed(at, now)) {
+                aim.outage = None;
+            }
+            let begun = aim.begun.unwrap_or(now);
+            aim.due = match &aim.outage {
+                _ if next.is_break() => timer::Due::NONE,
+                Some(outage) => outage.next(law, begun),
+                None => begun.after(timer::Span::ZERO),
+            };
+        } else {
+            *place = None;
+        }
+        self.settle();
     }
 }

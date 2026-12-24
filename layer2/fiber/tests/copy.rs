@@ -135,14 +135,15 @@ fn serve<const N: usize>(data: &[u8]) {
         use std::os::fd::AsFd;
         let (rows, (bed, place)) = site.bed;
         let ring = site.ring;
-        let door = net::TcpListener::bind(("127.0.0.1", 0)).expect("listen");
+        use dope_test::Server;
+        let door = Server::door();
         option::Kind::set(door.as_fd(), libc::SOL_SOCKET, SO_SNDBUF, &[8192]).expect("send");
         let slot = ring.files(1).expect("door").at(0);
         ring.install(slot, door.as_fd()).expect("install");
-        let listen = conn::Listen::new([(slot, 1)], (), NonZeroU32::MIN);
+        let listen = conn::Listen::new([(slot, 1)], (), site.purse);
         let gate = Gate::open(&mut site.store.lease);
         let seed = Seed::from_bytes([1; 16]);
-        let from = Site::new::<Files>(Share::SINGLE, &gate, &seed, site.seed);
+        let from = Site::new::<Files>((Share::SINGLE, None), &gate, &seed, site.seed);
         let own = <Files as Resource>::open::<_, ()>((), from, &mut site.store.pages, bed);
         let own = own.expect("files");
         let mut host = resource::Host::<Files, ()>::new(gate, own.part);
@@ -277,9 +278,8 @@ impl<'d, const N: usize> io::Protocol<'d> for Talk<N> {
         }
         let table = Asks::table(host);
         let mut used = Use::Live;
-        let time = (io.seen.now, io.seen.wake());
-        let lent = Lent::on(io);
-        let mut turn = Turn::new(time, lent, host.gate(), (&table, asks), &mut used);
+        let (seen, lent) = Lent::on(io);
+        let mut turn = Turn::new(seen, lent, host.gate(), (&table, asks), &mut used);
         let done = job.poll(&mut turn, ());
         let took = turn.io.input.at();
         let rest = turn.rest();
@@ -318,7 +318,9 @@ impl place::Make for Body {
             .wait(fiber)
             .await;
         if part == Part::Whole {
-            assert_eq!(span.finish().allocs, 1, "one place for what finds no room");
+            // one place for what finds no room, and the first road of a worker if it is made meanwhile
+            let made = span.finish().allocs;
+            assert!(matches!(made, 1 | 4), "{made}");
         }
         if part == Part::Shut {
             use dope_sys::kernel::Error;

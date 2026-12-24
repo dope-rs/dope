@@ -12,17 +12,33 @@ pub struct Lent<'t> {
 }
 
 impl<'t> Lent<'t> {
+    /// with what its turn was told
     #[inline(always)]
-    pub fn on<'w, 'd, L, O: io::Out<'w, L>>(io: &'t mut io::Io<'w, 'd, O>) -> Self {
-        let ended = io.seen.ended;
+    pub fn on<'w, 'd, L, O: io::Out<'w, L>>(
+        io: &'t mut io::Io<'w, 'd, O>,
+    ) -> (&'t io::Seen<'w, 'd>, Self) {
         let (tide, space) = (io.out.tide(), io.out.space());
-        Self {
+        let lent = Self {
             input: io.input.lend(),
             from: space.count(),
             space,
-            ended,
+            ended: io.seen.ended,
             tide,
             step: dope_manifold::io::Step::Wait,
+        };
+        (&io.seen, lent)
+    }
+
+    /// the same for a shorter while
+    #[inline(always)]
+    pub fn again(&mut self) -> Lent<'_> {
+        Lent {
+            input: self.input.lend(),
+            space: self.space.lend(),
+            ended: self.ended,
+            from: self.from,
+            tide: self.tide,
+            step: self.step,
         }
     }
 

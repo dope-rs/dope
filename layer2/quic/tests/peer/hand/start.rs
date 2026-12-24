@@ -50,10 +50,8 @@ fn bare() -> crypto::CryptoProvider {
 
 /// the error of an endpoint that does not start
 fn refused(plan: endpoint::Plan<'_, echo::Place>) -> String {
-    use crate::common::echo::Echo;
-    use dope_quic::endpoint::{Endpoint, Start};
-    match Endpoint::<'_, Echo<false>, 16, 100>::new(plan) {
-        Err(why @ Start::Tls(_)) => why.to_string(),
+    match endpoint::Endpoint::<'_, echo::Echo<false>, 16, 100>::new(plan) {
+        Err(why @ endpoint::Start::Tls(_)) => why.to_string(),
         Err(why) => panic!("{why}"),
         Ok(_) => panic!("it starts"),
     }
@@ -65,9 +63,7 @@ fn server() {
         (serves(own(), &version::TLS12), OLD),
         (serves(bare(), &version::TLS13), BARE),
     ] {
-        use crate::common::rig::{MEMORY, serve};
-        use dope_quic::endpoint::Worker;
-        let mut plan = serve(Worker::ONE, rig::Tls::NEW, MEMORY);
+        let mut plan = rig::serve(endpoint::Worker::ONE, rig::Tls::NEW, None);
         plan.serve.as_mut().expect("a server").tls = config.into();
         let said = refused(plan);
         assert!(said.contains(words), "{said}");
@@ -132,4 +128,31 @@ fn later() {
     provider.kx_groups = vec![&KEYS];
     let config = dials(provider, &version::TLS13);
     wire::dials(Fails, config, Side::Server);
+}
+
+/// a worker that cannot lend a handshake says so at the start: it would hear every hello and answer none
+#[test]
+fn small() {
+    for (pool, is_fine) in [(62 << 10, false), (64 << 10, true)] {
+        use dope::{limit, random::Seed};
+        use dope_manifold::conn;
+        use std::num::NonZeroU32;
+        let cut = limit::Purse {
+            seats: 0,
+            line: NonZeroU32::MIN,
+            tails: 0,
+            windows: 0,
+            pool,
+            workers: NonZeroU32::MIN,
+        };
+        let purse = conn::Purse::new(cut, &Seed::from_bytes([7; 16]));
+        let plan = rig::serve(endpoint::Worker::ONE, rig::Tls::NEW, Some(&purse));
+        match endpoint::Endpoint::<'_, echo::Echo<false>, 16, 100>::new(plan) {
+            Ok(_) => assert!(is_fine, "{pool}"),
+            Err(why) => assert!(
+                matches!(why, endpoint::Start::Room) && !is_fine,
+                "{pool}: {why}"
+            ),
+        }
+    }
 }

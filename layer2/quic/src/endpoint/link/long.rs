@@ -28,6 +28,7 @@ fn long<'d, A: app::App<'d>, I: post::Post<'d>, const N: usize>(
     came: (&mut [u8], usize),
 ) -> Result<link::Verdict, fault::Fault<A::Error>> {
     use crate::tls::Got;
+    use dope_manifold::io::Seen;
     let side = hands.link.own.hold.side;
     let state = &mut hands.link.own.net;
     let Some(hand) = &mut state.crypto.hand else {
@@ -37,11 +38,8 @@ fn long<'d, A: app::App<'d>, I: post::Post<'d>, const N: usize>(
     if !spaces.is_new() && from != state.ids.peer.now() {
         return Ok(link::Verdict::Junk);
     }
-    let now = hands.wire.pass.now;
-    let pace = (&mut state.road.pace, now);
-    let got = spaces.packet(level, came, pace, hands.all.hands.room())?;
-    hands.all.hand(&mut state.crypto);
-    match got {
+    let peer = Seen::from(&hands.wire.pass);
+    match spaces.packet(level, came, &mut state.road.pace, &peer)? {
         Got::Junk => return Ok(link::Verdict::Junk),
         Got::Fine => {}
         Got::Close {
@@ -57,7 +55,7 @@ fn long<'d, A: app::App<'d>, I: post::Post<'d>, const N: usize>(
             return Err(how.into());
         }
     }
-    state.heard = now;
+    state.heard = peer.now;
     match side {
         stream::Side::Client => state.ids.peer.adopt(*from),
         stream::Side::Server if level == packet::Level::Hand => {
@@ -81,17 +79,8 @@ pub(in crate::endpoint) fn shake<'d, A: app::App<'d>, I: post::Post<'d>, const N
     hands: &mut link::Hands<'_, 'd, A, I, N>,
     door: Option<&tls::Fit<dope_tls::Door>>,
 ) -> Result<(), fault::Fault<A::Error>> {
-    let result = step(hands, door);
-    hands.all.hand(&mut hands.link.own.net.crypto);
-    result
-}
-
-fn step<'d, A: app::App<'d>, I: post::Post<'d>, const N: usize>(
-    hands: &mut link::Hands<'_, 'd, A, I, N>,
-    door: Option<&tls::Fit<dope_tls::Door>>,
-) -> Result<(), fault::Fault<A::Error>> {
     use crate::{
-        app::Path as _,
+        app::{Limits, Path as _},
         endpoint::{
             Link,
             link::{Open, Own, Stage},
@@ -121,7 +110,7 @@ fn step<'d, A: app::App<'d>, I: post::Post<'d>, const N: usize>(
         state.ids.peer.arm(token);
         names.learn(state.row, &state.ids.peer);
     }
-    state.limits.settle::<A::Pace>(peer);
+    state.limits.settle(peer, Limits::of::<A>(hold.side).idle);
     let from = Origin {
         door: 0,
         peer: Some(state.road.path.address()),

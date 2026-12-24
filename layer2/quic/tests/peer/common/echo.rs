@@ -44,7 +44,7 @@ pub(crate) struct Task {
     odd: odd::Work,
 }
 
-type Slot = keep::Slot<keep::Plain<Task>, stream::Flow>;
+pub(crate) type Slot = keep::Slot<keep::Plain<Task>, stream::Flow>;
 
 pub(crate) struct Client<'d> {
     wake: Option<wake::Wake<'d>>,

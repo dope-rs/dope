@@ -42,7 +42,7 @@ fn least() {
 }
 
 fn left() -> Option<usize> {
-    dope_fiber::Turn::space(|space| space.spare())
+    dope_fiber::Turn::space(|space, _seen| space.spare())
 }
 
 #[test]
@@ -59,7 +59,7 @@ fn space() {
         assert!(first.is_some());
         stand::Count(0).wait(fiber).await;
         assert_eq!(left(), first);
-        assert_eq!(dope_fiber::Turn::space(|_space| left()), Some(None));
+        assert_eq!(dope_fiber::Turn::space(|_space, _seen| left()), Some(None));
     }));
     assert!(stand::turn(ZERO, |turn| body.poll(turn)).is_ready());
 }

@@ -402,10 +402,9 @@ impl<'d> io::Protocol<'d> for Talk {
                 };
                 let table = <[Place<'d>; 1]>::table(host);
                 let mut used = Use::Live;
-                let time = (io.seen.now, io.seen.wake());
-                let lent = Lent::on(io);
+                let (seen, lent) = Lent::on(io);
                 let mut turn =
-                    dope_fiber::Turn::new(time, lent, host.gate(), (&table, asks), &mut used);
+                    dope_fiber::Turn::new(seen, lent, host.gate(), (&table, asks), &mut used);
                 let poll = cell.poll(&mut turn, Show);
                 if self.looks {
                     turn.io.read();

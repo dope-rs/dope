@@ -1,10 +1,10 @@
 use crate::{
     app, codec,
-    endpoint::{self, net, shared, store},
+    endpoint::{self, net, shared},
     tls,
 };
 use dope::{timer, wake};
-use dope_manifold::post;
+use dope_manifold::{conn, post};
 use std::ops;
 
 mod fault;
@@ -29,6 +29,8 @@ pub struct Link<'d, A: app::App<'d>, const N: usize> {
 pub(super) struct Own<'d, P> {
     pub(super) hold: app::Hold,
     pub(super) net: net::Net<'d, P>,
+    /// where it stands in the worker's purse
+    pub(super) purse: conn::Ranks<'d>,
     pub(super) entry: Entry,
     stuck: u128,
     next: u32,
@@ -100,7 +102,6 @@ pub(super) struct Core<'a, 'd, A: app::App<'d>, I> {
     pub(super) all: &'a mut shared::Shared<'d>,
     pub(super) host: &'a mut A::Host,
     pub(super) wire: &'a mut post::Wire<'d, I>,
-    pub(super) room: store::Room,
 }
 
 /// an open connection with its streams, for one turn
@@ -133,12 +134,18 @@ impl<A> Stage<A> {
 }
 
 impl<'d, A: app::App<'d>, const N: usize> Link<'d, A, N> {
-    pub(super) fn new(mut hold: app::Hold, net: net::Net<'d, A::Path>, limit: timer::Due) -> Self {
+    pub(super) fn new(
+        mut hold: app::Hold,
+        net: net::Net<'d, A::Path>,
+        limit: timer::Due,
+        purse: conn::Ranks<'d>,
+    ) -> Self {
         use crate::stream::Table;
-        hold.bi = A::STREAMS[0].into();
+        let [bi, uni] = app::Limits::of::<A>(hold.side).streams;
+        hold.bi = bi.into();
         Self {
             stage: Stage::Shakes(limit),
-            table: Table::new(hold.side, A::STREAMS[0], A::STREAMS[1]),
+            table: Table::new(hold.side, bi, uni),
             own: Own {
                 stuck: 0,
                 next: 0,
@@ -150,8 +157,14 @@ impl<'d, A: app::App<'d>, const N: usize> Link<'d, A, N> {
                 },
                 hold,
                 net,
+                purse,
             },
         }
+    }
+
+    /// it stands, and does not go for a newcomer
+    pub(super) const fn is_held(&self) -> bool {
+        A::HELD && matches!(self.stage, Stage::Open(_))
     }
 
     pub(super) fn is_spare(&self, what: Lack, now: timer::Tick) -> bool {
@@ -160,7 +173,8 @@ impl<'d, A: app::App<'d>, const N: usize> Link<'d, A, N> {
         match what {
             Lack::Row => {
                 let silent = net.heard.after(<A::Pace as Pace>::READ);
-                self.stage.is_over() || silent.is_past(now)
+                let rests = self.table.is_idle() && matches!(self.stage, Stage::Open(_));
+                !self.is_held() && (rests || self.stage.is_over() || silent.is_past(now))
             }
             Lack::Page => {
                 let is_late = |since: timer::Tick| since.after(GRACE).is_past(now);
@@ -175,7 +189,7 @@ impl<'d, A: app::App<'d>, const N: usize> Link<'d, A, N> {
         if let Stage::Shakes(limit) = self.stage {
             return net.heard.after(<A::Pace as Pace>::READ).min(limit);
         }
-        net.silence::<A::Pace>()
+        net.silence::<A::Pace>(app::Limits::of::<A>(self.own.hold.side).idle)
     }
 }
 
@@ -189,21 +203,11 @@ impl<'d, A: app::App<'d>, I> Core<'_, 'd, A, I> {
             mail: &mut self.wire.out,
         }
     }
-
-    fn settle(&mut self, from: usize, to: usize) {
-        if from != to {
-            let share = &mut self.own.net.limits.share;
-            self.room = self.all.store.settle(share, from, to);
-        }
-    }
 }
 
 pub(super) fn end<'d, A: app::App<'d>, I: post::Post<'d>, const N: usize>(
     Hands {
-        link,
-        all,
-        host,
-        wire,
+        link, host, wire, ..
     }: Hands<'_, 'd, A, I, N>,
     streams: &mut endpoint::Streams<'d, A, N>,
     how: crate::app::Closed<A::Error>,
@@ -214,6 +218,7 @@ pub(super) fn end<'d, A: app::App<'d>, I: post::Post<'d>, const N: usize>(
     let now = wire.pass.now;
     let own = &mut link.own;
     let mut is_left = false;
+    let rests = matches!(link.stage, Stage::Open(_)) && link.table.is_idle();
     for at in streams.places() {
         if let Stage::Open(open) = &mut link.stage
             && let Some(mut place) = streams.at(at)
@@ -227,7 +232,6 @@ pub(super) fn end<'d, A: app::App<'d>, I: post::Post<'d>, const N: usize>(
             streams.close(at, host);
         }
     }
-    all.store.back(&mut own.net.limits.share);
     own.stuck = 0;
     own.net.clear(&mut wire.out);
     let until = until(now.ns() + own.net.road.pace.trip.rest(), now);
@@ -243,6 +247,8 @@ pub(super) fn end<'d, A: app::App<'d>, I: post::Post<'d>, const N: usize>(
         crate::app::Closed::App(error) => Ok((true, A::code(Cause::Protocol(error)))),
         crate::app::Closed::Local(code) => Ok((true, *code)),
         crate::app::Closed::Broken(error) => Ok((false, error.code().into())),
+        // nothing of it is lost, and it may ask again on another connection
+        crate::app::Closed::Spare if rests => Ok((true, A::code(Cause::Done))),
         crate::app::Closed::Late | crate::app::Closed::Spare => Err(timer::Due::NONE),
         crate::app::Closed::Peer { .. } | crate::app::Closed::Reset => Err(until),
     };

@@ -12,7 +12,7 @@ pub(crate) struct Here<'x, U: desk::Pool> {
 impl<'x, U: desk::Pool> Here<'x, U> {
     pub(crate) fn new(turn: &'x mut crate::Turn<'_>, to: ask::Handle<U>) -> Option<Self> {
         let (port, places) = turn.asks.find(to)?;
-        let (pool, wake) = port.desk.reach(turn.key, turn.wake);
+        let (pool, wake) = port.desk.reach(turn.key, turn.seen.wake());
         Some(Self {
             desk: pool,
             places,

@@ -172,7 +172,7 @@ impl<T> crate::Op for Lock<T> {
             let home = Home(port.home.clone());
             return task::Poll::Ready(Ok(Guard(claim::Bond::arm(value, home))));
         }
-        let place = turn.wake.at;
+        let place = turn.wake().at;
         match own {
             Some(at) => {
                 list.rows[at].0 = place;

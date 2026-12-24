@@ -11,7 +11,6 @@ pub(super) struct Top<'a, 'd, A: app::App<'d>> {
     pub(super) host: &'a mut A::Host,
     pub(super) pass: &'a io::Pass<'d>,
     pub(super) units: &'a mut io::Units,
-    pub(super) is_short: bool,
 }
 
 impl<'a, 'd, A: app::App<'d>> Top<'a, 'd, A> {
@@ -35,8 +34,8 @@ impl<'a, 'd, A: app::App<'d>> Top<'a, 'd, A> {
             host: core.host,
             pass: &wire.pass,
             units: &mut wire.units,
-            is_short: core.room.is_short(A::TX),
         };
-        (top, spout::Way { out, window })
+        let purse = wire.pass.purse;
+        (top, spout::Way { out, window, purse })
     }
 }

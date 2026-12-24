@@ -1,6 +1,6 @@
 use crate::common::echo;
 use dope::{queue, random, timer, wake};
-use dope_manifold::{chore, post, worker};
+use dope_manifold::{chore, conn, post, worker};
 use dope_quic::{endpoint, stream};
 use dope_sys::{ring, socket::addr};
 use dope_tls::rustls;
@@ -10,7 +10,7 @@ use std::os::fd;
 pub(crate) const PAGES: usize = 64;
 
 type Endpoint<'d, const WIDE: bool, const N: usize> =
-    endpoint::Endpoint<'d, echo::Echo<WIDE>, N, 100>;
+    endpoint::Endpoint<'d, echo::Echo<WIDE>, N, ROWS>;
 type First<'d, const WIDE: bool, const N: usize> =
     post::Posts<'d, Endpoint<'d, WIDE, N>, worker::Zero, PAGES>;
 type After<'d, const WIDE: bool, const N: usize> = worker::After<worker::Zero, First<'d, WIDE, N>>;
@@ -21,6 +21,7 @@ type Second<'d, const WIDE: bool, const N: usize> =
 pub(crate) struct Drive<'r, 'd, K: ring::raw::Kernel, const WIDE: bool, const N: usize> {
     pub(crate) work: worker::Worker<'r, 'd, (First<'d, WIDE, N>, Second<'d, WIDE, N>), K>,
     idle: chore::Idle<echo::Host<'d>>,
+    purse: &'d conn::Purse,
 }
 
 impl<K: ring::raw::Kernel, const WIDE: bool, const N: usize> Drive<'_, '_, K, WIDE, N> {
@@ -29,11 +30,24 @@ impl<K: ring::raw::Kernel, const WIDE: bool, const N: usize> Drive<'_, '_, K, WI
         let ControlFlow::Continue(due) = self.work.step(now, &mut self.idle)?;
         Ok(due.rest(now))
     }
+
+    /// leaves room for gifts of `size` bytes, and not for twice as many
+    pub(crate) fn drain(&self, size: usize) {
+        while self.purse.ranks(0).is_free(2 * size as u32) {
+            self.purse.buy(size as u64);
+        }
+    }
 }
 
 pub(crate) const MEMORY: usize = 1 << 20;
+/// more than the seats of any case cost eight times
+const POOL: u64 = 64 << 20;
+const ROWS: u32 = 100;
+/// what is bought for one connection of an ordinary case
+pub(crate) const SEAT: u64 = Endpoint::<'_, false, 16>::SEAT;
 
 pub(crate) trait Case<K: ring::raw::Kernel, const WIDE: bool, const N: usize> {
+    /// the pool of its worker, half of it for what we make
     const MEMORY: usize = MEMORY;
 
     fn play(self, drive: &mut Drive<'_, '_, K, WIDE, N>);
@@ -80,7 +94,7 @@ pub(crate) fn address(port: u16) -> addr::Internet {
 pub(crate) fn serve<'d>(
     node: endpoint::Worker,
     tls: Tls,
-    memory: usize,
+    purse: Option<&'d conn::Purse>,
 ) -> endpoint::Plan<'d, echo::Place> {
     use dope_quic::endpoint::{Reset, Serve};
     let tls = if tls.door {
@@ -100,7 +114,7 @@ pub(crate) fn serve<'d>(
             reset: Reset::new(b"private key", "host").expect("reset"),
         }),
         dial: None,
-        memory,
+        purse,
     }
 }
 
@@ -129,7 +143,7 @@ pub(crate) fn dial<'d>(
             targets: vec![target],
             retry: Retry::new(timer::Span::ms(200), timer::Span::ms(5000)),
         }),
-        memory: MEMORY,
+        purse: None,
     }
 }
 
@@ -151,6 +165,7 @@ impl<C, const WIDE: bool, const N: usize> Rig<C, WIDE, N> {
     where
         C: Case<K, WIDE, N>,
     {
+        use dope::limit::Purse;
         use dope_sys::ring::{Depth, Plan};
         use std::num::NonZeroU32;
         let sends = const {
@@ -161,6 +176,17 @@ impl<C, const WIDE: bool, const N: usize> Rig<C, WIDE, N> {
             post::Rooms::new::<Endpoint<'_, WIDE, N>>(PAGES as u32, sends).expect("server rooms"),
             post::Rooms::new::<Endpoint<'_, WIDE, N>>(PAGES as u32, sends).expect("client rooms"),
             wake::Bell::new().expect("bell"),
+            conn::Purse::new(
+                Purse {
+                    seats: 0,
+                    line: NonZeroU32::MIN,
+                    tails: 0,
+                    windows: 0,
+                    pool: POOL,
+                    workers: NonZeroU32::MIN,
+                },
+                &random::Seed::from_bytes([7; 16]),
+            ),
         );
         let plan = Plan {
             entries: Depth::fixed::<32>(),
@@ -176,7 +202,12 @@ where
     C: Case<K, WIDE, N>,
     K: ring::raw::Kernel,
 {
-    type Store = (post::Rooms<PAGES>, post::Rooms<PAGES>, wake::Bell);
+    type Store = (
+        post::Rooms<PAGES>,
+        post::Rooms<PAGES>,
+        wake::Bell,
+        conn::Purse,
+    );
     type Bed<'d>
         = (
         post::Bed<'d, worker::Zero>,
@@ -190,7 +221,7 @@ where
         self,
         ring: &mut queue::Ring<'d, K>,
         _: region::Sprout<'d, ()>,
-        (one, two, bell): &'d mut Self::Store,
+        (one, two, bell, purse): &'d mut Self::Store,
         (first, second): &'d mut Self::Bed<'d>,
     ) -> Self::Out
     where
@@ -226,11 +257,16 @@ where
                 }
             }
         };
-        let mut plan = serve(self.worker, self.tls, C::MEMORY);
+        let mut plan = serve(self.worker, self.tls, Some(purse));
         if self.far == Some(stream::Side::Server) {
             plan.serve = None;
         }
         let server = Endpoint::<'_, WIDE, N>::new(plan).expect("server");
+        // the pool that is left to it is that of the case
+        let mut free = POOL - u64::from(ROWS) * Endpoint::<'_, WIDE, N>::SEAT;
+        while free > C::MEMORY as u64 {
+            free -= purse.buy(free - C::MEMORY as u64);
+        }
         let server = one
             .mount(first, ring, right, server, &mut host)
             .expect("server posts");
@@ -253,6 +289,7 @@ where
                 host,
             },
             idle: chore::Idle::NEW,
+            purse,
         };
         drive.work.bell.wake(0).wake();
         let second = const {

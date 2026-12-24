@@ -100,7 +100,7 @@ impl<'d, N: worker::Nat, H> worker::Kinds<'d, N> for Keeper<N, H> {
 
     fn land<R: ring::raw::Kernel>(
         &mut self,
-        batch: &mut queue::Batch<'_, 'd, queue::Two, R>,
+        batch: &mut queue::Batch<'_, 'd, queue::Three, R>,
         _: timer::Tick,
         _: &mut H,
         _: &'d wake::Bell,

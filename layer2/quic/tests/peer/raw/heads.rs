@@ -91,7 +91,9 @@ impl wire::Play for Forged {
             }
         }
         net.pass();
-        assert!(net.drive.work.host.closed.is_empty() && peer.ready.is_none());
+        let closed = &net.drive.work.host.closed;
+        assert!(closed.iter().all(|how| how == "Server Spare"), "{closed:?}");
+        assert!(peer.ready.is_none());
         assert_eq!(net.drive.work.host.opened, [0, 0]);
         net.sent();
         peer.give(net, &page);

@@ -63,6 +63,7 @@ where
             return;
         };
         let ours = &mut peer.own;
+        wire.pass.purse = ours.purse;
         let away = match ours.net.road.hear(&path, ours.hold.side, &mut came) {
             net::Arrival::Home => None,
             net::Arrival::Refuse => return,
@@ -78,7 +79,6 @@ where
                 use crate::endpoint::link::short::hear;
                 let mut seat = link::Seat {
                     core: link::Core {
-                        room: own.all.store.room(&ours.net.limits.share),
                         open,
                         own: ours,
                         all: &mut own.all,
@@ -135,6 +135,7 @@ where
                 return;
             };
             let ours = &mut peer.own;
+            wire.pass.purse = ours.purse;
             if let net::Arrival::Refuse = ours.net.road.hear(&path, ours.hold.side, &mut came) {
                 return;
             }
@@ -215,6 +216,7 @@ where
     }
 
     pub(super) fn flush(&mut self) -> Result<(), io::Step> {
+        use dope_manifold::io::Pace;
         let rows = &mut self.rows;
         let now = rows.wire.pass.now;
         rows.own.cut = false;
@@ -223,6 +225,11 @@ where
             rows.own.all.pages.spare = rows.wire.out.blank().ok();
         }
         rows.expire();
+        while rows.own.all.purse.is_short()
+            && let Some(at) = rows.own.all.purse.next(now, <A::Pace as Pace>::READ)
+        {
+            rows.over(at, app::Closed::Spare);
+        }
         while rows.own.dials.due.is_past(now) {
             let random = rows.own.all.names.random() as u32;
             if let Some(attempt) = rows.own.dials.late(now, random) {
@@ -253,7 +260,6 @@ where
         if self.rows.wire.out.left() == 0 {
             self.rows.thin();
         }
-        self.wake();
         let all = &self.rows.own.all;
         if why.is_none() && (self.rows.work.waits() != 0 || !all.knocks.is_empty()) {
             why = Some(io::Step::Spent);
@@ -271,20 +277,6 @@ where
         all.pages.line.next(&mut all.links)
     }
 
-    fn wake(&mut self) {
-        use crate::endpoint::shared::Shared;
-        let rows::Rows { own, work, .. } = &mut self.rows;
-        let Shared { store, links, .. } = &mut own.all;
-        for _ in 0..store.calls(A::TX) {
-            let Some(at) = store.line.next(links) else {
-                break;
-            };
-            if let Some(mut member) = work.at(at) {
-                member.call();
-            }
-        }
-    }
-
     fn visit(&mut self, first: Option<u32>) -> Option<Visit<A::Error>> {
         let rows::Rows {
             own,
@@ -299,12 +291,12 @@ where
         let wake = member.wake(wire.wake());
         let (keep::Plain(peer), streams) = &mut *member.own;
         let peer = peer.as_mut()?;
+        wire.pass.purse = peer.own.purse;
         let next = if let link::Stage::Open(open) = &mut peer.stage {
             use crate::endpoint::link::visit::visit;
             let all = &mut own.all;
             let mut seat = link::Seat {
                 core: link::Core {
-                    room: all.store.room(&peer.own.net.limits.share),
                     open,
                     own: &mut peer.own,
                     all,

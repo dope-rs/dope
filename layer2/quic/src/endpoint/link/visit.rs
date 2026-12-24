@@ -29,7 +29,8 @@ pub(in crate::endpoint) fn visit<'d, A: app::App<'d>, I: post::Post<'d>, const N
     let state = &own.net;
     let mut quiet = state.quiet::<A::Pace>();
     if quiet.is_past(now) {
-        quiet = state.silence::<A::Pace>();
+        use crate::app::Limits;
+        quiet = state.silence::<A::Pace>(Limits::of::<A>(own.hold.side).idle);
     }
     let mut due = seat.streams.due().min(quiet).min(own.due);
     let mut clock = state.due();
@@ -257,6 +258,7 @@ fn call<'d, A: app::App<'d>, I: post::Post<'d>, const N: usize>(
         },
         side: own.hold.side,
         wake: seat.wake,
+        pass: &wire.pass,
         table: &mut *seat.table,
         opens: seat.streams.opens(),
         close: None,

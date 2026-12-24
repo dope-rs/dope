@@ -14,6 +14,7 @@ exclude.workspace = true
 
 [dependencies]
 dope.workspace = true
+dope-fiber.workspace = true
 dope-manifold.workspace = true
 dope-sys.workspace = true
 dope-tls.workspace = true

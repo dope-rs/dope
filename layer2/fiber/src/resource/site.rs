@@ -1,5 +1,6 @@
 use crate::resource::{self, names};
 use dope::random;
+use dope_manifold::conn;
 use o3::proof::region;
 
 type Half<'a, 'd, P, const N: u8> = Site<'a, 'd, region::Graft<P, N>>;
@@ -9,6 +10,8 @@ pub struct Site<'a, 'd, P> {
     pub at: u32,
     pub(super) names: Option<names::List>,
     pub share: dope_runtime::Share,
+    /// what strangers may fill, if this worker serves any
+    pub(super) purse: Option<&'a conn::Purse>,
     pub gate: &'a crate::Gate<'d>,
     pub seed: &'a random::Seed,
     pub region: region::Sprout<'d, P>,
@@ -16,7 +19,7 @@ pub struct Site<'a, 'd, P> {
 
 impl<'a, 'd, P> Site<'a, 'd, P> {
     pub fn new<R: resource::Resource>(
-        share: dope_runtime::Share,
+        (share, purse): (dope_runtime::Share, Option<&'a conn::Purse>),
         gate: &'a crate::Gate<'d>,
         seed: &'a random::Seed,
         region: region::Sprout<'d, P>,
@@ -32,10 +35,16 @@ impl<'a, 'd, P> Site<'a, 'd, P> {
             at: 0,
             names: R::NAMES.then(names::List::default),
             share,
+            purse,
             gate,
             seed,
             region,
         }
+    }
+
+    /// memory of its own for a resource, before the doors open: as much of `most` as there is
+    pub fn buy(&self, most: u64) -> u64 {
+        self.purse.map_or(most, |purse| purse.buy(most))
     }
 
     /// its own salt for each resource
@@ -51,6 +60,7 @@ impl<'a, 'd, P> Site<'a, 'd, P> {
             at: self.at,
             names: self.names.clone(),
             share: self.share,
+            purse: self.purse,
             gate: self.gate,
             seed: self.seed,
             region: left,
@@ -59,6 +69,7 @@ impl<'a, 'd, P> Site<'a, 'd, P> {
             at: self.at + count,
             names: self.names,
             share: self.share,
+            purse: self.purse,
             gate: self.gate,
             seed: self.seed,
             region: right,

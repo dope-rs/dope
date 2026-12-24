@@ -1,3 +1,5 @@
+use o3::data::bytes::write;
+
 /// a variable-length integer of up to 62 bits (RFC 9000, 16)
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Varint(u64);
@@ -51,15 +53,36 @@ impl Varint {
         Self((u64::from_be_bytes(word) << 2) >> (66 - 8 * size as u32))
     }
 
-    pub(crate) const fn word(self) -> ([u8; 8], usize) {
-        let class = self.class();
-        let bits = 8 << class;
-        let word = self.0 | (class as u64) << (bits - 2);
-        ((word << (64 - bits)).to_be_bytes(), 1 << class)
+    /// its bytes from the first on, and how many count
+    pub const fn word(self) -> ([u8; 8], usize) {
+        let (word, size) = match self.0 {
+            ..0x40 => (self.0 << 56, 1),
+            0x40..0x4000 => ((1 << 14 | self.0) << 48, 2),
+            0x4000..0x4000_0000 => ((2 << 30 | self.0) << 32, 4),
+            _ => (3 << 62 | self.0, 8),
+        };
+        (word.to_be_bytes(), size)
     }
 
-    const fn class(self) -> u32 {
-        (self.0 > 0x3f) as u32 + (self.0 > 0x3fff) as u32 + (self.0 > 0x3fff_ffff) as u32
+    /// the same for a pen, in as few bytes as it takes
+    #[inline(always)]
+    pub fn text(self) -> impl write::Phrase {
+        let (one, two, four, eight) = match self.0 {
+            ..0x40 => (Some([self.0 as u8]), None, None, None),
+            0x40..0x4000 => {
+                let word = 1 << 14 | self.0 as u16;
+                (None, Some(word.to_be_bytes()), None, None)
+            }
+            0x4000..0x4000_0000 => {
+                let word = 2 << 30 | self.0 as u32;
+                (None, None, Some(word.to_be_bytes()), None)
+            }
+            _ => {
+                let word = 3 << 62 | self.0;
+                (None, None, None, Some(word.to_be_bytes()))
+            }
+        };
+        ((one, two), (four, eight))
     }
 
     /// largest length that fits in `room` together with its length prefix
@@ -78,7 +101,7 @@ impl Varint {
     }
 
     pub const fn size(self) -> usize {
-        1 << self.class()
+        self.word().1
     }
 }
 

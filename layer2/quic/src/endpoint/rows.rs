@@ -1,6 +1,7 @@
 use crate::{
-    app, endpoint,
-    endpoint::{dials, door, link},
+    app,
+    endpoint::{self, dials, door, link},
+    stream,
 };
 use dope_manifold::{keep, post};
 
@@ -22,17 +23,24 @@ where
     const LOOKS: u32 = 8;
 
     fn place(&mut self) -> Option<u32> {
-        let mut member = self.work.open(self.host);
-        if member.is_none() {
-            self.spare(link::Lack::Row, &mut { Self::LOOKS })?;
-            member = self.work.open(self.host);
+        if self.own.all.seats.is_full(self.work.count())
+            && self.spare(link::Lack::Row, &mut { Self::LOOKS }).is_none()
+        {
+            let at = self.own.all.seats.first()?;
+            if endpoint::peer(self.work, at)?.is_held() {
+                return None;
+            }
+            self.over(at, app::Closed::Spare);
+            self.free(at);
         }
-        let member = member?;
+        let member = self.work.open(self.host)?;
         let at = member.row();
-        if self.own.all.links.reach(at).is_err() {
+        let all = &mut self.own.all;
+        if all.links.reach(at).is_err() {
             member.close(self.host);
             return None;
         }
+        all.seats.open(&mut all.links, at);
         Some(at)
     }
 
@@ -49,7 +57,14 @@ where
             if member.own.0.0.as_ref()?.is_spare(what, now) {
                 let at = member.row();
                 self.over(at, app::Closed::Spare);
-                member = self.work.at(at)?;
+                if let link::Lack::Row = what {
+                    self.free(at);
+                    return Some(at);
+                }
+                let Some(left) = self.work.at(at) else {
+                    return Some(at);
+                };
+                member = left;
                 if member.own.0.0.as_mut()?.stage.left().is_none() {
                     self.clear(at);
                     return Some(at);
@@ -60,17 +75,35 @@ where
         None
     }
 
+    /// takes the row of a connection that is over, now: it says its last word, and what runs on for it ends
+    fn free(&mut self, at: u32) {
+        if let Some(member) = self.work.at(at)
+            && let (keep::Plain(Some(peer)), streams) = &mut *member.own
+        {
+            use crate::endpoint::link::visit::last;
+            let hands = link::Hands {
+                link: peer,
+                all: &mut self.own.all,
+                host: self.host,
+                wire: self.wire,
+            };
+            last(hands, streams);
+        }
+        self.clear(at);
+    }
+
     fn put(
         &mut self,
         at: u32,
         peer: Option<endpoint::Link<'d, A, N>>,
     ) -> Option<Row<'_, 'd, A, N>> {
         let member = self.work.at(at)?;
-        let Some(mut peer) = peer else {
+        let Some(peer) = peer else {
             member.close(self.host);
+            let all = &mut self.own.all;
+            all.seats.close(&mut all.links, at);
             return None;
         };
-        self.own.all.hand(&mut peer.own.net.crypto);
         member.own.0.0 = Some(peer);
         Some(member)
     }
@@ -101,26 +134,32 @@ where
     }
 
     pub(super) fn accept(&mut self, guest: &door::Guest, path: A::Path) -> Option<u32> {
-        if !self.own.all.has_room() {
-            self.oust(&path)?;
-        }
+        use crate::tls::Hand;
         let at = self.place()?;
         let now = self.wire.pass.now;
+        let purse = self.own.all.purse.at(at);
+        let mut loan = purse.lend(0, Hand::COST, now);
+        if loan.is_none() && self.oust(&path).is_some() {
+            loan = purse.lend(0, Hand::COST, now);
+        }
         let names = &mut self.own.all.names;
-        let door = self.own.door.as_mut()?;
-        let peer = door.welcome(guest, path, at, names, now);
-        Some(self.put(at, peer.ok())?.row())
+        let mut peer = None;
+        if let (Some(door), Some(loan)) = (&mut self.own.door, loan) {
+            peer = door
+                .welcome(guest, path, (at, purse, loan), names, now)
+                .ok();
+        }
+        Some(self.put(at, peer)?.row())
     }
 
     pub(super) fn dial(&mut self, attempt: dials::Attempt<'d, A::Path>) {
         use std::ops::ControlFlow;
         let now = self.wire.pass.now;
-        let dial = attempt.dial;
-        if self.own.all.has_room()
-            && let Some(at) = self.place()
-        {
+        let (dial, is_once) = (attempt.dial, attempt.is_once);
+        if let Some(at) = self.place() {
             let begun = attempt.begin(at, &mut self.own.all.names, now).ok();
             let (peer, begun) = begun.unzip();
+            self.own.dials.begun(dial, at);
             if let Some(mut member) = self.put(at, peer) {
                 match begun {
                     Some(Err(cause)) => self.over(at, app::Closed::Broken(cause)),
@@ -129,7 +168,12 @@ where
                 return;
             }
         }
-        let next = ControlFlow::Continue(());
+        let mut next = ControlFlow::Continue(());
+        if is_once {
+            use crate::app::Hold;
+            let hold = Hold::new(stream::Side::Client, dial);
+            next = A::closed(None, self.host, &hold, app::Closed::Spare);
+        }
         self.own.dials.over(dial, None, next, now);
     }
 
@@ -165,16 +209,12 @@ where
     }
 
     pub(super) fn over(&mut self, at: u32, why: app::Closed<A::Error>) {
-        use crate::{
-            endpoint::link::{Hands, end},
-            stream::Side,
-        };
-        use dope_manifold::keep::Plain;
+        use crate::endpoint::link::end;
         let now = self.wire.pass.now;
         let Some(mut member) = self.work.at(at) else {
             return;
         };
-        let (Plain(Some(peer)), streams) = &mut *member.own else {
+        let (keep::Plain(Some(peer)), streams) = &mut *member.own else {
             return;
         };
         if peer.stage.is_over() {
@@ -185,7 +225,7 @@ where
             _ => None,
         };
         let (side, dial) = (peer.own.hold.side, peer.own.hold.dial);
-        let hands = Hands {
+        let hands = link::Hands {
             link: peer,
             all: &mut self.own.all,
             host: self.host,
@@ -198,7 +238,7 @@ where
             member.call();
         }
         self.pass(place);
-        if side == Side::Client {
+        if side == stream::Side::Client {
             self.own.dials.over(dial, opened, next, now);
         }
         if is_gone {
@@ -215,11 +255,8 @@ where
             let all = &mut self.own.all;
             let Own { net, entry, .. } = &mut peer.own;
             net.clear(&mut self.wire.out);
-            net.crypto.hand = None;
-            all.hand(&mut net.crypto);
             let links = &mut all.links;
             all.pages.line.leave(links, at);
-            all.store.line.leave(links, at);
             all.knocks.leave(links, at);
             all.names.forget(&net.ids.peer);
             for name in net.ids.own.iter().map(Id::random).chain(entry.first) {
@@ -227,6 +264,9 @@ where
             }
         }
         member.close(self.host);
+        let all = &mut self.own.all;
+        all.seats.close(&mut all.links, at);
+        all.purse.leave(at);
     }
 
     /// frees a guest slot, the last guest moves into it

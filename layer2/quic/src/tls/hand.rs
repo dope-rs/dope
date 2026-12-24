@@ -1,5 +1,5 @@
-use crate::{codec, packet, tls, tls::space};
-use dope::timer;
+use crate::{codec, packet, stream, tls, tls::space};
+use dope_manifold::conn;
 use dope_tls::rustls::{self, pki_types, quic};
 use std::sync;
 
@@ -11,6 +11,8 @@ pub(crate) struct Hand {
     pub(crate) spaces: crate::tls::Spaces,
     app: space::Input,
     keys: Option<tls::Keys>,
+    /// what rustls holds until it is done
+    _loan: conn::Loan,
 }
 
 fn broken(cause: rustls::Error) -> crate::Error {
@@ -29,15 +31,17 @@ fn answer(config: &sync::Arc<rustls::ServerConfig>, said: &codec::Params) -> qui
 }
 
 impl Hand {
-    pub(crate) const COST: usize = 24 << 10;
+    /// memory of an ordinary handshake
+    pub(crate) const COST: u32 = 24 << 10;
 
     pub(crate) fn serve(
         fit: &tls::Fit<dope_tls::Door>,
         first: &packet::Cid,
         said: codec::Params,
+        loan: conn::Loan,
     ) -> Box<Self> {
         let tls = answer(fit.tls.as_ref(), &said);
-        Self::start(tls, Some(said), fit.suite, first)
+        Self::start(tls, Some(said), (fit.suite, first), loan)
     }
 
     pub(crate) fn dial(
@@ -45,11 +49,13 @@ impl Hand {
         name: pki_types::ServerName<'_>,
         first: &packet::Cid,
         params: &codec::Params,
+        loan: conn::Loan,
     ) -> Result<Box<Self>, crate::Error> {
         let name = name.to_owned();
         let (config, raw) = (sync::Arc::clone(&fit.tls), params.write());
         let conn = quic::ClientConnection::new(config, quic::Version::V1, name, raw);
-        let mut this = Self::start(conn.map_err(broken)?.into(), None, fit.suite, first);
+        let conn = conn.map_err(broken)?.into();
+        let mut this = Self::start(conn, None, (fit.suite, first), loan);
         this.flush()?;
         Ok(this)
     }
@@ -57,8 +63,8 @@ impl Hand {
     fn start(
         tls: quic::Connection,
         said: Option<codec::Params>,
-        suite: quic::Suite,
-        first: &packet::Cid,
+        (suite, first): (quic::Suite, &packet::Cid),
+        loan: conn::Loan,
     ) -> Box<Self> {
         use dope_tls::rustls::Side;
         let side = match tls {
@@ -71,6 +77,7 @@ impl Hand {
             spaces: crate::tls::Spaces::new(suite, first, side),
             app: space::Input::NEW,
             keys: None,
+            _loan: loan,
         })
     }
 
@@ -108,18 +115,13 @@ impl Hand {
         Ok(())
     }
 
-    pub(crate) fn held(&self) -> usize {
-        Self::COST + self.spaces.held() + self.app.held()
-    }
-
-    pub(crate) fn crypto(
+    pub(crate) fn crypto<'w>(
         &mut self,
         offset: codec::Varint,
-        bytes: &[u8],
-        room: usize,
-        now: timer::Tick,
+        bytes: &'w [u8],
+        came: stream::Came<'_, 'w, '_>,
     ) -> Result<(), crate::Error> {
-        let heard = self.app.hear(offset, bytes, room, now)?;
+        let heard = self.app.hear(offset, bytes, came)?;
         heard.or(Err(crate::Error::Wire(codec::Code::Crypto, 6)))?;
         if self.app.ready {
             self.app.read(&mut self.tls, quic::Space::ApplicationData)?;
