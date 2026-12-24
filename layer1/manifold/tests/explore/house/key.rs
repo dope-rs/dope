@@ -159,7 +159,10 @@ fn house<'d, const F: bool>(
     rows: &conn::Conns<'d, talk::Side<F>, worker::Zero>,
     now: timer::Tick,
 ) {
-    use crate::{conn::seat::Seats as _, house::TICK};
+    use crate::{
+        conn::seat::Seats as _,
+        house::{TICK, law::stands},
+    };
     let most = 2 * TICK.get();
     let sat = |row: u32, word: u32, since: timer::Tick| {
         // a guest who has said nothing has the word 0, whoever was there before
@@ -169,7 +172,7 @@ fn house<'d, const F: bool>(
     let (bank, chairs) = (&house.bank, &house.chairs);
     parts.add("bank", (bank.left, bank.most, bank.gifts, bank.wish));
     parts.add("calm", (house.calm, house.bare));
-    parts.add("line", house.line.iter().copied().collect::<Vec<_>>());
+    parts.add("line", stands(house).collect::<Vec<_>>());
     let sits = chairs.sat.iter();
     parts.add(
         "sat",

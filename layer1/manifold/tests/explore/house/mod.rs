@@ -13,7 +13,7 @@ mod run;
 mod talk;
 
 /// the most rows of a house
-const ROWS: usize = 5;
+const ROWS: usize = 6;
 /// windows that lie with the kernel at the most
 const WINDOWS: usize = 2;
 /// an answer fills a page
@@ -87,7 +87,7 @@ impl Move {
 }
 
 /// a bit for each of `Move::ALL`
-type Moves = u32;
+type Moves = u64;
 
 /// a rule that is broken as long as the house stands: a law has to fall
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -203,7 +203,7 @@ struct Told {
     waits: bool,
     /// answers that the kernel holds, or that wait for room there, and seats that the pool has given
     held: [u32; 2],
-    /// the longest that the guest has waited in a life by chance
+    /// for how many ticks the guest has waited at the most
     passes: usize,
 }
 

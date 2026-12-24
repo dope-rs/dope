@@ -14,16 +14,18 @@ impl Mark {
     pub(crate) const OTHER: Self = Self(1 << 3);
     /// it is in the line for a seat
     pub(crate) const STANDS: Self = Self(1 << 4);
-    /// its receive found no window
-    pub(crate) const DRY: Self = Self(1 << 5);
-    /// what it wants a turn for
-    pub(crate) const OPENS: Self = Self(1 << 6);
-    pub(crate) const LATE: Self = Self(1 << 7);
-    pub(crate) const AFTER: Self = Self(1 << 8);
-    pub(crate) const RUNG: Self = Self(1 << 9);
-    pub(crate) const CAME: Self = Self(1 << 10);
     /// it was the first in the line, and is read with the window that was laid for it
-    pub(crate) const NEXT: Self = Self(1 << 11);
+    pub(crate) const NEXT: Self = Self(1 << 5);
+    /// one of the two
+    pub(super) const WAITS: Self = Self(Self::STANDS.0 | Self::NEXT.0);
+    /// its receive found no window
+    pub(crate) const DRY: Self = Self(1 << 6);
+    /// what it wants a turn for
+    pub(crate) const OPENS: Self = Self(1 << 7);
+    pub(crate) const LATE: Self = Self(1 << 8);
+    pub(crate) const AFTER: Self = Self(1 << 9);
+    pub(crate) const RUNG: Self = Self(1 << 10);
+    pub(crate) const CAME: Self = Self(1 << 11);
     /// its peer has a wide window, and keeps it until he goes
     pub(crate) const WIDE: Self = Self(1 << 12);
 

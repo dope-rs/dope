@@ -107,7 +107,7 @@ impl Gate {
         if let Some(house) = &mut conns.stock.house {
             let mark = &mut conns.rows[row as usize].mark;
             if house.heard(mark).is_ok() && !mark.contains(life::Mark::STANDS) {
-                house.line.push_front(row);
+                house.line.adds(row, true);
                 mark.add(life::Mark::STANDS);
             }
             house.stands(mark, life::Mark::DRY, row);

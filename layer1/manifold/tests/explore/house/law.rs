@@ -9,6 +9,7 @@ const PRICE: u32 = 2;
 
 /// what the kernel holds of ours, and may give us, is paid by seats
 pub(super) fn holds<const F: bool>(run: &run::Run<'_, F>, work: &run::Work<'_, '_, F>) {
+    use crate::view::once;
     let (game, ours, rows) = (run.story.game, run.ours(), &work.kinds);
     let laid = rows.seats.laid();
     let Some(house) = &rows.stock.house else {
@@ -32,7 +33,7 @@ pub(super) fn holds<const F: bool>(run: &run::Run<'_, F>, work: &run::Work<'_, '
             "all is calm, and row {at} has no seat"
         );
         sum += u64::from(bank.paid[at]) + if sits { bank.seat } else { 0 };
-        lists(house, row.mark, at as u32);
+        listed(house, row.mark, at as u32);
     }
     assert!(
         bank.left >= u64::from(laid) * bank.seat,
@@ -42,7 +43,7 @@ pub(super) fn holds<const F: bool>(run: &run::Run<'_, F>, work: &run::Work<'_, '
     assert!(
         !house.calm || house.line.is_empty() && laid >= house.cap,
         "all is calm with {} in the line, and {laid} windows of {}",
-        house.line.len(),
+        house.line.own.len(),
         house.cap
     );
     assert_eq!(
@@ -54,10 +55,22 @@ pub(super) fn holds<const F: bool>(run: &run::Run<'_, F>, work: &run::Work<'_, '
         game.gives || bank.gifts == 0,
         "the pool has no seat to give"
     );
+    let line = &rows.seats.lane.tally.line;
+    once("stand", stands(house));
+    once("are slow", house.chairs.slow.iter().map(|(_, row)| *row));
+    let reads = line.rows.iter().map(|(row, _)| *row);
+    once("are read next", reads.chain(line.over.iter().copied()));
+    once("are free", rows.stock.free.iter().copied());
+}
+
+/// who stands, the first first
+pub(super) fn stands(house: &life::House) -> impl Iterator<Item = u32> {
+    let line = &house.line;
+    line.own.iter(&line.links).map(|(at, ())| at.number())
 }
 
 /// who sits is in one of the lists, or nobody would ever ask for its seat again
-fn lists(house: &life::House, mark: life::Mark, row: u32) {
+fn listed(house: &life::House, mark: life::Mark, row: u32) {
     let chairs = &house.chairs;
     let sat = chairs
         .sat
@@ -79,6 +92,11 @@ fn lists(house: &life::House, mark: life::Mark, row: u32) {
         marks[0] || !mark.contains(life::Mark::SITS),
         "row {row} sits, and nobody will ask for its seat"
     );
+    assert_eq!(
+        mark.contains(life::Mark::STANDS),
+        stands(house).any(|other| other == row),
+        "row {row} has a place in the line and does not know it, or knows of one that it has not"
+    );
 }
 
 /// nobody is here any more: each seat is back, and nobody is remembered
@@ -94,7 +112,7 @@ pub(super) fn rests<const F: bool>(run: &run::Run<'_, F>, work: &run::Work<'_, '
         "all have gone, and a seat is out"
     );
     assert_eq!(
-        (house.line.len(), house.bare, bank.gifts),
+        (house.line.own.len(), house.bare, bank.gifts),
         (0, 0, 0),
         "all have gone, and somebody stands, or has a seat of the pool"
     );

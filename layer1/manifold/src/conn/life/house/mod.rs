@@ -1,7 +1,6 @@
 //! a house with fewer seats than rows: a guest at rest pays for what he can cause alone, a seat for a turn and its answer
 use dope::{limit, timer};
-use o3::proof::outcome;
-use std::collections;
+use o3::{data::line, proof::outcome};
 
 mod bank;
 mod chairs;
@@ -23,14 +22,66 @@ pub struct House {
     pub(crate) bare: u32,
     pub(crate) bank: Bank,
     pub(crate) chairs: Chairs,
-    /// who stands, the first first; every other turn comes behind his
-    pub(crate) line: collections::VecDeque<u32>,
+    /// who stands; every other turn comes behind his
+    pub(crate) line: Line,
     /// how many are `NEXT`
     next: u32,
     /// so many windows lie with the kernel while nobody stands: at most half of the seats, or a bell would find none
     pub(crate) cap: u32,
     /// earlier there is nothing to look for
     pub(crate) due: timer::Due,
+}
+
+/// rows one behind the other, the first first: each has one link, so it cannot stand twice
+pub(crate) struct Line {
+    pub(crate) own: line::Line<(), 0>,
+    /// as many as the highest row that ever stood
+    pub(crate) links: line::Rows<(), 1>,
+}
+
+impl Line {
+    const BLANK: Self = Self {
+        own: line::Line::BLANK,
+        links: line::Rows::BLANK,
+    };
+
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.own.is_empty()
+    }
+
+    const fn len(&self) -> usize {
+        self.own.len() as usize
+    }
+
+    fn front(&self) -> Option<u32> {
+        use o3::data::line::Key;
+        self.own.front().map(Key::number)
+    }
+
+    /// a row takes a place before all others, or behind them
+    fn adds(&mut self, row: u32, is_first: bool) {
+        while self.links.key(row).is_none() {
+            let Ok(room) = self.links.room() else {
+                use dope_sys::kernel::raw::Native;
+                Native::invalid(format_args!("no link for row {row}"))
+            };
+            room.push(());
+        }
+        if let Some(link) = self.links.key(row) {
+            let _ = if is_first {
+                self.own.push_front(&mut self.links, link)
+            } else {
+                self.own.push_back(&mut self.links, link)
+            };
+        }
+    }
+
+    /// a row gives its place up, wherever that is
+    fn less(&mut self, row: u32) {
+        if let Some(link) = self.links.key(row) {
+            self.own.remove(&mut self.links, link);
+        }
+    }
 }
 
 impl House {
@@ -46,7 +97,7 @@ impl House {
             bare: 0,
             bank: Bank::new(cut, rows),
             chairs: Chairs::default(),
-            line: collections::VecDeque::new(),
+            line: Line::BLANK,
             next: 0,
             cap: (least / 2).clamp(1, windows as u64) as u32,
             due: timer::Due::NONE,
@@ -95,17 +146,37 @@ impl House {
     /// a row waits for a seat behind all who wait already
     fn stands(&mut self, mark: &mut Mark, why: Mark, row: u32) {
         if !mark.contains(Mark::STANDS) {
-            self.line.push_back(row);
+            self.line.adds(row, false);
         }
         mark.add(Mark::STANDS);
         mark.add(why);
         self.calm = false;
     }
 
-    /// the first is read, with the window that was laid for it
-    fn calls(&mut self, mark: &mut Mark) {
-        mark.add(Mark::NEXT);
-        self.next += 1;
+    /// it stands no more
+    fn parts(&mut self, mark: &mut Mark, row: u32) {
+        mark.less(Mark::STANDS);
+        self.line.less(row);
+    }
+
+    /// who goes takes his place with him, so the next guest of the row inherits nothing
+    #[cold]
+    #[inline(never)]
+    fn quits(&mut self, mark: &mut Mark, row: u32) {
+        let _ = self.heard(mark);
+        self.parts(mark, row);
+        self.frees(mark, row);
+    }
+
+    #[inline(always)]
+    fn frees(&mut self, mark: &mut Mark, row: u32) {
+        if mark.contains(Mark::SITS) {
+            self.bank.rises();
+        } else {
+            self.bare -= 1;
+        }
+        mark.leave();
+        self.bank.goes(row);
     }
 
     /// what a row was read for has come, or has not; `Dry`: it was not the first of the line
@@ -127,14 +198,11 @@ impl House {
 
     /// the guest of a row has gone, and all that he had comes back
     pub(crate) fn leaves(&mut self, mark: &mut Mark, row: u32) {
-        if mark.contains(Mark::SITS) {
-            self.bank.rises();
+        if mark.contains(Mark::WAITS) {
+            self.quits(mark, row);
         } else {
-            self.bare -= 1;
+            self.frees(mark, row);
         }
-        let _ = self.heard(mark);
-        mark.leave();
-        self.bank.goes(row);
     }
 
     /// whether each guest who is here has a seat of the house, and the kernel as many windows as it may have
@@ -152,8 +220,7 @@ impl House {
     /// how many of those who stand will find no seat that comes back by itself, beside `out` windows
     fn poor(&self, out: u32) -> usize {
         let free = self.bank.free().saturating_sub(out) as usize;
-        self.line
-            .len()
-            .saturating_sub(free + self.chairs.asked.len())
+        let taken = free + self.chairs.asked.len();
+        self.line.len().saturating_sub(taken)
     }
 }

@@ -456,13 +456,25 @@ fn hunts<const N: usize>(games: [house::Game; N]) {
 /// larger houses by chance, and peers who change their mood
 #[test]
 fn lives() {
-    by_chance(200, 300);
+    by_chance(
+        [(3, 2), (4, 2), (4, 3), (5, 2), (5, 3), (5, 4), (6, 2)],
+        200,
+        300,
+    );
 }
 
+/// long lives
 #[test]
 #[ignore = "all of them: --release -- --include-ignored"]
 fn ages() {
-    by_chance(20_000, 2_000);
+    by_chance([(3, 2), (4, 2), (4, 3), (5, 4)], 20_000, 2_000);
+}
+
+/// and longer ones where many stand for one seat
+#[test]
+#[ignore = "all of them: --release -- --include-ignored"]
+fn crowds() {
+    by_chance([(5, 2), (6, 2), (5, 3)], 40_000, 2_000);
 }
 
 const WORDS: [house::Game; 3] = {
@@ -531,12 +543,11 @@ fn houses<const N: usize>(games: [house::Game; N], most: usize) {
     }
 }
 
-fn by_chance(lives: u64, passes: usize) {
+fn by_chance<const N: usize>(houses: [(usize, u32); N], lives: u64, passes: usize) {
     use std::thread::scope;
     const HANDS: u64 = 16;
-    let games = [(3, 2), (4, 2), (4, 3), (5, 2), (5, 4)];
     let kinds = [(false, false), (true, false), (false, true), (true, true)];
-    let games = games
+    let games = houses
         .into_iter()
         .flat_map(|sizes| kinds.map(|kind| (sizes, kind)));
     for ((rows, seats), (stays, gives)) in games {

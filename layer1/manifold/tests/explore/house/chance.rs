@@ -32,21 +32,19 @@ impl Chance {
         }
     }
 
-    /// returns the longest wait of the guest, in ticks
+    /// so many ticks
     pub(super) fn live<const F: bool>(
         mut self,
         run: &mut run::Run<'_, F>,
         work: &mut run::Work<'_, '_, F>,
-    ) -> usize {
+    ) {
         use crate::house::ROWS;
-        let game = run.story.game;
         let mut moods = [Mood {
             sends: 50,
             takes: 50,
             rings: 50,
             ends: 0,
         }; ROWS];
-        let (mut waits, mut longest) = (0, 0);
         for _ in 0..self.passes {
             for mood in &mut moods {
                 if self.dice.is_hit(5) {
@@ -70,14 +68,6 @@ impl Chance {
                 }
             }
             run.act(Move::Pass, work);
-            waits = if run.has_wish(work) { waits + 1 } else { 0 };
-            longest = longest.max(waits);
-            let most = game.bound();
-            assert!(
-                longest <= most,
-                "the guest waits for {waits} ticks, {most} at the most"
-            );
         }
-        longest
     }
 }

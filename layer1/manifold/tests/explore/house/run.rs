@@ -52,6 +52,9 @@ pub(super) struct Guest {
     pub(super) asks: bool,
     /// the second half of his question is on the road
     pub(super) rest: bool,
+    /// for how many ticks he has waited now, and at the most
+    waits: usize,
+    pub(super) longest: usize,
     goes: bool,
 }
 
@@ -72,6 +75,8 @@ pub(super) struct Run<'a, const F: bool> {
     pub(super) ended: [bool; house::ROWS],
     /// who stood after the last step
     line: Vec<u32>,
+    /// whether he may wait for ever: that is what is measured, or a rule is broken
+    is_free: bool,
 }
 
 /// whether there is a guest on a row
@@ -163,11 +168,12 @@ impl<const F: bool> queue::Start<play::Engine> for Run<'_, F> {
         }
         let mut told = self.told(&work);
         if let Some(chance) = self.story.chance.take() {
-            told.passes = chance.live(&mut self, &mut work);
+            chance.live(&mut self, &mut work);
         }
         if let Some(hunt) = self.story.hunt.take() {
-            told.passes = hunt.live(&mut self, &mut work);
+            hunt.live(&mut self, &mut work);
         }
+        told.passes = self.guest.longest;
         self.leave(&mut work);
         told
     }
@@ -176,6 +182,7 @@ impl<const F: bool> queue::Start<play::Engine> for Run<'_, F> {
 impl<'a, const F: bool> Run<'a, F> {
     pub(super) fn new(story: Story<'a>) -> Self {
         Self {
+            is_free: story.hunt.is_some() || story.game.broken != house::Broken::Nothing,
             story,
             net: play::Net::new(),
             guest: Guest::default(),
@@ -265,6 +272,13 @@ impl<'a, const F: bool> Run<'a, F> {
             self.guest.rest = false;
         }
         self.tick(work);
+        let (waits, bound) = (self.guest.waits + 1, self.story.game.bound());
+        self.guest.waits = if self.has_wish(work) { waits } else { 0 };
+        self.guest.longest = self.guest.longest.max(self.guest.waits);
+        assert!(
+            self.guest.waits <= bound || self.is_free,
+            "the guest waits for {waits} ticks, {bound} at the most"
+        );
     }
 
     fn tick(&mut self, work: &mut Work<'_, '_, F>) {
@@ -326,10 +340,15 @@ impl<'a, const F: bool> Run<'a, F> {
     /// a broken rule: whoever has come to stand in the last step goes before all others
     fn turns(&mut self, work: &mut Work<'_, '_, F>) {
         if let Some(house) = &mut work.kinds.stock.house {
-            let new = house.line.iter().filter(|row| !self.line.contains(row));
-            let new = new.count();
-            house.line.rotate_right(new);
-            self.line = house.line.iter().copied().collect();
+            use crate::house::law::stands;
+            let new = stands(house).filter(|row| !self.line.contains(row));
+            for _ in 0..new.count() {
+                let line = &mut house.line;
+                let last = line.own.back().expect("a row that stands");
+                line.own.remove(&mut line.links, last);
+                line.own.push_front(&mut line.links, last);
+            }
+            self.line = stands(house).collect();
         }
     }
 

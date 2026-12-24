@@ -95,13 +95,9 @@ impl<'a, 'd, K: conn::Kind<'d>, N: worker::Nat> Crowd<'a, 'd, K, N> {
         &mut self,
         ring: &mut queue::Ring<'d, R>,
     ) -> Result<(), outcome::Dry> {
-        while let Some(&row) = self.house().line.front() {
+        while let Some(row) = self.house().line.front() {
             let at = &self.conns.rows[row as usize];
             let (mark, spoke) = (at.mark, at.spoke);
-            if !mark.contains(life::Mark::STANDS) {
-                self.house().line.pop_front();
-                continue;
-            }
             let turn = if at.is_open() { mark.turn() } else { None };
             let out = self.conns.seats.laid();
             let is_free = self.house().bank.is_free(out);
@@ -114,13 +110,13 @@ impl<'a, 'd, K: conn::Kind<'d>, N: worker::Nat> Crowd<'a, 'd, K, N> {
                 }
                 self.conns.seats.ready(ring)?;
                 let slots = ring.room().map_err(|_full| outcome::Dry)?;
-                self.house().line.pop_front();
                 self.turn(row, turn, slots);
                 continue;
             }
             if !mark.contains(life::Mark::DRY) {
-                self.house().line.pop_front();
-                self.conns.rows[row as usize].mark.less(life::Mark::STANDS);
+                if let Some(house) = &mut self.conns.stock.house {
+                    house.parts(&mut self.conns.rows[row as usize].mark, row);
+                }
                 continue;
             }
             // a window that lies there since before it stood is its own
@@ -149,12 +145,12 @@ impl<'a, 'd, K: conn::Kind<'d>, N: worker::Nat> Crowd<'a, 'd, K, N> {
         let at = &mut self.conns.rows[row as usize];
         use crate::conn::life::Seats;
         let is_read = Seats::<'d, K, N>::is_up(&at.wire);
-        at.mark.less(life::Mark::STANDS);
         at.mark.less(life::Mark::DRY);
         if let Some(house) = &mut self.conns.stock.house {
-            house.line.pop_front();
+            house.parts(&mut at.mark, row);
             if is_read {
-                house.calls(&mut at.mark);
+                at.mark.add(life::Mark::NEXT);
+                house.next += 1;
             }
         }
     }
@@ -184,7 +180,7 @@ impl<'a, 'd, K: conn::Kind<'d>, N: worker::Nat> Crowd<'a, 'd, K, N> {
                 house.sit(mark, chairs::Sat { row, word, since });
             }
             mark.less(turn);
-            mark.less(life::Mark::STANDS);
+            house.parts(mark, row);
             if mark.turn().is_some() {
                 // another turn, behind all others
                 house.stands(mark, life::Mark::NONE, row);

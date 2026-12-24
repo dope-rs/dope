@@ -560,3 +560,15 @@ where
     lines.push(format!("after {after:?} line {waits:?}"));
     lines
 }
+
+/// a list holds a row once at the most, so it is never longer than there are rows
+pub(super) fn once(name: &str, rows: impl Iterator<Item = u32>) {
+    let mut seen = 0_u64;
+    for row in rows {
+        assert!(
+            seen >> row & 1 == 0,
+            "row {row} is twice among those who {name}"
+        );
+        seen |= 1 << row;
+    }
+}

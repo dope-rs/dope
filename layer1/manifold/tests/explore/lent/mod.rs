@@ -350,6 +350,7 @@ impl<const W: usize, const D: bool, const B: bool, const F: bool, const S: bool>
                     need::{Before, goes, keeps, lends},
                     wire::Wire,
                 },
+                view::once,
                 view::{check, pieces},
             };
             use std::{array::from_fn, ops::ControlFlow};
@@ -481,6 +482,9 @@ impl<const W: usize, const D: bool, const B: bool, const F: bool, const S: bool>
             let line = &side.seats.lane.tally.line;
             let count = line.rows.len() + line.over.len() + line.after.len();
             assert_eq!(line.count, count);
+            let reads = line.rows.iter().map(|(row, _)| *row);
+            once("are read next", reads.chain(line.over.iter().copied()));
+            once("are free", side.stock.free.iter().copied());
             let mut flying = usize::from(self.net.at(1).is_flying(play::What::Poll));
             for (at, row) in side.rows.iter().enumerate() {
                 use crate::{

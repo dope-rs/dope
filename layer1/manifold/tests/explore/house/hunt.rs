@@ -68,12 +68,12 @@ impl Hunt {
         begin(store, story).passes
     }
 
-    /// returns for how many ticks he waits
+    /// until he has his answer
     pub(super) fn live<const F: bool>(
         &self,
         run: &mut run::Run<'_, F>,
         work: &mut run::Work<'_, '_, F>,
-    ) -> usize {
+    ) {
         for tick in 0..WARM + self.most {
             if tick == WARM {
                 run.act(self.wish, work);
@@ -85,10 +85,9 @@ impl Hunt {
             }
             run.act(house::Move::Pass, work);
             if tick >= WARM && !run.has_wish(work) {
-                return tick - WARM;
+                return;
             }
         }
-        self.most
     }
 }
 
