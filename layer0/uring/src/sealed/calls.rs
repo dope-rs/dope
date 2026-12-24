@@ -1,6 +1,6 @@
 use dope_sys::{kernel, ring};
 use linux_raw_sys::io_uring;
-use std::os::{self, fd::AsRawFd as _};
+use std::os::fd::{self, AsRawFd as _};
 
 pub(super) const PLAIN: u32 =
     io_uring::IORING_ENTER_GETEVENTS | io_uring::IORING_ENTER_REGISTERED_RING;
@@ -127,7 +127,7 @@ impl Order<'_> {
 }
 
 pub(super) fn register(
-    file: &os::fd::OwnedFd,
+    file: &fd::OwnedFd,
     order: Order<'_>,
 ) -> Result<libc::c_long, kernel::Error> {
     use libc::SYS_io_uring_register;
@@ -151,7 +151,7 @@ pub(super) fn register(
 
 /// registers zeroed rows as a buffer ring; they must outlive the ring
 pub(super) fn provide(
-    file: &os::fd::OwnedFd,
+    file: &fd::OwnedFd,
     group: u16,
     count: ring::Depth,
 ) -> Result<ring::raw::Memory, kernel::Error> {
@@ -209,7 +209,7 @@ pub(super) fn setup<const HERE: bool>(
     way: [u32; 3],
     cells: &ring::raw::Memory,
     rows: &ring::raw::Memory,
-) -> Result<(os::fd::OwnedFd, io_uring::io_uring_params), ring::Refuse> {
+) -> Result<(fd::OwnedFd, io_uring::io_uring_params), ring::Refuse> {
     use linux_raw_sys::io_uring::{io_cqring_offsets, io_sqring_offsets};
     let [flags, cpu, idle] = if HERE { [OWN, 0, 0] } else { way };
     let mut params = io_uring::io_uring_params {
@@ -260,7 +260,7 @@ pub(super) fn setup<const HERE: bool>(
     }
 }
 
-pub(super) fn table(file: &os::fd::OwnedFd, plan: &ring::Plan) -> Result<(), ring::Refuse> {
+pub(super) fn table(file: &fd::OwnedFd, plan: &ring::Plan) -> Result<(), ring::Refuse> {
     use linux_raw_sys::io_uring::IORING_RSRC_REGISTER_SPARSE;
     let mut sparse = io_uring::io_uring_rsrc_register {
         nr: plan.files.get(),
@@ -275,7 +275,7 @@ pub(super) fn table(file: &os::fd::OwnedFd, plan: &ring::Plan) -> Result<(), rin
     }
 }
 
-pub(super) fn cancel(file: &os::fd::OwnedFd, code: u8) -> Result<libc::c_long, kernel::Error> {
+pub(super) fn cancel(file: &fd::OwnedFd, code: u8) -> Result<libc::c_long, kernel::Error> {
     use linux_raw_sys::io_uring::{__kernel_timespec, IORING_ASYNC_CANCEL_OP};
     let mut one = io_uring::io_uring_sync_cancel_reg {
         addr: 0,
@@ -294,14 +294,14 @@ pub(super) fn cancel(file: &os::fd::OwnedFd, code: u8) -> Result<libc::c_long, k
 
 /// frees the ring's place in the thread's table of registered rings
 #[inline]
-pub(super) fn leave(file: &os::fd::OwnedFd, index: u32) {
+pub(super) fn leave(file: &fd::OwnedFd, index: u32) {
     let done = register(file, Order::Leave(&mut update(index, 0)));
     if !matches!(done, Ok(1)) {
         kernel::raw::Native::invalid(format_args!("ring end {done:?}"));
     }
 }
 
-pub(super) fn give(file: &os::fd::OwnedFd, index: u32) {
+pub(super) fn give(file: &fd::OwnedFd, index: u32) {
     let files = loop {
         match register(file, Order::Empty) {
             Err(kernel::Error::EINTR) => {}
@@ -314,7 +314,7 @@ pub(super) fn give(file: &os::fd::OwnedFd, index: u32) {
     }
 }
 
-pub(super) fn index(file: &os::fd::OwnedFd) -> Result<u32, ring::Refuse> {
+pub(super) fn index(file: &fd::OwnedFd) -> Result<u32, ring::Refuse> {
     let mut own = update(u32::MAX, file.as_raw_fd() as u64);
     match register(file, Order::Own(&mut own)) {
         Ok(_) => Ok(own.offset),
