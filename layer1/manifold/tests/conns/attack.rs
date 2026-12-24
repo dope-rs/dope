@@ -1,4 +1,5 @@
 use crate::{accept, common, pick::real, wrap::layers};
+use dope::queue;
 use dope_manifold::{keep, worker};
 use dope_sys::ring;
 use dope_test::play;
@@ -21,7 +22,7 @@ struct Record {
     count: usize,
     units: u32,
     wrote: usize,
-    end: Option<dope_manifold::io::Cause<dope_manifold::io::Why>>,
+    end: Option<dope_manifold::io::Cause<queue::Full>>,
 }
 
 struct Host {
@@ -51,7 +52,7 @@ impl<'d, const N: usize> dope_manifold::io::Protocol<'d> for Line<N> {
     type Hold = ();
     type Work = keep::Plain<Job>;
     type Load = rc::Rc<[u8]>;
-    type Error = dope_manifold::io::Why;
+    type Error = queue::Full;
     const RX: usize = N;
     const TX: usize = N;
     const DUPLEX: bool = false;
@@ -62,19 +63,23 @@ impl<'d, const N: usize> dope_manifold::io::Protocol<'d> for Line<N> {
         Self(host.rows.len() - 1)
     }
 
-    fn turn<I: dope_manifold::io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: dope_manifold::io::Out<'w, Self::Load>>(
         &mut self,
         dope_manifold::io::Turn {
-            host, work, mut io, ..
-        }: dope_manifold::io::Turn<'_, 'd, Self, I>,
-    ) -> Result<dope_manifold::io::Answer<I>, dope_manifold::io::Why> {
+            host,
+            work,
+            io: wire,
+            ..
+        }: dope_manifold::io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<dope_manifold::io::Pause, queue::Full> {
+        use dope_manifold::io::Step;
         let job = &mut work.keep().0;
         let row = &mut host.rows[self.0];
-        let mut input = io.input();
+        let input = &mut wire.input;
         assert!(input.bytes().len() <= N);
         if job.size == 0 {
             let Some(end) = input.bytes().iter().position(|&b| b == b'\n') else {
-                return Ok(io.rest());
+                return Ok(Step::Rest.into());
             };
             let line: &[u8] = input.take(end + 1).expect("line");
             (job.size, job.left, job.load) = match line {
@@ -97,32 +102,35 @@ impl<'d, const N: usize> dope_manifold::io::Protocol<'d> for Line<N> {
                 job.left -= 1;
             }
             if job.left != 0 {
-                return Ok(io.read());
+                return Ok(Step::Read.into());
             }
         }
         while job.sent < job.size {
-            let sent = if job.load {
+            use dope_manifold::io::Text;
+            let mut n = 0;
+            let said = if job.load {
                 use o3::data::bytes::Rest;
                 let mut rest = Rest::from(host.load.clone());
                 rest.take(job.sent);
                 let left = rest.as_ref().len();
-                let said = io.carry((), &mut rest);
-                said.map(|()| left - rest.as_ref().len())
+                let said = wire.out.send(Text::Load(&mut rest));
+                n = left - rest.as_ref().len();
+                said
             } else {
                 let at = job.sent % LONG;
-                io.pour((), &host.load[at..LONG.min(at + job.size - job.sent)])
-            };
-            let n = match sent {
-                Ok(n) => n,
-                Err(stall) => return Ok(io.again(stall)),
+                let part = &host.load[at..LONG.min(at + job.size - job.sent)];
+                wire.out.send(Text::Bytes(part, &mut n))
             };
             job.sent += n;
             row.wrote += n;
+            if let Err(step) = said {
+                return Ok(step.into());
+            }
         }
-        Ok(io.rest())
+        Ok(Step::Rest.into())
     }
 
-    fn end(self, host: &mut Host, cause: dope_manifold::io::Cause<dope_manifold::io::Why>) {
+    fn end(self, host: &mut Host, cause: dope_manifold::io::Cause<queue::Full>) {
         assert!(host.rows[self.0].end.replace(cause).is_none());
     }
 }

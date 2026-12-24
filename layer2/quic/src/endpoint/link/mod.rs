@@ -10,10 +10,11 @@ use std::ops;
 mod fault;
 mod frames;
 mod gone;
-mod lane;
 pub(super) mod long;
+mod piece;
 pub(super) mod short;
 mod spout;
+mod top;
 mod turn;
 pub(super) mod visit;
 
@@ -89,7 +90,7 @@ pub(super) struct Hands<'a, 'd, A: app::App<'d>, I, const N: usize> {
     pub(super) link: &'a mut Link<'d, A, N>,
     pub(super) all: &'a mut shared::Shared<'d>,
     pub(super) host: &'a mut A::Host,
-    pub(super) io: &'a mut I,
+    pub(super) wire: &'a mut post::Wire<'d, I>,
 }
 
 /// an open connection without its streams, with its surroundings
@@ -98,7 +99,7 @@ pub(super) struct Core<'a, 'd, A: app::App<'d>, I> {
     pub(super) own: &'a mut Own<'d, A::Path>,
     pub(super) all: &'a mut shared::Shared<'d>,
     pub(super) host: &'a mut A::Host,
-    pub(super) io: &'a mut I,
+    pub(super) wire: &'a mut post::Wire<'d, I>,
     pub(super) room: store::Room,
 }
 
@@ -184,7 +185,8 @@ impl<'d, A: app::App<'d>, I> Core<'_, 'd, A, I> {
             net: &mut self.own.net,
             keys: &mut self.open.keys,
             all: self.all,
-            io: self.io,
+            now: self.wire.pass.now,
+            mail: &mut self.wire.out,
         }
     }
 
@@ -201,7 +203,7 @@ pub(super) fn end<'d, A: app::App<'d>, I: post::Post<'d>, const N: usize>(
         link,
         all,
         host,
-        io,
+        wire,
     }: Hands<'_, 'd, A, I, N>,
     streams: &mut endpoint::Streams<'d, A, N>,
     how: crate::app::Closed<A::Error>,
@@ -209,7 +211,7 @@ pub(super) fn end<'d, A: app::App<'d>, I: post::Post<'d>, const N: usize>(
     use crate::endpoint::until;
     use dope_manifold::io::Cause;
     use std::mem::replace;
-    let now = io.now();
+    let now = wire.pass.now;
     let own = &mut link.own;
     let mut is_left = false;
     for at in streams.places() {
@@ -227,7 +229,7 @@ pub(super) fn end<'d, A: app::App<'d>, I: post::Post<'d>, const N: usize>(
     }
     all.store.back(&mut own.net.limits.share);
     own.stuck = 0;
-    own.net.clear(io);
+    own.net.clear(&mut wire.out);
     let until = until(now.ns() + own.net.road.pace.trip.rest(), now);
     let (mut top, keys) = match replace(&mut link.stage, Stage::Over(until, None)) {
         Stage::Open(open) => (Some(open.app), Some(open.keys)),

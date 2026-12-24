@@ -1,5 +1,5 @@
 use crate::io;
-use dope::{queue, timer, wake};
+use dope::queue;
 use o3::data::bytes;
 
 pub(crate) enum Fin {
@@ -38,12 +38,8 @@ impl Fin {
     }
 }
 
-/// what earlier turns left, and where this one writes
+/// what earlier turns left in front of the free bytes
 pub(crate) trait Past {
-    fn at(&self) -> u32;
-    /// when its input landed, if in an earlier pass
-    fn landed(&self) -> Option<timer::Tick>;
-    fn is_ended(&self) -> bool;
     fn is_busy(&self) -> bool;
     fn fin(&mut self) -> &mut Fin;
     /// with the length written before this turn
@@ -57,56 +53,24 @@ pub(crate) struct Fresh<'w, 'd, F, L> {
 }
 
 pub(crate) struct Held<'a> {
-    pub(crate) at: u32,
-    pub(crate) landed: Option<timer::Tick>,
-    pub(crate) ended: bool,
     pub(crate) busy: bool,
     pub(crate) from: u32,
     pub(crate) fin: &'a mut Fin,
     pub(crate) out: queue::Space<'a>,
 }
 
-pub(crate) struct Tcp<'a, 'd, L, B> {
+pub(crate) struct Tcp<L, B> {
     pub(crate) past: B,
-    pub(crate) input: &'a mut [u8],
-    pub(crate) taken: u32,
-    pub(crate) units: u32,
-    pub(crate) row: u32,
-    pub(crate) shared: &'a io::Shared<'d>,
     pub(crate) load: Option<bytes::Rest<L>>,
 }
 
-impl<'a, 'd, L, B> Tcp<'a, 'd, L, B> {
-    pub(crate) const fn new<A: io::Pace>(
-        past: B,
-        input: &'a mut [u8],
-        (shared, row): (&'a io::Shared<'d>, u32),
-    ) -> Self {
-        Self {
-            past,
-            input,
-            taken: 0,
-            units: A::UNITS,
-            row,
-            shared,
-            load: None,
-        }
+impl<L, B> Tcp<L, B> {
+    pub(crate) const fn new(past: B) -> Self {
+        Self { past, load: None }
     }
 }
 
 impl<F: queue::Size, L> Past for Fresh<'_, '_, F, L> {
-    fn at(&self) -> u32 {
-        0
-    }
-
-    fn landed(&self) -> Option<timer::Tick> {
-        None
-    }
-
-    fn is_ended(&self) -> bool {
-        false
-    }
-
     fn is_busy(&self) -> bool {
         false
     }
@@ -115,24 +79,13 @@ impl<F: queue::Size, L> Past for Fresh<'_, '_, F, L> {
         &mut self.fin
     }
 
+    #[inline(always)]
     fn out(&mut self) -> (queue::Space<'_>, u32) {
         (self.berth.space(), 0)
     }
 }
 
 impl Past for Held<'_> {
-    fn at(&self) -> u32 {
-        self.at
-    }
-
-    fn landed(&self) -> Option<timer::Tick> {
-        self.landed
-    }
-
-    fn is_ended(&self) -> bool {
-        self.ended
-    }
-
     fn is_busy(&self) -> bool {
         self.busy
     }
@@ -141,91 +94,68 @@ impl Past for Held<'_> {
         self.fin
     }
 
+    #[inline(always)]
     fn out(&mut self) -> (queue::Space<'_>, u32) {
         (self.out.lend(), self.from)
     }
 }
 
-impl<'a, 'd, L: AsRef<[u8]> + Clone, B: Past> io::Io<'d> for Tcp<'a, 'd, L, B> {
-    type Peer = ();
-    type Brand = io::Here<'a>;
-    type Load = L;
-    type Room<'r>
-        = io::Space<'r, Self::Brand>
-    where
-        Self: 'r;
-
-    fn now(&self) -> timer::Tick {
-        self.shared.now
-    }
-
-    fn landed(&self) -> timer::Tick {
-        self.past.landed().unwrap_or(self.shared.now)
-    }
-
-    fn wake(&self) -> wake::Wake<'d> {
-        self.shared.wake(self.row)
-    }
-
-    fn is_ended(&self) -> bool {
-        self.past.is_ended()
-    }
-
-    fn taken(&self) -> u32 {
-        self.taken
-    }
-
-    fn spend(&mut self) -> Result<(), io::Stall<Self::Brand>> {
-        self.units = self
-            .units
-            .checked_sub(1)
-            .ok_or(io::Stall::new(io::Why::Spent))?;
-        Ok(())
-    }
-
+impl<'w, L: AsRef<[u8]> + Clone, B: Past> io::Out<'w, L> for Tcp<L, B> {
     #[inline]
-    fn came(&mut self, (): ()) -> io::Input<'_> {
-        let mut input = io::Input::new(&mut self.input[self.taken as usize..], &mut self.taken);
-        input.from += self.past.at();
-        input
+    fn space(&mut self) -> queue::Space<'_> {
+        let is_shut = !matches!(self.past.fin(), Fin::Open) || self.load.is_some();
+        let (out, _) = self.past.out();
+        if is_shut { out.most(0) } else { out }
     }
 
-    #[inline]
-    fn parts(&mut self, (): ()) -> (io::Input<'_>, io::Space<'_, Self::Brand>) {
-        let mut input = io::Input::new(&mut self.input[self.taken as usize..], &mut self.taken);
-        input.from += self.past.at();
-        let is_open = matches!(self.past.fin(), Fin::Open);
-        let is_busy = self.past.is_busy();
-        let (out, from) = self.past.out();
-        let space = if !is_open {
-            io::Space::over(out.most(0), from, Some(io::Why::Never))
-        } else if self.load.is_some() {
-            io::Space::over(out.most(0), from, Some(io::Why::Room))
-        } else {
-            io::Space::over(out, from, is_busy.then_some(io::Why::Room))
+    #[inline(always)]
+    fn near(&mut self, _: usize) -> queue::Space<'_> {
+        self.space()
+    }
+
+    fn send(&mut self, mut text: io::Text<'_, 'w, L>) -> Result<(), io::Step> {
+        let io::Text::Load(rest) = text else {
+            let said = text.copy(self.space());
+            return said.map_err(|_full| self.tide().full());
         };
-        (input, space)
-    }
-
-    fn carry(&mut self, (): (), rest: &mut bytes::Rest<L>) -> Result<(), io::Stall<Self::Brand>> {
         let left = rest.as_ref().len();
         if left == 0 {
             return Ok(());
         }
         if !matches!(self.past.fin(), Fin::Open) {
-            return Err(io::Stall::new(io::Why::Never));
+            return Err(io::Step::Stuck);
         }
         if self.past.is_busy() || self.load.is_some() {
-            return Err(io::Stall::new(io::Why::Room));
+            return Err(io::Step::Room);
         }
         self.load = Some(rest.clone());
         rest.take(left);
         Ok(())
     }
 
+    fn frame<const HEAD: usize>(
+        &mut self,
+        rest: &mut bytes::Rest<L>,
+        most: usize,
+    ) -> Result<(&mut [u8; HEAD], usize), queue::Full> {
+        io::Text::Load(rest).frame(self.space(), most)
+    }
+
+    fn tide(&mut self) -> io::Tide {
+        if !matches!(self.past.fin(), Fin::Open) {
+            return io::Tide::Shut;
+        }
+        let is_busy = self.load.is_some() || self.past.is_busy();
+        let (out, from) = self.past.out();
+        if is_busy || out.count() != from {
+            io::Tide::Busy
+        } else {
+            io::Tide::Clear
+        }
+    }
+
     fn fin(&mut self) {
-        let fin = self.past.fin();
-        if matches!(fin, Fin::Open) {
+        if let fin @ Fin::Open = self.past.fin() {
             *fin = Fin::Asked;
         }
     }

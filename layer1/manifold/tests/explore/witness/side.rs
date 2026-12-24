@@ -67,19 +67,19 @@ impl<'d> io::Protocol<'d> for Lane {
         Self
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
-        turn: crate::io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, ()> {
+        turn: crate::io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, ()> {
+        use std::mem::take;
         let crate::io::Turn {
             hold,
             mut work,
             host,
-            mut io,
+            io,
         } = turn;
-        use std::mem::take;
         let World { users, tag, .. } = host;
-        let wake = io.wake();
+        let wake = io.seen.wake();
         if tag.is_none() {
             use crate::desk::{Look, Next};
             if let Look::Idle(idle) = work.lend().keep().look(users) {
@@ -87,7 +87,7 @@ impl<'d> io::Protocol<'d> for Lane {
             }
             // called again once the question is in the line
             let Some(Next::Query(pull)) = hold.pull(users, wake) else {
-                return Ok(io.read());
+                return Ok(crate::io::Step::Read.into());
             };
             *tag = Some(pull.mark(usize::MAX).0);
         }
@@ -96,28 +96,28 @@ impl<'d> io::Protocol<'d> for Lane {
         for &act in acts {
             match act {
                 Act::Put(count) => {
-                    let put = io.space().put(&b"page"[..count]);
+                    let put = io.out.space().put(&b"page"[..count]);
                     assert!(put.is_ok());
                 }
                 Act::Carry(count) => {
+                    use crate::io::Text;
                     let mut load = (&b"loaded"[..count]).into();
-                    assert!(io.carry((), &mut load).is_ok());
+                    assert!(io.out.send(Text::Load(&mut load)).is_ok());
                 }
-                Act::Take(count) => assert!(io.input().take(count).is_some()),
+                Act::Take(count) => assert!(io.input.take(count).is_some()),
                 Act::Show => {
                     let mut order = tag.as_ref().expect("an order").open(users);
-                    assert!(order.part(&mut io.input(), 1).is_ok());
+                    assert!(order.part(&mut io.input, 1).is_ok());
                 }
-                Act::Read => return Ok(io.read()),
-                Act::Wait => return Ok(io.wait()),
-                Act::Spend => loop {
-                    if let Err(stall) = io.spend() {
-                        return Ok(io.again(stall));
-                    }
-                },
+                Act::Read => return Ok(crate::io::Step::Read.into()),
+                Act::Wait => return Ok(crate::io::Step::Wait.into()),
+                Act::Spend => {
+                    while io.units.spend().is_ok() {}
+                    return Ok(crate::io::Step::Spent.into());
+                }
             }
         }
-        Ok(io.read())
+        Ok(crate::io::Step::Read.into())
     }
 }
 

@@ -98,6 +98,13 @@ impl<U: desk::Pool<Query: Clone>, S: ask::Shape<U>> part::Try for Last<U, S> {
     }
 }
 
+impl<U> Hold<U> {
+    /// wakes the connection after this poll; for a `drop`, which has no turn
+    pub fn wake(&self) {
+        self.0.wake();
+    }
+}
+
 impl<U: desk::Pool<Query: Clone>> Hold<U> {
     fn on(&self) -> On<'_> {
         On(self.0.place, self.0.id, marker::PhantomData)

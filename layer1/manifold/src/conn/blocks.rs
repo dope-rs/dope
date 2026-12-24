@@ -41,6 +41,7 @@ impl Blocks {
         self.dues[row / WARD][row % WARD]
     }
 
+    #[inline(always)]
     pub(crate) fn set(&mut self, row: usize, due: timer::Due) {
         self.dues[row / WARD][row % WARD] = due;
         self.note(row / WARD / SIZE, due);
@@ -100,5 +101,10 @@ impl Blocks {
 
     pub(crate) const fn look(&self) -> timer::Due {
         self.looks.look()
+    }
+
+    /// asks for a walk in the next pass
+    pub(crate) const fn soon(&mut self) {
+        self.looks.soon();
     }
 }

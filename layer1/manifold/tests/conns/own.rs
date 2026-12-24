@@ -1,5 +1,5 @@
 use crate::common;
-use dope::{timer, wake};
+use dope::{queue, timer, wake};
 use dope_manifold::{io, keep, worker};
 use dope_sys::ring;
 use dope_test::play;
@@ -10,7 +10,7 @@ pub(super) const LOAD: &[u8] = &[7; 100_000];
 #[derive(Default)]
 pub(super) struct Host<'d> {
     pub(super) turns: usize,
-    pub(super) ends: Vec<io::Cause<io::Why>>,
+    pub(super) ends: Vec<io::Cause<queue::Full>>,
     wakes: Vec<wake::Wake<'d>>,
     rung: Vec<u32>,
     push: Option<u8>,
@@ -38,7 +38,7 @@ impl<'d, const BOTH: bool> io::Protocol<'d> for Key<BOTH> {
     type Hold = ();
     type Work = (keep::Plain<Made>, keep::Table<(), 3>);
     type Load = &'d [u8];
-    type Error = io::Why;
+    type Error = queue::Full;
     const RX: usize = 16;
     const TX: usize = 16;
     const DUPLEX: bool = BOTH;
@@ -48,16 +48,19 @@ impl<'d, const BOTH: bool> io::Protocol<'d> for Key<BOTH> {
         Self
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
         io::Turn {
-            mut io, host, work, ..
-        }: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, io::Why> {
+            io: wire,
+            host,
+            work,
+            ..
+        }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, queue::Full> {
         host.turns += 1;
-        let (mut input, mut out) = io.split(());
+        let (input, mut out) = (&mut wire.input, wire.out.space());
         if input.bytes().first() == Some(&b'?') {
-            return Ok(io.read());
+            return Ok(io::Step::Read.into());
         }
         let Some(byte) = host.push.take().or_else(|| input.take(1).map(|b| b[0])) else {
             use dope_manifold::keep::Work;
@@ -67,58 +70,60 @@ impl<'d, const BOTH: bool> io::Protocol<'d> for Key<BOTH> {
                 while let Some(member) = table.ready() {
                     host.rung.push(member.row());
                 }
-                io.wake().wake();
-                return Ok(io.wait());
+                wire.seen.wake().wake();
+                return Ok(io::Step::Wait.into());
             }
-            return Ok(io.rest());
+            return Ok(io::Step::Rest.into());
         };
         host.seen.push(byte);
         match byte {
             b'f' => {
-                let Err(stall) = out.put(&[1; 17]) else {
+                if out.put(&[1; 17]).is_ok() {
                     panic!("oversized output accepted")
                 };
-                assert_eq!(stall.why(), Self::Error::Never);
-                Ok(io.again(stall))
+                let step = wire.out.tide().full();
+                assert_eq!(step, io::Step::Stuck);
+                Ok(step.into())
             }
-            b'n' => Ok(io.rest()),
-            b'r' => Ok(io.read()),
+            b'n' => Ok(io::Step::Rest.into()),
+            b'r' => Ok(io::Step::Read.into()),
             b't' => {
-                let due = io.now().after(timer::Span::ms(20));
-                Ok(io.rest().by(due))
+                let due = wire.seen.now.after(timer::Span::ms(20));
+                Ok(io::Step::Rest.by(due))
             }
             b'i' => {
-                host.wakes.push(io.wake());
-                Ok(io.rest())
+                host.wakes.push(wire.seen.wake());
+                Ok(io::Step::Rest.into())
             }
             b'w' => {
-                host.wakes.push(io.wake());
+                host.wakes.push(wire.seen.wake());
                 let table = &mut work.keep().1;
                 for _ in 0..3 {
                     let member = table.open(host).expect("work");
-                    host.wakes.push(member.wake(io.wake()));
+                    host.wakes.push(member.wake(wire.seen.wake()));
                 }
-                Ok(io.wait())
+                Ok(io::Step::Wait.into())
             }
             _ => {
-                out.put(b"SECRET").map_err(|s| s.why())?;
+                out.put(b"SECRET")?;
                 match byte {
-                    b'x' => Err(Self::Error::Never),
-                    b'c' => Ok(io.close()),
+                    b'x' => Err(queue::Full),
+                    b'c' => Ok(io::Step::Close.into()),
                     b'b' => {
-                        let Err(stall) = out.put(&[0; 11]) else {
+                        if out.put(&[0; 11]).is_ok() {
                             panic!("output accepted past the tail")
                         };
-                        assert_eq!(stall.why(), Self::Error::Room);
-                        Ok(io.again(stall))
+                        let step = wire.out.tide().full();
+                        assert_eq!(step, io::Step::Room);
+                        Ok(step.into())
                     }
-                    _ => Ok(io.rest()),
+                    _ => Ok(io::Step::Rest.into()),
                 }
             }
         }
     }
 
-    fn end(self, host: &mut Self::Host, cause: io::Cause<io::Why>) {
+    fn end(self, host: &mut Self::Host, cause: io::Cause<queue::Full>) {
         host.ends.push(cause);
     }
 }
@@ -179,7 +184,7 @@ impl<'d> io::Protocol<'d> for Long {
     type Hold = ();
     type Work = ();
     type Load = &'d [u8];
-    type Error = io::Why;
+    type Error = queue::Full;
     const RX: usize = 16;
     const TX: usize = 16;
     const DUPLEX: bool = true;
@@ -189,23 +194,24 @@ impl<'d> io::Protocol<'d> for Long {
         Self(0)
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
-        io::Turn { mut io, host, .. }: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, io::Why> {
-        while let Some(word) = io.input().take(4) {
+        io::Turn { io: wire, host, .. }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, queue::Full> {
+        while let Some(word) = wire.input.take(4) {
             if host.0.is_empty() {
                 self.0 = 40;
             }
             host.0.extend_from_slice(word);
         }
         while self.0 != 0 {
-            match io.space().pour(&[b'l'; 40][..self.0]) {
-                Ok(count) => self.0 -= count,
-                Err(stall) => return Ok(io.again(stall)),
+            let count = wire.out.space().pour(&[b'l'; 40][..self.0]);
+            if count == 0 {
+                return Ok(wire.out.tide().full().into());
             }
+            self.0 -= count;
         }
-        Ok(io.read())
+        Ok(io::Step::Read.into())
     }
 }
 
@@ -217,7 +223,7 @@ impl<'d> io::Protocol<'d> for Slow {
     type Hold = ();
     type Work = ();
     type Load = &'d [u8];
-    type Error = io::Why;
+    type Error = queue::Full;
     const RX: usize = 16;
     const TX: usize = 16;
     const DUPLEX: bool = true;
@@ -227,27 +233,27 @@ impl<'d> io::Protocol<'d> for Slow {
         Self(40)
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
-        io::Turn { mut io, host, .. }: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, io::Why> {
-        if let Some(word) = io.input().take(4) {
+        io::Turn { io: wire, host, .. }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, queue::Full> {
+        if let Some(word) = wire.input.take(4) {
             host.0.extend_from_slice(word);
         }
-        let mut gone = Ok(0);
-        while self.0 != 0 && gone.is_ok() {
-            gone = io.space().pour(&[b's'; 40][..self.0]);
-            self.0 -= *gone.as_ref().unwrap_or(&0);
-        }
-        while !io.input().is_empty() {
-            if let Err(stall) = io.spend() {
-                return Ok(io.again(stall));
+        let mut step = io::Step::Read;
+        while self.0 != 0 && step == io::Step::Read {
+            let count = wire.out.space().pour(&[b's'; 40][..self.0]);
+            self.0 -= count;
+            if count == 0 {
+                step = wire.out.tide().full();
             }
         }
-        Ok(match gone {
-            Ok(_) => io.read(),
-            Err(stall) => io.again(stall),
-        })
+        while !wire.input.is_empty() {
+            if wire.units.spend().is_err() {
+                return Ok(io::Step::Spent.into());
+            }
+        }
+        Ok(step.into())
     }
 }
 
@@ -398,7 +404,7 @@ impl<'d> io::Protocol<'d> for Five {
     type Hold = ();
     type Work = ();
     type Load = &'d [u8];
-    type Error = io::Why;
+    type Error = queue::Full;
     const RX: usize = 16;
     const TX: usize = 16;
     const DUPLEX: bool = false;
@@ -408,11 +414,11 @@ impl<'d> io::Protocol<'d> for Five {
         Self(None)
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
-        io::Turn { mut io, host, .. }: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, io::Why> {
-        let mut input = io.input();
+        io::Turn { io: wire, host, .. }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, queue::Full> {
+        let input = &mut wire.input;
         let at = input.bytes().as_ptr().addr();
         let base = self.0.get_or_insert(at);
         if host.0.len() == 5 {
@@ -420,9 +426,9 @@ impl<'d> io::Protocol<'d> for Five {
         }
         if let Some(group) = input.take(5) {
             host.0.extend_from_slice(group);
-            assert_eq!(io.input().bytes().as_ptr().addr(), at + 5);
+            assert_eq!(wire.input.bytes().as_ptr().addr(), at + 5);
         }
-        Ok(io.rest())
+        Ok(io::Step::Rest.into())
     }
 }
 
@@ -513,7 +519,7 @@ impl<'d> io::Protocol<'d> for Early {
     type Hold = ();
     type Work = ();
     type Load = &'d [u8];
-    type Error = io::Why;
+    type Error = queue::Full;
     const RX: usize = 64;
     const TX: usize = 64;
     const DUPLEX: bool = true;
@@ -523,26 +529,28 @@ impl<'d> io::Protocol<'d> for Early {
         Self
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
-        io::Turn { host, mut io, .. }: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, io::Why> {
-        let Some(&mut [byte]) = io.input().take(1) else {
-            return Ok(io.read());
+        io::Turn { host, io: wire, .. }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, queue::Full> {
+        use dope_manifold::io::Tide;
+        let Some(&mut [byte]) = wire.input.take(1) else {
+            return Ok(io::Step::Read.into());
         };
-        host.0.push(io.space().is_sent());
+        host.0.push(wire.out.tide() == Tide::Clear);
         match byte {
             b'l' => {
+                use dope_manifold::io::Text;
                 use o3::data::bytes::Rest;
                 let mut rest = Rest::from(LOAD);
-                let _ = io.carry((), &mut rest);
+                let _ = wire.out.send(Text::Load(&mut rest));
                 assert!(rest.as_ref().len() < LOAD.len());
             }
-            b's' => io.space().put(b"short").map_err(|s| s.why())?,
+            b's' => wire.out.space().put(b"short")?,
             _ => {}
         }
-        host.0.push(io.space().is_sent());
-        Ok(io.read())
+        host.0.push(wire.out.tide() == Tide::Clear);
+        Ok(io::Step::Read.into())
     }
 }
 

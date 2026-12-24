@@ -1,0 +1,36 @@
+use crate::io;
+use dope::{timer, wake};
+
+/// what a turn is told; a layer changes what it knows better
+#[derive(Clone, Copy)]
+pub struct Seen<'w, 'd> {
+    pub now: timer::Tick,
+    /// when the last input byte landed, if in an earlier pass
+    pub landed: Option<timer::Tick>,
+    /// the peer sends no more
+    pub ended: bool,
+    /// the bell of a stream within its row
+    pub part: u32,
+    pub row: u32,
+    pub pass: &'w io::Pass<'d>,
+}
+
+impl<'d> Seen<'_, 'd> {
+    pub fn wake(&self) -> wake::Wake<'d> {
+        self.pass.wake(self.row).part(self.part)
+    }
+}
+
+/// the first row, of which nothing more is known
+impl<'w, 'd> From<&'w io::Pass<'d>> for Seen<'w, 'd> {
+    fn from(pass: &'w io::Pass<'d>) -> Self {
+        Self {
+            now: pass.now,
+            landed: None,
+            ended: false,
+            part: 0,
+            row: 0,
+            pass,
+        }
+    }
+}

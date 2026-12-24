@@ -1,4 +1,4 @@
-use crate::{conn::seat::pick, lent, search, tale};
+use crate::{conn::seat, lent, search, tale};
 
 mod side;
 
@@ -15,6 +15,7 @@ fn borrows(windows: u32, stays: bool, scripts: &[&'static [u8]]) -> search::Game
     let expected = scripts.iter().enumerate();
     search::Game::Lent(Case {
         windows,
+        is_full: false,
         stays,
         scripts: scripts.to_vec(),
         expected: expected
@@ -231,7 +232,7 @@ fn home() {
 /// the line for windows: first the rows that found none in this pass, never ahead of earlier ones
 #[test]
 fn queue() {
-    let mut line = pick::Line::new(3);
+    let mut line = seat::Line::new(3);
     line.had(0, false);
     line.dry(1);
     assert_eq!(all(&mut line, [3, 0]), [1, 0]);
@@ -249,7 +250,7 @@ fn queue() {
 /// rows over the share of a pass step aside, and are the first of the next
 #[test]
 fn aside() {
-    let mut line = pick::Line::new(5);
+    let mut line = seat::Line::new(5);
     for (row, is_full) in [(0, true), (1, true), (2, false), (3, true)] {
         line.had(row, is_full);
     }
@@ -263,7 +264,7 @@ fn aside() {
 }
 
 /// the rows of one pass
-fn all(line: &mut pick::Line, mut left: [usize; 2]) -> Vec<u32> {
+fn all(line: &mut seat::Line, mut left: [usize; 2]) -> Vec<u32> {
     use std::iter::from_fn;
     from_fn(|| line.next(&mut left)).collect()
 }

@@ -66,20 +66,17 @@ impl<const R: u32, const W: usize> sealed::Sealed for Pick<R, W> {
     }
 
     #[inline(always)]
-    fn calm<'d, K, N: worker::Nat>(
+    fn calm<'d, K, N: worker::Nat, Y: pick::Why<'d, N, K::Protocol>>(
         conns: &mut conn::Conns<'d, K, N>,
         row: u32,
-        why: pick::Why<'d, N, K::Protocol>,
-        site: (
-            &io::Shared<'d>,
-            &mut <K::Protocol as io::Protocol<'d>>::Host,
-        ),
+        why: Y,
+        site: (&io::Pass<'d>, &mut <K::Protocol as io::Protocol<'d>>::Host),
         slots: queue::Slots<'_, 'd, queue::Two>,
     ) -> Result<(), outcome::Dry>
     where
         K: conn::Kind<'d, Intake = Self>,
     {
-        use crate::conn::seat::pick::turn::usual;
-        usual(conns, row, why, site, slots)
+        use crate::conn::seat::pick::turn::enter;
+        enter(conns, row, why, site, slots)
     }
 }

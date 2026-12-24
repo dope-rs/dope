@@ -205,6 +205,71 @@ fn myself() {
     }
 }
 
+/// one more is taken only while there is a place, and before the group is looked at
+#[test]
+fn beside() {
+    let seen = cell::RefCell::default();
+    let mut group = pin::pin!(several::Group::<_, 2>::default());
+    for (id, polls) in [(1, 1), (2, 0)] {
+        let mut op = pin::pin!(group.as_mut().beside(Seen(&seen, id, polls)));
+        for _ in 0..polls {
+            assert!(
+                ask(op.as_mut(), 0).is_pending(),
+                "an empty group ends nothing"
+            );
+        }
+        let task::Poll::Ready(several::Either::Left((got, place))) = ask(op, 0) else {
+            panic!("a place")
+        };
+        assert_eq!(got, id);
+        place.insert(Seen(&seen, 10 * id, 1));
+    }
+    assert_eq!(seen.take(), [1, 1, 2]);
+    let mut op = pin::pin!(group.as_mut().beside(Seen(&seen, 3, 0)));
+    assert!(ask(op.as_mut(), 0).is_pending());
+    assert_eq!(seen.take(), [10, 20], "a full group takes nobody");
+    let done = ask(op, 0);
+    assert!(matches!(
+        done,
+        task::Poll::Ready(several::Either::Right(10))
+    ));
+    assert_eq!(seen.take(), [10]);
+    let done = ask(pin::pin!(group.as_mut().beside(Seen(&seen, 4, 9))), 0);
+    assert!(matches!(
+        done,
+        task::Poll::Ready(several::Either::Right(20))
+    ));
+    assert_eq!(seen.take(), [4, 20], "the new one first");
+    assert!(group.is_empty());
+}
+
+/// the operation is dropped when one of the group is done, the others stay
+#[test]
+fn stays() {
+    let [one, two] = [0, 0].map(cell::Cell::new);
+    let member = |ms, count| {
+        dope_fiber::Fiber::new(async move |fiber| {
+            use dope_fiber::Await;
+            let _mark = stand::Mark(count);
+            wait(ms).wait(fiber).await
+        })
+    };
+    let mut group = pin::pin!(several::Group::<_, 3>::default());
+    for (ms, count) in [(4, &one), (20, &two)] {
+        let place = group.as_mut().vacant().expect("place");
+        place.insert(member(ms, count));
+    }
+    let drops = cell::Cell::new(0);
+    {
+        let mut op = pin::pin!(group.as_mut().beside(watch(stand::Mark(&drops))));
+        assert!(ask(op.as_mut(), 0).is_pending());
+        let done = ask(op, 5);
+        assert!(matches!(done, task::Poll::Ready(several::Either::Right(4))));
+    }
+    assert_eq!((drops.get(), one.get(), two.get()), (1, 1, 0));
+    assert_eq!(group.len(), 1);
+}
+
 fn result(value: Result<u32, u32>) -> impl dope_fiber::Op<Output = Result<u32, u32>> {
     dope_fiber::Fiber::new(async move |fiber| {
         use dope_fiber::Await;

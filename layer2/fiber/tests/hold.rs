@@ -24,6 +24,16 @@ enum Case<'d> {
     Fail(bool),
     Save(&'d Saved, bool),
     Drop(&'d Saved),
+    Wake,
+}
+
+/// something that needs the held connection, and tells it when it is dropped
+struct Guard<'h>(&'h hold::Hold<lane::Users>);
+
+impl Drop for Guard<'_> {
+    fn drop(&mut self) {
+        self.0.wake();
+    }
 }
 
 struct Job<'d>(marker::PhantomData<Case<'d>>);
@@ -137,6 +147,12 @@ impl<'d> place::Make for Job<'d> {
                 if live {
                     sleep(limit).wait(fiber).await;
                 }
+            }
+            Case::Wake => {
+                let pair = [Guard(&held), Guard(&held)];
+                sleep(limit).wait(fiber).await;
+                drop(pair);
+                sleep(limit).wait(fiber).await;
             }
             _ => panic!("case"),
         }
@@ -365,4 +381,26 @@ fn over() {
             world.clean(7);
         });
     }
+}
+
+/// a drop on a held connection wakes its lane, without a question
+#[test]
+fn wakes() {
+    lane::play::<Task<1>>(1, |mut world| {
+        use dope_test::Ear;
+        const LANE: u32 = 0;
+        let who = world.start((world.lab.work.host.users.handle(0), Case::Wake));
+        world.reply(1);
+        assert!(world.one(who).poll.is_pending());
+        world.pass();
+        assert!(!Ear(world.lab.work.bell).is_rung(LANE));
+        let turn = world.at(who, dope_test::Clock::tick(2));
+        assert!(turn.poll.is_pending());
+        assert!(Ear(world.lab.work.bell).is_rung(LANE));
+        world.pass();
+        assert!(!Ear(world.lab.work.bell).is_rung(LANE));
+        assert!(world.take::<lane::Users>().is_empty());
+        assert!(world.at(who, dope_test::Clock::tick(4)).poll.is_ready());
+        world.clean(7);
+    });
 }

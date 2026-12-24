@@ -1,5 +1,5 @@
 use crate::common;
-use dope::{timer, wake};
+use dope::{queue, timer, wake};
 use dope_manifold::{chore, io, worker};
 use dope_sys::ring;
 use dope_test::{alloc, play};
@@ -7,9 +7,11 @@ use std::{cell, marker, ops};
 
 mod after;
 mod away;
+mod crowd;
 mod cut;
 mod fair;
 mod late;
+mod left;
 mod pool;
 pub(super) mod real;
 mod share;
@@ -61,7 +63,7 @@ impl<'d> io::Protocol<'d> for Echo {
     type Hold = ();
     type Work = ();
     type Load = &'d [u8];
-    type Error = io::Why;
+    type Error = queue::Full;
     const RX: usize = 64;
     const TX: usize = 64;
     const DUPLEX: bool = false;
@@ -71,15 +73,15 @@ impl<'d> io::Protocol<'d> for Echo {
         Self
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
-        io::Turn { mut io, .. }: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, io::Why> {
-        let (mut input, mut out) = io.split(());
+        io::Turn { io: wire, .. }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, queue::Full> {
+        let (input, mut out) = (&mut wire.input, wire.out.space());
         assert_eq!(input.take(2).expect("head"), &[5, 0]);
-        out.put(&[5]).map_err(|s| s.why())?;
-        out.put(input.take(5).expect("body")).map_err(|s| s.why())?;
-        Ok(io.rest())
+        out.put(&[5])?;
+        out.put(input.take(5).expect("body"))?;
+        Ok(io::Step::Rest.into())
     }
 }
 
@@ -143,7 +145,7 @@ struct Log<'d> {
     turns: usize,
     wakes: Vec<wake::Wake<'d>>,
     order: Vec<u32>,
-    ends: Vec<io::Cause<io::Why>>,
+    ends: Vec<io::Cause<queue::Full>>,
 }
 
 struct Line;
@@ -153,7 +155,7 @@ impl<'d> io::Protocol<'d> for Line {
     type Hold = ();
     type Work = Option<u32>;
     type Load = &'d [u8];
-    type Error = io::Why;
+    type Error = queue::Full;
     const RX: usize = 512;
     const TX: usize = 80;
     const DUPLEX: bool = false;
@@ -163,42 +165,41 @@ impl<'d> io::Protocol<'d> for Line {
         Self
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
         io::Turn {
-            host, work, mut io, ..
-        }: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, io::Why> {
+            host,
+            work,
+            io: wire,
+            ..
+        }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, queue::Full> {
         host.0.turns += 1;
-        let (mut input, mut out) = io.split(());
+        let (input, mut out) = (&mut wire.input, wire.out.space());
         let work = work.keep();
         if let Some(id) = work.take() {
             host.0.order.push(id);
-            out.put(&id.to_le_bytes()).map_err(|s| s.why())?;
-            return Ok(io.rest());
+            out.put(&id.to_le_bytes())?;
+            return Ok(io::Step::Rest.into());
         }
         let Some(end) = input.bytes().iter().position(|&b| b == b'\n') else {
-            return Ok(io.rest());
+            return Ok(io::Step::Rest.into());
         };
         if let [b'?', a, b, b'\n'] = &input.bytes()[..=end] {
             *work = Some(u32::from(*a) * 100 + u32::from(*b));
             input.take(4).expect("question");
-            host.0.wakes.push(io.wake());
-            return Ok(io.wait());
+            host.0.wakes.push(wire.seen.wake());
+            return Ok(io::Step::Wait.into());
         }
-        let size = out.left().min(end + 1);
+        let size = out.spare().min(end + 1);
         if size == 0 {
-            let Err(stall) = out.fits(1) else {
-                panic!("room for one more")
-            };
-            return Ok(io.again(stall));
+            return Ok(wire.out.tide().full().into());
         }
-        out.put(input.take(size).expect("line"))
-            .map_err(|s| s.why())?;
-        Ok(io.rest())
+        out.put(input.take(size).expect("line"))?;
+        Ok(io::Step::Rest.into())
     }
 
-    fn end(self, host: &mut Self::Host, cause: io::Cause<io::Why>) {
+    fn end(self, host: &mut Self::Host, cause: io::Cause<queue::Full>) {
         host.0.ends.push(cause);
     }
 }
@@ -353,7 +354,10 @@ fn slow() {
             if n == line.len() {
                 assert_eq!((made.allocs, made.bytes), (0, 0));
             } else {
-                assert_eq!(made.allocs, 2);
+                assert_eq!(
+                    made.allocs, 1,
+                    "only the bytes: their place was here before"
+                );
                 let rest = line.len() - n;
                 assert_eq!(made.bytes, rest + *extra.get_or_insert(made.bytes - rest));
             }

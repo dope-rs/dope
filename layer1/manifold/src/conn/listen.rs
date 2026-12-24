@@ -1,5 +1,5 @@
 use crate::{
-    conn::{self, life, scale},
+    conn::{self, life, scale, seat::Seats as _},
     io,
     log::Log as _,
     worker,
@@ -188,7 +188,7 @@ where
                     conn::{scale::RX, seat::Seats},
                     io::Origin,
                 };
-                let count = conns.seats.growth();
+                let count = &mut conns.seats.parts().0.as_mut().growth;
                 *count += RX;
                 conns
                     .door
@@ -238,7 +238,6 @@ where
         ring: &mut queue::Ring<'d, R>,
         bell: &'d wake::Bell,
     ) {
-        use crate::conn::seat::Seats;
         if conns.round.leaves {
             conns.door.due = timer::Due::NONE;
             for (port, at) in conns.door.ports.iter_mut().zip(0..) {
@@ -251,8 +250,9 @@ where
             }
             return;
         }
-        if conns.door.scale.is_due(*conns.seats.growth()) {
-            if conns.ready(ring).is_err() {
+        let growth = conns.tally().growth;
+        if conns.door.scale.is_due(growth) {
+            if conns.seats.ready(ring).is_err() {
                 return;
             }
             if let Some(due) = scale::Scale::pause(conns, now, host, ring, bell) {
@@ -284,7 +284,7 @@ where
             }
             Self::arm(conns, door, row, slots);
         }
-        while conns.door.asked < conns.door.line.len() && conns.ready(ring).is_ok() {
+        while conns.door.asked < conns.door.line.len() && conns.seats.ready(ring).is_ok() {
             use crate::conn::life::Event;
             let Ok(slots) = ring.room() else { return };
             let (row, event) = match scale::Scale::slow(conns, now) {
@@ -344,7 +344,7 @@ where
                     Self::arm(conns, at as u8, row, slots);
                 }
             }
-            conns.door.warned &= conns.is_full();
+            conns.door.warned &= conns.stock.is_full(conns.rows.len());
             conns.door.calm = !conns.door.warned;
         }
     }

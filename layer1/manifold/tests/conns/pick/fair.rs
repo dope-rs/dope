@@ -1,4 +1,5 @@
 use crate::common;
+use dope::queue;
 use dope_manifold::io;
 use dope_sys::ring;
 
@@ -13,7 +14,7 @@ impl<'d, const SAYS: bool> io::Protocol<'d> for Take<SAYS> {
     type Hold = ();
     type Work = ();
     type Load = &'d [u8];
-    type Error = io::Why;
+    type Error = queue::Full;
     const RX: usize = SIZE;
     const TX: usize = 16;
     const DUPLEX: bool = false;
@@ -23,19 +24,20 @@ impl<'d, const SAYS: bool> io::Protocol<'d> for Take<SAYS> {
         Self
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
-        io::Turn { mut io, host, .. }: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, io::Why> {
-        let (mut input, mut out) = io.split(());
+        io::Turn { io: wire, host, .. }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, queue::Full> {
+        use dope_manifold::io::Step;
+        let (input, mut out) = (&mut wire.input, wire.out.space());
         let count = input.bytes().len();
         for &byte in input.take(count).into_iter().flatten().map(|byte| &*byte) {
             host.0[usize::from(byte)] += 1;
         }
         if SAYS {
-            out.put(b"k").map_err(|stall| stall.why())?;
+            out.put(b"k")?;
         }
-        Ok(io.rest())
+        Ok(Step::Rest.into())
     }
 }
 

@@ -221,10 +221,14 @@ fn bind(sig: &mut syn::Signature, body: &mut syn::Block) {
     }
 }
 
+/// nested pairs, `(A, (B, C))`: the tuples that are a `Resource`
 fn shape<T: quote::ToTokens>(values: &[T]) -> proc_macro2::TokenStream {
     match values {
-        [value] => quote::quote!(#value),
-        _ => quote::quote!((#(#values),*)),
+        [first, rest @ ..] if !rest.is_empty() => {
+            let rest = shape(rest);
+            quote::quote!((#first, #rest))
+        }
+        _ => quote::quote!(#(#values)*),
     }
 }
 

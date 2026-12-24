@@ -210,9 +210,9 @@ impl<'d, F: queue::Size, const N: usize> Basin<'d, F, N> {
         Pick::reply(row).map(drop)
     }
 
-    pub fn behind(&self, window: &mut Window<'d, F>, bytes: &[u8]) -> Result<(), ring::Full> {
+    pub fn behind(&self, window: &mut Window<'d, F>, bytes: &[u8]) -> Result<(), queue::Full> {
         if window.front != 0 || bytes.len() > F::SIZE {
-            return Err(ring::Full);
+            return Err(queue::Full);
         }
         // SAFETY: the window owns the SIZE bytes before it, and no more are copied
         unsafe {

@@ -1,13 +1,13 @@
 use dope::{timer, wake};
 
 /// shared by all turns of a pass
-pub struct Shared<'d> {
-    pub(crate) now: timer::Tick,
-    pub(crate) bell: &'d wake::Bell,
-    pub(crate) bells: wake::Rows,
+pub struct Pass<'d> {
+    pub now: timer::Tick,
+    pub bell: &'d wake::Bell,
+    pub bells: wake::Rows,
 }
 
-impl<'d> Shared<'d> {
+impl<'d> Pass<'d> {
     pub(crate) fn wake(&self, row: u32) -> wake::Wake<'d> {
         self.bell.wake(self.bells.at(row))
     }

@@ -1,5 +1,5 @@
 use crate::common;
-use dope::{timer, wake};
+use dope::{queue, timer, wake};
 use dope_manifold::{chore, conn, desk, io, worker};
 use dope_sys::ring;
 use dope_test::play;
@@ -30,15 +30,13 @@ impl<'d, const N: usize> desk::Lend<'d, Lane<N>> for Host<'d, N> {
     }
 }
 
-fn next<'d, I: io::Io<'d>>(wire: I, full: bool, wait: bool) -> io::Answer<I> {
-    if full {
-        use dope_manifold::io::Stall;
-        wire.again(Stall::new(io::Why::Room))
-    } else if wait {
-        wire.wait()
-    } else {
-        wire.read()
-    }
+fn next(full: bool, wait: bool) -> io::Pause {
+    let step = match (full, wait) {
+        (true, _) => io::Step::Room,
+        (_, true) => io::Step::Wait,
+        _ => io::Step::Read,
+    };
+    step.into()
 }
 
 impl<'d, const N: usize> io::Protocol<'d> for Client<N> {
@@ -46,7 +44,7 @@ impl<'d, const N: usize> io::Protocol<'d> for Client<N> {
     type Hold = ();
     type Work = desk::Wait<'d, Lane<N>>;
     type Load = &'d [u8];
-    type Error = io::Why;
+    type Error = queue::Full;
     const RX: usize = N;
     const TX: usize = N;
     const DUPLEX: bool = true;
@@ -56,17 +54,20 @@ impl<'d, const N: usize> io::Protocol<'d> for Client<N> {
         Self
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
         io::Turn {
-            mut io, work, host, ..
-        }: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, io::Why> {
+            io: wire,
+            work,
+            host,
+            ..
+        }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, queue::Full> {
         let pool = &mut host.0;
         let work = work.keep();
-        let wake = io.wake();
-        let ended = io.is_ended();
-        let (mut input, mut out) = io.split(());
+        let wake = wire.seen.wake();
+        let ended = wire.seen.ended;
+        let (input, mut out) = (&mut wire.input, wire.out.space());
         let mut full = false;
         let mut pending = false;
         let mut fin = false;
@@ -74,8 +75,8 @@ impl<'d, const N: usize> io::Protocol<'d> for Client<N> {
         match work.look(pool) {
             Look::Idle(idle) => idle.more().ask(pool, wake, ()),
             Look::Busy(mut busy) => {
-                let bytes = busy.take(out.left());
-                out.put(bytes).map_err(|e| e.why())?;
+                let bytes = busy.take(out.spare());
+                out.put(bytes)?;
                 full = !busy.bytes().is_empty();
                 pending = !busy.is_sent();
                 fin = busy.is_fin();
@@ -84,32 +85,31 @@ impl<'d, const N: usize> io::Protocol<'d> for Client<N> {
                 }
             }
             Look::Done(answer, mut busy) => {
-                out.put(busy.take(out.left())).map_err(|e| e.why())?;
+                out.put(busy.take(out.spare()))?;
                 if !busy.bytes().is_empty() {
-                    return Ok(next(io, true, false));
+                    return Ok(next(true, false));
                 }
                 if answer.is_ok() {
-                    io.fin();
+                    wire.out.fin();
                 }
-                return Ok(io.close());
+                return Ok(io::Step::Close.into());
             }
         }
         if !input.is_empty() {
             let Some(mut page) = work.feed(pool, wake) else {
-                return Ok(io.wait());
+                return Ok(io::Step::Wait.into());
             };
-            let n = page.left().min(input.bytes().len());
-            page.put(input.take(n).expect("input"))
-                .map_err(|e| e.why())?;
+            let n = page.spare().min(input.bytes().len());
+            page.put(input.take(n).expect("input"))?;
             pending = true;
         }
         if ended && input.is_empty() {
             work.fin(pool);
         }
         if fin {
-            io.fin();
+            wire.out.fin();
         }
-        Ok(next(io, full, pending || ended))
+        Ok(next(full, pending || ended))
     }
 }
 
@@ -120,7 +120,7 @@ impl<'d, const N: usize> io::Protocol<'d> for Link<'d, N> {
     type Hold = desk::Lane<'d, Lane<N>>;
     type Work = ();
     type Load = &'d [u8];
-    type Error = io::Why;
+    type Error = queue::Full;
     const RX: usize = N;
     const TX: usize = N;
     const DUPLEX: bool = true;
@@ -130,53 +130,56 @@ impl<'d, const N: usize> io::Protocol<'d> for Link<'d, N> {
         Self(None)
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
         io::Turn {
-            mut io, hold, host, ..
-        }: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, io::Why> {
+            io: wire,
+            hold,
+            host,
+            ..
+        }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, queue::Full> {
         let pool = &mut host.0;
-        if let Some(desk::Next::Query(pull)) = hold.pull(pool, io.wake()) {
+        if let Some(desk::Next::Query(pull)) = hold.pull(pool, wire.seen.wake()) {
             let (tag, ()) = pull.mark(usize::MAX);
             self.0 = Some(tag);
         }
         let Some(tag) = self.0.as_ref() else {
-            return Ok(io.wait());
+            return Ok(io::Step::Wait.into());
         };
         let mut order = tag.open(pool);
         if order.is_left() {
-            return Ok(io.close());
+            return Ok(io::Step::Close.into());
         }
-        let (mut input, mut out) = io.split(());
+        let (input, mut out) = (&mut wire.input, wire.out.space());
         let n = input.bytes().len();
         if n != 0 {
-            assert!(order.part(&mut input, n).is_ok());
+            assert!(order.part(input, n).is_ok());
         }
         let bytes = order.bytes();
-        let n = out.left().min(bytes.len());
+        let n = out.spare().min(bytes.len());
         let full = n < bytes.len();
         if n != 0 {
-            out.put(&bytes[..n]).map_err(|e| e.why())?;
+            out.put(&bytes[..n])?;
             order.taken(n);
         }
-        let ended = io.is_ended();
+        let ended = wire.seen.ended;
         if ended {
             order.fin();
         }
         if order.is_fin() {
-            io.fin();
+            wire.out.fin();
             if ended {
                 self.0.take().expect("order").done(pool, ());
-                return Ok(io.close());
+                return Ok(io::Step::Close.into());
             }
         }
-        Ok(next(io, full, ended))
+        Ok(next(full, ended))
     }
 }
 
 impl<'d, const N: usize> desk::Carry<'d, Lane<N>> for Link<'d, N> {
-    fn blame(cause: io::Cause<&io::Why>) -> desk::Miss {
+    fn blame(cause: io::Cause<&queue::Full>) -> desk::Miss {
         match cause {
             io::Cause::Native(code) => desk::Miss::Refused(code),
             _ => desk::Miss::Lost,

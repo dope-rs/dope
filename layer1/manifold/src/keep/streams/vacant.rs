@@ -21,7 +21,7 @@ pub struct Vacant<'a, 'd, P: io::Protocol<'d>, X, const N: usize> {
 }
 
 /// the answer of the first turn, and the stream
-type First<'a, 'd, P, X, B, const N: usize> = (io::Said<B>, keep::Turned<'a, 'd, P, X, N>);
+type First<'a, 'd, P, X, const N: usize> = (keep::Said, keep::Turned<'a, 'd, P, X, N>);
 
 impl<'a, 'd, P: io::Protocol<'d>, X, const N: usize> Vacant<'a, 'd, P, X, N>
 where
@@ -36,19 +36,20 @@ where
     }
 
     /// runs the first turn; an error frees the place
-    pub fn turn<I: io::Io<'d, Peer = (), Load = P::Load>>(
+    pub fn turn<'w, O: io::Out<'w, P::Load>>(
         mut self,
         (inner, hold): (&mut P, &mut P::Hold),
         host: &mut P::Host,
-        io: I,
-    ) -> Result<First<'a, 'd, P, X, I::Brand, N>, P::Error> {
-        use crate::keep::live::Link;
-        let (start, bell) = (io.taken(), self.seat.part(self.streams.base));
-        let (work, link) = (&mut self.slot.0.keep, &mut Link { io, bell });
-        let (went, far) = keep::Far::begin(work, inner, (hold, host), link);
+        io: &mut io::Io<'w, 'd, O>,
+    ) -> Result<First<'a, 'd, P, X, N>, P::Error> {
+        let (start, part) = (io.input.at(), self.seat.part(self.streams.base));
+        let work = &mut self.slot.0.keep;
+        io.seen.part += part;
+        let (went, far) = keep::Far::begin(work, inner, (hold, host), io);
+        io.seen.part -= part;
         let turned = keep::Turned { place: self, far };
         match went {
-            Ok(went) => Ok((went.told(inner, link.io.taken() != start), turned)),
+            Ok(went) => Ok((went.told(inner, io.input.at() != start), turned)),
             Err(error) => {
                 turned.over(host).leave(host);
                 Err(error)

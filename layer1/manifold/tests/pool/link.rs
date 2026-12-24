@@ -49,7 +49,7 @@ pub(super) struct Book {
     pub(super) stops: usize,
     /// what it saw for its own questions
     pub(super) sees: Vec<askers::Seen>,
-    pub(super) ends: Vec<io::Cause<io::Why>>,
+    pub(super) ends: Vec<io::Cause<dope_manifold::io::Step>>,
 }
 
 /// why `hear` returned
@@ -94,7 +94,7 @@ impl<U: pools::Bytes> Link<U> {
         host: &mut world::Host<'d, U>,
         row: usize,
         input: &mut io::Input<'_>,
-    ) -> Result<Heard, io::Why> {
+    ) -> Result<Heard, dope_manifold::io::Step> {
         use crate::far::{AGAIN, BYE, DONE, FAIL, HELLO, LATE, LOSE, PART, QUIT, WANT};
         let line = &mut host.lines[row];
         loop {
@@ -155,21 +155,21 @@ impl<U: pools::Bytes> Link<U> {
                 }
                 WANT => return Ok(Heard::Want(word)),
                 BYE => return Ok(Heard::Bye),
-                _ => return Err(io::Why::Never),
+                _ => return Err(dope_manifold::io::Step::Stuck),
             }
         }
     }
 
     /// takes as many questions as it may
-    fn serve<'d, I: io::Io<'d, Peer = (), Load = &'d [u8]>>(
+    fn serve<'w, 'd, O: io::Out<'w, &'d [u8]>>(
         &self,
         hold: &mut desk::Lane<'d, U>,
         host: &mut world::Host<'d, U>,
         row: usize,
-        wire: &mut I,
-    ) -> Result<(), io::Why> {
+        wire: &mut io::Io<'w, 'd, O>,
+    ) -> Result<(), dope_manifold::io::Step> {
         while !self.is_mute
-            && let Some(next) = hold.pull(&mut host.desk, wire.wake())
+            && let Some(next) = hold.pull(&mut host.desk, wire.seen.wake())
         {
             use crate::pools::{BAD, FEW};
             use dope_manifold::desk::Next;
@@ -197,13 +197,14 @@ impl<U: pools::Bytes> Link<U> {
             let pull = pull.slot();
             let number = pull.number();
             let text = text(number, &pull.ask(), host.law.most);
-            let put = wire.space().put(text.as_bytes());
-            put.map_err(|stall| stall.why())?;
+            if wire.out.space().put(text.as_bytes()).is_err() {
+                return Err(wire.out.tide().full());
+            }
             let (tag, query) = pull.mark(host.law.most);
             host.takes.push(row);
             if let Some(body) = host.body.take() {
-                let sent = wire.carry((), &mut body.into());
-                sent.map_err(|stall| stall.why())?;
+                use dope_manifold::io::Text;
+                wire.out.send(Text::Load(&mut body.into()))?;
             }
             if host.law.is_echo {
                 tag.done(&mut host.desk, query);
@@ -211,7 +212,7 @@ impl<U: pools::Bytes> Link<U> {
                 host.lines[row].tags[usize::from(number)] = Some(tag);
             }
             if host.law.cut == Some(host.takes.len()) {
-                return Err(io::Why::Never);
+                return Err(dope_manifold::io::Step::Stuck);
             }
         }
         Ok(())
@@ -233,7 +234,7 @@ impl<'d, U: pools::Bytes> io::Protocol<'d> for Link<U> {
     /// a question of its own
     type Work = desk::Wait<'d, U>;
     type Load = &'d [u8];
-    type Error = io::Why;
+    type Error = dope_manifold::io::Step;
     const RX: usize = 256;
     const TX: usize = 16 << 10;
     const DUPLEX: bool = true;
@@ -249,44 +250,44 @@ impl<'d, U: pools::Bytes> io::Protocol<'d> for Link<U> {
         }
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
         io::Turn {
             hold,
             mut work,
             host,
-            mut io,
-        }: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, io::Why> {
+            io,
+        }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, dope_manifold::io::Step> {
         use crate::askers::look;
         use dope_manifold::keep::Work;
-        let wake = io.wake();
+        let wake = io.seen.wake();
         let row = self.row(host, wake);
         host.lines[row].book.turns += 1;
         loop {
-            match self.hear(hold, host, row, &mut io.input())? {
+            match self.hear(hold, host, row, &mut io.input)? {
                 Heard::All => break,
-                Heard::Stop => return Ok(io.wait()),
+                Heard::Stop => return Ok(dope_manifold::io::Step::Wait.into()),
                 Heard::Want(query) => {
                     let (seen, sight) = look(work.lend().keep(), &host.desk);
                     host.lines[row].book.sees.push(seen);
                     let idle = sight.ok().expect("one question at a time");
                     idle.keep(7).ask(&mut host.desk, wake, query);
                 }
-                Heard::Bye => return Ok(io.close()),
+                Heard::Bye => return Ok(dope_manifold::io::Step::Close.into()),
             }
         }
         while let Some(number) = hold.gone(&mut host.desk) {
             host.lines[row].book.gone.push(number);
         }
-        self.serve(hold, host, row, &mut io)?;
+        self.serve(hold, host, row, io)?;
         let line = &mut host.lines[row];
         (line.serves, line.number) = (hold.serves(&host.desk), hold.number(&host.desk));
         // work kept in this turn shows only after another `lend`
         let mut work = work.lend();
         if let Work::Kept(wait) = &mut work {
             match look(wait, &host.desk) {
-                (askers::Seen::Busy, _) => return Ok(io.wait()),
+                (askers::Seen::Busy, _) => return Ok(dope_manifold::io::Step::Wait.into()),
                 (seen, Err(busy)) => {
                     line.book.sees.push(seen);
                     busy.end();
@@ -295,13 +296,14 @@ impl<'d, U: pools::Bytes> io::Protocol<'d> for Link<U> {
             }
         }
         Ok(if self.head.is_some() || matches!(work, Work::Kept(_)) {
-            io.read()
+            dope_manifold::io::Step::Read
         } else {
-            io.rest()
-        })
+            dope_manifold::io::Step::Rest
+        }
+        .into())
     }
 
-    fn end(self, host: &mut Self::Host, cause: io::Cause<io::Why>) {
+    fn end(self, host: &mut Self::Host, cause: io::Cause<dope_manifold::io::Step>) {
         let line = &mut host.lines[self.row.expect("a turn before its end")];
         line.tags.fill_with(|| None);
         line.book.ends.push(cause);
@@ -309,7 +311,7 @@ impl<'d, U: pools::Bytes> io::Protocol<'d> for Link<U> {
 }
 
 impl<'d, U: pools::Bytes> desk::Carry<'d, U> for Link<U> {
-    fn blame(cause: io::Cause<&io::Why>) -> desk::Miss {
+    fn blame(cause: io::Cause<&dope_manifold::io::Step>) -> desk::Miss {
         match cause {
             io::Cause::Native(code) => desk::Miss::Refused(code),
             io::Cause::Protocol(_) => desk::Miss::Long,

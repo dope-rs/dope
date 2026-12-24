@@ -351,8 +351,7 @@ impl<'d, K: ring::raw::Kernel> Desk<'_, 'd, K> {
 
     fn order(&mut self) {
         loop {
-            use dope::queue::{Next, Pick, Picked, Two};
-            use dope_sys::ring::Full;
+            use dope::queue::{Full, Next, Pick, Picked, Two};
             self.peer.write_all(b"next").expect("write next input");
             let slots = common::Setup::slots::<Two>(self.ring);
             let mut berth = self.wave.berth().expect("berth");

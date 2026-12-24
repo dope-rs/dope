@@ -24,10 +24,10 @@ pub trait Protocol<'d>: Sized {
     const FIRST: bool;
 
     fn open(host: &mut Self::Host, hold: &mut Self::Hold, from: io::Origin<'_>) -> Self;
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
-        turn: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, Self::Error>;
+        turn: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, Self::Error>;
 
     /// timed out, between messages if there is no work; `Continue` grants one more turn
     fn late(&mut self, _: Option<&mut Self::Work>) -> ops::ControlFlow<()> {

@@ -1,5 +1,6 @@
 use crate::{common, turn};
-use dope_manifold::{io, post};
+use dope::queue;
+use dope_manifold::post;
 use dope_test::play;
 
 struct Mixed;
@@ -9,19 +10,19 @@ impl turn::Mail for Mixed {
         &self,
         host: &mut common::Log,
         mail: &mut M,
-    ) -> common::Sent<'d, M> {
+    ) -> Result<(), queue::Full> {
         if host.turns == 0 {
             for i in 0..4 {
                 for port in [1, 2] {
-                    mail.pour(common::peer(port), &[i; 4])?;
+                    mail.space(common::peer(port)).put(&[i; 4])?;
                 }
             }
-            mail.pour(common::peer(1), &[4; 2])?;
-            mail.pour(common::peer(1), &[5; 4])?;
+            mail.space(common::peer(1)).put(&[4; 2])?;
+            mail.space(common::peer(1)).put(&[5; 4])?;
         } else {
             assert_eq!(mail.left(), Self::BLANKS);
-            mail.pour(common::peer(1), b"one")?;
-            mail.pour(common::peer(1), b"two")?;
+            mail.space(common::peer(1)).put(b"one")?;
+            mail.space(common::peer(1)).put(b"two")?;
         }
         Ok(())
     }
@@ -61,12 +62,12 @@ impl turn::Mail for Sizes {
         &self,
         host: &mut common::Log,
         mail: &mut M,
-    ) -> common::Sent<'d, M> {
+    ) -> Result<(), queue::Full> {
         if host.turns == 0 {
             for i in 0..66 {
-                mail.split(common::peer(1)).1.put(&[i; 8])?;
+                mail.space(common::peer(1)).put(&[i; 8])?;
             }
-            assert_eq!(mail.blank().err().expect("empty").why(), io::Why::Room);
+            assert!(mail.blank().is_err(), "empty");
         }
         Ok(())
     }
@@ -96,9 +97,9 @@ impl<const EXTRA: bool> turn::Mail for Rights<EXTRA> {
         mail: &mut impl post::Post<'d>,
     ) -> Option<u32> {
         if EXTRA {
-            let put = mail.split(common::peer(2)).1.put(b"more");
+            let put = mail.space(common::peer(2)).put(b"more");
             seen.push(usize::from(put.is_ok()));
-            assert!(put.is_err_and(|e| e.why() == io::Why::Room));
+            assert_eq!(put, Err(queue::Full));
         }
         Some(0)
     }
@@ -107,16 +108,16 @@ impl<const EXTRA: bool> turn::Mail for Rights<EXTRA> {
         &self,
         host: &mut common::Log,
         mail: &mut M,
-    ) -> common::Sent<'d, M> {
+    ) -> Result<(), queue::Full> {
         let n = host.turns;
         if !EXTRA && n > 0 {
             let a = mail.right()?;
             let _b = mail.right()?;
             let _c = mail.right()?;
-            assert_eq!(mail.right().err().expect("three").why(), io::Why::Room);
-            let mut space = mail.split(common::peer(1)).1;
-            assert_eq!(space.left(), 0);
-            assert!(space.put(b"x").is_err_and(|e| e.why() == io::Why::Room));
+            assert!(mail.right().is_err(), "three");
+            let mut space = mail.space(common::peer(1));
+            assert_eq!(space.spare(), 0);
+            assert_eq!(space.put(b"x"), Err(queue::Full));
             mail.back(a);
             let _d = mail.right()?;
             host.seen.push(n);
@@ -152,10 +153,10 @@ fn both() {
 /// pours one packet, then sends another if there is a right for it
 struct Mixes<const REPLY: bool>;
 
-fn mix<'d, M: post::Post<'d>>(mail: &mut M) -> common::Sent<'d, M> {
+fn mix<'d, M: post::Post<'d>>(mail: &mut M) -> Result<(), queue::Full> {
     let mut page = mail.blank()?;
     page.push(b"sent").expect("page");
-    mail.pour(common::peer(1), b"poured")?;
+    mail.space(common::peer(1)).put(b"poured")?;
     let Ok(right) = mail.right() else {
         mail.free(page);
         return Ok(());
@@ -184,7 +185,7 @@ impl<const REPLY: bool> turn::Mail for Mixes<REPLY> {
         &self,
         _: &mut common::Log,
         mail: &mut M,
-    ) -> common::Sent<'d, M> {
+    ) -> Result<(), queue::Full> {
         if REPLY { Ok(()) } else { mix(mail) }
     }
 }
@@ -226,7 +227,7 @@ impl turn::Mail for Apart {
         &self,
         _: &mut common::Log,
         mail: &mut M,
-    ) -> common::Sent<'d, M> {
+    ) -> Result<(), queue::Full> {
         for (byte, port) in (0..).zip([1, 1, 2, 1, 3, 2]) {
             let right = mail.right()?;
             let mut page = mail.blank()?;

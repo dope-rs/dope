@@ -233,6 +233,7 @@ fn line() {
     assert_eq!(log.rest.borrow()[2], timer::Span::ZERO);
 }
 
+/// a waiter that leaves takes its place with it: no pass is spent on it
 #[test]
 fn gone() {
     let log = stand::Log::default();
@@ -251,16 +252,19 @@ fn gone() {
     );
     assert_eq!(
         *log.got.borrow(),
-        [(0, 1), (2, 1), (3, 1), (1, 2), (4, 5), (5, 6)]
+        [(0, 1), (2, 1), (3, 1), (1, 2), (4, 3), (5, 4)]
     );
-    assert_eq!(log.rest.borrow()[3], timer::Span::ZERO);
+    assert_eq!(
+        log.rest.borrow()[2..4],
+        [timer::Span::ZERO, timer::Span::NEVER]
+    );
 }
 
 #[test]
 fn limit() {
     let log = stand::Log::default();
     run(&log, &[Act::Hold, Act::Limit, Act::Take], 4, 2);
-    assert_eq!(*log.got.borrow(), [(0, 1), (1, 2), (2, 4)]);
+    assert_eq!(*log.got.borrow(), [(0, 1), (1, 2), (2, 3)]);
 }
 
 #[test]
@@ -295,7 +299,9 @@ fn twice() {
 
 #[test]
 fn sizes() {
+    use dope_fiber::mutex::Lock;
     assert_eq!(size_of::<mutex::Handle<Box<u8>>>(), 8);
     assert_eq!(size_of::<mutex::Guard<Box<u8>>>(), 16);
+    assert_eq!(size_of::<Lock<Box<u8>>>(), 24);
     assert_eq!(size_of::<mutex::Place<Box<u8>, ()>>(), 0);
 }

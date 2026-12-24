@@ -59,18 +59,19 @@ where
         }
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
-        io::Turn {
-            hold, host, mut io, ..
-        }: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, desk::Miss> {
-        use dope_manifold::desk::{Desk, Lend};
+        io::Turn { hold, host, io, .. }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, desk::Miss> {
+        use dope_manifold::{
+            desk::{Desk, Lend},
+            io::Step,
+        };
         let pool: &mut Desk<'d, U> = host.desk();
-        if io.is_ended() {
+        if io.seen.ended {
             return Err(desk::Miss::Long);
         }
-        let mut input = io.input();
+        let input = &mut io.input;
         if self.rest || input.bytes().first() == Some(&MORE) {
             if !self.rest {
                 input.take(1).expect("stream");
@@ -79,10 +80,10 @@ where
             let credit = order.credit();
             assert!(credit <= U::MOST);
             let n = input.bytes().len().min(credit as usize);
-            assert!(order.part(&mut input, n).is_ok());
+            assert!(order.part(input, n).is_ok());
             self.rest = !input.is_empty();
             if self.rest {
-                return Ok(io.wait());
+                return Ok(Step::Wait.into());
             }
         } else if let Some(&count) = input.bytes().first() {
             if count == 0 {
@@ -96,7 +97,7 @@ where
                     assert!(credit == u32::MAX || credit <= U::MOST);
                 }
                 if say[1] == MORE {
-                    assert!(order.part(&mut input, say[0].into()).is_ok());
+                    assert!(order.part(input, say[0].into()).is_ok());
                     continue;
                 }
                 let tag = self.tags.pop_front().expect("order");
@@ -104,7 +105,7 @@ where
                     FAIL => tag.fail(pool, desk::Miss::Long),
                     BACK => tag.again(pool, desk::Miss::Lost),
                     reply => {
-                        assert!(tag.open(pool).part(&mut input, say[0].into()).is_ok());
+                        assert!(tag.open(pool).part(input, say[0].into()).is_ok());
                         tag.done(pool, reply);
                     }
                 }
@@ -114,7 +115,7 @@ where
             }
             assert!(input.is_empty());
         }
-        let wake = io.wake();
+        let wake = io.seen.wake();
         loop {
             if let Some(query) = self.long {
                 let mut order = self.tags.back().expect("a long question").open(pool);
@@ -122,7 +123,7 @@ where
                 let count = bytes.len();
                 if count != 0 {
                     let text = [&[query, count as u8], bytes].concat();
-                    io.space().put(&text).map_err(|_| desk::Miss::Long)?;
+                    io.out.space().put(&text).map_err(|_| desk::Miss::Long)?;
                     order.taken(count);
                 }
                 if !order.is_fin() {
@@ -136,7 +137,10 @@ where
             use dope_manifold::desk::Next;
             let pull = match next {
                 Next::Reset(pin) => {
-                    io.space().put(&[pin, MORE]).map_err(|_| desk::Miss::Long)?;
+                    io.out
+                        .space()
+                        .put(&[pin, MORE])
+                        .map_err(|_| desk::Miss::Long)?;
                     break;
                 }
                 Next::Query(pull) => pull,
@@ -150,11 +154,11 @@ where
             }
             let mut text = vec![*asked.query, asked.bytes.len() as u8];
             text.extend(asked.bytes);
-            io.space().put(&text).map_err(|_| desk::Miss::Long)?;
+            io.out.space().put(&text).map_err(|_| desk::Miss::Long)?;
             let (tag, _) = pull.mark(usize::MAX);
             self.tags.push_back(tag);
         }
-        Ok(io.rest())
+        Ok(Step::Rest.into())
     }
 }
 

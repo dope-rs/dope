@@ -8,9 +8,11 @@ mod mail;
 mod posts;
 mod rooms;
 mod state;
+mod wire;
 pub use bed::Bed;
 pub use posts::Posts;
 pub use rooms::Rooms;
+pub use wire::Wire;
 
 type Page<'d> = queue::Loan<'d, (), queue::Page<'d>>;
 
@@ -56,7 +58,7 @@ impl Packet<'_, '_> {
         input.take(count);
     }
 
-    pub fn lead<const H: usize>(&mut self, head: &[u8; H]) -> Result<(), ring::Full> {
+    pub fn lead<const H: usize>(&mut self, head: &[u8; H]) -> Result<(), queue::Full> {
         const {
             use dope_sys::ring::HEAD;
             assert!(H <= HEAD);
@@ -78,15 +80,15 @@ pub trait Courier<'d>: Sized {
         work: &mut Self::Work,
         host: &mut Self::Host,
         packet: &mut Packet<'_, 'd>,
-        io: &mut M,
+        wire: &mut Wire<'d, M>,
     ) -> Option<Way>;
 
     fn turn<M: Post<'d>>(
         &mut self,
         _: &mut Self::Work,
         _: &mut Self::Host,
-        _: &mut M,
-    ) -> Result<(), io::Stall<M::Brand>> {
+        _: &mut Wire<'d, M>,
+    ) -> Result<(), io::Step> {
         Ok(())
     }
 
@@ -97,12 +99,18 @@ pub trait Courier<'d>: Sized {
     fn refused(&mut self, _: &mut Self::Work, _: &mut Self::Host, _: Refused<'_>) {}
 }
 
-pub trait Post<'d>: io::Io<'d, Peer = addr::Internet> {
-    fn right(&mut self) -> Result<Right<Self::Brand>, io::Stall<Self::Brand>>;
-    fn back(&mut self, right: Right<Self::Brand>);
-    fn blank(&mut self) -> Result<Page<'d>, io::Stall<Self::Brand>>;
+/// the way out of a datagram socket
+pub trait Post<'d> {
+    /// brand of a running turn: its rights are good in no other
+    type Turn;
+
+    /// a place for one packet to `to`, sent when it is written; empty while no send is free
+    fn space(&mut self, to: addr::Internet) -> queue::Space<'_>;
+    fn right(&mut self) -> Result<Right<Self::Turn>, queue::Full>;
+    fn back(&mut self, right: Right<Self::Turn>);
+    fn blank(&mut self) -> Result<Page<'d>, queue::Full>;
     fn free(&mut self, page: Page<'d>);
-    fn send(&mut self, right: Right<Self::Brand>, page: Page<'d>, way: Way) -> Held;
+    fn send(&mut self, right: Right<Self::Turn>, page: Page<'d>, way: Way) -> Held;
     fn keep(&mut self, page: Page<'d>) -> Held;
     fn take(&mut self, held: Held) -> Result<Page<'d>, Held>;
     fn edit(&mut self, held: &Held) -> Option<&mut queue::Page<'d>>;

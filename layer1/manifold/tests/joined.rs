@@ -16,11 +16,10 @@ fn pieces() {
             whole.extend(vec![at as u8 + 128; size]);
             parts.push((head..head + size, head + size + tail));
         }
-        let (mut start, mut text, mut seen) = (0, io::Joined::default(), Vec::new());
+        let (mut start, mut text, mut seen) = (0_usize, io::Joined::default(), Vec::new());
         let size = wire.len();
         for (at, (part, all)) in parts.into_iter().enumerate() {
-            let place = start as usize;
-            let mut input = io::Input::new(&mut wire[place..], &mut start);
+            let mut input = io::Input::new(&mut wire[start..], start as u32);
             if part.is_empty() {
                 text.pass(all);
             } else {
@@ -36,9 +35,10 @@ fn pieces() {
                 text.close(&mut input);
                 assert_eq!(text.end(), text.len());
             }
+            start = input.at() as usize;
         }
-        assert_eq!(start as usize + text.end(), size, "{seed}");
-        seen.extend_from_slice(&wire[start as usize..][..text.len()]);
+        assert_eq!(start + text.end(), size, "{seed}");
+        seen.extend_from_slice(&wire[start..][..text.len()]);
         assert!(seen == whole, "{seed}");
     }
 }
@@ -46,9 +46,9 @@ fn pieces() {
 /// a single piece stays in place; of two the shorter moves
 #[test]
 fn moves() {
-    let (mut wire, mut start) = (*b"[a]<bcd><e>", 0);
+    let mut wire = *b"[a]<bcd><e>";
     let mut text = io::Joined::default();
-    let mut input = io::Input::new(&mut wire, &mut start);
+    let mut input = io::Input::new(&mut wire, 0);
     text.join(&mut input, 1..2, 3);
     assert_eq!((input.bytes(), text.end()), (&b"a]<bcd><e>"[..], 2));
     text.join(&mut input, 1..4, 5);
@@ -56,5 +56,5 @@ fn moves() {
     text.join(&mut input, 1..2, 3);
     assert_eq!((input.bytes(), text.end()), (&b"abcde<e>"[..], 8));
     text.leave(&mut input, 5);
-    assert_eq!((start, text.end()), (11, 0));
+    assert_eq!((input.at(), text.end()), (11, 0));
 }

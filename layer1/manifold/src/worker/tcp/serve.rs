@@ -63,47 +63,52 @@ impl<'d, S: dope::Service<Io = tcp::Listener<P>> + worker::Host, P: io::Pace> io
         }
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
-        io::Turn { host, mut io, .. }: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, Self::Error> {
+        io::Turn { host, io, .. }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, Self::Error> {
         use crate::{
-            io::{Stall, Why},
+            io::{Step, Tide},
             worker::tcp::{Reply, Sent},
         };
-        let (mut input, mut out) = io.split(());
-        let bytes = input.bytes();
+        let bytes = io.input.bytes();
         if bytes.is_empty() {
-            return Ok(if io.is_ended() { io.close() } else { io.rest() });
+            let step = if io.seen.ended {
+                Step::Close
+            } else {
+                Step::Rest
+            };
+            return Ok(step.into());
         }
         if bytes.len() == self.waits {
-            return Ok(io.read());
+            return Ok(Step::Read.into());
         }
-        if !out.is_sent() {
-            return Ok(io.again(Stall::new(Why::Room)));
+        if !matches!(io.out.tide(), Tide::Clear) {
+            return Ok(Step::Room.into());
         }
         let count = bytes.len();
-        let space = out.rest();
+        let mut space = io.out.space();
         let reply = Reply {
             input: bytes,
-            space,
+            space: space.lend().rest(),
         };
         let Sent(sent) = host.serve((bytes, reply))?;
         let (read, wrote) = (sent.input.len(), sent.space.len());
         if read == 0 {
             self.waits = count;
-            return Ok(io.read());
+            return Ok(Step::Read.into());
         }
         self.waits = 0;
-        if let Err(stall) = out.cut(wrote) {
-            return Ok(io.again(stall));
+        if space.cut(wrote).is_err() {
+            return Ok(io.out.tide().full().into());
         }
-        input.take(read).ok_or(tcp::Capacity::Input)?;
-        Ok(if input.is_empty() {
-            io.rest()
+        io.input.take(read).ok_or(tcp::Capacity::Input)?;
+        let step = if io.input.is_empty() {
+            Step::Rest
         } else {
-            io.again(Stall::new(Why::Spent))
-        })
+            Step::Spent
+        };
+        Ok(step.into())
     }
 
     fn end(self, _: &mut S, cause: io::Cause<Self::Error>) {

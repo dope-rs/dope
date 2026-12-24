@@ -1,6 +1,6 @@
 use crate::{
     conn::seat::{self, pick},
-    io,
+    io, keep,
 };
 use dope::timer;
 
@@ -10,6 +10,15 @@ pub(crate) struct Left<L> {
     /// output written while an earlier send is under way
     pub(crate) behind: Vec<u8>,
     pub(crate) tx: pick::Tx<L>,
+}
+
+/// its memory with nothing in it, so that the next row never sees what lay there
+pub(crate) struct Blank<L>(Box<Left<L>>);
+
+impl<L> Blank<L> {
+    pub(crate) fn begin(self) -> Box<Left<L>> {
+        self.0
+    }
 }
 
 impl<L> Default for Left<L> {
@@ -23,10 +32,17 @@ impl<L> Default for Left<L> {
 }
 
 impl<L> Left<L> {
-    fn is_empty(&self) -> bool {
-        matches!(self.tx, pick::Tx::None)
-            && self.came.rest.as_ref().is_empty()
-            && self.behind.is_empty()
+    /// whether nothing is there but unread input
+    fn is_bare(&self) -> bool {
+        matches!(self.tx, pick::Tx::None) && self.behind.is_empty()
+    }
+
+    pub(crate) fn blank(self: Box<Self>) -> Result<Blank<L>, Box<Self>> {
+        if self.is_bare() && self.came.rest.as_ref().is_empty() {
+            Ok(Blank(self))
+        } else {
+            Err(self)
+        }
     }
 }
 
@@ -60,14 +76,9 @@ impl<L> Busy<L> {
         self.left.is_none() && self.gone.is_none()
     }
 
-    pub(crate) fn left(&mut self) -> &mut Left<L> {
-        self.left.get_or_insert_default()
-    }
-
-    pub(crate) fn clear(&mut self) {
-        if self.left.as_ref().is_some_and(|left| left.is_empty()) {
-            self.left = None;
-        }
+    /// whether the message only waits for more input
+    pub(crate) fn is_bare(&self) -> bool {
+        self.gone.is_none() && !self.wait && self.left.as_ref().is_none_or(|left| left.is_bare())
     }
 
     /// unread input bytes
@@ -94,15 +105,14 @@ impl<L> seat::Guest<Busy<L>> {
     #[inline(always)]
     pub(crate) fn goes<'d, A: io::Pace, P: io::Protocol<'d, Load = L>>(
         &mut self,
-        said: &io::Said<io::Apart>,
+        keep::Said { pause, moved }: keep::Said,
         protocol: &P,
         now: timer::Tick,
     ) -> timer::Due {
-        let step = said.step();
-        self.own.step = step;
-        self.own.wait = step == io::Step::Wait && !protocol.is_duplex();
-        self.until = said.due();
-        self.message.turned::<A>(now, step, said.is_moved());
+        self.own.step = pause.step;
+        self.own.wait = pause.step == io::Step::Wait && !protocol.is_duplex();
+        self.until = pause.due;
+        self.message.turned::<A>(now, pause.step, moved);
         self.message.read
     }
 }

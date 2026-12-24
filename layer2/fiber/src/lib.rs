@@ -121,6 +121,27 @@ pub use dope_gen::fiber;
 /// }
 /// ```
 ///
+/// several resources are nested pairs, and so are their configurations
+///
+/// ```
+/// use dope::native::Engine;
+/// use dope_fiber::{Exit, Service as _, file::Files, resource::signal::Stop};
+///
+/// struct Pair;
+///
+/// #[dope_fiber::service]
+/// impl Pair {
+///     async fn serve(&mut self, stop: Stop, _large: Files<8, 65536>, _small: Files<1, 4096>) -> bool {
+///         stop.told().now_or_never().await.is_some()
+///     }
+/// }
+///
+/// fn main() -> Result<(), Exit> {
+///     assert!(!Pair.run::<Engine, (), 1>(((), ((), ())))?);
+///     Ok(())
+/// }
+/// ```
+///
 /// ```compile_fail
 /// struct Tick(u64);
 ///

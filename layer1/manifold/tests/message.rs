@@ -1,4 +1,4 @@
-use dope::{timer, wake};
+use dope::{queue, timer, wake};
 use dope_manifold::{io, keep};
 use dope_test::play;
 use std::ops;
@@ -30,7 +30,7 @@ impl<'d, const N: usize> io::Protocol<'d> for Head<N> {
     type Hold = ();
     type Work = keep::Plain<Option<timer::Tick>>;
     type Load = &'d [u8];
-    type Error = io::Why;
+    type Error = queue::Full;
     const RX: usize = 1000;
     const TX: usize = 1;
     const DUPLEX: bool = false;
@@ -40,27 +40,26 @@ impl<'d, const N: usize> io::Protocol<'d> for Head<N> {
         Self::default()
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
-        turn: dope_manifold::io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, Self::Error> {
+        io::Turn { io: wire, work, .. }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, Self::Error> {
         use std::mem::take;
-        let dope_manifold::io::Turn { mut io, work, .. } = turn;
         self.turns += 1;
         assert!(self.turns <= 1000, "{} turns", self.turns);
         let begun = work.keep().0.get_or_insert_with(|| {
             self.starts += 1;
-            io.now()
+            wire.seen.now
         });
         if take(&mut self.wait) {
-            return Ok(io.wait());
+            return Ok(io::Step::Wait.into());
         }
         if take(&mut self.push) {
-            io.space().put(b"!").map_err(|stall| stall.why())?;
-        } else if io.input().take(N).is_none() && self.read {
-            return Ok(io.read().by(begun.after(LIMIT)));
+            wire.out.space().put(b"!")?;
+        } else if wire.input.take(N).is_none() && self.read {
+            return Ok(io::Step::Read.by(begun.after(LIMIT)));
         }
-        Ok(io.rest().by(begun.after(LIMIT)))
+        Ok(io::Step::Rest.by(begun.after(LIMIT)))
     }
 
     fn late(&mut self, work: Option<&mut Self::Work>) -> ops::ControlFlow<()> {
@@ -90,14 +89,14 @@ fn parts(read: bool) {
             .run(&mut msg.1, &mut head, (&mut (), &mut ()), &mut wire.lend())
             .expect("part");
         assert_eq!(
-            said.step(),
+            said.pause.step,
             if i == 999 {
                 io::Step::Rest
             } else {
                 io::Step::Read
             }
         );
-        assert_eq!(said.due(), due);
+        assert_eq!(said.pause.due, due);
     }
     assert_eq!((head.turns, head.starts), (1000, 1));
 }
@@ -125,14 +124,14 @@ fn pipeline() {
         .0
         .run(&mut msg.1, &mut head, (&mut (), &mut ()), &mut wire.lend())
         .expect("four");
-    assert_eq!(said.step(), io::Step::Again(io::Why::Spent));
-    assert_eq!(said.due(), due);
+    assert_eq!(said.pause.step, io::Step::Spent);
+    assert_eq!(said.pause.due, due);
     assert_eq!((wire.input.taken, head.starts), (4, 4));
     let last = msg
         .0
         .run(&mut msg.1, &mut head, (&mut (), &mut ()), &mut wire.lend())
         .expect("last");
-    assert_eq!(last.step(), io::Step::Rest);
+    assert_eq!(last.pause.step, io::Step::Rest);
     assert_eq!((wire.input.taken, head.starts), (5, 5));
 }
 
@@ -147,7 +146,7 @@ fn forgot() {
         .0
         .run(&mut msg.1, &mut head, (&mut (), &mut ()), &mut wire.lend())
         .expect("pair");
-    assert_eq!(said.step(), io::Step::Rest);
+    assert_eq!(said.pause.step, io::Step::Rest);
     assert_eq!(head.starts, 2);
 }
 
@@ -167,7 +166,7 @@ fn ring(bytes: &[u8], step: io::Step, taken: u32) {
             .0
             .run(&mut msg.1, &mut head, (&mut (), &mut ()), &mut wire.lend())
             .expect("turn");
-        assert_eq!(said.step(), step);
+        assert_eq!(said.pause.step, step);
         rung(&mut msg.1, &mut ());
     }
     assert_eq!(wire.send(), b"!");
@@ -200,6 +199,6 @@ fn late() {
         .0
         .run(&mut msg.1, &mut head, (&mut (), &mut ()), &mut wire.lend())
         .expect("read");
-    assert_eq!(said.step(), io::Step::Read);
+    assert_eq!(said.pause.step, io::Step::Read);
     assert!(msg.0.late(&mut msg.1, &mut head).is_continue());
 }

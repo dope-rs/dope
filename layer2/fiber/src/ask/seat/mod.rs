@@ -8,7 +8,15 @@ pub(crate) mod here;
 pub(crate) mod owner;
 
 thread_local! {
-    static LEFT: pile::Pile<number::Number> = const { pile::Pile::new() };
+    static LEFT: pile::Pile<Left> = const { pile::Pile::new() };
+}
+
+/// what a drop leaves for the end of the poll
+#[derive(PartialEq)]
+enum Left {
+    Seat(number::Number),
+    /// the lane of a hold has something to look at
+    Wake(number::Number),
 }
 
 pub struct Seat<U> {
@@ -100,9 +108,16 @@ impl<U: desk::Pool> Seat<U> {
     }
 }
 
+impl<U> Seat<U> {
+    /// wakes the lane of its hold after this poll
+    pub(crate) fn wake(&self) {
+        LEFT.with(|left| left.push(Left::Wake(self.id)));
+    }
+}
+
 impl<U> Drop for Seat<U> {
     fn drop(&mut self) {
-        LEFT.with(|left| left.push(self.id));
+        LEFT.with(|left| left.push(Left::Seat(self.id)));
     }
 }
 
@@ -131,12 +146,16 @@ pub(crate) fn clear<'d, U: desk::Pool, I>(
         let mut left = left.all.borrow_mut();
         for (wait, plain) in places {
             let owner = &mut plain.0;
-            let mut gone = |id| {
-                let at = left.iter().position(|&left| Some(left) == id);
-                at.map(|at| left.swap_remove(at)).is_some()
+            let mut has = |what| {
+                let count = left.len();
+                left.retain(|left| *left != what);
+                left.len() != count
             };
-            let free = owner.holds.is_some() && gone(owner.holds);
-            if !(owner.asks.is_some() && gone(owner.asks)) && !free {
+            if owner.holds.is_some_and(|id| has(Left::Wake(id))) {
+                wait.wake(pool);
+            }
+            let free = owner.holds.is_some_and(|id| has(Left::Seat(id)));
+            if !owner.asks.is_some_and(|id| has(Left::Seat(id))) && !free {
                 continue;
             }
             owner.asks = None;

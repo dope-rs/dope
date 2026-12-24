@@ -1,11 +1,11 @@
 use crate::{common, lane};
-use dope_manifold::{desk, keep, post};
+use dope_manifold::{desk, io, keep, post};
 
 pub(super) type Host<'d> = common::Host<'d, 1>;
 
 pub(super) trait Check<'d> {
     type Work: keep::Keep<'d, Host<'d>>;
-    fn check(&self, work: &mut Self::Work, host: &mut Host<'d>, mail: &impl post::Post<'d>);
+    fn check(&self, work: &mut Self::Work, host: &mut Host<'d>, seen: &io::Seen<'_, 'd>);
 }
 
 pub(super) struct Rows<T>(pub(super) T);
@@ -22,7 +22,7 @@ impl<'d, T: Check<'d>> post::Courier<'d> for Rows<T> {
         _: &mut Self::Work,
         _: &mut Self::Host,
         _: &mut post::Packet<'_, 'd>,
-        _: &mut M,
+        _: &mut post::Wire<'d, M>,
     ) -> Option<post::Way> {
         panic!("unexpected packet")
     }
@@ -31,9 +31,9 @@ impl<'d, T: Check<'d>> post::Courier<'d> for Rows<T> {
         &mut self,
         work: &mut Self::Work,
         host: &mut Self::Host,
-        mail: &mut M,
-    ) -> common::Sent<'d, M> {
-        self.0.check(work, host, mail);
+        io: &mut post::Wire<'d, M>,
+    ) -> Result<(), io::Step> {
+        self.0.check(work, host, &(&io.pass).into());
         host.turns += 1;
         Ok(())
     }
@@ -56,7 +56,7 @@ struct Places;
 
 impl<'d> Check<'d> for Places {
     type Work = Peers<'d>;
-    fn check(&self, work: &mut Self::Work, host: &mut Host<'d>, _: &impl post::Post<'d>) {
+    fn check(&self, work: &mut Self::Work, host: &mut Host<'d>, _: &io::Seen<'_, 'd>) {
         use std::ptr::from_ref;
         let mut slots = [0; 4];
         for (at, address) in slots.iter_mut().enumerate() {
@@ -104,8 +104,8 @@ struct Woken;
 
 impl<'d> Check<'d> for Woken {
     type Work = Peers<'d>;
-    fn check(&self, work: &mut Self::Work, host: &mut Host<'d>, mail: &impl post::Post<'d>) {
-        let wake = mail.wake();
+    fn check(&self, work: &mut Self::Work, host: &mut Host<'d>, seen: &io::Seen<'_, 'd>) {
+        let wake = seen.wake();
         let rows: &[u32] = match host.turns {
             0 => {
                 for _ in 0..4 {
@@ -154,13 +154,13 @@ struct Wait<const READ: bool>;
 
 impl<'d, const READ: bool> Check<'d> for Wait<READ> {
     type Work = Peers<'d>;
-    fn check(&self, work: &mut Self::Work, host: &mut Host<'d>, mail: &impl post::Post<'d>) {
+    fn check(&self, work: &mut Self::Work, host: &mut Host<'d>, seen: &io::Seen<'_, 'd>) {
         use dope_manifold::desk::Look;
         let turn = host.turns;
         if turn == 0 {
             for query in *b"12" {
                 let member = work.open(host).expect("peer");
-                let wake = member.wake(mail.wake());
+                let wake = member.wake(seen.wake());
                 let (wait, value) = member.own;
                 value.0 = u32::from(query);
                 let Look::Idle(idle) = wait.look(&host.desk) else {
@@ -240,12 +240,12 @@ struct Wide;
 
 impl<'d> Check<'d> for Wide {
     type Work = keep::Table<keep::Plain<u64>, { 1 << 19 }>;
-    fn check(&self, work: &mut Self::Work, host: &mut Host<'d>, mail: &impl post::Post<'d>) {
+    fn check(&self, work: &mut Self::Work, host: &mut Host<'d>, seen: &io::Seen<'_, 'd>) {
         if work.count() == 0 {
             for _ in 0..10 {
                 work.open(host).expect("peer");
             }
-            work.at(9).expect("nine").wake(mail.wake()).wake();
+            work.at(9).expect("nine").wake(seen.wake()).wake();
         } else {
             assert_eq!(work.ready().expect("bell").row(), 9);
             assert!(work.ready().is_none());
@@ -275,9 +275,9 @@ struct Late;
 
 impl<'d> Check<'d> for Late {
     type Work = keep::Table<keep::Plain<u64>, 1000>;
-    fn check(&self, work: &mut Self::Work, host: &mut Host<'d>, mail: &impl post::Post<'d>) {
+    fn check(&self, work: &mut Self::Work, host: &mut Host<'d>, seen: &io::Seen<'_, 'd>) {
         use dope::timer::Span;
-        let start = mail.now();
+        let start = seen.now;
         for ms in [20, 10, 30] {
             work.open(host).expect("row").set(start.after(Span::ms(ms)));
         }

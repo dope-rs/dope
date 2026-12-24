@@ -41,14 +41,14 @@ where
     }
 
     /// stores the stream with the answer of its first turn
-    pub fn goes<A: io::Pace, B>(
+    pub fn goes<A: io::Pace>(
         self,
         own: X,
-        (said, now): (io::Said<B>, timer::Tick),
+        (said, now): (&keep::Said, timer::Tick),
     ) -> keep::Stream<'a, 'd, P, X> {
         let mut stream = self.stay(own);
         stream.live.marks.held |= 1 << stream.at;
-        stream.live.keep::<A, B>(&said, now);
+        stream.live.keep::<A>(said, now);
         stream
     }
 }

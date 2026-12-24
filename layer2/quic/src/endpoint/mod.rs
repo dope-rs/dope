@@ -173,15 +173,15 @@ impl<'d, A: app::App<'d>, const N: usize, const ROWS: u32> post::Courier<'d>
         work: &mut Self::Work,
         host: &mut A::Host,
         packet: &mut post::Packet<'_, 'd>,
-        io: &mut M,
+        wire: &mut post::Wire<'d, M>,
     ) -> Option<post::Way> {
-        self.land(host, io.now());
+        self.land(host, wire.pass.now);
         let own = self;
         let rows = rows::Rows {
             own,
             work,
             host,
-            io,
+            wire,
         };
         turn::Turn { rows }.packet(packet.from, packet.bytes());
         None
@@ -191,15 +191,15 @@ impl<'d, A: app::App<'d>, const N: usize, const ROWS: u32> post::Courier<'d>
         &mut self,
         work: &mut Self::Work,
         host: &mut A::Host,
-        io: &mut M,
-    ) -> Result<(), io::Stall<M::Brand>> {
-        self.land(host, io.now());
+        wire: &mut post::Wire<'d, M>,
+    ) -> Result<(), io::Step> {
+        self.land(host, wire.pass.now);
         let own = self;
         let rows = rows::Rows {
             own,
             work,
             host,
-            io,
+            wire,
         };
         turn::Turn { rows }.flush()
     }

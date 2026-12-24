@@ -1,6 +1,8 @@
 use crate::io;
 use dope_sys::kernel;
 
+pub(super) mod stay;
+
 /// what a completion means for its row
 pub enum Landed {
     Sent(Option<io::Step>, bool),
@@ -17,7 +19,7 @@ impl Landed {
     #[inline(always)]
     pub(super) fn sent(step: io::Step) -> Self {
         let answer = match step {
-            io::Step::Again(_) => None,
+            io::Step::Room | io::Step::Stuck | io::Step::Spent => None,
             _ => Some(step),
         };
         Self::Sent(answer, false)

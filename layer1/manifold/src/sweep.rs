@@ -25,6 +25,11 @@ impl<C: AsRef<[timer::Due]> + AsMut<[timer::Due]> + ?Sized> Sweep<C> {
         self.look
     }
 
+    /// asks for a walk in the next pass
+    pub(crate) const fn soon(&mut self) {
+        self.look = timer::Due::PAST;
+    }
+
     pub(crate) fn get(&self, row: usize) -> timer::Due {
         self.dues.as_ref()[row]
     }

@@ -13,14 +13,14 @@ impl fmt::Display for Name {
         match self {
             Self::Length(length) => {
                 use crate::name::MOST;
-                write!(f, "a name of {length} bytes, {MOST} is the most")
+                write!(f, "a name of {length} bytes, the limit is {MOST}")
             }
             Self::Label { at, length: 0 } => write!(f, "an empty part of a name at byte {at}"),
             Self::Label { at, length } => {
                 use crate::name::LABEL;
                 write!(
                     f,
-                    "a part of a name at byte {at} of {length} bytes, {LABEL} is the most"
+                    "a part of a name at byte {at} of {length} bytes, the limit is {LABEL}"
                 )
             }
             Self::Hyphen(at) => {
@@ -75,10 +75,10 @@ impl fmt::Display for Servers {
         match self {
             Self::Empty => f.write_str("there is no name server"),
             Self::Port(server) => write!(f, "the name server {server} has no port"),
-            Self::Repeat(server) => write!(f, "the name server {server} is there twice"),
+            Self::Repeat(server) => write!(f, "the name server {server} is given twice"),
             Self::More(server) => {
                 use crate::servers::MOST;
-                write!(f, "{MOST} name servers are the most, {server} is one more")
+                write!(f, "more than {MOST} name servers, {server} is one too many")
             }
             Self::Address { line, cause } => write!(f, "line {line}: {cause}"),
         }

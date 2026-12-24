@@ -1,5 +1,5 @@
 use crate::common;
-use dope::{random, timer, wake};
+use dope::{queue, random, timer, wake};
 use dope_manifold::{conn, desk, io, keep, worker};
 use dope_sys::ring;
 use dope_test::play;
@@ -49,7 +49,7 @@ struct App<'d> {
 
 #[derive(Default)]
 struct Trace {
-    ends: Vec<io::Cause<io::Why>>,
+    ends: Vec<io::Cause<queue::Full>>,
     errors: Vec<desk::Miss>,
     turns: [usize; 2],
     shops: usize,
@@ -90,7 +90,7 @@ impl<'d> io::Protocol<'d> for Shop {
     type Hold = ();
     type Work = Wait<'d>;
     type Load = &'d [u8];
-    type Error = io::Why;
+    type Error = queue::Full;
     const RX: usize = 512;
     const TX: usize = 4096;
     const DUPLEX: bool = false;
@@ -100,19 +100,22 @@ impl<'d> io::Protocol<'d> for Shop {
         Self
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
         io::Turn {
-            work, host, mut io, ..
-        }: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, io::Why> {
+            work,
+            host,
+            io: wire,
+            ..
+        }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, queue::Full> {
         host.trace.shops += 1;
-        let wake = io.wake();
-        let (mut input, mut space) = io.split(());
+        let wake = wire.seen.wake();
+        let (input, mut space) = (&mut wire.input, wire.out.space());
         match work.keep().look(&host.users) {
             desk::Look::Idle(idle) => {
                 let Some(end) = line(input.bytes()) else {
-                    return Ok(io.rest());
+                    return Ok(io::Step::Rest.into());
                 };
                 let id = str::from_utf8(&input.bytes()[..end])
                     .expect("number")
@@ -124,9 +127,9 @@ impl<'d> io::Protocol<'d> for Shop {
                     .expect("group");
                 idle.at(group).ask(&mut host.users, wake, id);
                 input.take(end + 1);
-                Ok(io.wait())
+                Ok(io::Step::Wait.into())
             }
-            desk::Look::Busy(_) => Ok(io.wait()),
+            desk::Look::Busy(_) => Ok(io::Step::Wait.into()),
             desk::Look::Done(answer, mut busy) => {
                 let head: &[u8] = match answer {
                     Ok(()) => b"= ",
@@ -139,7 +142,7 @@ impl<'d> io::Protocol<'d> for Shop {
                 let size = head.len() + bytes.len();
                 let out = match space.cut(size) {
                     Ok(out) => out,
-                    Err(stall) => return Ok(io.again(stall)),
+                    Err(queue::Full) => return Ok(wire.out.tide().full().into()),
                 };
                 host.trace
                     .pages
@@ -147,7 +150,7 @@ impl<'d> io::Protocol<'d> for Shop {
                 let (prefix, body) = out.split_at_mut(head.len());
                 prefix.copy_from_slice(head);
                 body.copy_from_slice(busy.take(bytes.len()));
-                Ok(io.rest())
+                Ok(io::Step::Rest.into())
             }
         }
     }
@@ -160,7 +163,7 @@ impl<'d> io::Protocol<'d> for Pair {
     type Hold = ();
     type Work = [Wait<'d>; 2];
     type Load = &'d [u8];
-    type Error = io::Why;
+    type Error = queue::Full;
     const RX: usize = 32;
     const TX: usize = 512;
     const DUPLEX: bool = false;
@@ -170,35 +173,38 @@ impl<'d> io::Protocol<'d> for Pair {
         Self
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
         io::Turn {
-            work, host, mut io, ..
-        }: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, io::Why> {
+            work,
+            host,
+            io: wire,
+            ..
+        }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, queue::Full> {
         use dope_manifold::desk::Pool as _;
         let [a, b] = work.keep();
-        let wake = io.wake();
-        let (mut input, mut space) = io.split(());
+        let wake = wire.seen.wake();
+        let (input, mut space) = (&mut wire.input, wire.out.space());
         match (a.look(&host.users), b.look(&host.users)) {
             (desk::Look::Idle(a), desk::Look::Idle(b)) => {
                 if input.take(1).is_none() {
-                    return Ok(io.rest());
+                    return Ok(io::Step::Rest.into());
                 }
-                space.fits(Pool::<0>::MOST * 2).map_err(|s| s.why())?;
+                assert!(space.spare() >= 2 * Pool::<0>::MOST as usize);
                 a.ask(&mut host.users, wake, 1);
                 b.ask(&mut host.users, wake, 2);
             }
             (desk::Look::Done(one, mut a), desk::Look::Done(other, mut b)) => {
                 assert_eq!((one, other), (&Ok(()), &Ok(())));
                 for busy in [&mut a, &mut b] {
-                    space.put(busy.take(96)).map_err(|s| s.why())?;
+                    space.put(busy.take(96))?;
                 }
-                return Ok(io.rest());
+                return Ok(io::Step::Rest.into());
             }
             _ => {}
         }
-        Ok(io.wait())
+        Ok(io::Step::Wait.into())
     }
 }
 
@@ -215,7 +221,7 @@ where
     type Hold = desk::Lane<'d, Pool<N>>;
     type Work = desk::Wait<'d, Pool<1>>;
     type Load = &'d [u8];
-    type Error = io::Why;
+    type Error = queue::Full;
     const RX: usize = 512;
     const TX: usize = 512;
     const DUPLEX: bool = true;
@@ -232,26 +238,26 @@ where
         }
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
         io::Turn {
             hold,
             host,
             work,
-            mut io,
-        }: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, io::Why> {
+            io: wire,
+        }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, queue::Full> {
         use dope_manifold::desk::{Lend, Next};
         host.trace.turns[N] += 1;
-        let wake = io.wake();
+        let wake = wire.seen.wake();
         if self.fresh {
             self.fresh = false;
             host.live[N] = Some(wake);
-            io.space().put(b"hunter2").map_err(|s| s.why())?;
+            wire.out.space().put(b"hunter2")?;
         }
         let half = host.half;
         let pool = <App as Lend<Pool<N>>>::desk(host);
-        let mut input = io.input();
+        let input = &mut wire.input;
         while !input.is_empty() {
             let size = match line(input.bytes()) {
                 Some(end) => end + 1,
@@ -260,13 +266,13 @@ where
             };
             let first = input.bytes()[0];
             if first == b'!' {
-                return Err(Self::Error::Never);
+                return Err(queue::Full);
             }
             if first == b'~' {
                 host.live[N] = None;
                 input.take(size);
-                io.space().put(b"quit").map_err(|s| s.why())?;
-                return Ok(io.close());
+                wire.out.space().put(b"quit")?;
+                return Ok(io::Step::Close.into());
             }
             let last = first == b'>';
             let tag = if last {
@@ -275,8 +281,8 @@ where
                 self.tags.front()
             }
             .expect("order");
-            if tag.open(pool).part(&mut input, size).is_err() {
-                return Ok(io.wait());
+            if tag.open(pool).part(input, size).is_err() {
+                return Ok(io::Step::Wait.into());
             }
             if first != b'+' {
                 let tag = if last {
@@ -291,9 +297,7 @@ where
         while let Some(Next::Query(pull)) = hold.pull(pool, wake) {
             let (tag, query) = pull.mark(usize::MAX);
             self.tags.push_back(tag);
-            io.space()
-                .put(format!("{query}\n").as_bytes())
-                .map_err(|s| s.why())?;
+            wire.out.space().put(format!("{query}\n").as_bytes())?;
             asked = true;
         }
         if N == 0 && host.chain && asked {
@@ -301,16 +305,16 @@ where
                 panic!("already asked")
             };
             idle.ask(&mut host.posts, wake, 5);
-            return Ok(io.read());
+            return Ok(io::Step::Read.into());
         }
-        Ok(if io.input().is_empty() {
-            io.rest()
+        Ok(if wire.input.is_empty() {
+            io::Step::Rest.into()
         } else {
-            io.read()
+            io::Step::Read.into()
         })
     }
 
-    fn end(self, host: &mut Self::Host, cause: io::Cause<io::Why>) {
+    fn end(self, host: &mut Self::Host, cause: io::Cause<queue::Full>) {
         host.live[N] = None;
         host.trace.ends.push(cause);
     }
@@ -320,7 +324,7 @@ impl<'d, const N: usize> desk::Carry<'d, Pool<N>> for Link<'d, N>
 where
     App<'d>: desk::Lend<'d, Pool<N>>,
 {
-    fn blame(cause: io::Cause<&io::Why>) -> desk::Miss {
+    fn blame(cause: io::Cause<&queue::Full>) -> desk::Miss {
         match cause {
             io::Cause::Native(code) => desk::Miss::Refused(code),
             _ => desk::Miss::Lost,

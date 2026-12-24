@@ -69,7 +69,7 @@ fn words() {
         (
             EINVAL,
             ring::Refuse::Old,
-            "Linux 6.18 or newer is needed, this is ",
+            "Linux 6.17 or newer is needed, this is ",
         ),
         (
             EMFILE,

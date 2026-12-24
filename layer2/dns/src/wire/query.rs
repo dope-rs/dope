@@ -1,5 +1,5 @@
 use crate::wire;
-use dope_manifold::io;
+use dope::queue;
 
 pub(super) fn body(question: &wire::Question) -> (impl Iterator<Item = (u8, &[u8])>, [u8; 5]) {
     let name = question.name.as_str().as_bytes();
@@ -7,11 +7,11 @@ pub(super) fn body(question: &wire::Question) -> (impl Iterator<Item = (u8, &[u8
     (labels, [0, 0, question.kind as u8, 0, 1])
 }
 
-pub(crate) fn write<B>(
+pub(crate) fn write(
     question: &wire::Question,
     tag: u8,
-    space: &mut io::Space<'_, B>,
-) -> Result<(), io::Stall<B>> {
+    space: &mut queue::Space<'_>,
+) -> Result<(), queue::Full> {
     use crate::wire::HEAD;
     let len = HEAD + question.name.as_str().len() + 2 + 4;
     let out = space.cut(2 + len)?;

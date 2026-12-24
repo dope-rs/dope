@@ -3,11 +3,13 @@ use dope_sys::{kernel, ring};
 use o3::data::bytes::write;
 use std::{marker, mem, num, ops, ptr, slice};
 
+mod full;
 mod halves;
 mod mails;
 mod pool;
 pub(super) mod table;
 
+pub use full::Full;
 pub use halves::{Half, Recv, Send};
 pub use mails::{Inbox, Packet, Step, Torn};
 pub use pool::Pool;
@@ -227,15 +229,15 @@ impl Page<'_> {
         halves::Side::whole(self).space()
     }
 
-    pub fn push(&mut self, bytes: &[u8]) -> Result<(), ring::Full> {
+    pub fn push(&mut self, bytes: &[u8]) -> Result<(), queue::Full> {
         self.space().cut(bytes.len())?.copy_from_slice(bytes);
         Ok(())
     }
 
     #[inline]
-    pub fn prepend(&mut self, bytes: &[u8]) -> Result<(), ring::Full> {
+    pub fn prepend(&mut self, bytes: &[u8]) -> Result<(), queue::Full> {
         let end = self.start as usize;
-        let first = end.checked_sub(bytes.len()).ok_or(ring::Full)?;
+        let first = end.checked_sub(bytes.len()).ok_or(queue::Full)?;
         self.get_mut()[first..end].copy_from_slice(bytes);
         self.start = first as u32;
         Ok(())
@@ -342,14 +344,45 @@ impl<'a> Space<'a> {
 
     /// takes the next `count` bytes and counts them as written
     #[inline]
-    pub const fn cut(&mut self, count: usize) -> Result<&'a mut [u8], ring::Full> {
+    pub const fn cut(&mut self, count: usize) -> Result<&'a mut [u8], queue::Full> {
         if count > self.spare() {
-            return Err(ring::Full);
+            return Err(queue::Full);
         }
         let at = *self.end as usize;
         *self.end += count as u32;
         // SAFETY: these bytes were free, and the end now lies behind them
         Ok(unsafe { slice::from_raw_parts_mut(self.place.add(at).as_ptr(), count) })
+    }
+
+    /// all of `bytes`, or none
+    #[inline(always)]
+    pub fn put(&mut self, bytes: &[u8]) -> Result<(), queue::Full> {
+        self.cut(bytes.len())?.copy_from_slice(bytes);
+        Ok(())
+    }
+
+    /// as much of `bytes` as fits, and how much that was
+    #[inline(always)]
+    pub fn pour(&mut self, bytes: &[u8]) -> usize {
+        let count = self.spare().min(bytes.len());
+        match self.put(&bytes[..count]) {
+            Ok(()) => count,
+            Err(queue::Full) => 0,
+        }
+    }
+
+    /// `HEAD` bytes, and behind them at least one and at most `most`
+    #[inline]
+    pub fn frame<const HEAD: usize>(
+        mut self,
+        most: usize,
+    ) -> Result<(&'a mut [u8; HEAD], &'a mut [u8]), queue::Full> {
+        let count = self.spare().saturating_sub(HEAD).min(most);
+        if count == 0 {
+            return Err(queue::Full);
+        }
+        let place = self.cut(HEAD + count)?;
+        place.split_first_chunk_mut().ok_or(queue::Full)
     }
 
     /// all free bytes, not counted as written

@@ -2,6 +2,7 @@ use crate::{
     lanes::{self, ask},
     wrap::layers,
 };
+use dope::queue;
 use dope_manifold::io;
 use dope_test::play;
 
@@ -63,10 +64,7 @@ fn gone() {
         t.enter();
         assert!(!t.net.is_told());
         ask::pass(t, 0);
-        assert_eq!(
-            t.work.host.trace.ends,
-            [io::Cause::Protocol(io::Why::Never)]
-        );
+        assert_eq!(t.work.host.trace.ends, [io::Cause::Protocol(queue::Full)]);
         assert_eq!(ask::send(t, lanes::CLIENT + 1), b"\x01\x06= two\n");
         assert!(!t.net.at(lanes::CLIENT).is_flying(play::What::Send));
         ask::connect(t);
@@ -83,7 +81,7 @@ impl<'d> io::Protocol<'d> for Leave {
     type Hold = ();
     type Work = lanes::Wait<'d>;
     type Load = &'d [u8];
-    type Error = io::Why;
+    type Error = queue::Full;
     const RX: usize = 512;
     const TX: usize = 4096;
     const DUPLEX: bool = true;
@@ -93,32 +91,35 @@ impl<'d> io::Protocol<'d> for Leave {
         Self
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
         io::Turn {
-            work, host, mut io, ..
-        }: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, io::Why> {
-        use dope_manifold::desk::Look;
-        let wake = io.wake();
-        let (mut input, mut space) = io.split(());
+            work,
+            host,
+            io: wire,
+            ..
+        }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, queue::Full> {
+        use dope_manifold::{desk::Look, io::Step};
+        let wake = wire.seen.wake();
+        let (input, mut space) = (&mut wire.input, wire.out.space());
         match work.keep().look(&host.users) {
             Look::Idle(idle) => {
                 if input.take(2).is_none() {
-                    return Ok(io.rest());
+                    return Ok(Step::Rest.into());
                 }
                 idle.ask(&mut host.users, wake, 1);
-                Ok(io.read())
+                Ok(Step::Read.into())
             }
-            Look::Busy(_) if input.is_empty() => Ok(io.read()),
+            Look::Busy(_) if input.is_empty() => Ok(Step::Read.into()),
             Look::Busy(_) => {
                 input.take(1);
-                space.put(b"bye").map_err(|s| s.why())?;
-                Ok(io.close())
+                space.put(b"bye")?;
+                Ok(Step::Close.into())
             }
             Look::Done(_, mut busy) => {
-                space.put(busy.take(usize::MAX)).map_err(|s| s.why())?;
-                Ok(io.rest())
+                space.put(busy.take(usize::MAX))?;
+                Ok(Step::Rest.into())
             }
         }
     }

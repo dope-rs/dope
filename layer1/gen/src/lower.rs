@@ -196,6 +196,24 @@ impl Lower<'_> {
 impl visit_mut::VisitMut for Lower<'_> {
     fn visit_attributes_mut(&mut self, _: &mut Vec<syn::Attribute>) {}
 
+    fn visit_block_mut(&mut self, block: &mut syn::Block) {
+        use syn::visit_mut::visit_block_mut;
+        if let Some(last) = block.stmts.last_mut()
+            && let syn::Stmt::Macro(value) = last
+            && value.semi_token.is_none()
+            && self.matches(&value.mac.path)
+        {
+            *last = syn::Stmt::Expr(
+                syn::Expr::Macro(syn::ExprMacro {
+                    attrs: mem::take(&mut value.attrs),
+                    mac: value.mac.clone(),
+                }),
+                None,
+            );
+        }
+        visit_block_mut(self, block);
+    }
+
     fn visit_stmt_mut(&mut self, stmt: &mut syn::Stmt) {
         if self.error.is_some() || matches!(stmt, syn::Stmt::Item(_)) {
             return;

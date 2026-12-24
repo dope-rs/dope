@@ -48,7 +48,7 @@ where
             own,
             work,
             host,
-            io,
+            wire,
         } = &mut self.rows;
         let Some(at) = own.all.names.own(id) else {
             let head = packet::Head::Short { id };
@@ -58,7 +58,7 @@ where
         let Some(mut member) = work.at(at) else {
             return;
         };
-        let wake = member.wake(io.wake());
+        let wake = member.wake(wire.wake());
         let (keep::Plain(Some(peer)), streams) = &mut *member.own else {
             return;
         };
@@ -83,7 +83,7 @@ where
                         own: ours,
                         all: &mut own.all,
                         host,
-                        io: *io,
+                        wire: *wire,
                     },
                     table: &mut peer.table,
                     streams,
@@ -126,7 +126,7 @@ where
                 own,
                 work,
                 host,
-                io,
+                wire,
             } = &mut self.rows;
             let Some(mut member) = work.at(at) else {
                 return;
@@ -146,7 +146,7 @@ where
                         link: peer,
                         all: &mut own.all,
                         host,
-                        io: *io,
+                        wire: *wire,
                     };
                     got = hear(&mut hands, &head, this);
                 }
@@ -189,9 +189,11 @@ where
             self.rows.over(row, app::Closed::Reset);
             return None;
         }
-        let rows::Rows { own, host, io, .. } = &mut self.rows;
+        let rows::Rows {
+            own, host, wire, ..
+        } = &mut self.rows;
         let door = own.door.as_mut();
-        let answer = door.and_then(|door| door.knock(head, bytes, &path, &mut own.all, *io));
+        let answer = door.and_then(|door| door.knock(head, bytes, &path, &mut own.all, wire));
         if let Some(Answer::Guest(guest)) = &answer {
             return self.rows.accept(guest, path);
         }
@@ -212,14 +214,13 @@ where
         peer.own.net.ids.peer.is_reset(token).then_some(at)
     }
 
-    pub(super) fn flush(&mut self) -> Result<(), io::Stall<I::Brand>> {
-        use dope_manifold::io::Why;
+    pub(super) fn flush(&mut self) -> Result<(), io::Step> {
         let rows = &mut self.rows;
-        let now = rows.io.now();
+        let now = rows.wire.pass.now;
         rows.own.cut = false;
         rows.own.all.resets = 0;
         if rows.own.all.pages.spare.is_none() {
-            rows.own.all.pages.spare = rows.io.blank().ok();
+            rows.own.all.pages.spare = rows.wire.out.blank().ok();
         }
         rows.expire();
         while rows.own.dials.due.is_past(now) {
@@ -243,27 +244,27 @@ where
                 Some(Visit::Fine) => {}
                 Some(Visit::Over(at, why)) => self.rows.over(at, why),
                 Some(Visit::Full) => {
-                    why = Some(Why::Room);
+                    why = Some(io::Step::Room);
                     break;
                 }
                 None => break,
             }
         }
-        if self.rows.io.left() == 0 {
+        if self.rows.wire.out.left() == 0 {
             self.rows.thin();
         }
         self.wake();
         let all = &self.rows.own.all;
         if why.is_none() && (self.rows.work.waits() != 0 || !all.knocks.is_empty()) {
-            why = Some(Why::Spent);
+            why = Some(io::Step::Spent);
         } else if !all.pages.line.is_empty() {
-            why = Some(Why::Room);
+            why = Some(io::Step::Room);
         }
-        why.map_or(Ok(()), |why| Err(io::Stall::new(why)))
+        why.map_or(Ok(()), Err)
     }
 
     fn dry(&mut self) -> Option<u32> {
-        if self.rows.io.left() == 0 {
+        if self.rows.wire.out.left() == 0 {
             return None;
         }
         let all = &mut self.rows.own.all;
@@ -289,13 +290,13 @@ where
             own,
             work,
             host,
-            io,
+            wire,
         } = &mut self.rows;
         let mut member = match first {
             Some(at) => work.at(at)?,
             None => work.ready()?,
         };
-        let wake = member.wake(io.wake());
+        let wake = member.wake(wire.wake());
         let (keep::Plain(peer), streams) = &mut *member.own;
         let peer = peer.as_mut()?;
         let next = if let link::Stage::Open(open) = &mut peer.stage {
@@ -308,7 +309,7 @@ where
                     own: &mut peer.own,
                     all,
                     host,
-                    io: *io,
+                    wire: *wire,
                 },
                 table: &mut peer.table,
                 streams,
@@ -322,7 +323,7 @@ where
                 link: peer,
                 all: &mut own.all,
                 host,
-                io: *io,
+                wire: *wire,
             };
             match &hands.link.stage {
                 link::Stage::Shakes(_) => shakes(&mut hands).map_err(app::Closed::from),
@@ -334,7 +335,7 @@ where
             Err(why) => return Some(Visit::Over(member.row(), why)),
         };
         member.set(next.due);
-        let is_full = next.dry && io.left() != 0;
+        let is_full = next.dry && wire.out.left() != 0;
         if next.more || is_full {
             member.call();
         }
@@ -353,7 +354,7 @@ where
             own,
             work,
             host,
-            io,
+            wire,
         } = &mut self.rows;
         while let Some(at) = own.all.knocks.last(&mut own.all.links) {
             use crate::endpoint::link::long::shake;
@@ -370,7 +371,7 @@ where
                 link: peer,
                 all: &mut own.all,
                 host,
-                io: *io,
+                wire: *wire,
             };
             let door = own.door.as_ref().map(|door| &door.tls);
             match shake(&mut hands, door) {

@@ -178,14 +178,15 @@ impl dope_fiber::Op for Copy<'_> {
                 return task::Poll::Pending;
             }
             let n = self.0.min(io.input.bytes().len());
-            let n = match io.space.left() {
+            let n = match io.space.spare() {
                 0 => n,
                 left => n.min(left),
             };
-            if let Err(stall) = io.space.put(&io.input.bytes()[..n]) {
-                assert_eq!(stall.why(), dope_manifold::io::Why::Room);
+            if io.space.put(&io.input.bytes()[..n]).is_err() {
+                use dope_manifold::io::Tide;
+                assert!(matches!(io.tide(), Tide::Busy));
                 self.1.stuck.set(true);
-                io.stall(stall);
+                io.full();
                 return task::Poll::Pending;
             }
             io.input.take(n).expect("copied");
@@ -321,7 +322,7 @@ impl<'d> place::Show<Body<'d>> for Show {
             Text::Own(text) => text,
             Text::Lent(bytes) => *bytes,
         };
-        let at = bytes.len().min(turn.io.space.left());
+        let at = bytes.len().min(turn.io.space.spare());
         assert!(turn.io.space.put(&bytes[..at]).is_ok());
         match text {
             Text::Own(text) => Tail { text, at },
@@ -366,20 +367,18 @@ impl<'d> io::Protocol<'d> for Talk {
         Self::default()
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
-        io::Turn {
-            host, work, mut io, ..
-        }: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, ()> {
-        use dope_manifold::io::Stall;
+        io::Turn { host, work, io, .. }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, ()> {
+        use dope_manifold::io::Step;
         host.turns += 1;
         let (job, asks) = work.keep();
         let mut job = job.pin();
         if matches!(*job, Job::Blank) {
-            let mut input = io.input();
+            let input = &mut io.input;
             let Some(n) = self.line.find(input.bytes()) else {
-                return Ok(io.read());
+                return Ok(Step::Read.into());
             };
             let (act, size) = Act::read(input.take(n).expect("line"));
             self.looks = act == Act::Nap;
@@ -396,19 +395,24 @@ impl<'d> io::Protocol<'d> for Talk {
         match job.as_mut().project() {
             State::Blank => panic!("missing job"),
             State::Runs(cell) => {
-                use dope_fiber::{Gated, ask::Asks};
+                use dope_fiber::{Gated, Lent, ask::Asks};
                 use dope_manifold::{
                     desk::{Lend, Look},
                     keep::Use,
                 };
                 let table = <[Place<'d>; 1]>::table(host);
                 let mut used = Use::Live;
-                let mut turn = dope_fiber::Turn::on(&mut io, host.gate(), &table, asks, &mut used);
+                let time = (io.seen.now, io.seen.wake());
+                let lent = Lent::on(io);
+                let mut turn =
+                    dope_fiber::Turn::new(time, lent, host.gate(), (&table, asks), &mut used);
                 let poll = cell.poll(&mut turn, Show);
                 if self.looks {
                     turn.io.read();
                 }
+                let took = turn.io.input.at();
                 let rest = turn.rest();
+                io.input.take((took - io.input.at()) as usize);
                 self.due = !rest.due.is_none();
                 asks.back(host);
                 let [(wait, _)] = asks;
@@ -422,24 +426,20 @@ impl<'d> io::Protocol<'d> for Talk {
                     host.asks += 1;
                 }
                 let task::Poll::Ready(tail) = poll else {
-                    return Ok(rest.answer(io));
+                    return Ok(rest);
                 };
                 if tail.at == tail.text.len() {
-                    return Ok(io.rest());
+                    return Ok(Step::Rest.into());
                 }
                 job.set(Job::Sends(tail));
             }
             State::Sends(tail) => {
-                match io.pour((), &tail.text[tail.at..]) {
-                    Ok(n) => tail.at += n,
-                    Err(stall) => return Ok(io.again(stall)),
-                }
-                if tail.at == tail.text.len() {
-                    return Ok(io.rest());
-                }
+                let text = dope_manifold::io::Text::Bytes(&tail.text, &mut tail.at);
+                let sent = io.out.send(text);
+                return Ok(sent.err().unwrap_or(Step::Rest).into());
             }
         }
-        Ok(io.again(Stall::new(dope_manifold::io::Why::Room)))
+        Ok(Step::Room.into())
     }
 
     fn late(&mut self, work: Option<&mut Self::Work>) -> ops::ControlFlow<()> {

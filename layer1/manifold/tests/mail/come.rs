@@ -13,7 +13,7 @@ impl<const HEAD: bool> turn::Mail for Forward<HEAD> {
     ) -> Option<u32> {
         seen.push(packet.bytes().as_ptr().addr());
         if HEAD {
-            use dope_sys::ring::Full;
+            use dope::queue::Full;
             packet.skip(1);
             packet.lead(&[7; 44]).expect("reserved head");
             assert_eq!(packet.lead(&[0; 2]), Err(Full));
@@ -129,13 +129,8 @@ impl<const TX: usize> turn::Mail for Echo<TX> {
         let to = packet.from;
         let bytes = packet.bytes();
         seen.push(bytes.len());
-        let put = mail.split(to).1.put(bytes);
-        if bytes.len() > TX {
-            use dope_manifold::io::Why;
-            assert!(put.is_err_and(|e| e.why() == Why::Never));
-        } else {
-            assert!(put.is_ok());
-        }
+        let put = mail.space(to).put(bytes);
+        assert_eq!(put.is_ok(), bytes.len() <= TX);
         None
     }
 }
@@ -164,6 +159,7 @@ fn never() {
 fn cut() {
     common::mail(Echo::<1400>, 16, |t| {
         use dope::timer::Span;
+        use dope_test::Told;
         use libc::EINVAL;
         for _ in 0..33 {
             let mail = t.net.mail(1);
@@ -179,8 +175,25 @@ fn cut() {
         assert_eq!(t.pass(), Span::ms(10));
         assert!(!t.net.at(1).is_flying(play::What::Listen));
         assert!(t.work.host.seen.is_empty());
+        let said = Told::said();
+        let deaf = "warn UDP: nothing can be received: ";
+        assert!(
+            matches!(&said[..], [one] if one.starts_with(deaf)),
+            "{said:?}"
+        );
         t.time(10);
         t.pass();
+        t.net.at(1).fail(play::What::Listen, EINVAL);
+        t.work.bell.wake(0).wake();
+        t.pass();
+        t.time(20);
+        t.pass();
         assert!(t.net.at(1).is_flying(play::What::Listen));
+        assert_eq!(Told::said(), [""; 0], "one outage, one line");
+        t.time(30);
+        t.pass();
+        assert_eq!(Told::said(), ["info UDP: receiving again"]);
+        t.pass();
+        assert_eq!(Told::said(), [""; 0]);
     });
 }

@@ -42,7 +42,7 @@ fn least() {
 }
 
 fn left() -> Option<usize> {
-    dope_fiber::Turn::space(|space| space.left())
+    dope_fiber::Turn::space(|space| space.spare())
 }
 
 #[test]

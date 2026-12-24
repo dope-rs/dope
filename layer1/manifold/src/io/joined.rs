@@ -6,9 +6,9 @@ use std::{mem, ops};
 /// ```
 /// use dope_manifold::io::{Input, Joined};
 ///
-/// let (mut bytes, mut start) = (*b"<one><two>..", 0);
+/// let mut bytes = *b"<one><two>..";
 /// let mut text = Joined::default();
-/// let mut input = Input::new(&mut bytes, &mut start);
+/// let mut input = Input::new(&mut bytes, 0);
 /// text.join(&mut input, 1..4, 5);
 /// text.join(&mut input, 1..4, 5);
 /// assert_eq!(&input.bytes()[..text.len()], b"onetwo");
@@ -60,6 +60,13 @@ impl Joined {
             input.take(start);
         }
         self.len += count;
+    }
+
+    /// appends `text`, copied out of the next frame of `size` bytes; it takes the place of that frame
+    pub fn lay(&mut self, input: &mut io::Input<'_>, text: &[u8], size: usize) {
+        input.get_mut()[self.len..][..text.len()].copy_from_slice(text);
+        self.len += text.len();
+        self.gap += size - text.len();
     }
 
     /// drops the first `count` bytes of the text

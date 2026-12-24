@@ -3,7 +3,7 @@ use crate::{
     endpoint::{self, net},
     stream,
 };
-use dope::{timer, wake};
+use dope::{queue, timer, wake};
 use dope_manifold::{io, keep, post};
 use dope_sys::socket::addr;
 use std::{ops, time};
@@ -76,7 +76,7 @@ pub trait App<'d>:
         &mut self,
         _: &mut Self::Host,
         _: &mut Conn<'_, 'd, Self, I>,
-    ) -> Result<timer::Due, io::Stall<I::Brand>> {
+    ) -> Result<timer::Due, io::Step> {
         Ok(timer::Due::NONE)
     }
 
@@ -217,8 +217,8 @@ pub struct Conn<'a, 'd, A: App<'d>, I> {
 }
 
 impl<'d, A: App<'d>, I: post::Post<'d>> Conn<'_, 'd, A, I> {
-    pub fn now(&self) -> timer::Tick {
-        self.out.io.now()
+    pub const fn now(&self) -> timer::Tick {
+        self.out.now
     }
 
     /// wakes the connection for another turn
@@ -281,20 +281,16 @@ impl<'d, A: App<'d>, I: post::Post<'d>> Conn<'_, 'd, A, I> {
         self.out.net.room()
     }
 
-    /// space for a datagram; the bytes written are sent
-    pub fn datagram(
-        &mut self,
-        size: usize,
-    ) -> Result<io::Space<'_, I::Brand>, io::Stall<I::Brand>> {
-        use dope_manifold::io::Why;
+    /// space for a datagram, `Stuck` if it is too large for this path; the bytes written are sent
+    pub fn datagram(&mut self, size: usize) -> Result<queue::Space<'_>, io::Step> {
         if size > self.room() {
-            return Err(io::Stall::new(Why::Never));
+            return Err(io::Step::Stuck);
         }
         match self.out.datagram(size) {
             Ok(space) => Ok(space),
             Err(stop) => {
                 self.stop = Err(stop);
-                Err(io::Stall::new(Why::Room))
+                Err(io::Step::Room)
             }
         }
     }

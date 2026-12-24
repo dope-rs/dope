@@ -1,4 +1,5 @@
 use crate::{accept, common};
+use dope::queue;
 use dope_manifold::{conn, io};
 use dope_sys::ring;
 use dope_test::play;
@@ -24,7 +25,7 @@ impl<'d> io::Protocol<'d> for Peer {
     type Hold = ();
     type Work = ();
     type Load = &'d [u8];
-    type Error = io::Why;
+    type Error = queue::Full;
     const RX: usize = 1024;
     const TX: usize = 1024;
     const DUPLEX: bool = false;
@@ -43,37 +44,38 @@ impl<'d> io::Protocol<'d> for Peer {
         }
     }
 
-    fn end(self, host: &mut Self::Host, cause: io::Cause<io::Why>) {
+    fn end(self, host: &mut Self::Host, cause: io::Cause<queue::Full>) {
         host.ends.push((0, cause));
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
-        io::Turn { mut io, host, .. }: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, io::Why> {
+        io::Turn { io: wire, host, .. }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, queue::Full> {
+        use dope_manifold::io::Step;
         if self.owes {
-            return Ok(io.close());
+            return Ok(Step::Close.into());
         }
-        let wake = io.wake();
-        let (mut input, mut out) = io.split(());
+        let wake = wire.seen.wake();
+        let (input, mut out) = (&mut wire.input, wire.out.space());
         let bytes = input.bytes();
         if bytes == b"?" {
-            return Ok(io.read());
+            return Ok(Step::Read.into());
         }
         let bytes = input.take(bytes.len()).expect("input");
         match &*bytes {
-            b"w" => return Ok(io.wait()),
+            b"w" => return Ok(Step::Wait.into()),
             b"o" => {
                 self.owes = true;
                 host.wake = Some(wake);
-                return Ok(io.wait());
+                return Ok(Step::Wait.into());
             }
             // taken, and more must follow
-            [b'k', ..] => return Ok(io.read()),
+            [b'k', ..] => return Ok(Step::Read.into()),
             _ => {}
         }
-        out.put(bytes).map_err(|stall| stall.why())?;
-        Ok(io.rest())
+        out.put(bytes)?;
+        Ok(Step::Rest.into())
     }
 }
 

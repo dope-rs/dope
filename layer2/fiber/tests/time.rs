@@ -70,6 +70,19 @@ fn shared() {
 }
 
 #[test]
+fn until() {
+    use dope_fiber::time::Sleep;
+    let end = dope_test::Clock::tick(0).after(timer::Span::ms(5));
+    let mut op = pin::pin!(Sleep::until(end));
+    assert_eq!(stand::timed(op.as_mut(), 3), (task::Poll::Pending, end));
+    assert_eq!(stand::timed(op, 6).0, task::Poll::Ready(()));
+    let op = pin::pin!(Sleep::until(timer::Due::PAST));
+    assert_eq!(stand::timed(op, 0).0, task::Poll::Ready(()));
+    let op = pin::pin!(Sleep::until(timer::Due::NONE));
+    assert_eq!(stand::timed(op, 0), (task::Poll::Pending, timer::Due::NONE));
+}
+
+#[test]
 fn never() {
     let op = pin::pin!(time::sleep(timer::Span::NEVER));
     assert_eq!(stand::timed(op, 0), (task::Poll::Pending, timer::Due::NONE));

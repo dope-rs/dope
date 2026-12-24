@@ -1,4 +1,4 @@
-use dope::wake;
+use dope::{queue, wake};
 use dope_manifold::{io, worker};
 
 const WORDS: [&[u8]; 2] = [b"abcd", b"efgh"];
@@ -19,7 +19,7 @@ impl<'d> io::Protocol<'d> for Words {
     type Hold = ();
     type Work = ();
     type Load = &'d [u8];
-    type Error = io::Why;
+    type Error = queue::Full;
     const RX: usize = 8;
     const TX: usize = 8;
     const DUPLEX: bool = false;
@@ -29,25 +29,22 @@ impl<'d> io::Protocol<'d> for Words {
         Self(0)
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
-        io::Turn {
-            host, io: mut wire, ..
-        }: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, io::Why> {
-        if wire.input().take(1).is_some() {
-            host.0.push(wire.wake());
-            return Ok(wire.wait());
+        io::Turn { host, io: wire, .. }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, queue::Full> {
+        use dope_manifold::io::Step;
+        if wire.input.take(1).is_some() {
+            host.0.push(wire.seen.wake());
+            return Ok(Step::Wait.into());
         }
-        wire.space()
-            .put(WORDS[self.0])
-            .map_err(|stall| stall.why())?;
+        wire.out.space().put(WORDS[self.0])?;
         self.0 += 1;
         if self.0 == WORDS.len() {
-            return Ok(wire.rest());
+            return Ok(Step::Rest.into());
         }
-        wire.wake().wake();
-        Ok(wire.wait())
+        wire.seen.wake().wake();
+        Ok(Step::Wait.into())
     }
 }
 

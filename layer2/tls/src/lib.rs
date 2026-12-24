@@ -1,7 +1,8 @@
 mod client;
+mod conn;
 pub mod crypto;
 mod invalid;
-mod record;
+mod library;
 mod server;
 mod side;
 mod trust;
@@ -9,7 +10,9 @@ mod wire;
 
 pub use aws_lc_rs;
 pub use client::Client;
+pub(crate) use conn::Conn;
 pub use invalid::Invalid;
+pub use library::Library;
 pub use rustls;
 pub use server::{Server, certs::Certs, door::Door, line::Line};
 pub(crate) use side::Side;

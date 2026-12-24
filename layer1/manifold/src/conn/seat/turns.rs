@@ -1,8 +1,9 @@
 use crate::{
-    conn::{self, life, pass, seat},
+    conn::{self, seat},
     io,
 };
 use dope::{queue, timer};
+use std::ops;
 
 /// the steps of a turn
 pub trait Turns<'d, P: io::Protocol<'d>>: seat::Wires<'d, P> {
@@ -25,22 +26,12 @@ pub trait Turns<'d, P: io::Protocol<'d>>: seat::Wires<'d, P> {
     fn kept(_: &Self::Own) -> usize {
         0
     }
-    /// bytes that turns have sent so far, wrapping
-    fn said(&self) -> usize {
-        0
-    }
-    /// queues `step` after the row's last answer, which may be of an earlier pass
-    fn follow(
-        _: &mut seat::Place<'_, 'd, P, Self>,
-        _: io::Step,
-        (_word, _pass): (life::Spoke, pass::Pass),
-    ) {
-    }
+    /// notes the step that the row takes when its turn in the line comes; `Break`: it stands there already
+    fn owe(place: &mut seat::Place<'_, 'd, P, Self>, step: io::Step) -> ops::ControlFlow<()>;
+    /// takes that step; `None`: a turn came before
+    fn owed(place: &mut seat::Place<'_, 'd, P, Self>) -> Option<io::Step>;
     fn can_go(_: &seat::Place<'_, 'd, P, Self>, _: io::Step) -> bool {
         true
-    }
-    fn gone(_: &mut seat::Place<'_, 'd, P, Self>) -> Option<io::Step> {
-        None
     }
     fn land<'q, K: conn::Kind<'d, Protocol = P>>(
         place: &mut seat::Place<'_, 'd, P, Self>,
@@ -65,7 +56,8 @@ pub trait Turns<'d, P: io::Protocol<'d>>: seat::Wires<'d, P> {
         step: io::Step,
         slots: queue::Slots<'q, 'd, C>,
     ) -> seat::Fly<queue::Slots<'q, 'd, C>, queue::Slots<'q, 'd, C::Less>>;
-    fn drain(_: &mut Self::Own) {}
+    /// drops the unread input
+    fn drain(_: &mut seat::Place<'_, 'd, P, Self>) {}
     /// the wire failed and the message goes on
     fn lose(place: &mut seat::Place<'_, 'd, P, Self>);
 }

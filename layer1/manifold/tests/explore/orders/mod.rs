@@ -297,23 +297,20 @@ impl<'d> io::Protocol<'d> for Asker {
         Self(host.opened - 1)
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
-        turn: crate::io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, ()> {
+        turn: crate::io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, ()> {
         use crate::{
             desk::Look,
             orders::Event::{
                 Ask, Feed, Fin, Free, Keep, More, Next, Note, On, Pair, Pin, Quit, Read, Take,
             },
         };
-        let crate::io::Turn {
-            mut io, work, host, ..
-        } = turn;
+        let crate::io::Turn { io, work, host, .. } = turn;
         let work = work.keep();
-        let wake = io.wake();
+        let wake = io.seen.wake();
         host.wakes[self.0 as usize] = Some(wake);
-        let space = io.space();
         let desk = &mut host.users;
         if let Some((who, act, id)) = host.act.filter(|(who, ..)| owner(*who) == self.0) {
             host.act = None;
@@ -335,10 +332,10 @@ impl<'d> io::Protocol<'d> for Asker {
                     if who < 2 {
                         host.seen[3 + who as usize] = Seen::Idle;
                     }
-                    return Ok(io.rest());
+                    return Ok(crate::io::Step::Rest.into());
                 }
                 Pair => {
-                    space.fits(6).map_err(|_| ())?;
+                    assert!(io.out.space().spare() >= 6);
                     for (wait, id) in work.iter_mut().zip([id, id + 1]) {
                         let Look::Idle(idle) = wait.look(desk) else {
                             panic!()
@@ -426,7 +423,7 @@ impl<'d> io::Protocol<'d> for Asker {
                 Look::Done(answer, _) => Seen::Done(*answer),
             };
         }
-        Ok(io.wait())
+        Ok(crate::io::Step::Wait.into())
     }
 }
 
@@ -451,11 +448,11 @@ impl<'d> io::Protocol<'d> for Link<'d> {
         }
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
-        turn: crate::io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, ()> {
-        let (mut io, desk, lane) = (turn.io, &mut turn.host.users, turn.hold);
+        turn: crate::io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, ()> {
+        let (io, desk, lane) = (turn.io, &mut turn.host.users, turn.hold);
         if let Some(event) = turn.host.upload.take() {
             let mut order = self.tags.front().expect("upload").open(desk);
             if event == Event::Feed {
@@ -465,10 +462,9 @@ impl<'d> io::Protocol<'d> for Link<'d> {
             assert!(order.bytes().is_empty());
             assert_eq!(order.is_fin(), event == Event::Fin);
         }
-        let mut input = io.input();
-        while let Some(&byte) = input.bytes().first() {
+        while let Some(&byte) = io.input.bytes().first() {
             if byte <= 2 {
-                input.take(1);
+                io.input.take(1);
                 if byte == 0 {
                     lane.clean(desk);
                     continue;
@@ -482,14 +478,14 @@ impl<'d> io::Protocol<'d> for Link<'d> {
                 continue;
             }
             let mut order = self.tags.front().expect("order").open(desk);
-            let count = input.bytes().len();
-            assert!(order.part(&mut input, count).is_ok());
+            let count = io.input.bytes().len();
+            assert!(order.part(&mut io.input, count).is_ok());
             if byte & 128 != 0 {
                 let tag = self.tags.pop_front().expect("order");
                 tag.done(desk, (byte & 127) / 16);
             }
         }
-        while let Some(next) = lane.pull(desk, io.wake()) {
+        while let Some(next) = lane.pull(desk, io.seen.wake()) {
             use crate::desk::Next;
             let byte = match next {
                 Next::Reset(_) => 0,
@@ -506,9 +502,9 @@ impl<'d> io::Protocol<'d> for Link<'d> {
                     query.id
                 }
             };
-            io.space().put(&[byte]).map_err(|_| ())?;
+            io.out.space().put(&[byte]).map_err(|_| ())?;
         }
-        Ok(io.rest())
+        Ok(crate::io::Step::Rest.into())
     }
 }
 

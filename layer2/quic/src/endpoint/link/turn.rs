@@ -2,7 +2,7 @@ use crate::{
     app, codec,
     endpoint::{
         self, link,
-        link::{fault, lane},
+        link::{fault, piece, spout},
         net,
     },
     stream,
@@ -47,15 +47,18 @@ pub(super) fn wholes<'b, 'd, A: app::App<'d>, I: post::Post<'d>, const N: usize>
         let (part, rest) = Part::read(rest).map_err(short)?;
         return Ok((take(seat, part)?, rest));
     };
-    let (room, now) = (core.room.0, core.io.now());
-    let (top, mut way) = link::lane::Top::split(core, window);
+    let (room, now) = (core.room.0, core.wire.pass.now);
+    let (top, mut way) = link::top::Top::split(core, window);
     let end = loop {
-        use crate::stream::{Come, Go};
+        use crate::{
+            codec::Whole,
+            stream::{Come, Go},
+        };
         let Some(&kind @ (9 | 11)) = rest.first() else {
             break Ok(None);
         };
-        let whole = codec::Whole::read(rest);
-        let Ok((codec::Whole { id, bytes }, next)) = whole else {
+        let whole = Whole::read(rest);
+        let Ok((Whole { id, bytes }, next)) = whole else {
             vacant.leave(top.host);
             return Err(fault::Fault::Wire(codec::Code::Frame, kind));
         };
@@ -65,7 +68,7 @@ pub(super) fn wholes<'b, 'd, A: app::App<'d>, I: post::Post<'d>, const N: usize>
             first = table.first(id);
         }
         let Some(first) = first else {
-            break Ok(Some(codec::Whole { id, bytes }));
+            break Ok(Some(Whole { id, bytes }));
         };
         let size = bytes.len() as u64;
         let limits = &mut way.out.net.limits;
@@ -74,20 +77,34 @@ pub(super) fn wholes<'b, 'd, A: app::App<'d>, I: post::Post<'d>, const N: usize>
         }
         let mut go = Go::new(limits.go(id.dir()));
         top.hold.id = id;
-        let came = link::lane::Whole(&mut *bytes);
-        let mut lane = link::lane::Lane::<A, _, _>::new(&mut way, (id, &mut go, came));
+        let mut wire = io::Io {
+            seen: io::Seen {
+                ended: true,
+                ..top.pass.into()
+            },
+            units: &mut *top.units,
+            input: io::Input::new(&mut *bytes, 0),
+            out: spout::Spout::new(&mut way, (id, &mut go)),
+        };
         if top.is_short {
-            lane.spout.narrow();
+            wire.out.narrow();
         }
         let (said, turned) = vacant
-            .turn((&mut *top.app, &mut *top.hold), top.host, &mut lane)
+            .turn((&mut *top.app, &mut *top.hold), top.host, &mut wire)
             .map_err(fault::Fault::App)?;
-        let is_ended = matches!(said.step(), io::Step::Close | io::Step::Rest);
+        let io::Io { input, mut out, .. } = wire;
+        let (step, count) = (said.pause.step, input.at() as usize);
+        let is_ended = matches!(step, io::Step::Close | io::Step::Rest);
         let is_usual = is_ended && top.hold.say.is_none();
         let told = if !is_usual {
-            lane.end(said.step(), top.hold.say.take())
-        } else if let link::Took::Short = lane.spout.last() {
-            lane.told((said.step(), true), None)
+            let read = if count == bytes.len() {
+                link::Took::Whole
+            } else {
+                link::Took::Short
+            };
+            out.end((step, count, read), top.hold.say.take())
+        } else if let link::Took::Short = out.last() {
+            out.told((step, count, true), None)
         } else {
             vacant = turned.over(top.host);
             first.over();
@@ -106,7 +123,7 @@ pub(super) fn wholes<'b, 'd, A: app::App<'d>, I: post::Post<'d>, const N: usize>
         };
         let come = Come::whole(bytes, told.count, A::DATA[0], now);
         let own = stream::Flow { come, go };
-        let place = turned.goes::<A::Pace, _>(own, (said, now));
+        let place = turned.goes::<A::Pace>(own, (&said, now));
         let at = place.at;
         first.stay(at);
         let said = settle(core, place.own, (at, id, 0), told)?;
@@ -125,24 +142,34 @@ pub(super) fn turn<'d, A: app::App<'d>, I: post::Post<'d>>(
     core: &mut link::Core<'_, 'd, A, I>,
     window: &mut [u8],
     (place, id): (endpoint::Stream<'_, 'd, A>, stream::Id),
-    from: lane::Source<'_>,
+    from: piece::Source<'_>,
 ) -> Result<Said, fault::Fault<A::Error>> {
-    use crate::endpoint::link::lane::Piece;
+    use crate::endpoint::link::piece::Piece;
     let flow = place.own;
     let held = flow.held();
     let stream::Flow { come, go } = flow;
-    let (top, mut way) = link::lane::Top::split(core, window);
+    let (top, mut way) = link::top::Top::split(core, window);
     top.hold.id = id;
     top.hold.window = A::DATA[0];
-    let mut lane = link::lane::Lane::<A, _, _>::new(&mut way, (id, go, Piece { come, from }));
+    let mut came = Piece { come, from };
+    let mut wire = io::Io {
+        seen: io::Seen {
+            landed: came.landed(),
+            ended: came.is_ended(),
+            ..top.pass.into()
+        },
+        units: top.units,
+        input: io::Input::new(came.front(), 0),
+        out: spout::Spout::new(&mut way, (id, go)),
+    };
     if top.is_short {
-        lane.spout.narrow();
+        wire.out.narrow();
     }
     let step = match place
         .live
-        .turn::<A::Pace, _>(top.app, top.hold, top.host, &mut lane)
+        .turn::<A::Pace, _>(top.app, top.hold, top.host, &mut wire)
     {
-        Ok(said) => said.step(),
+        Ok(said) => said.pause.step,
         Err(io::Cause::Protocol(error)) => return Err(fault::Fault::App(error)),
         Err(cause) => {
             let code = A::code(cause.as_ref());
@@ -151,7 +178,10 @@ pub(super) fn turn<'d, A: app::App<'d>, I: post::Post<'d>>(
             io::Step::Close
         }
     };
-    let told = lane.end(step, top.hold.say.take())?;
+    let io::Io { input, out, .. } = wire;
+    let count = input.at() as usize;
+    let read = came.read(count, top.pass.now);
+    let told = out.end((step, count, read), top.hold.say.take())?;
     settle(core, flow, (place.at, id, held), told)
 }
 
@@ -159,10 +189,9 @@ fn settle<'d, A: app::App<'d>, I: post::Post<'d>>(
     core: &mut link::Core<'_, 'd, A, I>,
     flow: &mut stream::Flow,
     (at, id, held): (usize, stream::Id, usize),
-    told: lane::Told,
+    told: spout::Told,
 ) -> Result<Said, fault::Fault<A::Error>> {
     use crate::app::Say;
-    use dope_manifold::io::Why;
     let bit = 1u128 << at;
     let own = &mut *core.own;
     let Say {
@@ -171,7 +200,7 @@ fn settle<'d, A: app::App<'d>, I: post::Post<'d>>(
     } = told.say.unwrap_or_default();
     let mut said = Said {
         block: told.block,
-        is_spent: matches!(told.step, io::Step::Again(Why::Spent)),
+        is_spent: matches!(told.step, io::Step::Spent),
         left: Left::None,
     };
     if told.count != 0 {
@@ -182,7 +211,7 @@ fn settle<'d, A: app::App<'d>, I: post::Post<'d>>(
         core.settle(held, flow.held());
         return Ok(said);
     }
-    let waits = matches!(told.step, io::Step::Again(Why::Room)) && !told.is_ended;
+    let waits = matches!(told.step, io::Step::Room) && !told.is_ended;
     if waits && told.block.is_none() && core.room.is_short(A::TX) {
         let all = &mut *core.all;
         all.store.wait(&mut all.links, own.net.row);
@@ -309,7 +338,7 @@ pub(super) fn again<'d, A: app::App<'d>, I: post::Post<'d>, const N: usize>(
             },
         }
     } else {
-        turn(core, seat.window, (place, id), lane::Source::Kept)?
+        turn(core, seat.window, (place, id), piece::Source::Kept)?
     };
     done(seat, at, &said);
     Ok(said.block)

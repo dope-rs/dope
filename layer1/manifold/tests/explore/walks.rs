@@ -1,7 +1,7 @@
-use crate::{lent::line, search, table};
+use crate::{search, table};
 use std::sync::atomic;
 
-/// a walk over two rows that borrow their windows
+/// a walk over rows that borrow their windows, with one row less than clients, or as many
 fn walk<const D: bool, const B: bool, const F: bool, const S: bool>(
     (windows, stays): (u32, bool),
     index: usize,
@@ -21,6 +21,7 @@ fn walk<const D: bool, const B: bool, const F: bool, const S: bool>(
         14 => vec![&b"a1"[..], b"e2", b"e3"],
         15 => vec![&b"e1e2"[..], b"e3e4", b"e5"],
         16 => vec![&b"e1e2e3"[..], b"e4e5e6", b"e7"],
+        FULL => vec![&b"l1"[..], b"l2", b"l3"],
         _ => SCRIPTS[index].map(str::as_bytes).to_vec(),
     };
     let expected = scripts
@@ -30,12 +31,16 @@ fn walk<const D: bool, const B: bool, const F: bool, const S: bool>(
         .collect();
     run::<D, B, F, S>(&Game::Lent(Case {
         windows,
+        is_full: index == FULL,
         stays,
         scripts,
         expected,
         budget,
     }))
 }
+
+/// three clients on three rows
+const FULL: usize = 17;
 
 /// the windows, and whether a receive stays for more than one landing
 const WAYS: [(u32, bool); 4] = [(1, false), (2, false), (1, true), (2, true)];
@@ -74,12 +79,19 @@ fn after() {
 /// eight windows: a pass gives rows that continue one turn and one window
 const SMALL: [(u32, bool); 2] = [(8, false), (8, true)];
 
+/// see `MOST`
+fn most() -> [usize; 3] {
+    use crate::lent::line::MOST;
+    MOST.each_ref()
+        .map(|most| most.load(atomic::Ordering::Relaxed))
+}
+
 /// who is left over is the next
 #[test]
 fn share() {
     table::all(SMALL.map(|way| walk::<false, false, false, false>(way, 15, search::CALM)));
-    let [writes, _] = &line::LEFT;
-    assert!(writes.load(atomic::Ordering::Relaxed), "nobody left over");
+    let [writes, ..] = most();
+    assert_ne!(writes, 0, "nobody left over");
 }
 
 /// the same with more input, and with more output than fits
@@ -88,8 +100,17 @@ fn share() {
 fn shares() {
     table::all(SMALL.map(|way| walk::<false, false, false, false>(way, 16, search::CALM)));
     table::all(SMALL.map(|way| walk::<true, true, false, false>(way, 13, search::CALM)));
-    let [_, reads] = &line::LEFT;
-    assert!(reads.load(atomic::Ordering::Relaxed), "nobody left over");
+    let [_, reads, _] = most();
+    assert_ne!(reads, 0, "nobody left over");
+}
+
+/// three rows at once, over one window or two, and over the share of a pass: all go on by age
+#[test]
+fn crowd() {
+    let ways = [(1, false), (1, true), (2, true), (8, false), (8, true)];
+    table::all(ways.map(|way| walk::<false, false, false, false>(way, FULL, search::CALM)));
+    let [writes, _, dry] = most();
+    assert_eq!([writes, dry], [2, 2], "never two behind one");
 }
 
 /// two inputs at once and one window: the row that found none gets the next

@@ -12,7 +12,7 @@ pub(in crate::endpoint) fn hear<'d, A: app::App<'d>, I: post::Post<'d>, const N:
     mut away: Option<net::Place<A::Path>>,
 ) -> Result<link::Verdict, fault::Fault<A::Error>> {
     let core = &mut seat.core;
-    let now = core.io.now();
+    let now = core.wire.pass.now;
     let state = &mut core.own.net;
     let next = state.packets.seen.next();
     let keys = &mut core.open.keys;
@@ -35,7 +35,7 @@ pub(in crate::endpoint) fn hear<'d, A: app::App<'d>, I: post::Post<'d>, const N:
         && opened.number >= next
         && is_moving(frames)
     {
-        state.follow(place, to, core.all, core.io)?;
+        state.follow(place, to, core.all, core.wire)?;
     }
     state.ids.used = to;
     state.packets.spoke = None;
@@ -110,8 +110,10 @@ fn walk<'d, A: app::App<'d>, I: post::Post<'d>, const N: usize>(
                 if count - rest.len() > usize::from(A::DATAGRAM) {
                     return Err(codec::Code::Protocol.into());
                 }
-                let link::Core { open, host, io, .. } = &mut seat.core;
-                let told = open.app.datagram(host, io.now(), bytes);
+                let link::Core {
+                    open, host, wire, ..
+                } = &mut seat.core;
+                let told = open.app.datagram(host, wire.pass.now, bytes);
                 told.map_err(fault::Fault::App)?;
                 (link::Took::Whole, rest)
             }
@@ -142,7 +144,7 @@ fn acked<'d, A: app::App<'d>, I: post::Post<'d>>(
     ack: &codec::Ack<'_>,
 ) -> Result<(), codec::Code> {
     let state = &mut core.own.net;
-    state.packets.acked(ack, &mut state.road, core.io)?;
+    state.packets.acked(ack, &mut state.road, core.wire)?;
     state.draft.probes = 0;
     core.open.keys.acked(ack.top());
     Ok(())
@@ -205,7 +207,7 @@ fn control<'d, A: app::App<'d>, I: post::Post<'d>>(
         codec::Frame::Max(codec::Limit::Data(limit)) => state.limits.credit.cap.raise(limit.get()),
         codec::Frame::Crypto { offset, bytes } => {
             let hand = state.crypto.hand.as_mut().ok_or_else(|| late(bytes))?;
-            hand.crypto(offset, bytes, all.hands.room(), core.io.now())?;
+            hand.crypto(offset, bytes, all.hands.room(), core.wire.pass.now)?;
             all.hand(&mut state.crypto);
         }
         codec::Frame::Token(_) if state.crypto.hand.is_none() => {
@@ -238,7 +240,7 @@ fn control<'d, A: app::App<'d>, I: post::Post<'d>>(
         }
         codec::Frame::Answer(data) => {
             let moved = state.road.proven(data);
-            state.moved(moved, core.io);
+            state.moved(moved, &mut core.wire.out);
         }
         codec::Frame::Done => {
             state.crypto.confirm(&mut state.road.pace)?;

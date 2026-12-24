@@ -1,4 +1,5 @@
 use crate::common;
+use dope::queue;
 use dope_manifold::{conn, io};
 use dope_sys::ring;
 use std::ops;
@@ -13,7 +14,7 @@ impl<'d> io::Protocol<'d> for Nod {
     type Hold = ();
     type Work = ();
     type Load = &'d [u8];
-    type Error = io::Why;
+    type Error = queue::Full;
     const RX: usize = 1024;
     const TX: usize = 256;
     const DUPLEX: bool = false;
@@ -23,17 +24,17 @@ impl<'d> io::Protocol<'d> for Nod {
         Self
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
-        io::Turn { mut io, .. }: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, io::Why> {
-        let (mut input, mut out) = io.split(());
+        io::Turn { io: wire, .. }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, queue::Full> {
+        let (input, mut out) = (&mut wire.input, wire.out.space());
         let Some(end) = input.bytes().iter().position(|&b| b == b'\n') else {
-            return Ok(io.rest());
+            return Ok(io::Step::Rest.into());
         };
-        out.put(b"= ").map_err(|stall| stall.why())?;
+        out.put(b"= ")?;
         input.take(end + 1).expect("line");
-        Ok(io.rest())
+        Ok(io::Step::Rest.into())
     }
 }
 
@@ -84,7 +85,7 @@ impl<'d> io::Protocol<'d> for Patient {
     type Hold = ();
     type Work = ();
     type Load = &'d [u8];
-    type Error = io::Why;
+    type Error = queue::Full;
     const RX: usize = 64;
     const TX: usize = 64;
     const DUPLEX: bool = false;
@@ -94,12 +95,12 @@ impl<'d> io::Protocol<'d> for Patient {
         Self
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
-        io::Turn { host, io, .. }: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, io::Why> {
+        io::Turn { host, .. }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, queue::Full> {
         host.0 += 1;
-        Ok(io.read())
+        Ok(io::Step::Read.into())
     }
 
     fn late(&mut self, _: Option<&mut ()>) -> ops::ControlFlow<()> {

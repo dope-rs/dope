@@ -1,4 +1,5 @@
 use crate::common;
+use dope::queue;
 use dope_manifold::io;
 use dope_test::play;
 
@@ -12,7 +13,7 @@ impl<'d> io::Protocol<'d> for Echo {
     type Hold = ();
     type Work = ();
     type Load = &'d [u8];
-    type Error = io::Why;
+    type Error = queue::Full;
     const RX: usize = 64;
     const TX: usize = 64;
     const DUPLEX: bool = false;
@@ -22,23 +23,23 @@ impl<'d> io::Protocol<'d> for Echo {
         Self { rung: false }
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
-        io::Turn { io: mut wire, .. }: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, io::Why> {
-        let first = wire.input().bytes().first().copied();
+        io::Turn { io: wire, .. }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, queue::Full> {
+        use dope_manifold::io::Step;
+        let first = wire.input.bytes().first().copied();
         if !self.rung && first.is_some_and(|letter| letter.is_ascii_lowercase()) {
             self.rung = true;
-            wire.wake().wake();
-            return Ok(wire.wait());
+            wire.seen.wake().wake();
+            return Ok(Step::Wait.into());
         }
         self.rung = false;
-        let (mut input, mut out) = wire.split(());
-        let count = input.bytes().len().min(out.left());
-        out.put(&input.bytes()[..count])
-            .map_err(|stall| stall.why())?;
+        let (input, mut out) = (&mut wire.input, wire.out.space());
+        let count = input.bytes().len().min(out.spare());
+        out.put(&input.bytes()[..count])?;
         input.take(count).expect("what was said back");
-        Ok(wire.rest())
+        Ok(Step::Rest.into())
     }
 }
 

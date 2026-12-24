@@ -1,7 +1,7 @@
 use crate::{
     conn::{self, life, seat::own},
     desk::{self, asks},
-    io::tcp,
+    io::{self, tcp},
     tale, worker,
 };
 use dope::timer;
@@ -163,6 +163,21 @@ where
         rows.stock.free.contains(&(at as u32)),
         matches!(stage, life::Stage::Free)
     );
+    let line = &rows.seats.lane.tally.line;
+    let count = line.rows.len() + line.over.len() + line.after.len();
+    assert_eq!(line.count, count);
+    assert!(count == 0 || until.is_past(now), "sleeps over a line");
+    if matches!(stage, life::Stage::Open(..)) {
+        let mut hears = line.rows.iter().map(|row| &row.0).chain(&line.over);
+        assert!(
+            !wire.soon || hears.any(|&row| row as usize == at),
+            "waits to receive, and is in no line"
+        );
+        assert!(
+            !wire.goes || line.after.contains(&(at as u32, row.spoke)),
+            "goes on, and is in no line"
+        );
+    }
     let due = rows.sweep.get(at);
     assert!(until.rest(now) <= due.rest(now));
     let awaiter = matches!(stage, life::Stage::Await);
@@ -182,16 +197,15 @@ where
         && talk.protocol.is_duplex()
         && let own::Tx::Page(_, _, step) | own::Tx::Flying(_, _, _, step) = &wire.tx
     {
-        use crate::io::{Step, Why};
         let is_deaf = match &wire.rx {
             own::Rx::Home(page) => page.rest().len() < K::Protocol::RX,
             _ => false,
         };
         assert!(
-            !is_deaf || !matches!(step, Step::Again(_)),
+            !is_deaf || !matches!(step, io::Step::Room | io::Step::Stuck | io::Step::Spent),
             "has more to send, and does not receive"
         );
-        let is_left = *step == Step::Again(Why::Spent) && !until.is_past(now);
+        let is_left = *step == io::Step::Spent && !until.is_past(now);
         assert!(!is_left, "used up its share, and is not woken");
     }
     assert!(!matches!(wire.rx, own::Rx::Gone));
@@ -451,6 +465,19 @@ pub(super) const fn fin(fin: &tcp::Fin) -> &'static str {
     }
 }
 
+/// a step in the words of the table
+const fn word(step: &io::Step) -> &'static str {
+    match step {
+        io::Step::Read => "Read",
+        io::Step::Rest => "Rest",
+        io::Step::Wait => "Wait",
+        io::Step::Room => "Again(Room)",
+        io::Step::Stuck => "Again(Never)",
+        io::Step::Spent => "Again(Spent)",
+        io::Step::Close => "Close",
+    }
+}
+
 /// the rows with pages of their own, after a pass
 pub(super) fn stands<'d, K, N, const R: u32>(
     rows: &conn::Conns<'d, K, N>,
@@ -470,9 +497,9 @@ where
         };
         let tx = match &row.wire.tx {
             own::Tx::Home(page) => format!("home {}", page.rest().len()),
-            own::Tx::Page(_, _, step) => format!("page {step:?}"),
-            own::Tx::Flying(_, _, left, step) => format!("flying {left} {step:?}"),
-            own::Tx::Alone(_, _, left, step) => format!("alone {left} {step:?}"),
+            own::Tx::Page(_, _, step) => format!("page {}", word(step)),
+            own::Tx::Flying(_, _, left, step) => format!("flying {left} {}", word(step)),
+            own::Tx::Alone(_, _, left, step) => format!("alone {left} {}", word(step)),
             own::Tx::Gone => "gone".into(),
         };
         let due = tale::due(rows.sweep.get(at), now);
@@ -506,28 +533,26 @@ where
         let mut line = format!("{phase} {rx} {fin} due {due} heard {is_heard}");
         if let Some(seat) = row.seat() {
             let own = &seat.guest.own;
-            line += &format!(" gone {:?} waits {}", own.gone, own.wait);
+            let gone = own.gone.as_ref().map(word);
+            let gone = gone.map_or("None".into(), |step| format!("Some({step})"));
+            line += &format!(" gone {gone} waits {}", own.wait);
             if let Some(left) = &own.left {
                 let landed = left.came.at.map(|tick| (now.ns() - tick.ns()) / 1_000_000);
                 let (kept, behind) = (left.came.rest.as_ref().len(), left.behind.len());
                 line += &format!(" kept {kept} {landed:?} behind {behind}");
                 use crate::conn::seat::pick::Tx;
                 if let Tx::Bytes(_, step, count) = &left.tx {
-                    line += &format!(" out {count} {step:?}");
+                    line += &format!(" out {count} {}", word(step));
                 }
             }
         }
         line
     });
     let mut lines: Vec<_> = lines.collect();
-    let lane = &rows.seats.lane;
-    let after: Vec<_> = lane.line.after.iter().map(|(row, _)| row).collect();
-    let line = lane
-        .line
-        .over
-        .iter()
-        .chain(lane.line.rows.iter().map(|row| &row.0));
-    let line: Vec<_> = line.collect();
-    lines.push(format!("after {after:?} line {line:?}"));
+    let line = &rows.seats.lane.tally.line;
+    let after: Vec<_> = line.after.iter().map(|(row, _)| row).collect();
+    let waits = line.rows.iter().map(|row| &row.0);
+    let waits: Vec<_> = line.over.iter().chain(waits).collect();
+    lines.push(format!("after {after:?} line {waits:?}"));
     lines
 }

@@ -6,12 +6,16 @@ use std::{pin, task};
 #[must_use = "an operation does nothing unless it is awaited"]
 pub struct Near<S, K, M, F> {
     from: S,
-    key: Option<K>,
-    /// `from` was asked and has no answer
-    is_far: bool,
     fetch: M,
     #[pin]
-    far: Option<F>,
+    way: Way<K, F>,
+}
+
+#[pin_project::pin_project(project = Seen)]
+enum Way<K, F> {
+    /// and whether `from` was asked and has no answer
+    Key(Option<K>, bool),
+    Far(#[pin] F),
 }
 
 impl<S, K, M, F> Near<S, K, M, F>
@@ -23,10 +27,8 @@ where
     pub const fn new(from: S, key: K, fetch: M) -> Self {
         Self {
             from,
-            key: Some(key),
-            is_far: false,
             fetch,
-            far: None,
+            way: Way::Key(Some(key), false),
         }
     }
 }
@@ -42,36 +44,38 @@ where
     type Output = S::Out;
 
     fn first(&mut self, turn: &mut crate::Turn<'_>) -> Option<task::Poll<S::Out>> {
-        let out = self.from.hit(self.key.as_ref()?, turn.now());
-        self.is_far = out.is_none();
+        let Way::Key(Some(key), is_far) = &mut self.way else {
+            return None;
+        };
+        let out = self.from.hit(key, turn.now());
+        *is_far = out.is_none();
         out.map(task::Poll::Ready)
     }
 
     fn poll(self: pin::Pin<&mut Self>, turn: &mut crate::Turn<'_>) -> task::Poll<S::Out> {
+        use crate::sealed::held::over;
         let mut this = self.project();
-        if let Some(key) = this.key.take() {
-            if !*this.is_far
-                && let Some(out) = this.from.hit(&key, turn.now())
-            {
+        if let Seen::Key(key, is_far) = this.way.as_mut().project() {
+            let Some(key) = key.take() else { over() };
+            if !*is_far && let Some(out) = this.from.hit(&key, turn.now()) {
                 return task::Poll::Ready(out);
             }
-            this.far.set(Some((this.fetch)(*this.from, key)));
+            this.way.set(Way::Far((this.fetch)(*this.from, key)));
         }
-        let Some(far) = this.far.as_pin_mut() else {
-            use crate::sealed::held::over;
+        let Seen::Far(far) = this.way.project() else {
             over()
         };
         far.poll(turn)
     }
 
     fn late(self: pin::Pin<&mut Self>, turn: &mut crate::Turn<'_>) -> time::Late<S::Out> {
-        match self.project().far.as_pin_mut() {
-            Some(far) => far.late(turn),
-            None => time::Late::Unsent,
+        match self.project().way.project() {
+            Seen::Far(far) => far.late(turn),
+            Seen::Key(..) => time::Late::Unsent,
         }
     }
 
     fn is_kept(&self) -> bool {
-        self.far.as_ref().is_some_and(F::is_kept)
+        matches!(&self.way, Way::Far(far) if far.is_kept())
     }
 }

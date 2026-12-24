@@ -1,69 +1,115 @@
-use crate::play;
-use dope::{timer, wake};
+use crate::play::{self, wire};
+use dope::queue;
 use dope_manifold::io;
-use std::marker;
+use o3::data::bytes;
+use std::ops;
 
-/// a wire lent for one turn
-pub struct Lent<'t, 'd, L>(&'t mut play::Wire<'d>, marker::PhantomData<L>);
+/// a wire lent for one turn; what the turn has read is taken from the wire on drop
+pub struct Lent<'w, 'd> {
+    turn: io::Io<'w, 'd, Pen<'w>>,
+    taken: &'w mut u32,
+}
 
-impl<'t, 'd, L> Lent<'t, 'd, L> {
-    pub(super) const fn new(wire: &'t mut play::Wire<'d>) -> Self {
-        Self(wire, marker::PhantomData)
+/// the way into the output buffer; every text is copied
+pub struct Pen<'w>(&'w mut wire::Output);
+
+impl<'w, 'd> Lent<'w, 'd> {
+    pub(super) fn new(wire: &'w mut play::Wire<'d>) -> Self {
+        let play::Wire {
+            input,
+            output,
+            now,
+            landed,
+            left,
+            pass,
+            ..
+        } = wire;
+        let taken = &mut input.taken;
+        let rest = &mut input.bytes[*taken as usize..];
+        use dope_manifold::io::{Input, Seen};
+        let turn = io::Io {
+            seen: Seen {
+                now: *now,
+                landed: (landed != now).then_some(*landed),
+                ended: input.ended,
+                part: 0,
+                row: 0,
+                pass,
+            },
+            units: left,
+            input: Input::new(rest, *taken),
+            out: Pen(output),
+        };
+        Self { turn, taken }
     }
 }
 
-impl<'t, 'd, L: AsRef<[u8]> + Clone> io::Io<'d> for Lent<'t, 'd, L> {
-    type Peer = ();
-    type Brand = io::Here<'t>;
-    type Load = L;
-    type Room<'r>
-        = io::Space<'r, Self::Brand>
-    where
-        Self: 'r;
+impl<'w, 'd> ops::Deref for Lent<'w, 'd> {
+    type Target = io::Io<'w, 'd, Pen<'w>>;
 
-    fn now(&self) -> timer::Tick {
-        self.0.now
+    fn deref(&self) -> &Self::Target {
+        &self.turn
+    }
+}
+
+impl ops::DerefMut for Lent<'_, '_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.turn
+    }
+}
+
+impl Drop for Lent<'_, '_> {
+    fn drop(&mut self) {
+        *self.taken = self.turn.input.at();
+    }
+}
+
+impl Pen<'_> {
+    /// free bytes, none behind an end
+    pub fn space(&mut self) -> queue::Space<'_> {
+        let wire::Output { bytes, end, fin } = &mut *self.0;
+        let most = if *fin { *end as usize } else { bytes.len() };
+        queue::Space::new(&mut bytes[..most], end)
     }
 
-    fn landed(&self) -> timer::Tick {
-        self.0.landed
+    pub const fn tide(&self) -> io::Tide {
+        match &*self.0 {
+            wire::Output {
+                end: 0, fin: true, ..
+            } => io::Tide::Shut,
+            wire::Output { end: 0, .. } => io::Tide::Clear,
+            _ => io::Tide::Busy,
+        }
+    }
+}
+
+impl<'w, L: AsRef<[u8]> + Clone> io::Out<'w, L> for Pen<'_> {
+    fn space(&mut self) -> queue::Space<'_> {
+        Self::space(self)
     }
 
-    fn wake(&self) -> wake::Wake<'d> {
-        self.0.wake
+    fn near(&mut self, _: usize) -> queue::Space<'_> {
+        Self::space(self)
     }
 
-    fn is_ended(&self) -> bool {
-        self.0.input.ended
+    fn send(&mut self, mut text: io::Text<'_, 'w, L>) -> Result<(), io::Step> {
+        text.copy(Self::space(self))
+            .map_err(|_full| Self::tide(self).full())
     }
 
-    fn taken(&self) -> u32 {
-        self.0.input.taken
+    fn frame<const HEAD: usize>(
+        &mut self,
+        rest: &mut bytes::Rest<L>,
+        most: usize,
+    ) -> Result<(&mut [u8; HEAD], usize), queue::Full> {
+        io::Text::Load(rest).frame(Self::space(self), most)
     }
 
-    fn spend(&mut self) -> Result<(), io::Stall<Self::Brand>> {
-        use dope_manifold::io::Why;
-        let left = self.0.units.checked_sub(1);
-        self.0.units = left.ok_or(io::Stall::new(Why::Spent))?;
-        Ok(())
-    }
-
-    fn parts(&mut self, (): ()) -> (io::Input<'_>, io::Space<'_, Self::Brand>) {
-        let play::Wire { input, output, .. } = &mut *self.0;
-        let rest = &mut input.bytes[input.taken as usize..];
-        let most = if output.fin {
-            output.end as usize
-        } else {
-            output.bytes.len()
-        };
-        let room = &mut output.bytes[..most];
-        (
-            io::Input::new(rest, &mut input.taken),
-            io::Space::new(room, &mut output.end),
-        )
+    fn tide(&mut self) -> io::Tide {
+        Self::tide(self)
     }
 
     fn fin(&mut self) {
-        self.0.output.fin = true;
+        self.0.fin = true;
     }
 }

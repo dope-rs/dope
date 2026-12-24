@@ -24,15 +24,16 @@ impl<'d> io::Protocol<'d> for Link<'d> {
         }
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
-        io::Turn {
-            hold, host, mut io, ..
-        }: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, ()> {
-        use dope_manifold::desk::{Lend, Next};
+        io::Turn { hold, host, io, .. }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, ()> {
+        use dope_manifold::{
+            desk::{Lend, Next},
+            io::Step,
+        };
         let pool = host.desk();
-        let mut input = io.input();
+        let input = &mut io.input;
         while let [high, low, rest @ ..] = input.bytes() {
             let size = usize::from(u16::from_be_bytes([*high, *low]));
             if rest.len() < size {
@@ -40,17 +41,17 @@ impl<'d> io::Protocol<'d> for Link<'d> {
             }
             input.take(2);
             let tag = self.tags.pop_front().expect("order");
-            assert!(tag.open(pool).part(&mut input, size).is_ok());
+            assert!(tag.open(pool).part(input, size).is_ok());
             tag.done(pool, ());
         }
         let done = input.is_empty();
-        let wake = io.wake();
+        let wake = io.seen.wake();
         while let Some(Next::Query(pull)) = hold.pull(pool, wake) {
             let (tag, query) = pull.mark(usize::MAX);
             self.tags.push_back(tag);
-            assert!(io.space().put(&[query]).is_ok());
+            assert!(io.out.space().put(&[query]).is_ok());
         }
-        Ok(if done { io.rest() } else { io.read() })
+        Ok(if done { Step::Rest } else { Step::Read }.into())
     }
 }
 

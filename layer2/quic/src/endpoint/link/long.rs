@@ -37,7 +37,7 @@ fn long<'d, A: app::App<'d>, I: post::Post<'d>, const N: usize>(
     if !spaces.is_new() && from != state.ids.peer.now() {
         return Ok(link::Verdict::Junk);
     }
-    let now = hands.io.now();
+    let now = hands.wire.pass.now;
     let pace = (&mut state.road.pace, now);
     let got = spaces.packet(level, came, pace, hands.all.hands.room())?;
     hands.all.hand(&mut state.crypto);
@@ -131,7 +131,7 @@ fn step<'d, A: app::App<'d>, I: post::Post<'d>, const N: usize>(
     *stage = Stage::Open(Open {
         app: A::open(hands.host, hold, from),
         keys,
-        since: hands.io.now(),
+        since: hands.wire.pass.now,
     });
     if hold.side == stream::Side::Server {
         use crate::codec::Frame;

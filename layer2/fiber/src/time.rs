@@ -101,6 +101,25 @@ impl Limit {
 #[must_use = "an operation does nothing unless it is awaited"]
 pub struct Sleep(Option<Limit>);
 
+impl Sleep {
+    /// up to the `Due` of a `Deadline`, however long the work before it took
+    ///
+    /// ```
+    /// use dope_fiber::time::{Deadline, Sleep, sleep};
+    /// use std::time::Duration;
+    ///
+    /// #[dope_fiber::fiber]
+    /// async fn paced() {
+    ///     let next = Deadline::after(Duration::from_secs(3)).await;
+    ///     sleep(Duration::from_secs(1)).await;
+    ///     Sleep::until(next).await;
+    /// }
+    /// ```
+    pub fn until(end: timer::Due) -> Self {
+        Self(Limit::end(end))
+    }
+}
+
 impl crate::Op for Sleep {
     type Output = ();
 

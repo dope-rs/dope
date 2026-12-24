@@ -47,6 +47,13 @@ impl Door {
         }
     }
 
+    /// lets rustls hand out the secrets of its connections
+    pub(crate) fn tells(&mut self) {
+        for config in [&mut self.first].into_iter().chain(&mut self.last) {
+            sync::Arc::make_mut(config).enable_secret_extraction = true;
+        }
+    }
+
     /// the config to retry a failed hello with, if there is one
     pub fn again(&self, cause: &rustls::Error) -> Option<&sync::Arc<rustls::ServerConfig>> {
         use rustls::PeerIncompatible;
@@ -74,7 +81,6 @@ impl From<rustls::ServerConfig> for Door {
         config.send_tls13_tickets = 0;
         config.max_early_data_size = 0;
         config.send_half_rtt_data = false;
-        config.enable_secret_extraction = true;
         Self {
             first: config.into(),
             last: None,

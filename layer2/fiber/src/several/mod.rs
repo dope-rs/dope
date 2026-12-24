@@ -5,6 +5,7 @@ use crate::{
 };
 use std::{error, fmt, pin, task};
 
+mod beside;
 mod flat;
 mod hits;
 mod join;
@@ -16,6 +17,7 @@ mod sealed;
 mod tryjoin;
 mod two;
 
+pub use beside::Beside;
 pub use flat::Flat;
 pub use hits::Hits;
 pub use join::Join;
@@ -284,6 +286,32 @@ impl<F: crate::Op, const N: usize> Group<F, N> {
 
     pub fn next(self: pin::Pin<&mut Self>) -> Next<'_, F, N> {
         Next(self)
+    }
+
+    /// `op` with a free place, or one that is done; `op` goes first, and waits while the group is full
+    ///
+    /// ```
+    /// use dope_fiber::{several::{Either, Group}, time::sleep};
+    /// use std::{pin::pin, time::Duration};
+    ///
+    /// #[dope_fiber::fiber]
+    /// async fn four() {
+    ///     let mut group = pin!(Group::<_, 2>::default());
+    ///     let mut done = 0;
+    ///     while done < 4 {
+    ///         let next = sleep(Duration::from_millis(1));
+    ///         match group.as_mut().beside(next).await {
+    ///             Either::Left(((), place)) => place.insert(sleep(Duration::from_millis(5))),
+    ///             Either::Right(()) => done += 1,
+    ///         }
+    ///     }
+    /// }
+    /// ```
+    pub const fn beside<O: crate::Op>(self: pin::Pin<&mut Self>, op: O) -> Beside<'_, F, O, N> {
+        Beside {
+            group: Some(self),
+            op,
+        }
     }
 }
 

@@ -46,34 +46,33 @@ impl<'d, H: crate::Hear<'d, I>, I> io::Protocol<'d> for Lane<'d, H, I> {
         }
     }
 
-    fn turn<P: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
-        io::Turn {
-            hold, host, mut io, ..
-        }: io::Turn<'_, 'd, Self, P>,
-    ) -> Result<io::Answer<P>, wire::Flaw> {
-        use dope_manifold::desk::Next;
+        io::Turn { hold, host, io, .. }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, wire::Flaw> {
+        use dope_manifold::{desk::Next, io::Step};
         let desk = host.desk();
-        let mut input = io.input();
-        while let Some(head) = input.bytes().first_chunk()
-            && let Some(frame) = input.take(2 + usize::from(u16::from_be_bytes(*head)))
+        while let Some(head) = io.input.bytes().first_chunk()
+            && let Some(frame) = io.input.take(2 + usize::from(u16::from_be_bytes(*head)))
         {
             self.talk.hear(desk, &frame[2..])?;
         }
-        let wake = io.wake();
+        let wake = io.seen.wake();
         while let Some(Next::Query(pull)) = hold.pull(desk, wake) {
             use crate::wire::query::write;
             let pull = pull.slot();
-            if let Err(stall) = write(pull.ask().query, pull.number(), &mut io.space()) {
-                return Ok(io.again(stall));
+            let mut space = io.out.space();
+            if write(pull.ask().query, pull.number(), &mut space).is_err() {
+                return Ok(io.out.tide().full().into());
             }
             self.talk.ask(pull.mark(usize::MAX));
         }
-        Ok(if self.talk.is_over() {
-            io.rest()
+        let step = if self.talk.is_over() {
+            Step::Rest
         } else {
-            io.read()
-        })
+            Step::Read
+        };
+        Ok(step.into())
     }
 }
 

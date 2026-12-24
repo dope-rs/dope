@@ -155,23 +155,28 @@ impl<'d, T, F: FnOnce(&mut dope_fiber::Turn<'_>) -> T> io::Protocol<'d> for Once
         Self(marker::PhantomData)
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
         io::Turn {
             host: Host(gate, play),
-            mut io,
+            io,
             ..
-        }: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, ()> {
+        }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, ()> {
+        use dope_manifold::io::Step;
         if let Some(test) = play.test.take() {
-            use dope_fiber::ask::Asks as _;
+            use dope_fiber::{Lent, ask::Asks as _};
             use dope_manifold::keep::Use;
             let (table, mut asks, mut used) = (<()>::table(&()), (), Use::Live);
-            let mut turn = dope_fiber::Turn::on(&mut io, gate, &table, &mut asks, &mut used);
+            let time = (io.seen.now, io.seen.wake());
+            let lent = Lent::on(io);
+            let mut turn = dope_fiber::Turn::new(time, lent, gate, (&table, &mut asks), &mut used);
             let out = test(&mut turn);
+            let took = turn.io.input.at();
             play.out = Some((out, turn.rest().due));
+            io.input.take((took - io.input.at()) as usize);
         }
-        Ok(io.rest())
+        Ok(Step::Rest.into())
     }
 }
 

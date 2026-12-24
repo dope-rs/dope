@@ -1,6 +1,7 @@
 use crate::{
     conn,
     keep::Kept as _,
+    log,
     post::{self, state},
     worker,
 };
@@ -11,8 +12,12 @@ use std::mem;
 struct Door<'d, N, const PAGES: usize> {
     pool: queue::Pool<'d, conn::Gate<N>, PAGES>,
     armed: bool,
+    /// the last receive failed, and none has stayed armed for `PAUSE` since
+    is_deaf: bool,
     pause: timer::Due,
 }
+
+type Log<H> = <H as worker::Host>::Log;
 
 pub struct Posts<'d, C: post::Courier<'d>, N, const PAGES: usize> {
     slot: queue::Slot<'d>,
@@ -29,6 +34,28 @@ impl<'d, N: worker::Nat, const P: usize> Door<'d, N, P> {
         if self.pool.give(page, 0).is_some() {
             kernel::raw::Native::invalid(format_args!("receive pool full"))
         }
+    }
+
+    fn rest(&mut self, now: timer::Tick) {
+        use crate::keep::after;
+        use dope::timer::Span;
+        self.pause = after(now, Span::ms(10));
+    }
+
+    #[cold]
+    fn fail<L: log::Log>(&mut self, cause: kernel::Error, now: timer::Tick) {
+        self.rest(now);
+        if !self.is_deaf {
+            self.is_deaf = true;
+            L::warn(format_args!("UDP: nothing can be received: {cause}"));
+        }
+    }
+
+    #[cold]
+    fn heal<L: log::Log>(&mut self) {
+        self.is_deaf = false;
+        self.pause = timer::Due::NONE;
+        L::info(format_args!("UDP: receiving again"));
     }
 }
 
@@ -78,6 +105,7 @@ impl<'d, C: post::Courier<'d>, N: worker::Nat, const P: usize> Posts<'d, C, N, P
         let mut door = Door {
             pool: queue::Pool::open(pages.0, ring)?,
             armed: false,
+            is_deaf: false,
             pause: timer::Due::NONE,
         };
         let mut rows = Vec::new();
@@ -183,23 +211,31 @@ impl<'d, C: post::Courier<'d>, N: worker::Nat, const P: usize> Posts<'d, C, N, P
         ring: &mut queue::Ring<'d, K>,
         bell: &'d wake::Bell,
     ) {
-        use crate::{io::Why, post::mail::Mail};
+        use crate::{
+            io::{Pass, Step, Units},
+            post::{Wire, mail::Mail},
+        };
         for part in bell.heard(Self::ROW, 0).filter(Option::is_some) {
             self.work.rung(part, host, &mut 0);
         }
         self.state.landed = false;
         self.state.queue.first = self.state.queue.list.len();
         self.state.queue.rights = 1;
-        let mut mail = Mail {
-            state: &mut self.state,
-            lane: &self.door.pool.lane,
-            wake: bell.wake(N::BELL),
-            now,
-            units: C::UNITS,
-            empty: [0; 2],
+        let mut wire = Wire {
+            pass: Pass {
+                now,
+                bell,
+                bells: Self::ROW,
+            },
+            units: Units::new(C::UNITS),
+            out: Mail {
+                state: &mut self.state,
+                lane: &self.door.pool.lane,
+                empty: 0,
+            },
         };
         let stop = loop {
-            match mail.next() {
+            match wire.out.next(&mut wire.units) {
                 Ok(Some((from, mut page))) => {
                     use crate::post::Packet;
                     let mut packet = Packet {
@@ -208,32 +244,33 @@ impl<'d, C: post::Courier<'d>, N: worker::Nat, const P: usize> Posts<'d, C, N, P
                     };
                     let way = self
                         .courier
-                        .packet(&mut self.work, host, &mut packet, &mut mail);
-                    mail.leave(page, way);
+                        .packet(&mut self.work, host, &mut packet, &mut wire);
+                    wire.out.leave(page, way);
                 }
                 Ok(None) => break None,
-                Err(stall) => break Some(stall.why()),
+                Err(step) => break Some(step),
             }
         };
-        mail.state.queue.rights -= 1;
-        let turn = self.courier.turn(&mut self.work, host, &mut mail);
-        let why = turn.err().map(|stall| stall.why()).or(stop);
+        wire.out.state.queue.rights -= 1;
+        let turn = self.courier.turn(&mut self.work, host, &mut wire);
+        let step = turn.err().or(stop);
         self.state.flush(&self.door.pool.lane);
         while let Some(page) = self.state.home.pop() {
             self.door.give(page);
         }
         self.work.settle(host, &mut 0);
         self.due = self.courier.due(&self.work);
-        self.state.queue.blocked = why == Some(Why::Room);
-        if why == Some(Why::Spent) {
+        self.state.queue.blocked = step == Some(Step::Room);
+        if step == Some(Step::Spent) {
             bell.wake(N::BELL).wake();
         }
         self.submit(ring);
     }
 }
 
-impl<'d, C: post::Courier<'d>, N: worker::Nat, const P: usize> worker::Kinds<'d, N>
-    for Posts<'d, C, N, P>
+impl<'d, C, N: worker::Nat, const P: usize> worker::Kinds<'d, N> for Posts<'d, C, N, P>
+where
+    C: post::Courier<'d, Host: worker::Host>,
 {
     type Host = C::Host;
 
@@ -254,13 +291,14 @@ impl<'d, C: post::Courier<'d>, N: worker::Nat, const P: usize> worker::Kinds<'d,
                     Step::Last(_, result) => {
                         use dope_sys::ring::Inbound;
                         self.door.armed = false;
+                        if self.door.is_deaf && !matches!(result, Err(Inbound::Failed(_))) {
+                            self.door.heal::<Log<C::Host>>();
+                        }
                         match result {
                             Ok(Some(packet)) => self.accept(packet),
                             Ok(None) | Err(Inbound::Empty(_)) => {}
-                            Err(_) => {
-                                use crate::keep::after;
-                                use dope::timer::Span;
-                                self.door.pause = after(now, Span::ms(10));
+                            Err(Inbound::Failed(cause)) => {
+                                self.door.fail::<Log<C::Host>>(cause, now);
                             }
                         }
                     }
@@ -309,6 +347,9 @@ impl<'d, C: post::Courier<'d>, N: worker::Nat, const P: usize> worker::Kinds<'d,
         let door = &mut self.door;
         if door.pause.is_past(now) {
             door.pause = timer::Due::NONE;
+            if door.armed {
+                door.heal::<Log<C::Host>>();
+            }
         }
         if !door.armed
             && door.pool.given() != 0
@@ -317,6 +358,9 @@ impl<'d, C: post::Courier<'d>, N: worker::Nat, const P: usize> worker::Kinds<'d,
         {
             let _ = door.pool.listen(slots, self.slot, 0);
             door.armed = true;
+            if door.is_deaf {
+                door.rest(now);
+            }
         }
         self.submit(ring);
     }

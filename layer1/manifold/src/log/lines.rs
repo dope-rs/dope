@@ -211,7 +211,7 @@ impl Drop for Lines {
 impl fmt::Write for Text<'_> {
     fn write_str(&mut self, text: &str) -> fmt::Result {
         let mut rest = text;
-        while let Some(at) = rest.bytes().position(|byte| byte.is_ascii_control()) {
+        while let Some(at) = control(rest) {
             self.put(&rest[..at])?;
             for byte in rest.as_bytes()[at].escape_ascii() {
                 if self.bytes.len() == self.end {
@@ -223,6 +223,14 @@ impl fmt::Write for Text<'_> {
         }
         self.put(rest)
     }
+}
+
+/// where the first control letter stands
+fn control(text: &str) -> Option<usize> {
+    use o3::data::bytes::scan::Class;
+    const PLAIN: u128 = !(u32::MAX as u128 | 1 << 127);
+    let at = Class::<PLAIN, false>::cut(text.as_bytes()).0.len();
+    (at != text.len()).then_some(at)
 }
 
 impl Text<'_> {

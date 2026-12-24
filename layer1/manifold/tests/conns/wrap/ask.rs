@@ -1,4 +1,4 @@
-use dope::timer;
+use dope::{queue, timer};
 use dope_manifold::{io, keep};
 use std::ops;
 
@@ -51,7 +51,7 @@ impl<'d> io::Protocol<'d> for Ask {
     type Hold = ();
     type Work = Byte;
     type Load = &'d [u8];
-    type Error = dope_manifold::io::Why;
+    type Error = queue::Full;
     const RX: usize = 1;
     const TX: usize = 64;
     const DUPLEX: bool = true;
@@ -61,39 +61,39 @@ impl<'d> io::Protocol<'d> for Ask {
         Self
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
-        io::Turn { mut io, work, .. }: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, dope_manifold::io::Why> {
+        io::Turn { io: wire, work, .. }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, queue::Full> {
+        use dope_manifold::io::Step;
         let work = work.keep();
-        if let Some(byte) = io.input().take(1) {
+        if let Some(byte) = wire.input.take(1) {
             work.0 = byte[0];
         }
         match work.0 {
-            b'r' | b'p' => Ok(io.read()),
-            b's' => {
-                use dope_manifold::io::Stall;
-                Ok(io.again(Stall::new(dope_manifold::io::Why::Spent)))
-            }
-            b'c' => Ok(io.close()),
+            b'r' | b'p' => Ok(Step::Read.into()),
+            b's' => Ok(Step::Spent.into()),
+            b'c' => Ok(Step::Close.into()),
             b'a' | b'b' => loop {
-                if let Err(stall) = io.pour((), &[work.0; 64]) {
-                    return Ok(io.again(stall));
+                use dope_manifold::io::Text;
+                let text = Text::Bytes(&[work.0; 64], &mut 0);
+                if let Err(step) = wire.out.send(text) {
+                    return Ok(step.into());
                 }
             },
             b'1' => {
-                let by = io.now().after(timer::Span::ms(50));
-                Ok(io.wait().by(by))
+                let by = wire.seen.now.after(timer::Span::ms(50));
+                Ok(Step::Wait.by(by))
             }
-            b'2' => Ok(io.wait()),
+            b'2' => Ok(Step::Wait.into()),
             b'!' => {
-                io.space().put(b"504").map_err(|stall| stall.why())?;
-                Ok(io.rest())
+                wire.out.space().put(b"504")?;
+                Ok(Step::Rest.into())
             }
             _ => {
                 assert_eq!(work.0, 0);
-                io.wake().wake();
-                Ok(io.wait())
+                wire.seen.wake().wake();
+                Ok(Step::Wait.into())
             }
         }
     }

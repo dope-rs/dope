@@ -1,4 +1,4 @@
-use dope::timer;
+use dope::{queue, timer};
 use dope_manifold::{conn, io, worker};
 use dope_test::{Stock as _, play};
 
@@ -9,7 +9,7 @@ impl<'d> io::Protocol<'d> for Echo {
     type Hold = ();
     type Work = ();
     type Load = &'d [u8];
-    type Error = dope_manifold::io::Why;
+    type Error = queue::Full;
     const RX: usize = 4096;
     const TX: usize = 4096;
     const DUPLEX: bool = false;
@@ -19,25 +19,27 @@ impl<'d> io::Protocol<'d> for Echo {
         Self
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
-        io::Turn { mut io, .. }: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, dope_manifold::io::Why> {
-        let (mut input, mut out) = io.split(());
+        io::Turn { io: wire, .. }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, queue::Full> {
+        use dope_manifold::io::Step;
+        let (input, mut out) = (&mut wire.input, wire.out.space());
         while let Some(end) = input.bytes().iter().position(|byte| *byte == b'\n') {
             if input.bytes()[0] == b'!' {
-                return Err(dope_manifold::io::Why::Never);
+                return Err(queue::Full);
             }
-            if let Err(stall) = out.put(&input.bytes()[..=end]) {
-                return Ok(io.again(stall));
+            if out.put(&input.bytes()[..=end]).is_err() {
+                return Ok(wire.out.tide().full().into());
             }
             input.take(end + 1);
         }
-        Ok(if input.is_empty() {
-            io.rest()
+        let step = if input.is_empty() {
+            Step::Rest
         } else {
-            io.read()
-        })
+            Step::Read
+        };
+        Ok(step.into())
     }
 }
 

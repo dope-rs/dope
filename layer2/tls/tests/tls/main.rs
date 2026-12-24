@@ -107,50 +107,47 @@ impl<'d> io::Protocol<'d> for Echo {
         Self
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Vec<u8>>>(
+    fn turn<'w, O: io::Out<'w, Vec<u8>>>(
         &mut self,
-        turn: dope_manifold::io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, Self::Error> {
+        io::Turn { hold, io: wire, .. }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, Self::Error> {
+        use dope_manifold::io::Text;
         use o3::data::bytes::Rest;
-        let dope_manifold::io::Turn { hold, mut io, .. } = turn;
         let seen = &mut hold.seen;
-        seen.ended = io.is_ended();
+        seen.ended = wire.seen.ended;
         if hold.fin {
-            io.fin();
+            wire.out.fin();
             hold.fin = false;
             if !hold.close {
-                return Ok(io.read());
+                return Ok(io::Step::Read.into());
             }
         }
         if hold.close {
             seen.closed += 1;
-            return Ok(io.close());
+            return Ok(io::Step::Close.into());
         }
-        let mut input = io.input();
-        let len = input.bytes().len();
+        let len = wire.input.bytes().len();
         seen.sizes.push(len);
         assert!(seen.sizes.len() < 200000);
         if len < hold.need {
-            return Ok(io.read());
+            return Ok(io::Step::Read.into());
         }
-        seen.data.extend_from_slice(input.take(len).expect("seen"));
+        seen.data
+            .extend_from_slice(wire.input.take(len).expect("seen"));
         if seen.data.len() < hold.size {
-            return Ok(io.read());
+            return Ok(io::Step::Read.into());
         }
         if seen.sent == 0 && hold.head > 0 {
-            if let Err(stall) = io.space().put(&seen.data[..hold.head]) {
-                return Ok(io.again(stall));
+            if wire.out.space().put(&seen.data[..hold.head]).is_err() {
+                return Ok(wire.out.tide().full().into());
             }
             seen.sent = hold.head;
         }
         let mut rest = Rest::from(seen.data.clone());
         rest.take(seen.sent);
-        let said = io.carry((), &mut rest);
+        let said = wire.out.send(Text::Load(&mut rest));
         seen.sent = seen.data.len() - rest.as_ref().len();
-        Ok(match said {
-            Ok(()) => io.rest(),
-            Err(stall) => io.again(stall),
-        })
+        Ok(said.err().unwrap_or(io::Step::Rest).into())
     }
 
     fn end(self, host: &mut Host<'d>, cause: io::Cause<Self::Error>) {
@@ -193,7 +190,7 @@ impl<'d, T: io::Protocol<'d, Load = Vec<u8>>> Row<'d, T> {
         }
     }
 
-    fn run(&mut self, host: &mut T::Host) -> Result<io::Said<io::Here<'_>>, T::Error> {
+    fn run(&mut self, host: &mut T::Host) -> Result<keep::Said, T::Error> {
         use dope_test::Clock;
         self.wire.now = Clock::at(self.wire.now.ns() + 1);
         let site = (&mut self.plan, host);
@@ -205,7 +202,7 @@ impl<'d, T: io::Protocol<'d, Load = Vec<u8>>> Row<'d, T> {
     where
         T::Error: fmt::Debug,
     {
-        self.run(host).expect("turn").step()
+        self.run(host).expect("turn").pause.step
     }
 }
 

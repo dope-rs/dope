@@ -5,14 +5,16 @@ use std::collections;
 pub(crate) struct Line {
     /// entries in all queues, the one number that an idle pass reads
     pub(crate) count: usize,
-    /// rows waiting for a window, by the pass they came in; `true`: the last came full, so the peer sends on
+    /// rows waiting to receive, by the pass they came in; `true`: the last came full, so the peer sends on
     pub(crate) rows: collections::VecDeque<(u32, bool)>,
-    /// rows at the end of `rows` that already had a window in this pass
+    /// rows at the end of `rows` that already received in this pass
     pub(crate) had: usize,
     /// rows over the share of a pass, older than all in `rows`
     pub(crate) over: collections::VecDeque<u32>,
     /// rows that continue once their last answer is out, ordered by the pass of that answer
     pub(crate) after: collections::VecDeque<(u32, life::Spoke)>,
+    /// entries made in `after`, wrapping
+    entries: u32,
 }
 
 impl Line {
@@ -23,13 +25,21 @@ impl Line {
             had: 0,
             over: collections::VecDeque::with_capacity(rows),
             after: collections::VecDeque::with_capacity(rows),
+            entries: 0,
         }
     }
 
-    /// queues a row for a window behind all others
+    /// queues a row for its next receive behind all others
     pub(crate) fn had(&mut self, row: u32, is_full: bool) {
         self.rows.push_back((row, is_full));
         self.had += 1;
+        self.count += 1;
+    }
+
+    /// queues a row whose peer never pauses and for whom the share of this pass is used up
+    #[cold]
+    pub(crate) fn over(&mut self, row: u32) {
+        self.over.push_back(row);
         self.count += 1;
     }
 
@@ -42,6 +52,7 @@ impl Line {
         self.count += 1;
     }
 
+    /// all turns of a pass are over
     pub(crate) const fn pass(&mut self) {
         self.had = 0;
     }
@@ -55,7 +66,8 @@ impl Line {
         first
     }
 
-    /// the next row; `left`: windows of this pass, and how many for peers that never pause
+    /// the next row; `left`: receives of this pass, and how many for peers that never pause
+    #[inline(always)]
     pub(crate) fn next(&mut self, left: &mut [usize; 2]) -> Option<u32> {
         let row = self.turn(left)?;
         self.count -= 1;
@@ -63,6 +75,7 @@ impl Line {
     }
 
     /// passes over rows that are over the share: they are the first of the next pass
+    #[inline(always)]
     fn turn(&mut self, [left, share]: &mut [usize; 2]) -> Option<u32> {
         *left = left.checked_sub(1)?;
         if *share != 0
@@ -84,17 +97,24 @@ impl Line {
         }
     }
 
-    /// queues a row behind all that can continue as soon as it can
-    pub(crate) fn follow(&mut self, row: u32, word: life::Spoke, pass: pass::Pass) {
+    /// queues a row behind all that can continue as soon as it can; it stands there once
+    pub(crate) fn follow(&mut self, row: u32, spoke: &mut life::Spoke, pass: pass::Pass) {
         self.count += 1;
-        if word == pass.word() {
-            self.after.push_back((row, word));
+        self.entries = self.entries.wrapping_add(1);
+        spoke.entry = self.entries;
+        if spoke.word == pass.word() {
+            self.after.push_back((row, *spoke));
         } else {
             let at = self
                 .after
-                .partition_point(|other| pass.is_ahead(other.1, word));
-            self.after.insert(at, (row, word));
+                .partition_point(|other| pass.is_ahead(other.1, *spoke));
+            self.after.insert(at, (row, *spoke));
         }
+    }
+
+    /// the first row that continues, with the pass of its last answer
+    pub(crate) fn front(&self) -> Option<(u32, life::Spoke)> {
+        self.after.front().copied()
     }
 
     /// takes the first row that continues

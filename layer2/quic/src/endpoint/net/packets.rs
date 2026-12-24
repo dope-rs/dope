@@ -105,9 +105,9 @@ impl Packets {
         &mut self,
         ack: &codec::Ack<'_>,
         road: &mut net::Road<'_, P>,
-        io: &mut I,
+        wire: &mut post::Wire<'d, I>,
     ) -> Result<(), codec::Code> {
-        let now = io.now();
+        let now = wire.pass.now;
         let top = ack.top();
         if top >= self.next {
             return Err(codec::Code::Protocol);
@@ -146,7 +146,7 @@ impl Packets {
                 self.seen.forget(kept.seen);
                 if let Some(page) = kept.page {
                     self.held -= 1;
-                    io.drop(page);
+                    wire.out.drop(page);
                 }
             }
             if let Some(at) = sample {
@@ -233,7 +233,7 @@ impl Packets {
         front: &open::Front<'_>,
         keys: &tls::Keys,
         spare: &mut Option<net::Page<'d>>,
-        io: &mut I,
+        mail: &mut I,
     ) -> Result<Option<open::Open<'d>>, net::Stop> {
         while let Some((number, mut kept)) = self.again.pop_front() {
             let Some(held) = kept.page.take() else {
@@ -242,18 +242,18 @@ impl Packets {
             let is_short = front.is_short(&kept.spot.frames);
             let mut rest = None;
             if is_short {
-                rest = io.blank().ok().or_else(|| spare.take());
+                rest = mail.blank().ok().or_else(|| spare.take());
             }
             let page = if is_short && rest.is_none() {
                 Err(held)
             } else {
-                io.take(held)
+                mail.take(held)
             };
             let mut page = match page {
                 Ok(page) => page,
                 Err(held) => {
                     if let Some(rest) = rest {
-                        io.free(rest);
+                        mail.free(rest);
                     }
                     kept.page = Some(held);
                     self.again.push_front((number, kept));
@@ -265,7 +265,7 @@ impl Packets {
             if !kept.plain
                 && let Err(code) = kept.open(keys, number, page.get_mut())
             {
-                io.free(page);
+                mail.free(page);
                 return Err(code.into());
             }
             let (open, more) = match &mut rest {
@@ -274,15 +274,15 @@ impl Packets {
             };
             if let Some(rest) = rest {
                 if more == 0 {
-                    io.free(rest);
+                    mail.free(rest);
                 } else {
-                    self.put(number, io.keep(rest), 0, 0..more as u16);
+                    self.put(number, mail.keep(rest), 0, 0..more as u16);
                 }
             }
             if !open.spot.is_blank() {
                 return Ok(Some(open));
             }
-            io.free(open.page);
+            mail.free(open.page);
         }
         Ok(None)
     }
@@ -308,9 +308,9 @@ impl Packets {
     pub(in crate::endpoint) fn rekey<'d, I: post::Post<'d>>(
         &mut self,
         keys: &mut tls::Keys,
-        io: &mut I,
+        wire: &mut post::Wire<'d, I>,
     ) {
-        let Some(old) = keys.old(io.now().ns()) else {
+        let Some(old) = keys.old(wire.pass.now.ns()) else {
             return;
         };
         let lost = self.again.iter_mut().map(|(number, kept)| (*number, kept));
@@ -321,17 +321,19 @@ impl Packets {
             if number >= old || kept.plain {
                 continue;
             }
-            let Some(page) = io.edit(held) else { return };
+            let Some(page) = wire.out.edit(held) else {
+                return;
+            };
             kept.plain = kept.open(keys, number, page.get_mut()).is_ok();
         }
         keys.settle();
     }
 
-    pub(in crate::endpoint) fn clear<'d, I: post::Post<'d>>(&mut self, io: &mut I) {
+    pub(in crate::endpoint) fn clear<'d, I: post::Post<'d>>(&mut self, mail: &mut I) {
         let sent = self.flight.drain().filter_map(|sent| sent.item.page);
         let lost = self.again.drain(..).filter_map(|lost| lost.1.page);
         for page in sent.chain(lost) {
-            io.drop(page);
+            mail.drop(page);
         }
         self.held = 0;
     }

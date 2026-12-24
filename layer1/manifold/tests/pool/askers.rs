@@ -74,6 +74,8 @@ pub(super) enum Act {
     Reply,
     /// gives the kept lane back
     Free,
+    /// wakes the kept lane
+    Wake,
     /// leaves, and a new asker takes the row
     Quit,
 }
@@ -163,6 +165,7 @@ impl Act {
             Self::End => busy(wait, desk).end(),
             Self::Reply => note.reply = wait.take(desk),
             Self::Free => idle(wait, desk).free(desk),
+            Self::Wake => wait.wake(desk),
             Self::Quit => {
                 talk.notes[who.row as usize] = Default::default();
                 rows.at(who.row).expect("open").close(host);
@@ -234,7 +237,7 @@ impl Ask {
         }
         if let Some(bytes) = self.note {
             let mut note = idle.note(desk);
-            assert_eq!(note.space().left(), U::UP, "as long as it may be");
+            assert_eq!(note.space().spare(), U::UP, "as long as it may be");
             assert!(note.space().put(bytes).is_ok());
             let note = if self.is_open { note.more() } else { note };
             note.ask(wake, self.query);

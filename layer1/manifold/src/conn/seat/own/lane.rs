@@ -11,9 +11,16 @@ use o3::data::bytes;
 use std::mem;
 
 pub struct Lane<'d, N, L> {
-    pub(crate) growth: u64,
+    pub(crate) tally: seat::Tally,
     pub(crate) pages: queue::Lane<'d, conn::At<N>, queue::Page<'d>>,
     pub(crate) slow: seat::Stack<'d, conn::Slow<N>, conn::At<N>, L>,
+}
+
+impl<N, L> AsMut<seat::Tally> for Lane<'_, N, L> {
+    #[inline(always)]
+    fn as_mut(&mut self) -> &mut seat::Tally {
+        &mut self.tally
+    }
 }
 
 impl<'d, N: worker::Nat, L: AsRef<[u8]>> Lane<'d, N, L> {
@@ -37,6 +44,8 @@ impl<'d, N: worker::Nat, L: AsRef<[u8]>> Lane<'d, N, L> {
             kernel::raw::Native::invalid(format_args!("missing output"))
         };
         let head = page.rest().len() as u32;
+        let size = load.as_ref().map_or(0, |rest| rest.as_ref().len());
+        self.tally.said = self.tally.said.wrapping_add(head as usize + size);
         let (front, tail) = Half::cut(page);
         if let Some(rest) = load {
             use crate::conn::seat::Out;

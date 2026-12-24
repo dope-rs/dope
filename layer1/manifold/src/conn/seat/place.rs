@@ -1,5 +1,5 @@
 use crate::{
-    conn::{life, seat},
+    conn::{self, seat},
     io::{self, tcp},
 };
 use dope::queue;
@@ -16,14 +16,16 @@ pub struct Place<'a, 'd, P: io::Protocol<'d>, S: seat::Seats<'d, P>> {
 }
 
 impl<'d, P: io::Protocol<'d>, S: seat::Turns<'d, P>> Place<'_, 'd, P, S> {
-    pub(crate) fn arm<'q, const DRAIN: bool, D: life::Door<'d, P>, C: queue::More>(
+    pub(crate) fn arm<'q, const DRAIN: bool, K: conn::Kind<'d, Protocol = P>, C: queue::More>(
         &mut self,
         slots: queue::Slots<'q, 'd, C>,
     ) -> queue::Slots<'q, 'd, C::Less> {
-        if DRAIN {
-            S::drain(&mut self.block.guest.own);
-        }
-        let kept = S::kept(&self.block.guest.own);
-        S::arm::<DRAIN, D, C>(self.wire, self.lane, (self.row, self.slot), kept, slots)
+        let kept = if DRAIN {
+            S::drain(self);
+            0
+        } else {
+            S::kept(&self.block.guest.own)
+        };
+        S::arm::<DRAIN, K, C>(self.wire, self.lane, (self.row, self.slot), kept, slots)
     }
 }

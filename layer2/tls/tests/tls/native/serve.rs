@@ -147,7 +147,7 @@ impl<'d> io::Protocol<'d> for Door {
     type Hold = ();
     type Work = desk::Wait<'d, peer::Lane>;
     type Load = &'static [u8];
-    type Error = dope_manifold::io::Why;
+    type Error = io::Step;
     const RX: usize = 32768;
     const TX: usize = 65536;
     const DUPLEX: bool = false;
@@ -163,33 +163,35 @@ impl<'d> io::Protocol<'d> for Door {
         }
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
         io::Turn {
-            host, work, mut io, ..
-        }: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, Self::Error> {
+            host,
+            work,
+            io: wire,
+            ..
+        }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, Self::Error> {
         use std::num::NonZeroU16;
         if let Self::Http(http) = self {
-            return http.turn(io);
+            return http.turn(wire);
         }
-        let wake = io.wake();
-        let (mut input, mut space) = io.split(());
-        let Some(&head) = input.bytes().first_chunk() else {
-            return Ok(if input.is_empty() {
-                io.rest()
+        let mut space = wire.out.space();
+        let Some(&head) = wire.input.bytes().first_chunk() else {
+            return Ok(if wire.input.is_empty() {
+                io::Step::Rest.into()
             } else {
-                io.read()
+                io::Step::Read.into()
             });
         };
         let bytes = if let Some(n) = NonZeroU16::new(u16::from_be_bytes(head)) {
             use dope_manifold::desk::Look;
             match work.keep().look(&host.pool) {
                 Look::Idle(idle) => {
-                    idle.ask(&mut host.pool, wake, n);
-                    return Ok(io.wait());
+                    idle.ask(&mut host.pool, wire.seen.wake(), n);
+                    return Ok(io::Step::Wait.into());
                 }
-                Look::Busy(_) => return Ok(io.wait()),
+                Look::Busy(_) => return Ok(io::Step::Wait.into()),
                 Look::Done(answer, mut busy) => {
                     use crate::native::peer::Fault;
                     use dope_manifold::desk::Miss;
@@ -209,9 +211,9 @@ impl<'d> io::Protocol<'d> for Door {
         } else {
             space.put(&host.live.to_be_bytes())
         };
-        bytes.map_err(|s| s.why())?;
-        input.take(2).expect("query");
-        Ok(io.rest())
+        bytes.or(Err(io::Step::Stuck))?;
+        wire.input.take(2).expect("query");
+        Ok(io::Step::Rest.into())
     }
 
     fn end(self, host: &mut Host<'d>, _: io::Cause<Self::Error>) {
@@ -228,26 +230,25 @@ pub(super) enum Http {
 }
 
 impl Http {
-    fn turn<'d, I: io::Io<'d, Peer = (), Load = &'static [u8]>>(
+    fn turn<'w, O: io::Out<'w, &'static [u8]>>(
         &mut self,
-        mut io: I,
-    ) -> Result<io::Answer<I>, dope_manifold::io::Why> {
+        wire: &mut io::Io<'w, '_, O>,
+    ) -> Result<io::Pause, io::Step> {
         if let Self::Head(at) = self {
             use crate::native::DATA;
-            let mut input = io.input();
-            let data = input.bytes();
+            let data = wire.input.bytes();
             if data.is_empty() {
-                return Ok(io.rest());
+                return Ok(io::Step::Rest.into());
             }
             let Some(end) = data.windows(4).skip(*at).position(|w| w == b"\r\n\r\n") else {
                 *at = data.len().saturating_sub(3);
-                return Ok(io.read());
+                return Ok(io::Step::Read.into());
             };
             let len = *at + end + 4;
             let mut lines = str::from_utf8(&data[..len])
-                .map_err(|_| dope_manifold::io::Why::Never)?
+                .or(Err(io::Step::Stuck))?
                 .lines();
-            let line = lines.next().ok_or(dope_manifold::io::Why::Never)?;
+            let line = lines.next().ok_or(io::Step::Stuck)?;
             let mut close = false;
             let mut size = None;
             for field in lines {
@@ -267,48 +268,58 @@ impl Http {
                     .and_then(|s| s.strip_suffix(" HTTP/1.1"))
                     .and_then(|s| s.parse().ok())
             }
-            .ok_or(dope_manifold::io::Why::Never)?;
-            let body = DATA.get(..n).ok_or(dope_manifold::io::Why::Never)?;
-            input.take(len).expect("head");
+            .ok_or(io::Step::Stuck)?;
+            let body = DATA.get(..n).ok_or(io::Step::Stuck)?;
+            wire.input.take(len).expect("head");
             let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {n}\r\n\r\n");
-            io.space().put(head.as_bytes()).map_err(|s| s.why())?;
+            let said = wire.out.space().put(head.as_bytes());
+            said.or(Err(io::Step::Stuck))?;
             if post {
                 *self = Self::Post(Vec::with_capacity(n), n, close);
             } else if n <= 12000 {
-                io.space().put(body).map_err(|s| s.why())?;
+                let said = wire.out.space().put(body);
+                said.or(Err(io::Step::Stuck))?;
                 *at = 0;
-                return Ok(if close { io.close() } else { io.rest() });
+                return Ok(over(close));
             } else {
                 *self = Self::Send(body.into(), close);
             }
         }
+        use dope_manifold::io::Text;
         let close = match self {
             Self::Post(body, left, close) => {
-                let mut input = io.input();
                 if body.len() < *left {
-                    let n = input.bytes().len().min(*left - body.len());
-                    body.extend_from_slice(input.take(n).expect("part"));
+                    let n = wire.input.bytes().len().min(*left - body.len());
+                    body.extend_from_slice(wire.input.take(n).expect("part"));
                     if body.len() < *left {
-                        return Ok(io.read());
+                        return Ok(io::Step::Read.into());
                     }
                 }
-                while *left > 0 {
-                    match io.pour((), &body[body.len() - *left..]) {
-                        Ok(n) => *left -= n,
-                        Err(stall) => return Ok(io.again(stall)),
-                    }
+                let mut at = body.len() - *left;
+                let said = wire.out.send(Text::Bytes(body, &mut at));
+                *left = body.len() - at;
+                if let Err(step) = said {
+                    return Ok(step.into());
                 }
                 *close
             }
             Self::Send(body, close) => {
-                if let Err(stall) = io.carry((), body) {
-                    return Ok(io.again(stall));
+                if let Err(step) = wire.out.send(Text::Load(body)) {
+                    return Ok(step.into());
                 }
                 *close
             }
-            Self::Head(_) => return Err(dope_manifold::io::Why::Never),
+            Self::Head(_) => return Err(io::Step::Stuck),
         };
         *self = Self::Head(0);
-        Ok(if close { io.close() } else { io.rest() })
+        Ok(over(close))
+    }
+}
+
+fn over(close: bool) -> io::Pause {
+    if close {
+        io::Step::Close.into()
+    } else {
+        io::Step::Rest.into()
     }
 }

@@ -9,13 +9,19 @@ use dope::{queue, timer};
 use o3::data::bytes;
 
 pub struct Lane<'d, N, P: io::Protocol<'d>, const W: usize> {
-    pub(crate) growth: u64,
+    pub(crate) tally: seat::Tally,
     pub(crate) basin: queue::Basin<'d, seat::Lent<N, P>, W>,
     pub(crate) slow: seat::Stack<'d, conn::Slow<N>, queue::Tag<0>, P::Load>,
-    pub(crate) line: pick::Line,
-    /// bytes that turns have sent, copied or lent, wrapping
-    pub(crate) said: usize,
+    /// memory for what the next rows leave over
+    pub(crate) blank: Vec<pick::Blank<P::Load>>,
     pub(crate) told: bool,
+}
+
+impl<'d, N, P: io::Protocol<'d>, const W: usize> AsMut<seat::Tally> for Lane<'d, N, P, W> {
+    #[inline(always)]
+    fn as_mut(&mut self) -> &mut seat::Tally {
+        &mut self.tally
+    }
 }
 
 impl<'d, N: worker::Nat, P: io::Protocol<'d>, const W: usize> Lane<'d, N, P, W> {
@@ -25,8 +31,50 @@ impl<'d, N: worker::Nat, P: io::Protocol<'d>, const W: usize> Lane<'d, N, P, W> 
             && kept < P::RX
         {
             *rx = pick::Rx::Soon(next);
-            self.line.had(row, next == queue::Next::Now);
+            self.tally.line.had(row, next == queue::Next::Now);
         }
+    }
+
+    fn left<'o>(&mut self, own: &'o mut pick::Busy<P::Load>) -> &'o mut pick::Left<P::Load> {
+        if own.left.is_none() {
+            own.left = self.blank.pop().map(pick::Blank::begin);
+        }
+        own.left.get_or_insert_default()
+    }
+
+    /// takes back what is empty
+    pub(crate) fn clear(&mut self, own: &mut pick::Busy<P::Load>) {
+        let Some(left) = own.left.take() else {
+            return;
+        };
+        match left.blank() {
+            Ok(blank) if self.blank.len() < self.blank.capacity() => self.blank.push(blank),
+            Ok(_) => {}
+            Err(left) => own.left = Some(left),
+        }
+    }
+
+    /// lays the unread bytes in front of a window; `Full`: they are more than it brought, and stay
+    pub(crate) fn whole(
+        &mut self,
+        own: &mut pick::Busy<P::Load>,
+        window: &mut queue::Window<'d, seat::Lent<N, P>>,
+    ) -> Result<(), queue::Full> {
+        let Some(left) = &mut own.left else {
+            return Ok(());
+        };
+        let bytes = left.came.rest.as_ref();
+        let count = bytes.len();
+        if count == 0 {
+            return Ok(());
+        }
+        if count > window.as_ref().len() {
+            return Err(queue::Full);
+        }
+        self.basin.behind(window, bytes)?;
+        left.came.take(count);
+        self.clear(own);
+        Ok(())
     }
 
     /// copies unread bytes out of a window
@@ -39,13 +87,13 @@ impl<'d, N: worker::Nat, P: io::Protocol<'d>, const W: usize> Lane<'d, N, P, W> 
     ) {
         let rest = &page.as_ref()[taken..];
         if !rest.is_empty() {
-            let came = &mut own.left().came;
+            let came = &mut self.left(own).came;
             let had = came.rest.as_ref().len();
             came.put(rest, now);
             if had < P::RX && had + rest.len() >= P::RX {
                 use crate::conn::scale::RX;
                 // the receive stops, and the kernel buffers the rest
-                self.growth += RX;
+                self.tally.growth += RX;
             }
         }
         self.basin.give(page);
@@ -75,7 +123,7 @@ impl<'d, N: worker::Nat, P: io::Protocol<'d>, const W: usize> Lane<'d, N, P, W> 
             }
         };
         let (flight, slots) = cargo.submit::<Haul, _>(slots, slot);
-        own.left().tx = match after {
+        self.left(own).tx = match after {
             None => Tx::Load(flight, step, P::TX as u32),
             Some(None) => Tx::Bytes(flight, step, count),
             Some(Some(rest)) => Tx::Head(flight, step, count, rest),

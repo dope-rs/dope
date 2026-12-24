@@ -7,9 +7,18 @@ use crate::{
     worker,
 };
 use dope::{queue, timer, wake};
-use dope_sys::kernel;
+use dope_sys::{kernel, ring};
 use o3::{data::bytes, proof::outcome};
-use std::mem;
+use std::{mem, ops};
+
+type Half<'d, N> = queue::Half<'d, crate::conn::At<N>, queue::Send>;
+
+/// a landed answer that its row has to look at, given back with the entries
+type Back<'q, 'd, N> = (
+    Half<'d, N>,
+    Result<u32, ring::Transfer>,
+    queue::Slots<'q, 'd, queue::Two>,
+);
 
 /// seats of rows that own their buffers
 pub struct Owned<'d, P: io::Protocol<'d>, N> {
@@ -41,7 +50,11 @@ impl<'d, P: io::Protocol<'d>, N: worker::Nat> Owned<'d, P, N> {
             Err(event) => match event.once::<crate::conn::At<N>, queue::Send>() {
                 Ok((receipt, slots)) => {
                     let (front, sent, _) = queue::Half::land(&lane.pages, receipt);
-                    (front.owner(), own::Land::Sent(front, sent), slots)
+                    let row = front.owner();
+                    match Self::home(conns, row, (front, sent), (now, host, bell), slots) {
+                        Ok(()) => return Ok(()),
+                        Err((front, sent, slots)) => (row, own::Land::Sent(front, sent), slots),
+                    }
                 }
                 Err(event) => match event.once::<crate::conn::At<N>, Shut>() {
                     Ok((receipt, slots)) => {
@@ -58,8 +71,89 @@ impl<'d, P: io::Protocol<'d>, N: worker::Nat> Owned<'d, P, N> {
                 },
             },
         };
+        let mark = conns.seats.lane.tally.mark();
         conns.step(row, Event::Land(land), now, host, bell, slots);
+        conns.seats.lane.tally.sent(mark);
         Ok(())
+    }
+
+    /// a whole answer is out and its row only waits for its peer again: no turn
+    fn home<'q, K>(
+        conns: &mut conn::Conns<'d, K, N>,
+        row: u32,
+        (mut front, sent): (Half<'d, N>, Result<u32, ring::Transfer>),
+        (now, host, bell): (timer::Tick, &mut P::Host, &'d wake::Bell),
+        slots: queue::Slots<'q, 'd, queue::Two>,
+    ) -> Result<(), Back<'q, 'd, N>>
+    where
+        K: conn::Kind<'d, Protocol = P, Intake: sealed::Sealed<Seats<'d, P, N> = Self>>,
+    {
+        use crate::{
+            conn::{
+                life::{Door, Phase, Stage, Talk},
+                seat::Wires as _,
+            },
+            io::{Pace, tcp::Fin},
+        };
+        let at = &mut conns.rows[row as usize];
+        let lane = &mut conns.seats.lane;
+        if let Stage::Open(Talk { phase, .. }) = &mut at.stage
+            && let Phase::Live(seat) = &mut *phase
+            && let Ok(count) = sent
+            && let Some(step @ (io::Step::Rest | io::Step::Read)) = at.wire.tx.whole(&mut front)
+            && at.wire.rx.is_free()
+            && matches!(at.fin, Fin::Open)
+        {
+            if !K::Door::DIAL {
+                lane.tally.growth += u64::from(count);
+            }
+            at.wire.tx.blank(front, &lane.pages);
+            let guest = &seat.guest;
+            let (until, read) = (guest.until, guest.message.read);
+            let due = if step == io::Step::Rest {
+                at.seen = Some(now);
+                if let Phase::Live(seat) = mem::replace(phase, Phase::Rest(until.is_none())) {
+                    conns.stock.spare.rise(seat, host);
+                }
+                until.or(now.after(K::Pace::IDLE))
+            } else {
+                until.or(read)
+            };
+            let slot = (row, at.slot);
+            Self::arm::<false, K, _>(&mut at.wire, lane, slot, 0, slots);
+            conns.over(row, due, bell);
+            return Ok(());
+        }
+        Err((front, sent, slots))
+    }
+
+    /// receives into its page, at once or in the line of those whose peers never pause
+    fn hears<'q, const DRAIN: bool, C: queue::More>(
+        wire: &mut own::Wire<'d, crate::conn::At<N>>,
+        lane: &mut own::Lane<'d, N, P::Load>,
+        (row, slot): (u32, queue::Slot<'d>),
+        most: u32,
+        slots: queue::Slots<'q, 'd, C>,
+    ) -> queue::Slots<'q, 'd, C::Less> {
+        wire.need = false;
+        let own::Rx::Home(page) = &mut wire.rx else {
+            return slots.skip();
+        };
+        // the last receive filled it, so the peer sends on
+        let is_full = page.space().spare() == 0;
+        if DRAIN || page.rest().is_empty() {
+            page.restart(0);
+        } else if is_full && page.pack() == 0 {
+            return slots.skip();
+        }
+        if is_full && lane.tally.hear(most).is_err() {
+            wire.soon = true;
+            lane.tally.line.over(row);
+        }
+        if wire.soon {
+            return slots.skip();
+        }
+        wire.hear(slot, slots)
     }
 
     pub(crate) fn new(
@@ -69,11 +163,12 @@ impl<'d, P: io::Protocol<'d>, N: worker::Nat> Owned<'d, P, N> {
         field: queue::Lease<'d, crate::conn::At<N>>,
         slow: queue::Lease<'d, conn::Slow<N>>,
     ) -> Self {
-        use crate::conn::seat::Stack;
+        use crate::conn::seat::{Stack, Tally};
+        let count = loads.len();
         let (pages, loans) = field.lane(rows, pages);
         Self {
             lane: own::Lane {
-                growth: 0,
+                tally: Tally::new(count),
                 pages,
                 slow: Stack::new(slow, loads),
             },
@@ -91,12 +186,17 @@ impl<'d, P: io::Protocol<'d>, N: worker::Nat> seat::Seats<'d, P> for Owned<'d, P
     type Lane = own::Lane<'d, N, P::Load>;
     type Wave = ();
 
-    fn growth(&mut self) -> &mut u64 {
-        &mut self.lane.growth
-    }
-
-    fn grown(lane: &mut Self::Lane) -> &mut u64 {
-        &mut lane.growth
+    fn ask(
+        &mut self,
+        (_, slot): (u32, queue::Slot<'d>),
+        wire: &mut Self::Wire,
+        _: usize,
+        slots: queue::Slots<'_, 'd, queue::One>,
+    ) {
+        if mem::take(&mut wire.soon) {
+            wire.need = matches!(wire.rx, own::Rx::Lent(None, false));
+            wire.hear(slot, slots);
+        }
     }
 
     fn make(&mut self, row: u32) -> Self::Wire {
@@ -109,6 +209,8 @@ impl<'d, P: io::Protocol<'d>, N: worker::Nat> seat::Seats<'d, P> for Owned<'d, P
             rx: own::Rx::Home(rx),
             tx: own::Tx::Home(tx),
             need: false,
+            soon: false,
+            goes: false,
         }
     }
 
@@ -124,7 +226,9 @@ impl<'d, P: io::Protocol<'d>, N: worker::Nat> seat::Wires<'d, P> for Owned<'d, P
         hold: &P::Hold,
         host: &mut P::Host,
     ) -> Result<(), outcome::Dry> {
-        D::back(hold, host, &lane.pages, &mut wire.rx);
+        if D::DIAL && matches!(wire.rx, own::Rx::Lent(..)) {
+            D::back(hold, host, &lane.pages, &mut wire.rx);
+        }
         if wire.need { Ok(()) } else { Err(outcome::Dry) }
     }
 
@@ -132,33 +236,30 @@ impl<'d, P: io::Protocol<'d>, N: worker::Nat> seat::Wires<'d, P> for Owned<'d, P
         D::lend(hold, host, &mut wire.rx);
     }
 
-    fn arm<'q, const DRAIN: bool, D: life::Door<'d, P>, C: queue::More>(
+    fn stop(wire: &mut Self::Wire) {
+        wire.soon = false;
+    }
+
+    fn arm<'q, const DRAIN: bool, K: conn::Kind<'d, Protocol = P>, C: queue::More>(
         wire: &mut Self::Wire,
-        _: &mut Self::Lane,
-        (_, slot): (u32, queue::Slot<'d>),
+        lane: &mut Self::Lane,
+        (row, slot): (u32, queue::Slot<'d>),
         _: usize,
         slots: queue::Slots<'q, 'd, C>,
     ) -> queue::Slots<'q, 'd, C::Less> {
-        if D::DIAL {
-            wire.need = matches!(wire.rx, own::Rx::Lent(None, false));
-        }
-        let mut page = match mem::replace(&mut wire.rx, own::Rx::Gone) {
-            own::Rx::Home(page) => page,
-            other => {
-                wire.rx = other;
-                return slots.skip();
+        use crate::{conn::life::Door, io::Pace};
+        match wire.rx {
+            own::Rx::Home(_) => {
+                let most = K::Pace::SHARE.div_ceil(P::RX as u32);
+                Self::hears::<DRAIN, C>(wire, lane, (row, slot), most, slots)
             }
-        };
-        if DRAIN || page.rest().is_empty() {
-            page.restart(0);
-        } else if page.space().spare() == 0 && page.pack() == 0 {
-            wire.rx = own::Rx::Home(page);
-            return slots.skip();
+            // its desk has the page, and asks when it gives it back
+            own::Rx::Lent(None, false) if K::Door::DIAL => {
+                wire.need = true;
+                slots.skip()
+            }
+            _ => slots.skip(),
         }
-        let (front, tail) = queue::Half::cut(page);
-        let (flight, slots) = tail.submit(slots, slot);
-        wire.rx = own::Rx::Here(front, flight);
-        slots
     }
 
     fn answer<'s>(wire: &'s mut Self::Wire, _: &'s mut Self::Own) -> Option<&'s mut io::Step> {
@@ -168,8 +269,8 @@ impl<'d, P: io::Protocol<'d>, N: worker::Nat> seat::Wires<'d, P> for Owned<'d, P
     fn can_hear<D: life::Door<'d, P>>(wire: &Self::Wire) -> bool {
         match wire.rx {
             own::Rx::Here(..) => true,
-            own::Rx::Lent(ref flight, _) if D::DIAL => flight.is_some() || wire.need,
-            _ => false,
+            own::Rx::Lent(Some(_), _) if D::DIAL => true,
+            _ => wire.soon || wire.need,
         }
     }
 
@@ -189,7 +290,7 @@ impl<'d, P: io::Protocol<'d>, N: worker::Nat> seat::Wires<'d, P> for Owned<'d, P
         if D::DIAL && matches!(wire.rx, own::Rx::Lent(..)) {
             return Err(outcome::Dry);
         }
-        wire.need = false;
+        (wire.need, wire.soon, wire.goes) = (false, false, false);
         let (own::Rx::Home(mut rx) | own::Rx::Ended(mut rx), own::Tx::Home(tx)) =
             (mem::replace(&mut wire.rx, own::Rx::Gone), &mut wire.tx)
         else {
@@ -210,6 +311,18 @@ impl<'d, P: io::Protocol<'d>, N: worker::Nat> seat::Turns<'d, P> for Owned<'d, P
     where
         Self: 'w;
 
+    fn owe(place: &mut seat::Place<'_, 'd, P, Self>, _: io::Step) -> ops::ControlFlow<()> {
+        if mem::replace(&mut place.wire.goes, true) {
+            ops::ControlFlow::Break(())
+        } else {
+            ops::ControlFlow::Continue(())
+        }
+    }
+
+    fn owed(place: &mut seat::Place<'_, 'd, P, Self>) -> Option<io::Step> {
+        mem::take(&mut place.wire.goes).then_some(io::Step::Spent)
+    }
+
     #[inline(always)]
     fn land<'q, K: conn::Kind<'d, Protocol = P>>(
         seat::Place {
@@ -229,7 +342,7 @@ impl<'d, P: io::Protocol<'d>, N: worker::Nat> seat::Turns<'d, P> for Owned<'d, P
         if !K::Door::DIAL
             && let own::Land::Sent(_, Ok(n)) | own::Land::Haul(Landing { sent: Ok(n), .. }) = &land
         {
-            lane.growth += u64::from(*n);
+            lane.tally.growth += u64::from(*n);
         }
         let seen = match land {
             own::Land::Sent(mut front, sent) => {
@@ -241,7 +354,6 @@ impl<'d, P: io::Protocol<'d>, N: worker::Nat> seat::Turns<'d, P> for Owned<'d, P
                 return Ok((seen, (), slots));
             }
             own::Land::Read(tail, read) => {
-                use dope_sys::ring::Transfer;
                 let own::Rx::Here(front, _) = mem::replace(&mut wire.rx, own::Rx::Gone) else {
                     kernel::raw::Native::invalid(format_args!("unarmed receive"))
                 };
@@ -252,7 +364,9 @@ impl<'d, P: io::Protocol<'d>, N: worker::Nat> seat::Turns<'d, P> for Owned<'d, P
                 }
                 wire.rx = own::Rx::Home(page);
                 match read {
-                    Err(Transfer::Closed(e) | Transfer::Failed(e)) => seat::Landed::Failed(e),
+                    Err(ring::Transfer::Closed(e) | ring::Transfer::Failed(e)) => {
+                        seat::Landed::Failed(e)
+                    }
                     Ok(_) => {
                         block.guest.own = Some(now);
                         seat::Landed::Read
@@ -280,8 +394,12 @@ impl<'d, P: io::Protocol<'d>, N: worker::Nat> seat::Turns<'d, P> for Owned<'d, P
     where
         Self: 'w,
     {
-        use crate::io::tcp::Tcp;
+        use crate::{
+            io::{Input, Seen},
+            keep::Said,
+        };
         use o3::store::slot::Lodge;
+        wire.goes = false;
         let ended = matches!(wire.rx, own::Rx::Ended(_));
         let mut input = match &mut wire.rx {
             own::Rx::Home(page) | own::Rx::Ended(page) => page.input(),
@@ -297,24 +415,29 @@ impl<'d, P: io::Protocol<'d>, N: worker::Nat> seat::Turns<'d, P> for Owned<'d, P
             own::Tx::Gone => kernel::raw::Native::invalid(format_args!("turn without output")),
         };
         let past = tcp::Held {
-            at: input.at() as u32,
-            landed: block.guest.own,
-            ended,
             busy,
             from: out.count(),
             fin,
             out,
         };
-        let mut tcp = Tcp::new::<A>(past, input.get_mut(), (site.shared, *row));
+        let (now, at) = (site.shared.now, input.at() as u32);
+        let seen = Seen {
+            now,
+            landed: block.guest.own,
+            ended,
+            part: 0,
+            row: *row,
+            pass: site.shared,
+        };
+        let come = (seen, Input::new(input.get_mut(), at));
         let Lodge { guest, keep } = &mut **block;
-        let said = site.turn((&mut guest.message, keep), &mut lane.growth, &mut tcp);
-        let Tcp { taken, load, .. } = tcp;
-        input.take(taken as usize);
-        let step = said.map(|said| {
-            let now = site.shared.now;
-            guest.until = said.due();
-            guest.message.turned::<A>(now, said.step(), said.is_moved());
-            Some(said.step())
+        let message = (&mut guest.message, keep);
+        let (said, read, load) = site.turn::<A, _>(message, &mut lane.tally.growth, come, past);
+        input.take((read - at) as usize);
+        let step = said.map(|Said { pause, moved }| {
+            guest.until = pause.due;
+            guest.message.turned::<A>(now, pause.step, moved);
+            Some(pause.step)
         });
         (step, load)
     }
@@ -331,6 +454,7 @@ impl<'d, P: io::Protocol<'d>, N: worker::Nat> seat::Turns<'d, P> for Owned<'d, P
     }
 
     fn lose(seat::Place { wire, .. }: &mut seat::Place<'_, 'd, P, Self>) {
+        (wire.need, wire.soon) = (false, false);
         wire.rx = match mem::replace(&mut wire.rx, own::Rx::Gone) {
             own::Rx::Home(page) => own::Rx::Ended(page),
             other => other,

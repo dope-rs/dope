@@ -41,7 +41,7 @@ impl<const JOBS: usize, const PAGE: usize> crate::Op for Copying<JOBS, PAGE> {
         let range = &mut this.range;
         let (rest, from) = &mut this.rest;
         loop {
-            use dope_manifold::{desk::disk::Work, io::Why};
+            use dope_manifold::{desk::disk::Work, io::Tide};
             if let Some(read) = &mut this.read {
                 use crate::{Loan, ask::part::Try};
                 use std::task::ready;
@@ -50,28 +50,24 @@ impl<const JOBS: usize, const PAGE: usize> crate::Op for Copying<JOBS, PAGE> {
                     return task::Poll::Ready(Ok(range.start - this.start));
                 }
                 range.start += page.len() as u64;
-                let out = turn.io.space.pour(page).unwrap_or(0);
+                let out = turn.io.space.pour(page);
                 rest.clear();
                 rest.extend(&page[out..]);
                 *from = 0;
                 this.read = None;
             }
             while *from != rest.len() {
-                match turn.io.space.pour(&rest[*from..]) {
-                    Ok(count) => *from += count,
-                    Err(stall) => {
-                        turn.io.stall(stall);
-                        return task::Poll::Pending;
-                    }
+                let count = turn.io.space.pour(&rest[*from..]);
+                if count == 0 {
+                    turn.io.full();
+                    return task::Poll::Pending;
                 }
+                *from += count;
             }
             if range.is_empty() {
                 return task::Poll::Ready(Ok(range.start - this.start));
             }
-            if let Err(stall) = turn.io.space.fits(1)
-                && stall.why() == Why::Never
-                && !turn.io.space.is_sent()
-            {
+            if turn.io.space.spare() == 0 && matches!(turn.io.tide(), Tide::Shut) {
                 use dope_manifold::desk::Miss;
                 return task::Poll::Ready(Err(Miss::Long.into()));
             }

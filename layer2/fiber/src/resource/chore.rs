@@ -44,7 +44,8 @@ fn turn<'d, H: crate::Gated<'d>, W: ask::Asks<'d, H>, P, O>(
     wake: wake::Wake<'d>,
     poll: impl FnOnce(&mut P, &mut crate::Turn<'_>) -> task::Poll<O>,
 ) -> ops::ControlFlow<O, timer::Due> {
-    use dope_manifold::{io::Gone, keep::Use};
+    use crate::Lent;
+    use dope_manifold::keep::Use;
     let (asks, place) = work;
     let mut used = Use::Live;
     let none;
@@ -54,8 +55,10 @@ fn turn<'d, H: crate::Gated<'d>, W: ask::Asks<'d, H>, P, O>(
     } else {
         table.get_or_insert_with(|| W::table(host))
     };
-    let mut wire = Gone::<[u8; 0]>::new(now, wake);
-    let mut turn = crate::Turn::on(&mut wire, host.gate(), table, asks, &mut used);
+    let mut end = 0;
+    let lent = Lent::alone(&mut end);
+    let places = (table, &mut *asks);
+    let mut turn = crate::Turn::new((now, wake), lent, host.gate(), places, &mut used);
     let result = poll(place, &mut turn);
     let rest = turn.rest();
     asks.back(host);

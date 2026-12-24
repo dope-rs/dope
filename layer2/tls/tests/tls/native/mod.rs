@@ -357,7 +357,7 @@ fn keys() {
         let out = child.wait_with_output().expect("exit");
         if cmd == "R" {
             assert!(
-                trace.contains("fatal no_renegotiation") && out.status.code() == Some(1),
+                trace.contains("warning no_renegotiation") && out.status.code() == Some(1),
                 "{trace}"
             );
             site.ssl(&["-tls1_2"]);

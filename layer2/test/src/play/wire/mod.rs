@@ -1,5 +1,6 @@
 use crate::play;
 use dope::{timer, wake};
+use dope_manifold::io;
 
 mod input;
 pub(super) mod lent;
@@ -20,24 +21,39 @@ pub struct Wire<'d> {
     pub now: timer::Tick,
     /// when the last input arrived
     landed: timer::Tick,
+    left: io::Units,
+    pass: io::Pass<'d>,
+}
+
+const fn pass(now: timer::Tick, wake: wake::Wake<'_>) -> io::Pass<'_> {
+    io::Pass {
+        now,
+        bell: wake.bell,
+        bells: wake.at.rows(0),
+    }
 }
 
 impl<'d> Wire<'d> {
     /// input and output buffers of `size` bytes
     pub fn new(wake: wake::Wake<'d>, size: u32) -> Self {
         use crate::Clock;
+        let now = Clock::tick(0);
         Self {
             input: Input::new(size as usize),
             output: Output::new(size as usize),
             units: 1,
             wake,
-            now: Clock::tick(0),
-            landed: Clock::tick(0),
+            now,
+            landed: now,
+            left: io::Units::new(1),
+            pass: pass(now, wake),
         }
     }
 
     /// lends the wire for one turn
-    pub fn lend<L>(&mut self) -> play::Lent<'_, 'd, L> {
+    pub fn lend(&mut self) -> play::Lent<'_, 'd> {
+        self.left = io::Units::new(self.units);
+        self.pass = pass(self.now, self.wake);
         play::Lent::new(self)
     }
 

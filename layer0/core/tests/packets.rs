@@ -67,7 +67,7 @@ impl<K: ring::raw::Kernel> queue::Start<K> for Run {
         let field = ring.lease::<queue::Tag<1>>().expect("field");
         let local = SocketAddr::from(([127, 0, 0, 1], 0));
         if let Self::Front = self {
-            use dope_sys::ring::Full;
+            use dope::queue::Full;
             let (lane, pages) = room.lane(field);
             let mut pool = queue::Pool::<_, 2>::open(lane, ring).expect("register two pages");
             for (page, base) in pages.zip([0, 16]) {

@@ -167,26 +167,29 @@ pub(crate) fn answer(ask: &[u8]) -> Vec<u8> {
     }
 }
 
-fn put<'d, I: io::Io<'d, Peer = ()>>(
-    pipe: &mut I,
+fn put<'w, L, O: io::Out<'w, L>>(
+    out: &mut O,
     near: Option<usize>,
     part: &[u8],
-) -> Result<usize, io::Stall<I::Brand>> {
-    use dope_manifold::io::Room;
+) -> Result<usize, io::Step> {
     let first = match part {
         [b'S', b'S' | b'P', ..] => &part[..part.len() / 2],
         _ => part,
     };
-    let room = pipe.parts(()).1;
-    match near {
-        Some(more) => room.near(first.len() + more).put(first)?,
-        None => room.space().put(first)?,
+    let said = match near {
+        Some(more) => out.near(first.len() + more).put(first),
+        None => out.space().put(first),
+    };
+    if said.is_err() {
+        return Err(out.tide().full());
     }
     let rest = &part[first.len()..];
-    let more = match part {
-        [_, b'P', ..] => pipe.pour((), rest).unwrap_or(0),
-        _ => pipe.space().put(rest).map_or(0, |()| rest.len()),
-    };
+    let mut more = 0;
+    if let [_, b'P', ..] = part {
+        let _ = out.send(io::Text::Bytes(rest, &mut more));
+    } else if out.space().put(rest).is_ok() {
+        more = rest.len();
+    }
     Ok(first.len() + more)
 }
 
@@ -220,29 +223,32 @@ impl<'d, const WIDE: bool> io::Protocol<'d> for Echo<WIDE> {
         }
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
-        turn: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, codec::Varint> {
+        turn: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, codec::Varint> {
         let io::Turn {
             hold,
             work,
             host,
-            io: mut pipe,
+            io: pipe,
         } = turn;
         let keep::Plain(task) = work.keep();
         let client = hold.side == stream::Side::Client;
         if !client && let Some(window) = host.mode.window {
             hold.window = window;
         }
-        let mut input = pipe.input();
-        let count = input.bytes().len();
+        let count = pipe.input.bytes().len();
         if !client && let Some(reads) = &mut host.mode.reads {
             let most = reads.pop_front().unwrap_or(0).min(count);
-            let bytes = input.bytes().to_vec();
-            input.take(most);
-            let (id, ended, times) = (hold.id, pipe.is_ended(), [pipe.landed(), pipe.now()]);
-            host.odd.rings.push(pipe.wake());
+            let bytes = pipe.input.bytes().to_vec();
+            pipe.input.take(most);
+            use dope_manifold::io::Seen;
+            let Seen {
+                now, landed, ended, ..
+            } = pipe.seen;
+            let (id, times) = (hold.id, [landed.unwrap_or(now), now]);
+            host.odd.rings.push(pipe.seen.wake());
             host.notes.saw.push(Saw {
                 id,
                 bytes,
@@ -250,58 +256,57 @@ impl<'d, const WIDE: bool> io::Protocol<'d> for Echo<WIDE> {
                 times,
             });
             return Ok(if ended && most == count {
-                pipe.close()
+                io::Step::Close.into()
             } else {
-                pipe.read()
+                io::Step::Read.into()
             });
         }
         if !client {
-            task.odd.hear(input.bytes());
+            task.odd.hear(pipe.input.bytes());
         }
         if let b'T' | b'W' | b'X' = task.odd.kind {
-            return Ok(host.odd.turn(&mut task.odd, hold, pipe));
+            return Ok(host.odd.turn(&mut task.odd, hold, pipe).into());
         }
-        if let Err(stall) = task.odd.read(&mut pipe, &mut task.got, count) {
-            return Ok(pipe.again(stall));
+        if let Err(step) = task.odd.read(pipe, &mut task.got, count) {
+            return Ok(step.into());
         }
         if task.say.is_none() {
             if client {
                 let at = self.asked.iter().position(|(id, _)| *id == hold.id);
                 task.say = at.map(|at| self.asked.swap_remove(at).1);
-            } else if pipe.is_ended() {
+            } else if pipe.seen.ended {
                 task.say = Some(answer(&task.got));
             }
         }
         if let Some(say) = &task.say {
             while task.said < say.len() {
-                let rest = &say[task.said..];
                 let said = if !client && task.got.first() == Some(&b'S') {
+                    let rest = &say[task.said..];
                     let part = &rest[..rest.len().min(<Self as io::Protocol>::TX)];
-                    put(&mut pipe, host.mode.near, part)
+                    let count = put(&mut pipe.out, host.mode.near, part);
+                    count.map(|count| task.said += count)
                 } else {
-                    pipe.pour((), rest)
+                    pipe.out.send(io::Text::Bytes(say, &mut task.said))
                 };
-                match said {
-                    Ok(count) => task.said += count,
-                    Err(stall) => return Ok(pipe.again(stall)),
+                if let Err(step) = said {
+                    return Ok(step.into());
                 }
             }
-            pipe.fin();
+            pipe.out.fin();
         }
         if !client && task.got == b"E" {
-            let mut space = pipe.space();
-            assert!(space.put(&[1; 1000]).is_ok());
-            let _ = pipe.pour((), &[2; 1000]);
+            assert!(pipe.out.space().put(&[1; 1000]).is_ok());
+            let _ = pipe.out.send(io::Text::Bytes(&[2; 1000], &mut 0));
             return Err(6u8.into());
         }
-        if !pipe.is_ended() {
-            return Ok(pipe.read());
+        if !pipe.seen.ended {
+            return Ok(io::Step::Read.into());
         }
         if client {
             use std::mem::take;
             host.answers.push(take(&mut task.got));
         }
-        Ok(pipe.close())
+        Ok(io::Step::Close.into())
     }
 }
 
@@ -328,7 +333,7 @@ impl<'d, const WIDE: bool> app::App<'d> for Echo<WIDE> {
         &mut self,
         host: &mut Host<'d>,
         conn: &mut app::Conn<'_, 'd, Self, I>,
-    ) -> Result<timer::Due, io::Stall<I::Brand>> {
+    ) -> Result<timer::Due, io::Step> {
         if conn.side() == stream::Side::Client {
             host.client.wake = Some(conn.wake());
             while let Some(ask) = host.client.asks.pop_front() {

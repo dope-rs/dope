@@ -36,21 +36,20 @@ impl<'d> io::Protocol<'d> for Mux {
         Self
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Vec<u8>>>(
+    fn turn<'w, O: io::Out<'w, Vec<u8>>>(
         &mut self,
-        io::Turn { hold, mut io, .. }: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, Self::Error> {
-        let mut input = io.input();
-        if input.take(2).is_some() {
+        io::Turn { hold, io: wire, .. }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, Self::Error> {
+        if wire.input.take(2).is_some() {
             hold.left = Some(hold.loads.iter().cloned().map(Into::into).collect());
-            if let Err(stall) = io.space().put(&vec![b'l'; hold.lead]) {
-                return Ok(io.again(stall));
+            if wire.out.space().put(&vec![b'l'; hold.lead]).is_err() {
+                return Ok(wire.out.tide().full().into());
             }
         }
         while let Some(left) = &mut hold.left
             && let Some(rest) = left.front_mut()
         {
-            match io.frame::<9>((), rest, hold.most) {
+            match wire.out.frame::<9>(rest, hold.most) {
                 Ok((head, count)) => {
                     *head = *format!("{count:08}:")
                         .as_bytes()
@@ -60,10 +59,10 @@ impl<'d> io::Protocol<'d> for Mux {
                         left.pop_front();
                     }
                 }
-                Err(stall) => return Ok(io.again(stall)),
+                Err(_) => return Ok(wire.out.tide().full().into()),
             }
         }
-        Ok(io.rest())
+        Ok(io::Step::Rest.into())
     }
 }
 
@@ -117,12 +116,11 @@ fn talk(suite: rustls::SupportedCipherSuite, over: usize) {
             let mut sent = Vec::new();
             for step in 0..12 {
                 use crate::peer::send;
-                use dope_manifold::io::Step;
                 if !conn.is_handshaking() && row.plan.left.is_none() {
                     conn.writer().write_all(b"go").expect("write");
                 }
                 row.wire.input.land(&send(&mut conn));
-                assert_ne!(row.step(&mut host), Step::Close);
+                assert_ne!(row.step(&mut host), io::Step::Close);
                 sent = row.wire.output.send(usize::MAX);
                 if row.plan.left.as_ref().is_some_and(|left| left.is_empty()) {
                     break;

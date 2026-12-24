@@ -1,8 +1,8 @@
 use crate::{
     desk::{self, asks},
-    io, keep,
+    keep,
 };
-use dope::wake;
+use dope::{queue, wake};
 use o3::{data::line, proof::region};
 use std::marker;
 
@@ -86,6 +86,13 @@ impl<'d, U: desk::Pool, I> Wait<'d, U, I> {
         crate::desk::Look::Busy(busy)
     }
 
+    /// wakes the lane that this place keeps
+    pub fn wake(&self, desk: &desk::Desk<'d, U>) {
+        if let Some((lane, _)) = desk.asks.places[self.spot.at].pinned() {
+            desk.lanes.crews.rows[lane].ring();
+        }
+    }
+
     pub fn take(&self, desk: &mut desk::Desk<'d, U>) -> Option<U::Reply> {
         use std::mem::replace;
         if !matches!(self.spot.mark, Mark::Over) {
@@ -106,7 +113,7 @@ impl<'d, U: desk::Pool, I> Wait<'d, U, I> {
         &self,
         desk: &'s mut desk::Desk<'d, U>,
         wake: wake::Wake<'d>,
-    ) -> Option<io::Space<'s, io::Apart>> {
+    ) -> Option<queue::Space<'s>> {
         const { assert!(U::UP > 0) }
         let crate::desk::Desk {
             asks: all, lanes, ..
@@ -130,7 +137,7 @@ impl<'d, U: desk::Pool, I> Wait<'d, U, I> {
             return None;
         }
         lanes.crews.rows[here.lane].ring();
-        Some(io::Space::new(bytes, len))
+        Some(queue::Space::new(bytes, len))
     }
 
     /// ends the bytes of the question

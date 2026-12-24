@@ -9,8 +9,12 @@ use crate::{
 use dope::{queue, timer, wake};
 use dope_sys::ring;
 use o3::proof::outcome;
+use std::mem;
 
 type Came<'d, N, P> = queue::Came<'d, seat::Lent<N, P>>;
+
+/// what a turn leaves: its `Fin`, how much input it read, its answer
+type Behind<'w, 'd, N, P> = (tcp::Fin, usize, pick::Full<'w, 'd, N, P>);
 
 #[inline(never)]
 pub(crate) fn go<'d, P, K, N, X: ring::raw::Kernel, const R: u32, const W: usize>(
@@ -32,8 +36,7 @@ where
         match event.once::<seat::Lent<N, P>, Pick>() {
             Ok((receipt, slots)) => match conns.seats.lane.basin.land(receipt) {
                 (row, Picked::Came(came), _) => {
-                    let why = pick::Why::Came(came);
-                    let _done = usual(conns, row, why, (&shared, host), slots);
+                    let _done = enter(conns, row, pick::Lands(came), (&shared, host), slots);
                 }
                 (row, Picked::Over(end), _) => {
                     let event = life::Event::Land(pick::Land::Over(end));
@@ -94,13 +97,47 @@ where
     Ok(())
 }
 
-/// the slow path for input; a bell or due gets `Dry` and takes it later
+/// the short way of a row that is idle or whose message waits
+#[inline(always)]
+pub(crate) fn enter<'d, P, K, N, Y, const R: u32, const W: usize>(
+    conns: &mut conn::Conns<'d, K, N>,
+    row: u32,
+    why: Y,
+    site: (&io::Pass<'d>, &mut P::Host),
+    slots: queue::Slots<'_, 'd, queue::Two>,
+) -> Result<(), outcome::Dry>
+where
+    P: io::Protocol<'d>,
+    K: conn::Kind<'d, Protocol = P, Intake = conn::Pick<R, W>>,
+    N: worker::Nat,
+    Y: pick::Why<'d, N, P>,
+{
+    use crate::conn::life::Talk;
+    let at = &conns.rows[row as usize];
+    let life::Stage::Open(Talk { phase, .. }) = &at.stage else {
+        return long(conns, row, why.came(), site, slots);
+    };
+    if !conns.round.pass.is_heard(at.spoke) {
+        return long(conns, row, why.came(), site, slots);
+    }
+    match phase {
+        life::Phase::Idle if Y::LANDS => {
+            turn::<true, _, _, _, _, _, _>(conns, row, why, site, slots)
+        }
+        life::Phase::Held(seat) if !(Y::LANDS && seat.guest.own.wait) => {
+            turn::<false, _, _, _, _, _, _>(conns, row, why, site, slots)
+        }
+        _ => long(conns, row, why.came(), site, slots),
+    }
+}
+
+/// the long way of input; a bell or a due gets `Dry` and takes it later
 #[cold]
 fn long<'d, P, K, N, const R: u32, const W: usize>(
     conns: &mut conn::Conns<'d, K, N>,
     row: u32,
-    why: pick::Why<'d, N, P>,
-    (shared, host): (&io::Shared<'d>, &mut P::Host),
+    came: Option<Came<'d, N, P>>,
+    (shared, host): (&io::Pass<'d>, &mut P::Host),
     slots: queue::Slots<'_, 'd, queue::Two>,
 ) -> Result<(), outcome::Dry>
 where
@@ -108,234 +145,272 @@ where
     K: conn::Kind<'d, Protocol = P, Intake = conn::Pick<R, W>>,
     N: worker::Nat,
 {
-    let pick::Why::Came(came) = why else {
-        return Err(outcome::Dry);
-    };
+    let mut came = came.ok_or(outcome::Dry)?;
+    let at = &mut conns.rows[row as usize];
+    // the next piece of a message: what it left goes in front, and its turn is as any other
+    if let life::Stage::Open(life::Talk { phase, .. }) = &mut at.stage
+        && let life::Phase::Live(seat) = &mut *phase
+        && matches!(at.fin, tcp::Fin::Open)
+        && conns.round.pass.is_heard(at.spoke)
+        && let own = &mut seat.guest.own
+        && own.is_bare()
+        && conns.seats.lane.whole(own, &mut came.window).is_ok()
+    {
+        if let life::Phase::Live(seat) = mem::replace(phase, life::Phase::Idle) {
+            *phase = life::Phase::Held(seat);
+        }
+        let why = pick::Lands(came);
+        return turn::<false, _, _, _, _, _, _>(conns, row, why, (shared, host), slots);
+    }
     let event = life::Event::Land(pick::Land::Came(came));
     conns.step(row, event, shared.now, host, shared.bell, slots);
     Ok(())
 }
 
-/// the fast path if the row is idle or its message waits
-#[inline(always)]
-pub(crate) fn usual<'d, P, K, N, const R: u32, const W: usize>(
-    conns: &mut conn::Conns<'d, K, N>,
-    row: u32,
-    why: pick::Why<'d, N, P>,
-    site: (&io::Shared<'d>, &mut P::Host),
-    slots: queue::Slots<'_, 'd, queue::Two>,
-) -> Result<(), outcome::Dry>
-where
-    P: io::Protocol<'d>,
-    K: conn::Kind<'d, Protocol = P, Intake = conn::Pick<R, W>>,
-    N: worker::Nat,
-{
-    use crate::conn::life::Talk;
-    let at = &conns.rows[row as usize];
-    let life::Stage::Open(Talk { phase, .. }) = &at.stage else {
-        return long(conns, row, why, site, slots);
-    };
-    if !conns.round.pass.is_heard(at.spoke) {
-        return long(conns, row, why, site, slots);
-    }
-    match (&why, phase) {
-        (pick::Why::Came(_), life::Phase::Idle) => {
-            turn::<true, _, _, _, _, _>(conns, row, why, site, slots)
-        }
-        (pick::Why::Came(_), life::Phase::Held(seat)) if seat.guest.own.wait => {
-            long(conns, row, why, site, slots)
-        }
-        (_, life::Phase::Held(_)) => turn::<false, _, _, _, _, _>(conns, row, why, site, slots),
-        _ => long(conns, row, why, site, slots),
-    }
-}
-
 /// `NEW`: a new message, else the one in the row's seat
 #[inline(always)]
-fn turn<'d, const NEW: bool, P, K, N, const R: u32, const W: usize>(
+fn turn<'d, const NEW: bool, P, K, N, Y, const R: u32, const W: usize>(
     conns: &mut conn::Conns<'d, K, N>,
     row: u32,
-    why: pick::Why<'d, N, P>,
-    (shared, host): (&io::Shared<'d>, &mut P::Host),
+    why: Y,
+    (shared, host): (&io::Pass<'d>, &mut P::Host),
     slots: queue::Slots<'_, 'd, queue::Two>,
 ) -> Result<(), outcome::Dry>
 where
     P: io::Protocol<'d>,
     K: conn::Kind<'d, Protocol = P, Intake = conn::Pick<R, W>>,
     N: worker::Nat,
+    Y: pick::Why<'d, N, P>,
 {
-    use crate::{
-        conn::seat::{
-            Windows,
-            pick::{Full, Place},
-        },
-        io::{
-            Pace, Step,
-            tcp::{Fresh, Tcp},
-        },
-        keep::Went,
-    };
+    use crate::conn::seat::Seats as _;
     let now = shared.now;
     let at = &mut conns.rows[row as usize];
-    let Windows { lane, wave } = &mut conns.seats;
+    let (lane, wave) = conns.seats.parts();
     let life::Stage::Open(life::Talk {
         protocol, phase, ..
     }) = &mut at.stage
     else {
-        return long(conns, row, why, (shared, host), slots);
+        return long(conns, row, why.came(), (shared, host), slots);
     };
     let Some(berth) = wave.free() else {
-        return long(conns, row, why, (shared, host), slots);
+        return long(conns, row, why.came(), (shared, host), slots);
     };
     let mut held = match &mut *phase {
         life::Phase::Held(seat) if !NEW => Some(&mut **seat),
         _ => None,
     };
-    let mut came = match why {
-        pick::Why::Came(came) => Some(came),
-        pick::Why::Rung => {
-            if let Some(seat) = &mut held {
-                use crate::{conn::life::Row, keep::Kept};
-                for part in shared.bell.heard(Row::<K, N>::BELLS, row) {
-                    let work = seat.guest.message.far.work(&mut seat.keep);
-                    work.rung(part, host, &mut lane.growth);
-                }
-            }
-            None
+    if Y::RUNG
+        && let Some(seat) = &mut held
+    {
+        use crate::keep::Kept;
+        for part in shared.bell.heard(life::Row::<K, N>::BELLS, row) {
+            let work = seat.guest.message.far.work(&mut seat.keep);
+            work.rung(part, host, &mut lane.tally.growth);
         }
-        pick::Why::Late => {
+    }
+    // both frequent ends return from here
+    let (said, (begun, came), left, slots) = 'left: {
+        use crate::{
+            io::{
+                Input, Io, Pace, Seen, Units,
+                tcp::{Fresh, Tcp},
+            },
+            keep::Went,
+        };
+        let fin = tcp::Fin::Open;
+        if Y::LATE {
             conns.sweep.take(row as usize);
             if let Some(seat) = &mut held {
-                use dope::timer::Due;
-                seat.guest.until = Due::NONE;
+                seat.guest.until = timer::Due::NONE;
                 if seat.guest.message.late(&mut seat.keep, protocol).is_break() {
-                    let end = (io::Cause::Late, tcp::Fin::Open);
-                    broke(
-                        conns,
-                        row,
-                        end,
-                        (None, keep::Far::default()),
-                        (shared, host),
-                        slots,
-                    );
+                    let full = pick::Full { berth, load: None };
+                    let new = (keep::Far::default(), None);
+                    break 'left (Err(io::Cause::Late), new, (fin, 0, full), slots);
+                }
+            }
+        }
+        let mut came = why.came();
+        let bytes: &mut [u8] = match &mut came {
+            Some(came) => came.window.as_mut(),
+            None => &mut [],
+        };
+        let mut visit = Io {
+            seen: Seen {
+                now,
+                landed: None,
+                ended: false,
+                part: 0,
+                row,
+                pass: shared,
+            },
+            units: &mut Units::new(K::Pace::UNITS),
+            input: Input::new(bytes, 0),
+            out: Tcp::new(Fresh { fin, berth }),
+        };
+        let site = (&mut at.hold, &mut *host);
+        let (went, begun) = if let Some(seat) = &mut held {
+            let message = &mut seat.guest.message;
+            let went = message.go(&mut seat.keep, protocol, site, &mut visit);
+            (went, keep::Far::default())
+        } else {
+            keep::Far::begin(&mut conns.stock.spare.next.keep, protocol, site, &mut visit)
+        };
+        if let Ok(Went::Over(due)) = &went
+            && due.is_none()
+            && matches!(visit.out.past.fin, tcp::Fin::Open)
+        {
+            let (fin, taken, full) = pick::Full::behind(visit);
+            match full.send((row, at.slot), slots) {
+                Ok((is_said, _)) => {
+                    use dope::timer::Span;
+                    if is_said {
+                        at.spoke.word = conns.round.pass.word();
+                    }
+                    let next = came.and_then(|came| lane.back(came));
+                    at.seen = Some(now);
+                    let due = now.after(K::Pace::IDLE);
+                    if !NEW && let life::Phase::Held(seat) = mem::replace(phase, life::Phase::Idle)
+                    {
+                        conns.stock.spare.rise(seat, host);
+                        if conns.round.leaves {
+                            shared.wake(row).wake();
+                        }
+                        conns.sweep.set(row as usize, due);
+                    } else if K::Pace::IDLE != Span::NEVER {
+                        conns.sweep.set(row as usize, due);
+                    }
+                    if let Some(next) = next {
+                        more(conns, row, next);
+                    }
                     return Ok(());
                 }
-            }
-            None
-        }
-    };
-    let fin = tcp::Fin::Open;
-    let mut both = Tcp::new::<K::Pace>(
-        Fresh { fin, berth },
-        came.as_mut().map_or(&mut [], |came| came.window.as_mut()),
-        (shared, row),
-    );
-    let site = (&mut at.hold, &mut *host);
-    let (went, begun) = if let Some(seat) = &mut held {
-        let message = &mut seat.guest.message;
-        let went = message.go(&mut seat.keep, protocol, site, &mut both);
-        (went, keep::Far::default())
-    } else {
-        keep::Far::begin(&mut conns.stock.spare.next.keep, protocol, site, &mut both)
-    };
-    let is_calm = matches!(&went, Ok(Went::Over(due)) if due.is_none());
-    let mut slots = slots;
-    let (fin, taken, full) = if is_calm && matches!(both.past.fin, tcp::Fin::Open) {
-        let (fin, taken, full) = Full::behind(both);
-        match full.send((row, at.slot), slots) {
-            Ok((is_said, _)) => {
-                use dope::timer::Span;
-                use std::mem::replace;
-                if is_said {
-                    at.spoke = conns.round.pass.word();
+                Err((full, slots)) => {
+                    let said = keep::Said {
+                        pause: io::Step::Rest.into(),
+                        moved: false,
+                    };
+                    break 'left (Ok(said), (begun, came), (fin, taken, full), slots);
                 }
-                let next = came.and_then(|came| lane.back(came));
-                at.seen = Some(now);
-                let due = now.after(K::Pace::IDLE);
-                if !NEW && let life::Phase::Held(seat) = replace(phase, life::Phase::Idle) {
-                    conns.stock.spare.rise(seat, host);
-                    if conns.round.leaves {
-                        shared.wake(row).wake();
-                    }
-                    conns.sweep.set(row as usize, due);
-                } else if K::Pace::IDLE != Span::NEVER {
-                    conns.sweep.set(row as usize, due);
-                }
-                if let Some(next) = next {
-                    more(conns, row, next);
-                }
-                return Ok(());
-            }
-            Err((full, left)) => {
-                slots = left;
-                (fin, taken, full)
             }
         }
-    } else {
-        Full::behind(both)
-    };
-    let mut said = match went {
-        Ok(went) => went.said().apart(),
-        Err(error) => {
-            drop(full);
-            let end = (io::Cause::Protocol(error), fin);
-            broke(conns, row, end, (came, begun), (shared, host), slots);
-            return Ok(());
+        let pause = match went {
+            Ok(went) => went.pause(),
+            Err(error) => {
+                let cause = io::Cause::Protocol(error);
+                let left = pick::Full::behind(visit);
+                break 'left (Err(cause), (begun, came), left, slots);
+            }
+        };
+        let (far, work) = match &mut held {
+            Some(seat) => (seat.guest.message.far, &mut seat.keep),
+            None => (begun, &mut conns.stock.spare.next.keep),
+        };
+        far.settle(work, host, &mut lane.tally.growth);
+        let is_read = pause.step == io::Step::Read;
+        let moved = is_read && protocol.has_moved(visit.input.at() != 0);
+        let said = keep::Said { pause, moved };
+        let is_whole = visit.input.is_empty();
+        let (fin, taken, full) = pick::Full::behind(visit);
+        if !(is_whole && (is_read || pause.step == io::Step::Wait) && matches!(fin, tcp::Fin::Open))
+        {
+            break 'left (Ok(said), (begun, came), (fin, taken, full), slots);
         }
-    };
-    let is_whole = came
-        .as_ref()
-        .is_none_or(|came| came.window.as_ref().len() == taken);
-    said.moved = said.step() == Step::Read && protocol.has_moved(taken != 0);
-    let (far, work) = match &mut held {
-        Some(seat) => (seat.guest.message.far, &mut seat.keep),
-        None => (begun, &mut conns.stock.spare.next.keep),
-    };
-    far.settle(work, host, &mut lane.growth);
-    let full = if matches!(fin, tcp::Fin::Open)
-        && is_whole
-        && let step @ (Step::Read | Step::Wait) = said.step()
-    {
         match full.send((row, at.slot), slots) {
             Ok((is_said, _)) => {
                 if is_said {
-                    at.spoke = conns.round.pass.word();
+                    at.spoke.word = conns.round.pass.word();
                 }
                 let next = came.and_then(|came| lane.back(came));
                 let read = if let Some(seat) = held {
-                    seat.guest.goes::<K::Pace, _>(&said, protocol, now)
+                    seat.guest.goes::<K::Pace, _>(said, protocol, now)
                 } else {
                     use crate::conn::seat::Guest;
                     let mut guest = Guest::from(begun);
-                    let read = guest.goes::<K::Pace, _>(&said, protocol, now);
+                    let read = guest.goes::<K::Pace, _>(said, protocol, now);
                     let seat = conns.stock.spare.take(host).write(guest);
                     *phase = life::Phase::Held(seat);
                     read
                 };
-                let due = match step {
-                    Step::Read => read,
-                    _ => now.after(K::Pace::WAIT),
+                let due = if is_read {
+                    read
+                } else {
+                    now.after(K::Pace::WAIT)
                 };
-                conns.sweep.set(row as usize, said.due().or(due));
+                conns.sweep.set(row as usize, pause.due.or(due));
                 if let Some(next) = next {
                     more(conns, row, next);
                 }
                 return Ok(());
             }
-            Err((full, left)) => {
-                slots = left;
-                full
-            }
+            Err((full, slots)) => (Ok(said), (begun, came), (fin, taken, full), slots),
         }
-    } else {
-        full
     };
-    let (rest, mut seat) = conns.stock.spare.sit(phase, begun, host);
+    let cx = life::Cx {
+        shared,
+        due: conns.sweep.get(row as usize),
+        pass: conns.round.pass,
+        door: &mut conns.door,
+        host,
+    };
+    let seats = (lane, &mut conns.stock.spare);
+    let due = leaves(at, seats, cx, (row, begun), (came, left), said, slots);
+    conns.over(row, due, shared.bell);
+    Ok(())
+}
+
+/// every other end of a turn; returns the row's due
+#[inline(never)]
+fn leaves<'d, P, K, N, const R: u32, const W: usize>(
+    at: &mut life::Row<'d, K, N>,
+    (lane, spare): life::Both<'_, 'd, P, life::Seats<'d, K, N>>,
+    cx: life::Cx<'_, 'd, K>,
+    (row, begun): (u32, keep::Far),
+    (came, (fin, taken, full)): (Option<Came<'d, N, P>>, Behind<'_, 'd, N, P>),
+    said: Result<keep::Said, io::Cause<P::Error>>,
+    slots: queue::Slots<'_, 'd, queue::Two>,
+) -> timer::Due
+where
+    P: io::Protocol<'d>,
+    K: conn::Kind<'d, Protocol = P, Intake = conn::Pick<R, W>>,
+    N: worker::Nat,
+{
+    use crate::conn::seat::{Windows, pick::Place};
+    let now = cx.shared.now;
+    let life::Stage::Open(life::Talk {
+        protocol, phase, ..
+    }) = &mut at.stage
+    else {
+        use dope_sys::kernel::raw::Native;
+        Native::invalid(format_args!("left row"))
+    };
+    let (rest, mut seat) = spare.sit(phase, begun, cx.host);
+    if said.is_err() {
+        let far = seat.guest.message.far;
+        far.settle(&mut seat.keep, cx.host, &mut lane.tally.growth);
+    }
+    let page = match (came, &said) {
+        // a piece of a message, and nothing goes out: it is kept until the next one comes
+        (Some(came), Ok(said))
+            if said.pause.step == io::Step::Read
+                && full.is_none()
+                && matches!(fin, tcp::Fin::Open)
+                && let kept = came.window.as_ref().len() - taken
+                && kept < P::RX =>
+        {
+            let read = seat.guest.goes::<K::Pace, _>(*said, protocol, now);
+            at.wire.idle(&came);
+            lane.join(&mut seat.guest.own, came.window, taken, now);
+            lane.wants(&mut at.wire, row, kept);
+            *phase = life::Phase::Live(seat);
+            return said.pause.due.or(read);
+        }
+        (Some(came), _) => {
+            at.wire.idle(&came);
+            Some(came.window)
+        }
+        (None, _) => None,
+    };
     at.fin = fin;
-    let page = came.map(|came| {
-        at.wire.idle(&came);
-        came.window
-    });
     let mut place = Place::<'_, 'd, P, N, W> {
         row,
         slot: at.slot,
@@ -345,18 +420,8 @@ where
         lane: &mut *lane,
     };
     let bytes = (page, taken, full);
-    let (step, full) = Windows::left::<K::Pace>(&mut place, Ok(said), bytes, (protocol, now));
-    let cx = life::Cx {
-        shared,
-        due: conns.sweep.get(row as usize),
-        pass: conns.round.pass,
-        door: &mut conns.door,
-        host,
-    };
-    let seats = (lane, &mut conns.stock.spare);
-    let due = at.turned((row, rest, seat), (step, full), cx, seats, slots);
-    conns.over(row, due, shared.bell);
-    Ok(())
+    let (step, full) = Windows::left::<K::Pace>(&mut place, said, bytes, (protocol, now));
+    at.turned((row, rest, seat), (step, full), cx, (lane, spare), slots)
 }
 
 /// queues the next receive after one has ended
@@ -374,45 +439,4 @@ fn more<'d, P, K, N, const R: u32, const W: usize>(
     let wire = &mut conns.rows[row as usize].wire;
     *wire = Rx::Idle(next);
     conns.seats.lane.wants(wire, row, 0);
-}
-
-/// ends the connection
-#[cold]
-fn broke<'d, P, K, N, const R: u32, const W: usize>(
-    conns: &mut conn::Conns<'d, K, N>,
-    row: u32,
-    (cause, fin): (io::Cause<P::Error>, tcp::Fin),
-    (came, begun): (Option<Came<'d, N, P>>, keep::Far),
-    (shared, host): (&io::Shared<'d>, &mut P::Host),
-    slots: queue::Slots<'_, 'd, queue::Two>,
-) where
-    P: io::Protocol<'d>,
-    K: conn::Kind<'d, Protocol = P, Intake = conn::Pick<R, W>>,
-    N: worker::Nat,
-{
-    use life::Talk;
-    let at = &mut conns.rows[row as usize];
-    let life::Stage::Open(Talk { phase, .. }) = &mut at.stage else {
-        use dope_sys::kernel::raw::Native;
-        Native::invalid(format_args!("broken row"))
-    };
-    let (rest, mut seat) = conns.stock.spare.sit(phase, begun, host);
-    let lane = &mut conns.seats.lane;
-    let far = seat.guest.message.far;
-    far.settle(&mut seat.keep, host, &mut lane.growth);
-    at.fin = fin;
-    if let Some(came) = came {
-        at.wire.idle(&came);
-        lane.basin.give(came.window);
-    }
-    let cx = life::Cx {
-        shared,
-        due: conns.sweep.get(row as usize),
-        pass: conns.round.pass,
-        door: &mut conns.door,
-        host,
-    };
-    let seats = (lane, &mut conns.stock.spare);
-    let due = at.turned((row, rest, seat), (Err(cause), None), cx, seats, slots);
-    conns.over(row, due, shared.bell);
 }

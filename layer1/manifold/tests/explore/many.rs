@@ -165,30 +165,29 @@ impl<'d> io::Protocol<'d> for Ask {
         Self
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
-        turn: crate::io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, ()> {
+        turn: crate::io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, ()> {
         use crate::desk::Look;
         let crate::io::Turn {
-            mut io,
+            io,
             work,
             hold,
             host,
         } = turn;
-        let wake = io.wake();
-        let (mut input, mut space) = io.split(());
+        let wake = io.seen.wake();
         let gate = &mut hold.0;
         match work.keep().look(&host.data) {
             Look::Idle(idle) => {
-                if let Some(&mut [q]) = input.take(1) {
+                if let Some(&mut [q]) = io.input.take(1) {
                     gate.query = Some(q);
                     if q == OTHER {
                         gate.permit = 3;
                     }
                 }
                 let Some(query) = gate.query else {
-                    return Ok(io.rest());
+                    return Ok(crate::io::Step::Rest.into());
                 };
                 idle.ask(&mut host.data, wake, query);
             }
@@ -196,21 +195,22 @@ impl<'d> io::Protocol<'d> for Ask {
             Look::Done(answer, mut busy) => {
                 assert_eq!(*answer, Ok(()));
                 if gate.permit > 0 {
+                    let mut space = io.out.space();
                     let len = busy.bytes().len();
-                    let n = len.min(gate.permit as usize).min(space.left());
+                    let n = len.min(gate.permit as usize).min(space.spare());
                     space.put(busy.take(n)).map_err(|_| ())?;
                     gate.permit -= n as i32;
                     if n == len {
                         gate.query = None;
-                        return Ok(io.rest());
+                        return Ok(crate::io::Step::Rest.into());
                     }
                     if gate.permit > 0 {
-                        return Ok(io.again(crate::io::Stall::new(crate::io::Why::Room)));
+                        return Ok(crate::io::Step::Room.into());
                     }
                 }
             }
         }
-        Ok(io.wait())
+        Ok(crate::io::Step::Wait.into())
     }
 }
 
@@ -219,28 +219,42 @@ struct Mux<const N: usize>;
 
 type Streams<'d> = keep::Streams<'d, Ask, keep::Plain<Gate>, 3>;
 
-fn run<'d, I: io::Io<'d, Peer = (), Load = &'d [u8]>>(
+/// one stream in a frame of its own; the step if it could not go on
+fn run<'w, 'd, O: io::Out<'w, &'d [u8]>>(
     id: usize,
     open: usize,
     work: &mut Streams<'d>,
     host: &mut Site<'d>,
-    io: &mut I,
-) -> Option<crate::io::Why> {
-    use crate::io::{Frame, Step};
+    io: &mut crate::io::Io<'w, 'd, O>,
+) -> Option<crate::io::Step> {
+    use crate::io::{Frame, Io, Seen};
     let stream = work.at(id)?;
-    let mut frame = Frame::<2, 0>::new(open, 3, false);
+    let mut inner = Io {
+        seen: Seen {
+            ended: false,
+            ..io.seen
+        },
+        units: &mut *io.units,
+        input: io.input.front(open).expect("open"),
+        out: Frame::<_, 2, 0>::new(&mut io.out, 3),
+    };
     let said = stream
         .live
-        .turn::<rows::Slow<false>, _>(&mut Ask, stream.own, host, frame.io(io, ()).expect("open"))
+        .turn::<rows::Slow<false>, _>(&mut Ask, stream.own, host, &mut inner)
         .expect("stream");
-    if let Some((head, body, [])) = frame.seal(io, ()) {
+    let read = inner.input.at();
+    if let Some((head, body, [])) = inner.out.seal() {
         *head = [id as u8, body.len() as u8];
     }
-    assert_eq!(frame.close(io, ()), open);
-    match said.step() {
-        Step::Again(why) => return Some(why),
-        Step::Rest => work.close(id, host),
-        Step::Wait => {}
+    let took = (read - io.input.at()) as usize;
+    assert_eq!(took, open);
+    io.input.take(took);
+    match said.pause.step {
+        step @ (crate::io::Step::Room | crate::io::Step::Stuck | crate::io::Step::Spent) => {
+            return Some(step);
+        }
+        crate::io::Step::Rest => work.close(id, host),
+        crate::io::Step::Wait => {}
         step => panic!("unexpected step {step:?}"),
     }
     None
@@ -261,57 +275,56 @@ impl<'d, const N: usize> io::Protocol<'d> for Mux<N> {
         Self
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
-        turn: crate::io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, ()> {
-        let crate::io::Turn {
-            mut io, work, host, ..
-        } = turn;
+        turn: crate::io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, ()> {
+        let crate::io::Turn { io, work, host, .. } = turn;
         let work = work.keep();
-        while let [kind, id, n, ..] = *io.input().bytes() {
+        while let [kind, id, n, ..] = *io.input.bytes() {
             let at = id as usize;
             if kind == b'Q' {
                 assert_eq!(
                     work.open(keep::Plain::default(), host).expect("stock").at,
                     at
                 );
-                io.input().take(2);
-                run(at, 1, work, host, &mut io);
+                io.input.take(2);
+                run(at, 1, work, host, io);
                 continue;
             }
-            io.input().take(3);
+            io.input.take(3);
             if kind == b'R' {
                 work.close(at, host);
             } else if let Some(stream) = work.at(at) {
                 if kind == b'W' {
                     stream.own.0.permit += i32::from(n);
-                    run(at, 0, work, host, &mut io);
+                    run(at, 0, work, host, io);
                 } else {
                     stream.own.0.permit -= i32::from(n);
                 }
             }
         }
-        let mut round = work.round(io.now());
+        let mut round = work.round(io.seen.now);
         let mut stalled = false;
         while let Some(stream) = work.next(&mut round) {
             let id = stream.at;
-            match run(id, 0, work, host, &mut io) {
-                Some(crate::io::Why::Room) if host.stops => {
-                    return Ok(io.again(crate::io::Stall::new(crate::io::Why::Room)));
+            match run(id, 0, work, host, io) {
+                Some(crate::io::Step::Room) if host.stops => {
+                    return Ok(crate::io::Step::Room.into());
                 }
-                Some(crate::io::Why::Room) => stalled = true,
+                Some(crate::io::Step::Room) => stalled = true,
                 None => {}
                 other => panic!("stall {other:?}"),
             }
         }
-        Ok(if stalled {
-            io.again(crate::io::Stall::new(crate::io::Why::Room))
+        let step = if stalled {
+            crate::io::Step::Room
         } else if work.each().next().is_none() {
-            io.rest()
+            crate::io::Step::Rest
         } else {
-            io.read()
-        })
+            crate::io::Step::Read
+        };
+        Ok(step.into())
     }
 }
 
@@ -336,25 +349,24 @@ impl<'d> io::Protocol<'d> for Line<'d> {
         }
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
-        turn: crate::io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, ()> {
-        let (mut io, desk, lane) = (turn.io, &mut turn.host.data, turn.hold);
-        let mut input = io.input();
-        while let Some(&mut [len]) = input.take(1) {
+        turn: crate::io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, ()> {
+        use crate::desk::Next;
+        let (io, desk, lane) = (turn.io, &mut turn.host.data, turn.hold);
+        while let Some(&mut [len]) = io.input.take(1) {
             let tag = self.tags.pop_front().expect("order");
             let mut order = tag.open(desk);
-            assert!(order.part(&mut input, len as usize).is_ok());
+            assert!(order.part(&mut io.input, len as usize).is_ok());
             tag.done(desk, ());
         }
-        use crate::desk::Next;
-        while let Some(Next::Query(pull)) = lane.pull(desk, io.wake()) {
+        while let Some(Next::Query(pull)) = lane.pull(desk, io.seen.wake()) {
             let (tag, query) = pull.mark(usize::MAX);
             self.tags.push_back(tag);
-            io.space().put(&[query]).map_err(|_| ())?;
+            io.out.space().put(&[query]).map_err(|_| ())?;
         }
-        Ok(io.rest())
+        Ok(crate::io::Step::Rest.into())
     }
 }
 

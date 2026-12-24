@@ -38,7 +38,7 @@ fn closes() {
             row.plan.close = !fin;
             if full {
                 row.wire.output.end = 65536;
-                assert_eq!(row.step(&mut host), io::Step::Again(io::Why::Room));
+                assert_eq!(row.step(&mut host), io::Step::Room);
                 row.wire.output.send(65536);
             }
             row.step(&mut host);
@@ -99,19 +99,25 @@ fn limit() {
     let mut host = pair.host(Some(&line));
     let mut row = crate::Accept::new(&mut host, bell.wake(0), 65536, crate::Plan::new(0));
     let said = row.run(&mut host).expect("turn");
-    assert_eq!((said.step(), said.due()), (io::Step::Rest, Due::NONE));
+    assert_eq!(
+        (said.pause.step, said.pause.due),
+        (io::Step::Rest, Due::NONE)
+    );
     let mut conn = pair.peer(false);
     let hello = peer::send(&mut conn);
     let end = row.wire.now.after(Span::ms(3_000));
     for part in [&hello[..3], &hello[3..90], &hello[90..]] {
         row.wire.input.land(part);
         let said = row.run(&mut host).expect("turn");
-        assert_eq!((said.step(), said.due()), (io::Step::Read, end));
+        assert_eq!((said.pause.step, said.pause.due), (io::Step::Read, end));
     }
     peer::read(&mut conn, &row.wire.output.send(65536));
     row.wire.input.land(&peer::send(&mut conn));
     let said = row.run(&mut host).expect("turn");
-    assert_eq!((said.step(), said.due()), (io::Step::Rest, Due::NONE));
+    assert_eq!(
+        (said.pause.step, said.pause.due),
+        (io::Step::Rest, Due::NONE)
+    );
     assert!(row.tls.late(None).is_continue());
     assert_eq!(row.step(&mut host), io::Step::Close);
     assert_eq!(peer::sizes(&row.wire.output.send(65536)).last(), Some(&19));
@@ -133,9 +139,9 @@ fn faults() {
     row.step(&mut host);
     peer::read(&mut conn, &row.wire.output.send(65536));
     row.wire.input.land(&peer::send(&mut conn));
-    assert_eq!(row.step(&mut host), io::Step::Again(io::Why::Room));
+    assert_eq!(row.step(&mut host), io::Step::Room);
     assert!(row.wire.output.end > 0);
-    let error = row.run(&mut host).err().expect("trusted");
+    let error = row.run(&mut host).expect_err("trusted");
     row.tls.end(&mut host, io::Cause::Protocol(error));
     let told = "the certificate is signed by nobody we trust";
     assert_eq!(host.broken, [told]);
@@ -157,7 +163,7 @@ fn distrust() {
     conn.read_tls(&mut &bytes[..]).expect("wire");
     assert!(conn.process_new_packets().is_err());
     row.wire.input.land(&peer::send(&mut conn));
-    let error = row.run(&mut host).err().expect("refused");
+    let error = row.run(&mut host).expect_err("refused");
     row.tls.end(&mut host, io::Cause::Protocol(error));
     let told = "the peer does not trust who signed our certificate";
     assert_eq!(host.broken, [told]);
@@ -181,7 +187,7 @@ fn last() {
     row.plan.fin = true;
     row.plan.close = true;
     row.wire.output.end = 65536 - 5;
-    assert_eq!(row.step(&mut host), io::Step::Again(io::Why::Room));
+    assert_eq!(row.step(&mut host), io::Step::Room);
     row.wire.output.send(65536);
     assert_eq!(row.step(&mut host), io::Step::Close);
     assert_eq!(peer::sizes(&row.wire.output.send(65536)), [19]);

@@ -1,5 +1,5 @@
 use crate::{common, wrap::ask};
-use dope::wake;
+use dope::{queue, wake};
 use dope_manifold::{io, keep};
 use dope_test::play;
 use std::ptr;
@@ -8,13 +8,13 @@ use std::ptr;
 type Bells<const N: u32> = keep::Table<keep::Plain<()>, N>;
 
 /// one turn of a stream over a wire
-fn turn<'t, 'd>(
+fn turn<'d>(
     stream: keep::Stream<'_, 'd, ask::Ask, keep::Plain<u8>>,
     host: &mut ask::Host<'d>,
-    wire: &'t mut play::Wire<'d>,
-) -> Result<io::Said<io::Here<'t>>, io::Cause<io::Why>> {
+    wire: &mut play::Wire<'d>,
+) -> Result<keep::Said, io::Cause<queue::Full>> {
     let live = stream.live;
-    live.turn::<ask::Ask, _>(&mut ask::Ask, &mut (), host, wire.lend())
+    live.turn::<ask::Ask, _>(&mut ask::Ask, &mut (), host, &mut wire.lend())
 }
 
 /// rings the bell of one stream, or of its row
@@ -30,8 +30,8 @@ fn law() {
         (b'r', io::Step::Read, 10_000),
         (b'2', io::Step::Wait, 501),
         (b'1', io::Step::Wait, 51),
-        (b'a', io::Step::Again(io::Why::Room), 50),
-        (b's', io::Step::Again(io::Why::Spent), 10_001),
+        (b'a', io::Step::Room, 50),
+        (b's', io::Step::Spent, 10_001),
         (b'!', io::Step::Rest, u64::MAX),
         (b'c', io::Step::Close, u64::MAX),
     ] {
@@ -40,7 +40,7 @@ fn law() {
         wire.land(&[byte]);
         let stream = work.open(keep::Plain(0), &mut host).expect("stream");
         let said = turn(stream, &mut host, &mut wire).expect("step");
-        assert_eq!(said.step(), step);
+        assert_eq!(said.pause.step, step);
         assert_eq!(work.due().rest(wire.now).get(), ms);
         if step == io::Step::Read {
             for sec in [9, 18, 27] {
@@ -72,15 +72,18 @@ fn stays() {
         let [mut old, mut new]: [ask::Many<2>; 2] = common::make(&mut host);
         wire.land(&[byte]);
         let stream = old.open(keep::Plain(0), &mut host).expect("stream");
-        let said = turn(stream, &mut host, &mut wire).expect("opened").step();
+        let said = turn(stream, &mut host, &mut wire)
+            .expect("opened")
+            .pause
+            .step;
         wire.send();
         wire.land(&[byte]);
         let now = wire.now;
         let vacant = new.vacant(&mut host).expect("place");
-        let told = vacant.turn((&mut ask::Ask, &mut ()), &mut host, wire.lend());
+        let told = vacant.turn((&mut ask::Ask, &mut ()), &mut host, &mut wire.lend());
         let (told, turned) = told.expect("vacant");
-        assert_eq!(told.step(), said);
-        let stream = turned.goes::<ask::Ask, _>(keep::Plain(7), (told, now));
+        assert_eq!(told.pause.step, said);
+        let stream = turned.goes::<ask::Ask>(keep::Plain(7), (&told, now));
         assert_eq!((stream.at, stream.own.0), (0, 7));
         assert_eq!(old.due(), new.due());
         let ready = [&mut old, &mut new].map(|work| {
@@ -104,7 +107,7 @@ fn leaves() {
             wire.land(&[byte]);
             wire.output.end = if byte == b'!' { 64 } else { 0 };
             let first = vacant.take().expect("the one more");
-            let told = first.turn((&mut ask::Ask, &mut ()), &mut host, wire.lend());
+            let told = first.turn((&mut ask::Ask, &mut ()), &mut host, &mut wire.lend());
             assert_eq!(told.is_err(), byte == b'!');
             vacant = told.ok().map(|(_, turned)| turned.over(&mut host));
             wire.send();
@@ -117,9 +120,9 @@ fn leaves() {
     wire.land(b"r");
     let now = wire.now;
     let vacant = work.vacant(&mut host).expect("given back");
-    let told = vacant.turn((&mut ask::Ask, &mut ()), &mut host, wire.lend());
+    let told = vacant.turn((&mut ask::Ask, &mut ()), &mut host, &mut wire.lend());
     let (told, turned) = told.expect("reads");
-    let stream = turned.goes::<ask::Ask, _>(keep::Plain(0), (told, now));
+    let stream = turned.goes::<ask::Ask>(keep::Plain(0), (&told, now));
     assert_eq!(stream.at, 1);
     assert!(work.vacant(&mut host).is_none());
     assert!(work.open(keep::Plain(0), &mut host).is_none());
@@ -180,7 +183,7 @@ fn extra() {
         };
         wire.land(b"a");
         let said = turn(stream, &mut host, &mut wire).expect("stall");
-        assert_eq!(said.step(), io::Step::Again(io::Why::Room));
+        assert_eq!(said.pause.step, io::Step::Room);
     }
     assert_eq!((full.each().count(), refused), (5, 95));
     let mut other = play::Wire::new(bell.wake(101), 64);
@@ -338,7 +341,7 @@ fn stalled() {
     wire.land(b"!");
     wire.output.end = 64;
     let stop = turn(stream, &mut host, &mut wire);
-    assert!(matches!(stop, Err(io::Cause::Protocol(io::Why::Room))));
+    assert!(matches!(stop, Err(io::Cause::Protocol(queue::Full))));
     wire.send();
     let mut round = work.round(wire.now);
     let mut seen = [0; 3];
@@ -376,7 +379,7 @@ fn closed() {
     stream.own.0 = 9;
     wire.land(b"a");
     let said = turn(stream, &mut host, &mut wire).expect("start");
-    assert_eq!(said.step(), io::Step::Again(io::Why::Room));
+    assert_eq!(said.pause.step, io::Step::Room);
     work.close(0, &mut host);
     assert!(work.at(0).is_none());
     ring(&mut work, Some(0), &mut host);
@@ -432,7 +435,7 @@ fn job() {
         assert_eq!(work.next(&mut round).is_some(), ms != 0);
         let stream = work.at(0).expect("open");
         let said = turn(stream, &mut host, &mut wire).expect("turn");
-        assert_eq!(said.step(), step);
+        assert_eq!(said.pause.step, step);
         assert_eq!(wire.send(), sent);
     }
     work.at(0).expect("open").live.work().0 = b'2';
@@ -455,7 +458,7 @@ fn patient() {
         let mut round = work.round(wire.now);
         let stream = work.next(&mut round).expect("late");
         let said = turn(stream, &mut host, &mut wire).expect("patient");
-        assert_eq!(said.step(), io::Step::Read);
+        assert_eq!(said.pause.step, io::Step::Read);
         assert!(work.next(&mut round).is_none());
         use dope::timer::Span;
         assert_eq!(work.due().rest(wire.now), Span::ms(10_000));

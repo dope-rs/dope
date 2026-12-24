@@ -21,7 +21,7 @@ pub(crate) enum Event<L> {
 
 /// what a turn uses outside its row
 pub(crate) struct Cx<'a, 'd, K: conn::Kind<'d>> {
-    pub(crate) shared: &'a io::Shared<'d>,
+    pub(crate) shared: &'a io::Pass<'d>,
     pub(crate) due: timer::Due,
     pub(crate) pass: pass::Pass,
     pub(crate) door: &'a mut K::Door,
@@ -80,7 +80,7 @@ where
 {
     #[inline(always)]
     pub(super) fn act<'q>(
-        mut self,
+        &mut self,
         event: Event<S::Land<'_>>,
         wave: &mut S::Wave,
         mut slots: queue::Slots<'q, 'd, queue::Two>,
@@ -103,20 +103,25 @@ where
             }
             Event::Tell if self.protocol.late(None).is_break() => Err(io::Cause::Spare),
             Event::Wake | Event::Call if self.answer() == Some(&mut io::Step::Close) => {
-                let io::Shared { bell, bells, .. } = self.cx.shared;
+                let io::Pass { bell, bells, .. } = self.cx.shared;
                 bell.clear(*bells, self.place.row);
                 return ((self.stays(), self.cx.due), self.lend());
             }
             Event::Open | Event::Tell | Event::Call => Ok(None),
-            Event::After => match S::gone(&mut self.place) {
-                Some(io::Step::Again(_)) => Ok(None),
-                Some(step) => Ok(Some(step)),
-                None => return ((self.stays(), self.cx.due), self.lend()),
-            },
+            Event::After => {
+                let Some(step) = S::owed(&mut self.place) else {
+                    return ((self.stays(), self.cx.due), self.lend());
+                };
+                self.place.lane.as_mut().turn();
+                match step {
+                    io::Step::Room | io::Step::Stuck | io::Step::Spent => Ok(None),
+                    step => Ok(Some(step)),
+                }
+            }
             Event::Wake => {
                 use crate::keep::Kept;
-                let growth = S::grown(self.place.lane);
-                let io::Shared { bell, bells, .. } = self.cx.shared;
+                let growth = &mut self.place.lane.as_mut().growth;
+                let io::Pass { bell, bells, .. } = self.cx.shared;
                 let slot::Lodge { guest, keep } = &mut *self.place.block;
                 for part in bell.heard(*bells, self.place.row) {
                     let work = guest.message.far.work(keep);
@@ -150,10 +155,13 @@ where
                 match landed {
                     Landed::Lost(e) => Err(io::Cause::Native(e)),
                     Landed::Failed(e) if !(S::EAGER && spoke) => Err(io::Cause::Native(e)),
-                    Landed::Sent(None, _) if S::EAGER || spoke => {
-                        self.next();
-                        let due = keep::after(self.cx.shared.now, K::Pace::SEND);
-                        return ((self.stays(), due), self.lend());
+                    Landed::Sent(None, _) => {
+                        let is_next = S::EAGER || spoke;
+                        if is_next || self.place.lane.as_mut().go(K::Pace::SHARE).is_err() {
+                            let due = self.follow(io::Step::Spent);
+                            return ((self.stays(), due), self.lend());
+                        }
+                        Ok(None)
                     }
                     Landed::Sent(step, part) => {
                         short = part;
@@ -214,7 +222,7 @@ where
             if !S::EAGER {
                 return ops::ControlFlow::Break(());
             }
-            self.cx.due = self.follow(io::Step::Again(io::Why::Room));
+            self.cx.due = self.follow(io::Step::Room);
         }
         let duplex = S::EAGER || self.protocol.is_duplex();
         let Some(step) = self.answer() else {
@@ -223,23 +231,23 @@ where
         if !spoke && *step != io::Step::Close && duplex {
             return ops::ControlFlow::Continue(());
         }
-        if !matches!(step, io::Step::Again(_) | io::Step::Close) {
-            *step = io::Step::Again(io::Why::Room);
+        if matches!(step, io::Step::Read | io::Step::Rest | io::Step::Wait) {
+            *step = io::Step::Room;
         }
         ops::ControlFlow::Break(())
     }
 
     #[inline(always)]
     pub(super) fn said(&mut self, step: seat::Next<P::Error>) -> seat::Next<P::Error> {
-        if let Ok(Some(io::Step::Again(io::Why::Spent))) = step {
-            *self.spoke = self.cx.pass.word();
+        if let Ok(Some(io::Step::Spent)) = step {
+            self.spoke.word = self.cx.pass.word();
         }
         step
     }
 
     #[inline(always)]
     pub(super) fn turned<'q>(
-        mut self,
+        &mut self,
         step: seat::Next<P::Error>,
         said: S::Said<'_>,
         short: bool,
@@ -268,7 +276,7 @@ where
             }
             Ok(None) => {
                 if let Some(answer) = self.answer() {
-                    *answer = io::Step::Again(io::Why::Spent);
+                    *answer = io::Step::Spent;
                 }
                 self.arm(slots);
                 self.cx.shared.wake(self.place.row).wake();
@@ -279,9 +287,8 @@ where
             }
             Ok(Some(step)) => {
                 use crate::{conn::seat::Fly, io::tcp::Fin};
-                let duplex = self.protocol.is_duplex();
                 let is_asked = matches!(self.place.fin, Fin::Asked);
-                let step = if self.last || !duplex && is_asked {
+                let step = if self.last || is_asked && !self.protocol.is_duplex() {
                     io::Step::Close
                 } else {
                     step
@@ -294,7 +301,7 @@ where
                 let slots = match S::send(&mut self.place, said, step, slots) {
                     Fly::None(slots) => slots,
                     Fly::Gone(slots) => {
-                        *self.spoke = self.cx.pass.word();
+                        self.spoke.word = self.cx.pass.word();
                         if self.last {
                             return (Goal::Bye, self.follow(step));
                         }
@@ -305,7 +312,7 @@ where
                         return self.stay(step);
                     }
                     Fly::Old(slots) => {
-                        self.beside(step, duplex, slots);
+                        self.beside(step, slots);
                         return (Goal::Live, self.cx.due);
                     }
                     Fly::New(slots) => {
@@ -317,7 +324,7 @@ where
                         if self.last {
                             return (Goal::Bye, due);
                         }
-                        self.beside(step, duplex, slots);
+                        self.beside(step, slots);
                         return (Goal::Live, due);
                     }
                 };
@@ -334,7 +341,7 @@ where
                             (io::Cause::Full, slots)
                         }
                     }
-                    io::Step::Wait | io::Step::Again(io::Why::Spent) => {
+                    io::Step::Wait | io::Step::Spent => {
                         let slots = if S::EAGER {
                             self.arm(slots)
                         } else {
@@ -343,7 +350,7 @@ where
                         self.fin(slots);
                         return self.stay(step);
                     }
-                    io::Step::Again(_) => {
+                    io::Step::Room | io::Step::Stuck => {
                         let end = End::Reset(io::Cause::Full, slots);
                         return (Goal::End(end), timer::Due::NONE);
                     }
@@ -356,7 +363,7 @@ where
     }
 
     #[inline(always)]
-    fn stay<'q>(mut self, step: io::Step) -> Next<'q, 'd, P::Error> {
+    fn stay<'q>(&mut self, step: io::Step) -> Next<'q, 'd, P::Error> {
         use crate::io::Pace;
         let guest = &self.place.block.guest;
         let (until, read) = (guest.until, guest.message.read);
@@ -368,12 +375,9 @@ where
                 (Goal::Rest(until.is_none()), due)
             }
             io::Step::Read => (Goal::Wait, until.or(read)),
-            io::Step::Again(io::Why::Spent) if S::EAGER => (Goal::Wait, self.follow(step)),
+            io::Step::Spent => (Goal::Wait, self.follow(step)),
             _ => {
                 use crate::keep::deadline;
-                if step == io::Step::Again(io::Why::Spent) {
-                    self.next();
-                }
                 (Goal::Wait, until.or(deadline::<K::Pace>(step, read, now)))
             }
         }
@@ -381,17 +385,18 @@ where
 
     /// a duplex row keeps receiving while its output is blocked, or both sides could block
     #[inline(always)]
-    fn beside(&mut self, step: io::Step, duplex: bool, slots: queue::Slots<'_, 'd, queue::One>) {
+    fn beside(&mut self, step: io::Step, slots: queue::Slots<'_, 'd, queue::One>) {
+        let duplex = self.protocol.is_duplex();
         let hears = match step {
             io::Step::Read | io::Step::Rest => K::BESIDE || duplex,
-            io::Step::Again(_) => duplex,
+            io::Step::Room | io::Step::Stuck | io::Step::Spent => duplex,
             io::Step::Wait | io::Step::Close => false,
         };
         if S::EAGER || hears {
             self.arm(slots);
         }
-        if !S::EAGER && duplex && step == io::Step::Again(io::Why::Spent) {
-            self.next();
+        if !S::EAGER && duplex && step == io::Step::Spent {
+            self.follow(step);
         }
     }
 
@@ -412,24 +417,18 @@ where
     /// continues in the next pass; until then the protocol's own due is paused
     fn follow(&mut self, step: io::Step) -> timer::Due {
         use crate::io::Pace;
-        S::follow(&mut self.place, step, (*self.spoke, self.cx.pass));
-        keep::after(self.cx.shared.now, K::Pace::SEND)
-    }
-
-    fn next(&mut self) {
-        if S::EAGER {
-            let step = io::Step::Again(io::Why::Spent);
-            S::follow(&mut self.place, step, (*self.spoke, self.cx.pass));
-        } else {
-            self.cx.shared.wake(self.place.row).wake();
+        if S::owe(&mut self.place, step).is_continue() {
+            let line = &mut self.place.lane.as_mut().line;
+            line.follow(self.place.row, self.spoke, self.cx.pass);
         }
+        keep::after(self.cx.shared.now, K::Pace::SEND)
     }
 
     fn arm<'q, C: queue::More>(
         &mut self,
         slots: queue::Slots<'q, 'd, C>,
     ) -> queue::Slots<'q, 'd, C::Less> {
-        self.place.arm::<false, K::Door, C>(slots)
+        self.place.arm::<false, K, C>(slots)
     }
 
     fn fin(&mut self, slots: queue::Slots<'_, 'd, queue::One>) {

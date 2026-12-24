@@ -1,4 +1,3 @@
-use crate::record;
 use dope::timer;
 use dope_manifold::{desk, io, keep};
 use dope_sys::socket::addr;
@@ -9,6 +8,7 @@ pub(crate) mod error;
 pub(crate) mod fault;
 mod hello;
 mod link;
+pub(crate) mod record;
 pub(crate) mod secure;
 
 pub(crate) use hello::Hello;
@@ -67,10 +67,9 @@ where
 
     const RX: usize = most(P::RX + record::MOST + io::Joined::GAP, WINDOW);
     const TX: usize = {
-        use crate::record::{ALERT, RENEW, TAIL};
+        use crate::wire::record::{RENEW, REST, TAIL};
         let records = P::TX / record::PLAIN + 2;
-        let over = ALERT + RENEW;
-        most(P::TX + records * (record::HEAD + TAIL), WINDOW) + over
+        most(P::TX + records * (record::HEAD + TAIL), WINDOW) + REST + RENEW
     };
     const DUPLEX: bool = P::DUPLEX;
     const FIRST: bool = P::FIRST || !S::SERVER;
@@ -89,20 +88,20 @@ where
     }
 
     #[inline]
-    fn turn<I: io::Io<'d, Peer = (), Load = P::Load>>(
+    fn turn<'w, O: io::Out<'w, P::Load>>(
         &mut self,
-        dope_manifold::io::Turn {
+        io::Turn {
             hold,
             work,
             host,
-            io,
-        }: dope_manifold::io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, Self::Error> {
+            io: wire,
+        }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, Self::Error> {
         let site = (hold, host);
         match &mut self.0 {
-            State::Plain(inner) => Self::plain(inner, site, work, io),
-            State::Open(link, inner) => link.turn(inner, site, work, io),
-            _ => self.begin(site, work, io),
+            State::Plain(inner) => Self::plain(inner, site, work, wire),
+            State::Open(link, inner) => link.turn(inner, site, work, wire),
+            _ => self.begin(site, work, wire),
         }
     }
 
@@ -183,71 +182,73 @@ impl<'d, S: crate::Side<'d>, P: crate::Secure<'d, S>> Wire<'d, S, P> {
 
     /// a turn without TLS
     #[inline(never)]
-    fn plain<I: io::Io<'d, Peer = (), Load = P::Load>>(
+    fn plain<'w, O: io::Out<'w, P::Load>>(
         inner: &mut P,
         (hold, host): (&mut P::Hold, &mut P::Host),
         work: keep::Work<'_, P::Work>,
-        io: I,
-    ) -> Result<io::Answer<I>, error::Error<P::Error, S::Cause>> {
-        let turn = dope_manifold::io::Turn {
+        wire: &mut io::Io<'w, 'd, O>,
+    ) -> Result<io::Pause, error::Error<P::Error, S::Cause>> {
+        let turn = io::Turn {
             hold,
             work,
             host,
-            io,
+            io: wire,
         };
         inner.turn(turn).map_err(error::Error::Protocol)
     }
 
     /// a turn of the handshake, then of the protocol once it is done
     #[cold]
-    fn begin<I: io::Io<'d, Peer = (), Load = P::Load>>(
+    fn begin<'w, O: io::Out<'w, P::Load>>(
         &mut self,
         (hold, host): (&mut P::Hold, &mut P::Host),
         work: keep::Work<'_, P::Work>,
-        io: I,
-    ) -> Result<io::Answer<I>, error::Error<P::Error, S::Cause>> {
-        let mut turn = dope_manifold::io::Turn {
+        wire: &mut io::Io<'w, 'd, O>,
+    ) -> Result<io::Pause, error::Error<P::Error, S::Cause>> {
+        let mut turn = io::Turn {
             hold,
             work,
             host,
-            io,
+            io: wire,
         };
         match self.greet(&mut turn) {
             Ok(None) => {
                 use dope_manifold::io::Protocol as _;
                 self.turn(turn)
             }
-            Ok(Some(pause)) => Ok(pause.answer(turn.io)),
+            Ok(Some(pause)) => Ok(pause),
             Err(cause) => Err(self.broken(cause)),
         }
     }
 
     /// a turn of the handshake, `None` once it is done
-    fn greet<I: io::Io<'d, Peer = (), Load = P::Load>>(
+    fn greet<'w, O: io::Out<'w, P::Load>>(
         &mut self,
-        turn: &mut dope_manifold::io::Turn<'_, 'd, Self, I>,
+        turn: &mut io::Turn<'_, 'w, 'd, Self, O>,
     ) -> Result<Option<io::Pause>, rustls::Error> {
         use dope_manifold::io::Step;
-        let wire = &mut turn.io;
-        let now = wire.now();
+        let wire = &mut *turn.io;
+        let now = wire.seen.now;
         let mut early = None;
         match &self.0 {
-            State::Idle(..) if S::SERVER && wire.input().is_empty() => {
-                let is_ended = wire.is_ended();
-                early = Some(if is_ended { Step::Read } else { Step::Rest });
+            State::Idle(..) if S::SERVER && wire.input.is_empty() => {
+                early = Some(if wire.seen.ended {
+                    Step::Read
+                } else {
+                    Step::Rest
+                });
             }
             State::Idle(side, _) => {
                 if let Some(ask) = side.ask()
-                    && let Err(stall) = wire.space().put(ask.words)
+                    && wire.out.space().put(ask.words).is_err()
                 {
-                    early = Some(Step::Again(stall.why()));
+                    early = Some(wire.out.tide().full());
                 }
             }
             _ => {}
         }
         if let Some(step) = early {
-            let due = timer::Due::NONE;
-            return Ok(Some(io::Pause { step, due }));
+            return Ok(Some(step.into()));
         }
         let (mut hello, from) = match mem::replace(&mut self.0, State::Gone) {
             State::Hello(hello, from) => (hello, from),
@@ -261,18 +262,16 @@ impl<'d, S: crate::Side<'d>, P: crate::Secure<'d, S>> Wire<'d, S, P> {
             }
             State::Asked(side, from, due) => {
                 use rustls::InvalidMessage;
-                let mut input = wire.input();
-                let is_tls = match (input.bytes(), side.ask()) {
+                let is_tls = match (wire.input.bytes(), side.ask()) {
                     (&[], _) => {
                         self.0 = State::Asked(side, from, due);
-                        let step = Step::Read;
-                        return Ok(Some(io::Pause { step, due }));
+                        return Ok(Some(Step::Read.by(due)));
                     }
                     (&[said], Some(ask)) if said == ask.yes => true,
                     (&[said], Some(ask)) if Some(said) == ask.no => false,
                     _ => return Err(InvalidMessage::InvalidContentType.into()),
                 };
-                input.take(1);
+                wire.input.take(1);
                 if !is_tls {
                     let from = from.origin(None, None);
                     self.0 = State::Plain(P::open(turn.host, turn.hold, from));
@@ -288,7 +287,7 @@ impl<'d, S: crate::Side<'d>, P: crate::Secure<'d, S>> Wire<'d, S, P> {
         if let Some(step) = hello.turn(wire)? {
             let due = hello.due;
             self.0 = State::Hello(hello, from);
-            return Ok(Some(io::Pause { step, due }));
+            return Ok(Some(step.by(due)));
         }
         let conn = hello.conn;
         let leaf = match conn.peer_certificates() {
@@ -304,19 +303,17 @@ impl<'d, S: crate::Side<'d>, P: crate::Secure<'d, S>> Wire<'d, S, P> {
                 return Err(cause);
             }
         };
-        let is_first = P::FIRST || !turn.io.input().is_empty();
-        Ok((!is_first).then_some(io::Pause {
-            step: Step::Rest,
-            due: timer::Due::NONE,
-        }))
+        let is_first = P::FIRST || !turn.io.input.is_empty();
+        Ok((!is_first).then_some(Step::Rest.into()))
     }
 }
 
-impl<'d, U, P> desk::Carry<'d, U> for Wire<'d, crate::Client, P>
+impl<'d, U, P, R> desk::Carry<'d, U> for Wire<'d, crate::Client<R>, P>
 where
     U: desk::Pool,
     U::Fault: From<fault::Fault>,
-    P: desk::Carry<'d, U> + crate::Secure<'d, crate::Client>,
+    P: desk::Carry<'d, U> + crate::Secure<'d, crate::Client<R>>,
+    crate::Client<R>: crate::Side<'d, Cause = Box<rustls::Error>>,
 {
     fn blame(cause: io::Cause<&Self::Error>) -> U::Fault {
         match cause {

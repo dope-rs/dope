@@ -254,21 +254,20 @@ impl<'d, const N: usize> io::Protocol<'d> for Talk<N> {
         Self(false)
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
-        io::Turn {
-            host, work, mut io, ..
-        }: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, ()> {
+        io::Turn { host, work, io, .. }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, ()> {
         use dope_fiber::{
-            Gated, Turn,
+            Gated, Lent, Turn,
             ask::{Asks, Ports},
         };
+        use dope_manifold::{io::Step, keep::Use};
         let (job, asks) = work.keep();
         let mut job = job.pin();
         if !self.0 {
-            let Some(&mut [code]) = io.input().take(1) else {
-                return Ok(io.read());
+            let Some(&mut [code]) = io.input.take(1) else {
+                return Ok(Step::Read.into());
             };
             use dope_fiber::ask::Port;
             let port: &Port<'_, _> = host.port();
@@ -277,16 +276,19 @@ impl<'d, const N: usize> io::Protocol<'d> for Talk<N> {
             self.0 = true;
         }
         let table = Asks::table(host);
-        use dope_manifold::keep::Use;
         let mut used = Use::Live;
-        let mut turn = Turn::on(&mut io, host.gate(), &table, asks, &mut used);
+        let time = (io.seen.now, io.seen.wake());
+        let lent = Lent::on(io);
+        let mut turn = Turn::new(time, lent, host.gate(), (&table, asks), &mut used);
         let done = job.poll(&mut turn, ());
+        let took = turn.io.input.at();
         let rest = turn.rest();
+        io.input.take((took - io.input.at()) as usize);
         asks.back(host);
         Ok(if done.is_ready() {
-            io.close()
+            Step::Close.into()
         } else {
-            rest.answer(io)
+            rest
         })
     }
 }

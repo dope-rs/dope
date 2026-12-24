@@ -24,6 +24,8 @@ pub struct Wave<'d, F, L> {
     rows: queue::Loans<'d, F, Load<L>, Blanks<L>>,
 }
 
+/// aligned so that a swap moves two words at a time
+#[repr(align(16))]
 struct Side<'d, F, L> {
     bytes: &'d mut [u8],
     end: u32,

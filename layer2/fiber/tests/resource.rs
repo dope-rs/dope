@@ -46,21 +46,24 @@ impl<'d, H: desk::Lend<'d, Echo, I>, I> io::Protocol<'d> for Link<'d, H, I> {
         }
     }
 
-    fn turn<P: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
         io::Turn {
             hold,
             host,
             work,
-            mut io,
-        }: io::Turn<'_, 'd, Self, P>,
-    ) -> Result<io::Answer<P>, ()> {
-        use dope_manifold::desk::{Look, Next};
+            io,
+        }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, ()> {
+        use dope_manifold::{
+            desk::{Look, Next},
+            io::Step,
+        };
         let work = work.keep();
         let pool = host.desk();
-        let wake = io.wake();
-        let (mut input, mut space) = io.split(());
-        while let Some(&mut [byte]) = input.take(1) {
+        let wake = io.seen.wake();
+        let mut space = io.out.space();
+        while let Some(&mut [byte]) = io.input.take(1) {
             self.tags.pop_front().ok_or(())?.done(pool, byte);
         }
         if let Look::Done(answer, busy) = work.look(pool) {
@@ -75,7 +78,7 @@ impl<'d, H: desk::Lend<'d, Echo, I>, I> io::Protocol<'d> for Link<'d, H, I> {
             let (tag, query) = pull.mark(usize::MAX);
             self.tags.push_back(tag);
             if query != ASIDE {
-                space.put(&[query]).map_err(|_stall| ())?;
+                space.put(&[query]).map_err(|_full| ())?;
                 continue;
             }
             assert_eq!(hold.serves(pool), 0);
@@ -86,9 +89,9 @@ impl<'d, H: desk::Lend<'d, Echo, I>, I> io::Protocol<'d> for Link<'d, H, I> {
             idle.at(group).ask(pool, wake, 4);
         }
         if let Look::Busy(_) = work.look(pool) {
-            return Ok(io.wait());
+            return Ok(Step::Wait.into());
         }
-        Ok(io.rest())
+        Ok(Step::Rest.into())
     }
 }
 
@@ -423,6 +426,24 @@ fn mixed() {
     let (config, service) = ((100, (&config(1), 7)), Mixed(play::Net::new()));
     let done = service.run::<play::Engine, (), 2>(config);
     assert_eq!(done.expect("program"), Ok(()));
+}
+
+struct Row;
+
+#[dope_fiber::service]
+impl Row {
+    async fn serve(&mut self, one: Total, _none: (), two: Total, last: Total) -> Result<u32, Bad> {
+        let (one, two) = (one.0.lock().await?, two.0.lock().await?);
+        Ok(**one * 100 + **two * 10 + **last.0.lock().await?)
+    }
+}
+
+/// as many resources as a service names, each with its own configuration
+#[test]
+fn row() {
+    let _net = play::Net::new();
+    let sum = Row.run::<play::Engine, (), 1>((1, ((), (2, 3))));
+    assert_eq!(sum.expect("program"), Ok(123));
 }
 
 #[test]

@@ -40,7 +40,7 @@ impl<'d, K: ring::raw::Kernel> Test<'_, 'd, K> {
         .expect("idle");
         let mut sheet = idle.note(&mut self.host.desk);
         let mut space = sheet.space();
-        let at = space.rest().as_ptr();
+        let at = space.lend().rest().as_ptr();
         assert!(space.put(note).is_ok());
         sheet.ask(user.wake, work);
         at

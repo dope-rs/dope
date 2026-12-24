@@ -32,7 +32,7 @@ type Wire<'d, K, N> = <Seats<'d, K, N> as seat::Seats<'d, <K as conn::Kind<'d>>:
 type Mine<'d, P, S> = (u32, seat::Taken<'d, P, S>);
 
 /// the shared lane and the free seats
-type Both<'t, 'd, P, S> = (
+pub(crate) type Both<'t, 'd, P, S> = (
     &'t mut <S as seat::Seats<'d, P>>::Lane,
     &'t mut seat::Spare<'d, P, S>,
 );
@@ -193,7 +193,7 @@ where
     ) -> timer::Due {
         use crate::io::Pace;
         let (lane, at) = (seats.parts().0, (row, self.slot));
-        S::arm::<false, K::Door, _>(&mut self.wire, lane, at, 0, slots);
+        S::arm::<false, K, _>(&mut self.wire, lane, at, 0, slots);
         self.calm();
         self.seen = Some(now);
         now.after(K::Pace::IDLE)
@@ -246,7 +246,6 @@ where
     }
 
     /// the rest of a turn that the fast path could not finish
-    #[inline(never)]
     pub(crate) fn turned(
         &mut self,
         (row, rest, mut taken): (u32, Option<bool>, seat::Taken<'d, P, S>),
@@ -352,7 +351,7 @@ where
                         block: &mut taken,
                         lane,
                     };
-                    let slots = place.arm::<true, K::Door, _>(slots);
+                    let slots = place.arm::<true, K, _>(slots);
                     if matches!(place.fin, tcp::Fin::Open) {
                         *place.fin = tcp::Fin::Asked;
                     }
@@ -443,7 +442,7 @@ where
         };
         S::lend::<K::Door>(place.wire, &self.hold, cx.host);
         let slots = if drain {
-            place.arm::<true, K::Door, _>(slots)
+            place.arm::<true, K, _>(slots)
         } else {
             slots.skip()
         };

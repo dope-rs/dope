@@ -1,7 +1,7 @@
 use dope::native;
 use dope_manifold::{conn, io, worker};
 use dope_sys::{ring, socket::option};
-use std::{marker, ops, os::unix, thread};
+use std::{convert, marker, ops, os::unix, thread};
 
 const ROWS: u32 = 6;
 const TABLE: usize = 1 << 16;
@@ -57,7 +57,7 @@ impl<'d, const DUPLEX: bool> io::Protocol<'d> for Shop<DUPLEX> {
     type Hold = ();
     type Work = ();
     type Load = &'d [u8];
-    type Error = io::Why;
+    type Error = convert::Infallible;
     const RX: usize = 64;
     const TX: usize = 16_384;
     const DUPLEX: bool = DUPLEX;
@@ -79,48 +79,49 @@ impl<'d, const DUPLEX: bool> io::Protocol<'d> for Shop<DUPLEX> {
         }
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
-        io::Turn { io: mut wire, .. }: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, io::Why> {
+        io::Turn { io: wire, .. }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, Self::Error> {
         loop {
             if let Some(owed) = &mut self.owed {
                 use std::mem::take;
                 if take(&mut owed.waits) {
                     if owed.kind & LATE != 0 {
                         use dope::timer::Span;
-                        let due = wire.now().until(Span::ms(1));
-                        return Ok(wire.wait().by(due));
+                        let due = wire.seen.now.until(Span::ms(1));
+                        return Ok(io::Step::Wait.by(due));
                     }
-                    wire.wake().wake();
-                    return Ok(wire.wait());
+                    wire.seen.wake().wake();
+                    return Ok(io::Step::Wait.into());
                 }
-                if let Err(stall) = say(owed, &mut wire) {
-                    return Ok(wire.again(stall));
+                if let Err(step) = say(owed, &mut wire.out) {
+                    return Ok(step.into());
                 }
                 let is_last = owed.kind & LAST != 0;
                 self.owed = None;
                 if is_last {
-                    return Ok(wire.close());
+                    return Ok(io::Step::Close.into());
                 }
             }
-            if let Err(stall) = wire.spend() {
-                return Ok(wire.again(stall));
+            if wire.units.spend().is_err() {
+                return Ok(io::Step::Spent.into());
             }
-            let mut input = wire.input();
+            let input = &mut wire.input;
             let count = self.skip.min(input.bytes().len());
             self.skip -= count;
             let _ = input.take(count);
             let is_empty = input.is_empty();
             let ask = input.take(ASK).and_then(|ask| ask.first_chunk().copied());
             let Some([kind, seed, high, low, more, less]) = ask else {
-                return Ok(if wire.is_ended() {
-                    wire.close()
+                let step = if wire.seen.ended {
+                    io::Step::Close
                 } else if is_empty && self.skip == 0 {
-                    wire.rest()
+                    io::Step::Rest
                 } else {
-                    wire.read()
-                });
+                    io::Step::Read
+                };
+                return Ok(step.into());
             };
             self.skip = u16::from_be_bytes([more, less]).into();
             self.owed = Some(Owed {
@@ -132,11 +133,12 @@ impl<'d, const DUPLEX: bool> io::Protocol<'d> for Shop<DUPLEX> {
     }
 }
 
-fn say<'d, I: io::Io<'d, Peer = (), Load = &'d [u8]>>(
+fn say<'w, 'd>(
     Owed { kind, left, .. }: &mut Owed,
-    wire: &mut I,
-) -> Result<(), io::Stall<I::Brand>> {
+    out: &mut impl io::Out<'w, &'d [u8]>,
+) -> Result<(), io::Step> {
     while left.start < left.end {
+        use dope_manifold::io::Text;
         let mut most = left.len();
         if *kind & HEAD != 0 {
             *kind ^= HEAD | LOAD;
@@ -145,10 +147,14 @@ fn say<'d, I: io::Io<'d, Peer = (), Load = &'d [u8]>>(
         let part = left.start..left.start + most;
         if *kind & LOAD != 0 {
             use o3::data::bytes::Rest;
-            wire.carry((), &mut Rest::from(&BYTES[part]))?;
+            let mut load = Rest::from(&BYTES[part]);
+            out.send(Text::Load(&mut load))?;
             left.start += most;
         } else {
-            left.start += wire.split(()).1.pour(&BYTES[part])?;
+            let mut count = 0;
+            let gone = out.send(Text::Bytes(&BYTES[part], &mut count));
+            left.start += count;
+            gone?;
         }
     }
     Ok(())

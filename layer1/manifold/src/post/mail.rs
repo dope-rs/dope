@@ -3,29 +3,30 @@ use crate::{
     post::{self, state},
     worker,
 };
-use dope::{queue, timer, wake};
+use dope::queue;
 use dope_sys::socket::addr;
 
 pub(super) struct Mail<'t, 'd, N> {
     pub(super) state: &'t mut state::State<'d, N>,
     pub(super) lane: &'t queue::Lane<'d, conn::Gate<N>, queue::Page<'d>>,
-    pub(super) wake: wake::Wake<'d>,
-    pub(super) now: timer::Tick,
-    pub(super) units: u32,
-    /// cursors of an empty input and an empty space
-    pub(super) empty: [u32; 2],
+    /// the cursor of an empty space
+    pub(super) empty: u32,
 }
 
-impl<'t, 'd, N: worker::Nat> Mail<'t, 'd, N> {
-    pub(super) fn next(&mut self) -> Result<Option<post::Letter<'d, N>>, io::Stall<io::Here<'t>>> {
-        use crate::io::Io as _;
+impl<'d, N: worker::Nat> Mail<'_, 'd, N> {
+    pub(super) fn next(
+        &mut self,
+        units: &mut io::Units,
+    ) -> Result<Option<post::Letter<'d, N>>, io::Step> {
         if self.state.inbox.is_empty() {
             return Ok(None);
         }
         if self.state.queue.free.is_empty() {
-            return Err(io::Stall::new(io::Why::Room));
+            return Err(io::Step::Room);
         }
-        self.spend()?;
+        if units.spend().is_err() {
+            return Err(io::Step::Spent);
+        }
         Ok(self.state.inbox.pop_front())
     }
 
@@ -43,87 +44,42 @@ impl<'t, 'd, N: worker::Nat> Mail<'t, 'd, N> {
     }
 }
 
-impl<'t, 'd, N: worker::Nat> io::Io<'d> for Mail<'t, 'd, N> {
-    type Peer = addr::Internet;
-    type Brand = io::Here<'t>;
-    type Load = &'d [u8];
-    type Room<'r>
-        = io::Space<'r, Self::Brand>
-    where
-        Self: 'r;
+impl<'t, 'd, N: worker::Nat> post::Post<'d> for Mail<'t, 'd, N> {
+    type Turn = &'t ();
 
-    fn now(&self) -> timer::Tick {
-        self.now
-    }
-
-    fn landed(&self) -> timer::Tick {
-        self.now
-    }
-
-    fn wake(&self) -> wake::Wake<'d> {
-        self.wake
-    }
-
-    fn is_ended(&self) -> bool {
-        false
-    }
-
-    fn taken(&self) -> u32 {
-        0
-    }
-
-    fn fin(&mut self) {
-        self.state.flush(self.lane);
-    }
-
-    fn spend(&mut self) -> Result<(), io::Stall<Self::Brand>> {
-        let left = self.units.checked_sub(1);
-        self.units = left.ok_or(io::Stall::new(io::Why::Spent))?;
-        Ok(())
-    }
-
-    fn parts(&mut self, to: Self::Peer) -> (io::Input<'_>, io::Space<'_, Self::Brand>) {
+    fn space(&mut self, to: addr::Internet) -> queue::Space<'_> {
         let state = &mut *self.state;
         state.flush(self.lane);
-        let [start, end] = &mut self.empty;
-        let space = if state.queue.rights < state.queue.free.len()
+        if state.queue.rights < state.queue.free.len()
             && let Some(page) = state.blanks.take()
         {
-            io::Space::over(state.write.insert((to, page)).1.space(), 0, None)
+            state.write.insert((to, page)).1.space()
         } else {
-            io::Space::new(&mut [], end).busy()
-        };
-        (io::Input::new(&mut [], start), space)
+            queue::Space::new(&mut [], &mut self.empty)
+        }
     }
 
-    fn pour(&mut self, to: Self::Peer, bytes: &[u8]) -> Result<usize, io::Stall<Self::Brand>> {
-        self.split(to).1.put(bytes)?;
-        Ok(bytes.len())
-    }
-}
-
-impl<'d, N: worker::Nat> post::Post<'d> for Mail<'_, 'd, N> {
-    fn right(&mut self) -> Result<post::Right<Self::Brand>, io::Stall<Self::Brand>> {
+    fn right(&mut self) -> Result<post::Right<Self::Turn>, queue::Full> {
         use std::marker::PhantomData;
         if self.state.write.is_some() {
             self.state.flush(self.lane);
         }
-        let queue = &mut self.state.queue;
-        if queue.rights >= queue.free.len() {
-            return Err(io::Stall::new(io::Why::Room));
+        let state = &mut *self.state;
+        if state.queue.rights >= state.queue.free.len() {
+            return Err(queue::Full);
         }
-        queue.rights += 1;
+        state.queue.rights += 1;
         Ok(post::Right(PhantomData))
     }
 
-    fn back(&mut self, _: post::Right<Self::Brand>) {
+    fn back(&mut self, _: post::Right<Self::Turn>) {
         self.state.queue.rights -= 1;
     }
 
-    fn blank(&mut self) -> Result<post::Page<'d>, io::Stall<Self::Brand>> {
+    fn blank(&mut self) -> Result<post::Page<'d>, queue::Full> {
         use dope::queue::Loan;
         let page = self.state.blanks.take().map(Loan::hide);
-        page.ok_or(io::Stall::new(io::Why::Room))
+        page.ok_or(queue::Full)
     }
 
     fn free(&mut self, page: post::Page<'d>) {
@@ -133,7 +89,7 @@ impl<'d, N: worker::Nat> post::Post<'d> for Mail<'_, 'd, N> {
 
     fn send(
         &mut self,
-        _: post::Right<Self::Brand>,
+        _: post::Right<Self::Turn>,
         page: post::Page<'d>,
         way: post::Way,
     ) -> post::Held {

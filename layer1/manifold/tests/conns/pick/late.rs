@@ -1,5 +1,5 @@
 use crate::common;
-use dope::wake;
+use dope::{queue, wake};
 use dope_manifold::{io, worker};
 use dope_sys::ring;
 use std::ops;
@@ -17,7 +17,7 @@ impl<'d> io::Protocol<'d> for Slow {
     type Hold = ();
     type Work = ();
     type Load = &'d [u8];
-    type Error = io::Why;
+    type Error = queue::Full;
     const RX: usize = 8;
     const TX: usize = 8;
     const DUPLEX: bool = true;
@@ -35,28 +35,29 @@ impl<'d> io::Protocol<'d> for Slow {
         ops::ControlFlow::Continue(())
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
-        io::Turn { io: mut wire, .. }: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, io::Why> {
+        io::Turn { io: wire, .. }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, queue::Full> {
         use dope::timer::Span;
-        if let Some(&mut [letter]) = wire.input().take(1) {
+        if let Some(&mut [letter]) = wire.input.take(1) {
             self.owed = vec![letter; if letter == b'l' { 2 * Self::TX } else { 1 }];
             self.waits = letter != b'l';
         }
         if self.waits {
             self.waits = false;
-            wire.wake().wake();
-            return Ok(wire.wait());
+            wire.seen.wake().wake();
+            return Ok(io::Step::Wait.into());
         }
         while !self.owed.is_empty() {
-            match wire.space().pour(&self.owed) {
-                Ok(count) => drop(self.owed.drain(..count)),
-                Err(stall) => return Ok(wire.again(stall)),
+            let count = wire.out.space().pour(&self.owed);
+            if count == 0 {
+                return Ok(wire.out.tide().full().into());
             }
+            drop(self.owed.drain(..count));
         }
-        let due = wire.now().until(Span::ms(5));
-        Ok(wire.wait().by(due))
+        let due = wire.seen.now.until(Span::ms(5));
+        Ok(io::Step::Wait.by(due))
     }
 }
 
@@ -98,7 +99,7 @@ impl<'d> io::Protocol<'d> for Calm {
     type Hold = ();
     type Work = ();
     type Load = &'d [u8];
-    type Error = io::Why;
+    type Error = queue::Full;
     const RX: usize = 8;
     const TX: usize = 8;
     const DUPLEX: bool = true;
@@ -111,29 +112,28 @@ impl<'d> io::Protocol<'d> for Calm {
         }
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
-        io::Turn {
-            host, io: mut wire, ..
-        }: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, io::Why> {
-        if let Some(&mut [letter]) = wire.input().take(1) {
+        io::Turn { host, io: wire, .. }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, queue::Full> {
+        if let Some(&mut [letter]) = wire.input.take(1) {
             self.owed = vec![letter; if letter == b'l' { 2 * Self::TX } else { 1 }];
             self.waits = letter == b'a';
         }
         if self.waits {
             self.waits = false;
-            host.0.push(wire.wake());
-            wire.wake().wake();
-            return Ok(wire.wait());
+            host.0.push(wire.seen.wake());
+            wire.seen.wake().wake();
+            return Ok(io::Step::Wait.into());
         }
         while !self.owed.is_empty() {
-            match wire.space().pour(&self.owed) {
-                Ok(count) => drop(self.owed.drain(..count)),
-                Err(stall) => return Ok(wire.again(stall)),
+            let count = wire.out.space().pour(&self.owed);
+            if count == 0 {
+                return Ok(wire.out.tide().full().into());
             }
+            drop(self.owed.drain(..count));
         }
-        Ok(wire.rest())
+        Ok(io::Step::Rest.into())
     }
 }
 

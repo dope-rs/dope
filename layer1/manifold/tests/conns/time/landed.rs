@@ -1,5 +1,5 @@
 use crate::common;
-use dope::timer;
+use dope::{queue, timer};
 use dope_manifold::{conn, io};
 use dope_sys::ring;
 
@@ -13,7 +13,7 @@ impl<'d> io::Protocol<'d> for Pair {
     type Hold = ();
     type Work = ();
     type Load = &'d [u8];
-    type Error = io::Why;
+    type Error = queue::Full;
     const RX: usize = 512;
     const TX: usize = 64;
     const DUPLEX: bool = false;
@@ -23,16 +23,17 @@ impl<'d> io::Protocol<'d> for Pair {
         Self
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
-        io::Turn { host, mut io, .. }: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, io::Why> {
-        let times = [io.landed(), io.now()];
-        if io.input().take(2).is_none() {
-            return Ok(io.read());
+        io::Turn { host, io: wire, .. }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, queue::Full> {
+        use dope_manifold::io::Step;
+        let times = [wire.seen.landed.unwrap_or(wire.seen.now), wire.seen.now];
+        if wire.input.take(2).is_none() {
+            return Ok(Step::Read.into());
         }
         host.0.push(times);
-        Ok(io.rest())
+        Ok(Step::Rest.into())
     }
 }
 

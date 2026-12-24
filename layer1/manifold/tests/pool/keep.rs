@@ -358,6 +358,25 @@ fn stale() {
     });
 }
 
+/// a keeper wakes its lane, and nobody else's
+#[test]
+fn wakes() {
+    world::run::<pools::Users>(1, 2, |t| {
+        keep(t);
+        t.tell(1, askers::Act::Wake);
+        t.pass();
+        assert!(!t.is_called(0), "asker 1 keeps no lane");
+        t.tell(0, askers::Act::Wake);
+        t.pass();
+        assert!(t.is_called(0));
+        t.say(0, &[far::bad()]);
+        t.lab.calm();
+        t.tell(0, askers::Act::Wake);
+        t.pass();
+        assert!(!t.is_called(0), "the lane broke");
+    });
+}
+
 /// a bit for each of four askers: it keeps its lane for a second question
 #[derive(Clone, Copy)]
 struct Kinds(u8);

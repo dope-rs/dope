@@ -38,13 +38,12 @@ pub(crate) fn deadline<A: io::Pace>(
     read: timer::Due,
     now: timer::Tick,
 ) -> timer::Due {
-    use crate::io::Why;
     match step {
         io::Step::Read => read,
         io::Step::Wait => now.after(A::WAIT),
-        io::Step::Again(Why::Room) => after(now, A::SEND),
-        io::Step::Again(Why::Spent) => now.after(A::READ),
-        io::Step::Rest | io::Step::Close | io::Step::Again(Why::Never) => timer::Due::NONE,
+        io::Step::Room => after(now, A::SEND),
+        io::Step::Spent => now.after(A::READ),
+        io::Step::Rest | io::Step::Close | io::Step::Stuck => timer::Due::NONE,
     }
 }
 
@@ -121,25 +120,34 @@ impl<'t, W> New<'t, W> {
 }
 
 /// how the last message of a turn stands
-pub(crate) enum Went<B> {
+pub(crate) enum Went {
     /// over, and no input is left
     Over(timer::Due),
-    On(io::Said<B>),
+    On(io::Pause),
 }
 
-impl<B> Went<B> {
-    pub(crate) fn said(self) -> io::Said<B> {
+/// how a turn ended, and whether its message progressed
+#[derive(Clone, Copy, Debug)]
+#[must_use]
+pub struct Said {
+    pub pause: io::Pause,
+    pub moved: bool,
+}
+
+impl Went {
+    pub(crate) fn pause(self) -> io::Pause {
         match self {
-            Self::Over(due) => io::Said::rest(due),
-            Self::On(said) => said,
+            Self::Over(due) => io::Step::Rest.by(due),
+            Self::On(pause) => pause,
         }
     }
 
     /// adds whether the protocol progressed
-    pub(crate) fn told<'d, P: io::Protocol<'d>>(self, inner: &mut P, took: bool) -> io::Said<B> {
-        let mut said = self.said();
-        said.moved = inner.has_moved(took);
-        said
+    pub(crate) fn told<'d, P: io::Protocol<'d>>(self, inner: &mut P, took: bool) -> Said {
+        Said {
+            pause: self.pause(),
+            moved: inner.has_moved(took),
+        }
     }
 }
 

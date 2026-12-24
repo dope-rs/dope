@@ -1,7 +1,7 @@
 /// the input buffer
 pub struct Input {
     pub(super) bytes: Vec<u8>,
-    /// bytes consumed
+    /// bytes that turns have read
     pub taken: u32,
     /// whether the peer has ended its side
     pub ended: bool,

@@ -1,5 +1,5 @@
-use crate::{desk, io};
-use dope::wake;
+use crate::desk;
+use dope::{queue, wake};
 
 #[must_use = "a note is asked with `ask`, without it nothing has been written"]
 pub struct Note<'a, 'w, 'd, U: desk::Pool> {
@@ -9,8 +9,8 @@ pub struct Note<'a, 'w, 'd, U: desk::Pool> {
 }
 
 impl<'d, U: desk::Pool> Note<'_, '_, 'd, U> {
-    pub fn space(&mut self) -> io::Space<'_, io::Apart> {
-        io::Space::new(self.desk.asks.sheet.space(), &mut self.len)
+    pub fn space(&mut self) -> queue::Space<'_> {
+        queue::Space::new(self.desk.asks.sheet.space(), &mut self.len)
     }
 
     pub fn more(self) -> Self {

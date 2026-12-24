@@ -1,4 +1,5 @@
 use crate::common;
+use dope::queue;
 use dope_manifold::io;
 use dope_sys::ring;
 
@@ -16,7 +17,7 @@ impl<'d> io::Protocol<'d> for Much {
     type Hold = ();
     type Work = ();
     type Load = &'d [u8];
-    type Error = io::Why;
+    type Error = queue::Full;
     const RX: usize = 8;
     const TX: usize = 8;
     const DUPLEX: bool = true;
@@ -26,11 +27,12 @@ impl<'d> io::Protocol<'d> for Much {
         Self::default()
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
-        io::Turn { io: mut wire, .. }: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, io::Why> {
-        while let Some(&mut [letter]) = wire.input().take(1) {
+        io::Turn { io: wire, .. }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, queue::Full> {
+        use dope_manifold::io::Step;
+        while let Some(&mut [letter]) = wire.input.take(1) {
             self.last = letter == b'c';
             let count = match letter {
                 b'l' => 2 * Self::TX,
@@ -40,19 +42,24 @@ impl<'d> io::Protocol<'d> for Much {
             self.owed.extend(vec![letter; count]);
             if letter == b's' {
                 loop {
-                    if let Err(stall) = wire.spend() {
-                        return Ok(wire.again(stall));
+                    if wire.units.spend().is_err() {
+                        return Ok(Step::Spent.into());
                     }
                 }
             }
         }
         while !self.owed.is_empty() {
-            match wire.space().pour(&self.owed) {
-                Ok(count) => drop(self.owed.drain(..count)),
-                Err(stall) => return Ok(wire.again(stall)),
+            let count = wire.out.space().pour(&self.owed);
+            if count == 0 {
+                return Ok(wire.out.tide().full().into());
             }
+            drop(self.owed.drain(..count));
         }
-        Ok(if self.last { wire.close() } else { wire.rest() })
+        Ok(if self.last {
+            Step::Close.into()
+        } else {
+            Step::Rest.into()
+        })
     }
 }
 

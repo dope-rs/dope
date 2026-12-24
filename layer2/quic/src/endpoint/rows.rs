@@ -9,7 +9,7 @@ pub(super) struct Rows<'a, 'd, A: app::App<'d>, I, const N: usize, const ROWS: u
     pub(super) own: &'a mut endpoint::Endpoint<'d, A, N, ROWS>,
     pub(super) work: &'a mut endpoint::Peers<'d, A, N, ROWS>,
     pub(super) host: &'a mut A::Host,
-    pub(super) io: &'a mut I,
+    pub(super) wire: &'a mut post::Wire<'d, I>,
 }
 
 type Row<'a, 'd, A, const N: usize> = keep::Member<'a, endpoint::Place<'d, A, N>>;
@@ -42,7 +42,7 @@ where
     }
 
     fn spare(&mut self, what: link::Lack, looks: &mut u32) -> Option<u32> {
-        let now = self.io.now();
+        let now = self.wire.pass.now;
         while *looks != 0 {
             *looks -= 1;
             let mut member = self.work.first()?;
@@ -78,7 +78,7 @@ where
     fn oust(&mut self, path: &A::Path) -> Option<u32> {
         use crate::endpoint::link::GRACE;
         use dope_manifold::io::Pace;
-        let now = self.io.now();
+        let now = self.wire.pass.now;
         let young = <A::Pace as Pace>::READ.get().saturating_sub(GRACE.get());
         let mut last = None;
         for _ in 0..Self::LOOKS {
@@ -105,7 +105,7 @@ where
             self.oust(&path)?;
         }
         let at = self.place()?;
-        let now = self.io.now();
+        let now = self.wire.pass.now;
         let names = &mut self.own.all.names;
         let door = self.own.door.as_mut()?;
         let peer = door.welcome(guest, path, at, names, now);
@@ -114,7 +114,7 @@ where
 
     pub(super) fn dial(&mut self, attempt: dials::Attempt<'d, A::Path>) {
         use std::ops::ControlFlow;
-        let now = self.io.now();
+        let now = self.wire.pass.now;
         let dial = attempt.dial;
         if self.own.all.has_room()
             && let Some(at) = self.place()
@@ -135,7 +135,7 @@ where
 
     /// handles expired timers
     pub(super) fn expire(&mut self) {
-        let now = self.io.now();
+        let now = self.wire.pass.now;
         while let Some(mut member) = self.work.late(now) {
             let at = member.row();
             let Some(peer) = &mut member.own.0.0 else {
@@ -148,7 +148,7 @@ where
                     if peer.silence().is_past(now) {
                         self.over(at, app::Closed::Late);
                     } else {
-                        peer.own.net.expire(self.io);
+                        peer.own.net.expire(self.wire);
                         member.call();
                     }
                     continue;
@@ -170,7 +170,7 @@ where
             stream::Side,
         };
         use dope_manifold::keep::Plain;
-        let now = self.io.now();
+        let now = self.wire.pass.now;
         let Some(mut member) = self.work.at(at) else {
             return;
         };
@@ -189,7 +189,7 @@ where
             link: peer,
             all: &mut self.own.all,
             host: self.host,
-            io: self.io,
+            wire: self.wire,
         };
         let next = end(hands, streams, why);
         let is_gone = matches!(peer.stage, link::Stage::Over(until, None) if until.is_none());
@@ -214,7 +214,7 @@ where
             use crate::{endpoint::link::Own, packet::Id};
             let all = &mut self.own.all;
             let Own { net, entry, .. } = &mut peer.own;
-            net.clear(self.io);
+            net.clear(&mut self.wire.out);
             net.crypto.hand = None;
             all.hand(&mut net.crypto);
             let links = &mut all.links;

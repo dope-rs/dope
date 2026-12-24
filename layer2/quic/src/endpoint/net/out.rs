@@ -6,14 +6,16 @@ use crate::{
     },
     stream, tls,
 };
-use dope_manifold::{io, post};
+use dope::{queue, timer};
+use dope_manifold::post;
 
 /// a connection's output: packets, keys and socket
 pub(crate) struct Out<'a, 'd, P, I> {
     pub(crate) net: &'a mut net::Net<'d, P>,
     pub(in crate::endpoint) keys: &'a mut tls::Keys,
     pub(in crate::endpoint) all: &'a mut shared::Shared<'d>,
-    pub(crate) io: &'a mut I,
+    pub(crate) now: timer::Tick,
+    pub(in crate::endpoint) mail: &'a mut I,
 }
 
 impl<'d, P: app::Path, I: post::Post<'d>> Out<'_, 'd, P, I> {
@@ -28,7 +30,7 @@ impl<'d, P: app::Path, I: post::Post<'d>> Out<'_, 'd, P, I> {
     #[cold]
     fn begin(&mut self) -> Result<(), net::Stop> {
         let state = &mut *self.net;
-        state.admit(self.io.left(), self.io.now().ns())?;
+        state.admit(self.mail.left(), self.now.ns())?;
         let mut size = state.road.width.now();
         if state.draft.probes > 0 {
             use crate::path::Width;
@@ -39,10 +41,10 @@ impl<'d, P: app::Path, I: post::Post<'d>> Out<'_, 'd, P, I> {
             .front(state.ids.peer.now(), size, state.packets.seen.room());
         if state.packets.is_short() {
             let spare = &mut self.all.pages.spare;
-            state.draft.open = state.packets.again(&front, self.keys, spare, self.io)?;
+            state.draft.open = state.packets.again(&front, self.keys, spare, self.mail)?;
         }
         if state.draft.open.is_none() {
-            let page = self.io.blank().or(Err(net::Block::Page))?;
+            let page = self.mail.blank().or(Err(net::Block::Page))?;
             state.draft.open = Some(front.blank(page));
         }
         state.draft.left -= 1;
@@ -149,7 +151,7 @@ impl<'d, P: app::Path, I: post::Post<'d>> Out<'_, 'd, P, I> {
         Ok(())
     }
 
-    pub(crate) fn datagram(&mut self, size: usize) -> Result<io::Space<'_, I::Brand>, net::Stop> {
+    pub(crate) fn datagram(&mut self, size: usize) -> Result<queue::Space<'_>, net::Stop> {
         self.net.draft.settle();
         while !self.draft()?.has_room(size) {
             let open = self.draft()?;
@@ -180,14 +182,14 @@ impl<'d, P: app::Path, I: post::Post<'d>> Out<'_, 'd, P, I> {
     pub(in crate::endpoint) fn close(&mut self) -> Result<(), net::Stop> {
         self.finish()?;
         let state = &mut *self.net;
-        if !state.packets.seen.is_due(self.io.now()) {
+        if !state.packets.seen.is_due(self.now) {
             return Ok(());
         }
         let left = state.road.budget.left();
         if left < net::Budget::LEAST {
             return Err(net::Block::Budget.into());
         }
-        let page = self.io.blank().or(Err(net::Block::Page))?;
+        let page = self.mail.blank().or(Err(net::Block::Page))?;
         let size = left.min(state.road.width.now().into()) as u16;
         let front = state.road.front(state.ids.peer.now(), size, 0);
         state.draft.open = Some(front.blank(page));
@@ -195,15 +197,15 @@ impl<'d, P: app::Path, I: post::Post<'d>> Out<'_, 'd, P, I> {
     }
 
     pub(in crate::endpoint) fn widen(&mut self) -> Result<(), net::Stop> {
-        let now = self.io.now();
+        let now = self.now;
         let state = &mut *self.net;
         if !state.road.width.is_due(now) || !matches!(state.road.budget, net::Budget::Open) {
             return Ok(());
         }
-        state.admit(self.io.left(), now.ns())?;
-        let page = self.io.blank().or(Err(net::Block::Page))?;
+        state.admit(self.mail.left(), now.ns())?;
+        let page = self.mail.blank().or(Err(net::Block::Page))?;
         let Some(size) = state.road.width.probe(now) else {
-            self.io.free(page);
+            self.mail.free(page);
             return Ok(());
         };
         state.draft.left -= 1;
@@ -214,16 +216,16 @@ impl<'d, P: app::Path, I: post::Post<'d>> Out<'_, 'd, P, I> {
 
     fn finish(&mut self) -> Result<(), net::Stop> {
         let state = &mut *self.net;
-        let now = self.io.now();
+        let now = self.now;
         let seen = &mut state.packets.seen;
         let Some(mut open) = state.draft.open.take() else {
             return Ok(());
         };
         if open.spot.is_blank() && !seen.is_due(now) {
-            self.io.free(open.page);
+            self.mail.free(open.page);
             return Ok(());
         }
-        let Ok(right) = self.io.right() else {
+        let Ok(right) = self.mail.right() else {
             state.draft.open = Some(open);
             return Err(net::Block::Page.into());
         };
@@ -243,17 +245,17 @@ impl<'d, P: app::Path, I: post::Post<'d>> Out<'_, 'd, P, I> {
         &mut self,
         (mut page, spot): (net::Page<'d>, open::Spot),
         (sealed, seen): (Result<usize, codec::Code>, u64),
-        (right, way): (post::Right<I::Brand>, post::Way),
+        (right, way): (post::Right<I::Turn>, post::Way),
     ) -> Result<u16, net::Stop> {
         use crate::endpoint::net::open::Worth;
         let state = &mut *self.net;
-        let now = self.io.now();
+        let now = self.now;
         let number = state.packets.next;
         let end = match sealed {
             Ok(end) => end,
             Err(code) => {
-                self.io.back(right);
-                self.io.free(page);
+                self.mail.back(right);
+                self.mail.free(page);
                 return Err(code.into());
             }
         };
@@ -263,11 +265,11 @@ impl<'d, P: app::Path, I: post::Post<'d>> Out<'_, 'd, P, I> {
         state.road.pace.left(size, asks);
         page.owner = state.row;
         page.mark(0..end);
-        let mut page = Some(self.io.send(right, page, way));
+        let mut page = Some(self.mail.send(right, page, way));
         if spot.worth != Worth::Keeps
             && let Some(page) = page.take()
         {
-            self.io.drop(page);
+            self.mail.drop(page);
         }
         if asks {
             use crate::endpoint::net::packets::Kept;
@@ -287,9 +289,9 @@ impl<'d, P: app::Path, I: post::Post<'d>> Out<'_, 'd, P, I> {
     pub(in crate::endpoint) fn notes(&mut self) -> Result<(), net::Stop> {
         while let Some(note) = self.net.road.notes.next() {
             use crate::endpoint::net::open::Front;
-            let right = self.io.right().or(Err(net::Block::Page))?;
-            let Ok(page) = self.io.blank() else {
-                self.io.back(right);
+            let right = self.mail.right().or(Err(net::Block::Page))?;
+            let Ok(page) = self.mail.blank() else {
+                self.mail.back(right);
                 return Err(net::Block::Page.into());
             };
             let state = &mut *self.net;
@@ -315,7 +317,7 @@ impl<'d, P: app::Path, I: post::Post<'d>> Out<'_, 'd, P, I> {
             if state.road.budget.left() < net::Budget::LEAST {
                 return Err(net::Block::Budget.into());
             }
-            let page = self.io.blank().or(Err(net::Block::Page))?;
+            let page = self.mail.blank().or(Err(net::Block::Page))?;
             let size = state.road.width.now();
             let mut open = state.road.front(state.ids.peer.now(), size, 0).blank(page);
             let reason = &[];

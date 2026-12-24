@@ -152,26 +152,24 @@ impl<'d> io::Protocol<'d> for Echo<'d> {
         Self(None)
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
-        io::Turn {
-            hold, host, mut io, ..
-        }: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, ()> {
-        use dope_manifold::desk::Next;
-        if let Some(&mut [byte]) = io.input().take(1)
+        io::Turn { hold, host, io, .. }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, ()> {
+        use dope_manifold::{desk::Next, io::Step};
+        if let Some(&mut [byte]) = io.input.take(1)
             && let Some(tag) = self.0.take()
         {
             tag.done(&mut host.site, byte);
         }
-        let wake = io.wake();
+        let wake = io.seen.wake();
         let Some(Next::Query(pull)) = hold.pull(&mut host.site, wake) else {
-            return Ok(io.rest());
+            return Ok(Step::Rest.into());
         };
         let (tag, query) = pull.mark(usize::MAX);
         self.0 = Some(tag);
-        io.space().put(&[query]).map_err(|_| ())?;
-        Ok(io.read())
+        io.out.space().put(&[query]).map_err(|_| ())?;
+        Ok(Step::Read.into())
     }
 }
 

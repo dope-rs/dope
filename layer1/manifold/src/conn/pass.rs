@@ -2,7 +2,7 @@ use crate::conn::life;
 
 /// counts passes to know which answers are out
 #[derive(Clone, Copy)]
-pub struct Pass {
+pub(crate) struct Pass {
     now: u32,
     /// passes whose answers may still be out, this one included
     out: u32,
@@ -11,18 +11,18 @@ pub struct Pass {
 impl Pass {
     pub(crate) const FIRST: Self = Self { now: 1, out: 1 };
 
-    pub(crate) const fn word(self) -> life::Spoke {
-        life::Spoke(self.now)
+    pub(crate) const fn word(self) -> u32 {
+        self.now
     }
 
     /// whether the last answer of a row has completed
     pub(crate) const fn is_heard(self, row: life::Spoke) -> bool {
-        self.now.wrapping_sub(row.0) >= self.out
+        self.now.wrapping_sub(row.word) >= self.out
     }
 
     /// whether a queued row that spoke at `one` stays ahead of a new one that spoke at `other`
     pub(crate) const fn is_ahead(self, one: life::Spoke, other: life::Spoke) -> bool {
-        self.is_heard(one) || !self.is_heard(other) && one.0 != self.now
+        self.is_heard(one) || !self.is_heard(other) && one.word != self.now
     }
 
     /// the kernel has taken every entry, so all earlier answers have completed
@@ -31,8 +31,13 @@ impl Pass {
     }
 
     /// ends the pass; sends complete in queue order: with no completion unread all are settled
-    pub(crate) const fn over(&mut self, empty: bool) {
-        self.out = if empty { 1 } else { self.out.wrapping_add(1) };
+    pub(crate) const fn over(&mut self, empty: Option<bool>) {
+        match empty {
+            Some(true) => self.out = 1,
+            Some(false) => self.out = self.out.wrapping_add(1),
+            // no answer of its rows leaves unheard
+            None => {}
+        }
         self.now = self.now.wrapping_add(1);
     }
 }

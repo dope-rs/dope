@@ -108,12 +108,12 @@ impl Door {
         bytes: &[u8],
         path: &P,
         all: &mut shared::Shared<'d>,
-        io: &mut I,
+        wire: &mut post::Wire<'d, I>,
     ) -> Option<Answer> {
         use crate::{packet::Level, path::Width};
         use dope_manifold::post::Way;
         let is_wide = bytes.len() >= usize::from(Width::LEAST);
-        let now = io.now();
+        let (now, mail) = (wire.pass.now, &mut wire.out);
         let say = match head {
             packet::Head::Short { id } if bytes.len() > Self::RESET => {
                 Say::Reset(Self::reset(*id, all)?)
@@ -138,16 +138,16 @@ impl Door {
             }
             _ => return None,
         };
-        let right = io.right().ok()?;
-        let Ok(mut page) = io.blank() else {
-            io.back(right);
+        let right = mail.right().ok()?;
+        let Ok(mut page) = mail.blank() else {
+            mail.back(right);
             return None;
         };
         let front = path.head();
         let mut out = codec::Writer::new(page.get_mut());
         if out.put(front).is_err() || self.say(say, (bytes, path, now), all, &mut out).is_err() {
-            io.back(right);
-            io.free(page);
+            mail.back(right);
+            mail.free(page);
             return None;
         }
         let end = out.at();
@@ -156,8 +156,8 @@ impl Door {
             to: path.address(),
             flow: packet::Head::flow(&page.rest()[front.len()..]),
         };
-        let held = io.send(right, page, way);
-        io.drop(held);
+        let held = mail.send(right, page, way);
+        mail.drop(held);
         Some(Answer::Told)
     }
 

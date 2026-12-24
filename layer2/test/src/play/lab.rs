@@ -51,13 +51,16 @@ where
         loop {
             passes.next().expect("a worker that rests");
             let rest = self.pass();
-            use dope::queue::Zero;
-            let mut batch = self.work.ring.batch::<Zero>();
-            let is_quiet = batch.front().is_none() && batch.handed().is_some();
-            let is_quiet = is_quiet && !self.net.is_told();
-            if is_quiet && rest != timer::Span::ZERO {
+            if self.is_quiet() && rest != timer::Span::ZERO {
                 return rest;
             }
         }
+    }
+
+    /// whether every completion has been read
+    pub fn is_quiet(&mut self) -> bool {
+        use dope::queue::Zero;
+        let mut batch = self.work.ring.batch::<Zero>();
+        batch.front().is_none() && batch.handed().is_some() && !self.net.is_told()
     }
 }

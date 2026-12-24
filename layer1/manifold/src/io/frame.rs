@@ -1,66 +1,27 @@
 use crate::io;
+use dope::queue;
+use o3::data::bytes;
 
-/// one frame of a layered protocol, `HEAD` and `TAIL` bytes around its output
-pub struct Frame<const HEAD: usize, const TAIL: usize> {
-    pub(super) open: u32,
-    pub(super) most: u32,
-    pub(super) ended: bool,
-    pub(super) fin: bool,
-    pub(super) start: u32,
-    pub(super) end: u32,
+/// one frame of a layered protocol, `HEAD` and `TAIL` bytes around what is written to it
+pub struct Frame<'a, O, const HEAD: usize, const TAIL: usize> {
+    out: &'a mut O,
+    most: u32,
+    end: u32,
+    fin: bool,
 }
 
-const fn bound(count: usize) -> u32 {
-    if count > u32::MAX as usize {
-        u32::MAX
-    } else {
-        count as u32
-    }
-}
-
-impl<const HEAD: usize, const TAIL: usize> Frame<HEAD, TAIL> {
-    pub const fn new(open: usize, most: usize, ended: bool) -> Self {
+impl<'a, O, const HEAD: usize, const TAIL: usize> Frame<'a, O, HEAD, TAIL> {
+    pub fn new<'w, L>(out: &'a mut O, most: usize) -> Self
+    where
+        O: io::Out<'w, L>,
+    {
+        let room = out.space().spare().saturating_sub(HEAD + TAIL);
         Self {
-            open: bound(open),
-            most: bound(most),
-            ended,
-            fin: false,
-            start: 0,
+            out,
+            most: most.min(room) as u32,
             end: 0,
+            fin: false,
         }
-    }
-
-    pub fn io<'a, 'd, I: io::Io<'d>>(
-        &'a mut self,
-        wire: &'a mut I,
-        to: I::Peer,
-    ) -> Option<io::Within<'a, I, I::Peer, HEAD, TAIL>> {
-        let (input, space) = wire.split(to);
-        input.within(&mut self.start, self.open)?;
-        let room = space.left().saturating_sub(HEAD + TAIL);
-        self.most = self.most.min(bound(room));
-        Some(io::Within {
-            wire,
-            to,
-            frame: self,
-        })
-    }
-
-    /// the written frame: head, body, tail; `None` if nothing was written
-    pub fn seal<'a, 'd, I: io::Io<'d>>(
-        &mut self,
-        wire: &'a mut I,
-        to: I::Peer,
-    ) -> Option<(&'a mut [u8; HEAD], &'a mut [u8], &'a mut [u8; TAIL])> {
-        if self.end == 0 {
-            return None;
-        }
-        let size = HEAD + self.end as usize + TAIL;
-        let bytes = wire.split(to).1.cut(size).ok()?;
-        self.end = 0;
-        let (head, rest) = bytes.split_first_chunk_mut()?;
-        let (body, tail) = rest.split_last_chunk_mut()?;
-        Some((head, body, tail))
     }
 
     /// whether the inner side called `fin`
@@ -68,11 +29,57 @@ impl<const HEAD: usize, const TAIL: usize> Frame<HEAD, TAIL> {
         self.fin
     }
 
-    pub fn close<'d, I: io::Io<'d>>(self, wire: &mut I, to: I::Peer) -> usize {
-        let count = self.start as usize;
-        if count == 0 {
-            return 0;
+    /// the written frame: head, body, tail; `None` if nothing was written
+    pub fn seal<'w, L>(self) -> Option<(&'a mut [u8; HEAD], &'a mut [u8], &'a mut [u8; TAIL])>
+    where
+        O: io::Out<'w, L>,
+    {
+        if self.end == 0 {
+            return None;
         }
-        wire.split(to).0.take(count).map_or(0, |bytes| bytes.len())
+        let size = HEAD + self.end as usize + TAIL;
+        let bytes = self.out.space().cut(size).ok()?;
+        let (head, rest) = bytes.split_first_chunk_mut()?;
+        let (body, tail) = rest.split_last_chunk_mut()?;
+        Some((head, body, tail))
+    }
+}
+
+impl<'f, 'w, L, O, const HEAD: usize, const TAIL: usize> io::Out<'f, L> for Frame<'_, O, HEAD, TAIL>
+where
+    L: AsRef<[u8]> + Clone,
+    O: io::Out<'w, L>,
+{
+    fn space(&mut self) -> queue::Space<'_> {
+        let space = self.out.space();
+        space.within(HEAD, self.most, &mut self.end)
+    }
+
+    fn near(&mut self, _: usize) -> queue::Space<'_> {
+        io::Out::<'f, L>::space(self)
+    }
+
+    fn send(&mut self, mut text: io::Text<'_, 'f, L>) -> Result<(), io::Step> {
+        let said = text.copy(io::Out::<'f, L>::space(self));
+        said.map_err(|_full| io::Out::<'f, L>::tide(self).full())
+    }
+
+    fn frame<const H: usize>(
+        &mut self,
+        rest: &mut bytes::Rest<L>,
+        most: usize,
+    ) -> Result<(&mut [u8; H], usize), queue::Full> {
+        io::Text::Load(rest).frame(io::Out::<'f, L>::space(self), most)
+    }
+
+    fn tide(&mut self) -> io::Tide {
+        match self.out.tide() {
+            io::Tide::Clear if self.end != 0 => io::Tide::Busy,
+            tide => tide,
+        }
+    }
+
+    fn fin(&mut self) {
+        self.fin = true;
     }
 }

@@ -26,23 +26,23 @@ impl From<keep::Far> for Message {
 impl Message {
     /// continues the message, then runs the ones behind it
     #[inline(always)]
-    pub(crate) fn go<'d, P, I>(
+    pub(crate) fn go<'w, 'd, P, O>(
         &mut self,
         work: &mut P::Work,
         inner: &mut P,
         (hold, host): (&mut P::Hold, &mut P::Host),
-        io: &mut I,
-    ) -> Result<keep::Went<I::Brand>, P::Error>
+        io: &mut io::Io<'w, 'd, O>,
+    ) -> Result<keep::Went, P::Error>
     where
         P: io::Protocol<'d>,
-        I: io::Io<'d, Peer = (), Load = P::Load>,
+        O: io::Out<'w, P::Load>,
     {
         loop {
             use crate::keep::far::Next;
             let site = (&mut *hold, &mut *host);
             let next = self.far.turn(work, inner, site, io)?;
-            if let Next::On(said) = next {
-                return Ok(keep::Went::On(said));
+            if let Next::On(pause) = next {
+                return Ok(keep::Went::On(pause));
             }
             *self = Self::from(keep::Far::NEW);
             if let Next::Over(went) = next {
@@ -53,20 +53,20 @@ impl Message {
 
     /// runs all messages in the input
     #[inline(always)]
-    pub fn run<'d, P, I>(
+    pub fn run<'w, 'd, P, O>(
         &mut self,
         work: &mut P::Work,
         inner: &mut P,
         site: (&mut P::Hold, &mut P::Host),
-        io: &mut I,
-    ) -> Result<io::Said<I::Brand>, P::Error>
+        io: &mut io::Io<'w, 'd, O>,
+    ) -> Result<keep::Said, P::Error>
     where
         P: io::Protocol<'d>,
-        I: io::Io<'d, Peer = (), Load = P::Load>,
+        O: io::Out<'w, P::Load>,
     {
-        let start = io.taken();
+        let start = io.input.at();
         let went = self.go(work, inner, site, io)?;
-        Ok(went.told(inner, io.taken() != start))
+        Ok(went.told(inner, io.input.at() != start))
     }
 
     pub(crate) fn turned<A: io::Pace>(

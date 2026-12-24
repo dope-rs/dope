@@ -63,7 +63,7 @@ impl<'d, N: worker::Nat, P: io::Protocol<'d>> Land<'_, 'd, N, P> {
             Err(ring::Inbound::Empty(_)) => {
                 use dope::queue::Next;
                 *place.wire = Rx::Soon(Next::Now);
-                place.lane.line.dry(place.row);
+                place.lane.tally.line.dry(place.row);
                 if !ending {
                     return Err(seat::Stay::Old);
                 }
@@ -90,13 +90,10 @@ impl<'d, N: worker::Nat, P: io::Protocol<'d>> Land<'_, 'd, N, P> {
             Err(error) => return Ok((seat::failed(error), None, slots)),
         };
         let count = short.sent;
-        let (rest, load) = wave.rest(short);
-        place.lane.growth += u64::from(count) + rest.len() as u64;
+        let left = wave.rest(short);
+        place.lane.tally.growth += u64::from(count) + left.0.len() as u64;
         let at = (place.row, place.slot);
-        let left = (rest, load);
-        place
-            .lane
-            .trail(&mut place.block.guest.own, at, left, step, slots);
+        place.lane.trail(own, at, left, step, slots);
         Err(seat::Stay::New)
     }
 
@@ -111,9 +108,13 @@ impl<'d, N: worker::Nat, P: io::Protocol<'d>> Land<'_, 'd, N, P> {
         use dope_sys::kernel::raw::Native;
         use std::mem::replace;
         let at = (place.row, place.slot);
-        let mut tx = replace(&mut place.block.guest.own.left().tx, Tx::None);
+        let own = &mut place.block.guest.own;
+        let Some(left) = &mut own.left else {
+            Native::invalid(format_args!("unarmed haul"))
+        };
+        let mut tx = replace(&mut left.tx, Tx::None);
         if let Ok(n) = sent {
-            place.lane.growth += u64::from(n);
+            place.lane.tally.growth += u64::from(n);
         }
         let Some(&mut step) = tx.answer() else {
             Native::invalid(format_args!("unarmed haul"))
@@ -136,30 +137,26 @@ impl<'d, N: worker::Nat, P: io::Protocol<'d>> Land<'_, 'd, N, P> {
                         *flight = next;
                         advance(left, count, P::TX as u32)
                     }
-                    _ => Native::invalid(format_args!("unarmed haul")),
+                    Tx::None => Native::invalid(format_args!("unarmed haul")),
                 };
-                place.block.guest.own.left().tx = tx;
+                left.tx = tx;
                 return Err(age);
             }
             place.lane.slow.give(cargo);
             if let Tx::Head(_, _, _, rest) = tx {
-                let left = (Vec::new(), Some(rest));
-                place
-                    .lane
-                    .trail(&mut place.block.guest.own, at, left, step, slots);
+                let rest = (Vec::new(), Some(rest));
+                place.lane.trail(own, at, rest, step, slots);
                 return Err(seat::Stay::Old);
             }
-            let bytes = take(&mut place.block.guest.own.left().behind);
-            place.block.guest.own.clear();
+            let bytes = take(&mut left.behind);
+            place.lane.clear(own);
             if !bytes.is_empty() {
-                place
-                    .lane
-                    .trail(&mut place.block.guest.own, at, (bytes, None), step, slots);
+                place.lane.trail(own, at, (bytes, None), step, slots);
                 return Err(seat::Stay::New);
             }
             return Ok((seat::Landed::sent(step), None, slots));
         }
-        place.block.guest.own.clear();
+        place.lane.clear(own);
         cargo.pop();
         place.lane.slow.give(cargo);
         match sent {

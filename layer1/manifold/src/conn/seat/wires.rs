@@ -1,5 +1,5 @@
 use crate::{
-    conn::{life, seat},
+    conn::{self, life, seat},
     io,
 };
 use dope::queue;
@@ -25,7 +25,7 @@ pub trait Wires<'d, P: io::Protocol<'d>>: seat::Seats<'d, P> {
     }
     fn lend<D: life::Door<'d, P>>(_: &mut Self::Wire, _: &P::Hold, _: &mut P::Host) {}
     /// receives if there is room beside the `kept` bytes
-    fn arm<'q, const DRAIN: bool, D: life::Door<'d, P>, C: queue::More>(
+    fn arm<'q, const DRAIN: bool, K: conn::Kind<'d, Protocol = P>, C: queue::More>(
         wire: &mut Self::Wire,
         lane: &mut Self::Lane,
         at: (u32, queue::Slot<'d>),

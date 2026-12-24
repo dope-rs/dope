@@ -277,14 +277,17 @@ where
                 }
                 life::Stage::Open(..) if need.is_ok() => {
                     let lanes = conns.seats.parts().0;
-                    Seats::<'d, K, N>::arm::<false, Self, _>(wire, lanes, (lane, slot), 0, slots);
+                    Seats::<'d, K, N>::arm::<false, K, _>(wire, lanes, (lane, slot), 0, slots);
                 }
                 life::Stage::Ebb(Ebb::Shut(..)) if need.is_ok() => {
                     let lanes = conns.seats.parts().0;
-                    Seats::<'d, K, N>::arm::<true, Self, _>(wire, lanes, (lane, slot), 0, slots);
+                    Seats::<'d, K, N>::arm::<true, K, _>(wire, lanes, (lane, slot), 0, slots);
                 }
                 _ => {}
             }
+        }
+        if conns.tally().line.count != 0 {
+            conns.sweep.soon();
         }
     }
 

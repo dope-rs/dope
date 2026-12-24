@@ -23,7 +23,7 @@ pub(super) fn take<'d, A: app::App<'d>, I: post::Post<'d>, const N: usize>(
 ) -> Result<link::Took, fault::Fault<A::Error>> {
     use crate::{
         endpoint::link::{
-            lane::Source,
+            piece::Source,
             turn::{done, turn},
         },
         stream::News,
@@ -59,7 +59,7 @@ pub(super) fn take<'d, A: app::App<'d>, I: post::Post<'d>, const N: usize>(
         }
         News::Next { .. } | News::Later => {
             let held = flow.come.held();
-            let result = (flow.come).keep(offset.get(), bytes, core.room.0, core.io.now());
+            let result = (flow.come).keep(offset.get(), bytes, core.room.0, core.wire.pass.now);
             core.settle(held, flow.come.held());
             let Ok(is_more) = result else {
                 return Ok(link::Took::Short);
@@ -141,7 +141,7 @@ pub(super) fn over<'d, A: app::App<'d>, I: post::Post<'d>, const N: usize>(
     let at = place.at;
     let flow = &mut *place.own;
     let is_cut = size.is_none() || !flow.come.is_deaf();
-    let now = core.io.now();
+    let now = core.wire.pass.now;
     let told = if let Some(size) = size {
         if flow.come.is_over() {
             return Ok(link::Took::Whole);

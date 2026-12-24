@@ -21,7 +21,6 @@ enum Set<'a> {
 enum Step<'a> {
     Label(&'a [u8]),
     Here(&'a mut [u8]),
-    Over(&'a [u8], &'a mut [u8]),
     Last,
 }
 
@@ -89,13 +88,9 @@ impl Run<'_> {
                 let place = text.as_mut_ptr();
                 (place.cast_const(), text.len(), place)
             }
-            Step::Over(text, place) => {
-                let place = place.get_mut(..text.len()).ok_or(error::Unspecified)?;
-                (text.as_ptr(), text.len(), place.as_mut_ptr())
-            }
             Step::Last => (ptr::null(), 0, ptr::null_mut()),
         };
-        // SAFETY: a step has one slice, two disjoint slices of equal size, or none
+        // SAFETY: a step has one slice, sealed in place, or none
         match unsafe { aws_lc_sys::EVP_Cipher(self.0.0.as_ptr(), place, text, size) } {
             0.. => Ok(()),
             _ => Err(error::Unspecified),
@@ -107,10 +102,6 @@ impl Run<'_> {
             return Ok(());
         }
         self.pass(Step::Here(text))
-    }
-
-    pub(crate) fn over(&mut self, text: &[u8], place: &mut [u8]) -> Result<(), error::Unspecified> {
-        self.pass(Step::Over(text, place))
     }
 
     pub(crate) fn end(

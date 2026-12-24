@@ -1,5 +1,5 @@
 use crate::common;
-use dope::{timer, wake};
+use dope::{queue, timer, wake};
 use dope_manifold::{desk, io, keep, worker};
 use dope_test::play;
 
@@ -53,7 +53,7 @@ impl<'d> io::Protocol<'d> for Ask {
     type Hold = ();
     type Work = desk::Wait<'d, Far>;
     type Load = &'d [u8];
-    type Error = io::Why;
+    type Error = queue::Full;
     const RX: usize = 1;
     const TX: usize = 1;
     const DUPLEX: bool = true;
@@ -63,14 +63,19 @@ impl<'d> io::Protocol<'d> for Ask {
         Self
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
-        io::Turn { host, io, work, .. }: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, io::Why> {
+        io::Turn {
+            host,
+            io: wire,
+            work,
+            ..
+        }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, queue::Full> {
         if let desk::Look::Idle(idle) = work.keep().look(&host.desk) {
-            idle.ask(&mut host.desk, io.wake(), ());
+            idle.ask(&mut host.desk, wire.seen.wake(), ());
         }
-        Ok(io.wait())
+        Ok(io::Step::Wait.into())
     }
 }
 
@@ -121,8 +126,8 @@ fn run(test: impl for<'d> FnOnce(&mut Many<'d>, &mut Host<'d>, &mut play::Wire<'
         let mut work: Many = common::make(&mut host);
         for _ in 0..2 {
             let live = work.open(keep::Plain(()), &mut host).expect("stream").live;
-            let said = live.turn::<Ask, _>(&mut Ask, &mut (), &mut host, wire.lend());
-            assert_eq!(said.expect("asked").step(), io::Step::Wait);
+            let said = live.turn::<Ask, _>(&mut Ask, &mut (), &mut host, &mut wire.lend());
+            assert_eq!(said.expect("asked").pause.step, io::Step::Wait);
         }
         owe(&mut host, wire.wake);
         assert_ne!(settle(&mut work, &mut host), 0, "both had a turn");
@@ -139,8 +144,8 @@ fn run(test: impl for<'d> FnOnce(&mut Many<'d>, &mut Host<'d>, &mut play::Wire<'
 fn turned() {
     run(|work, host, wire| {
         let live = work.at(1).expect("stream").live;
-        let said = live.turn::<Ask, _>(&mut Ask, &mut (), host, wire.lend());
-        assert_eq!(said.expect("waits").step(), io::Step::Wait);
+        let said = live.turn::<Ask, _>(&mut Ask, &mut (), host, &mut wire.lend());
+        assert_eq!(said.expect("waits").pause.step, io::Step::Wait);
     });
 }
 
@@ -162,8 +167,8 @@ fn stays() {
         work.close(1, host);
         let now = wire.now;
         let vacant = work.vacant(host).expect("place");
-        let told = vacant.turn((&mut Ask, &mut ()), host, wire.lend());
+        let told = vacant.turn((&mut Ask, &mut ()), host, &mut wire.lend());
         let (told, turned) = told.expect("asked");
-        turned.goes::<Ask, _>(keep::Plain(()), (told, now));
+        turned.goes::<Ask>(keep::Plain(()), (&told, now));
     });
 }

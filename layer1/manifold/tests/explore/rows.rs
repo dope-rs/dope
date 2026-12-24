@@ -78,27 +78,26 @@ impl<'d> io::Protocol<'d> for Carrier<'d> {
         }
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
-        turn: crate::io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, ()> {
+        turn: crate::io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, ()> {
         use crate::desk::Next;
-        let (mut io, desk, lane) = (turn.io, &mut turn.host.users, turn.hold);
-        let mut input = io.input();
-        while !input.is_empty() {
+        let (io, desk, lane) = (turn.io, &mut turn.host.users, turn.hold);
+        while !io.input.is_empty() {
             let tag = self.tags.pop_front().expect("order");
             let mut order = tag.open(desk);
-            assert!(order.part(&mut input, 1).is_ok());
+            assert!(order.part(&mut io.input, 1).is_ok());
             tag.done(desk, ());
         }
-        while let Some(Next::Query(pull)) = lane.pull(desk, io.wake()) {
-            if let Err(stall) = io.space().put(&[*pull.ask().query]) {
-                return Ok(io.again(stall));
+        while let Some(Next::Query(pull)) = lane.pull(desk, io.seen.wake()) {
+            if io.out.space().put(&[*pull.ask().query]).is_err() {
+                return Ok(io.out.tide().full().into());
             }
             let (tag, _) = pull.mark(usize::MAX);
             self.tags.push_back(tag);
         }
-        Ok(io.rest())
+        Ok(crate::io::Step::Rest.into())
     }
 }
 
@@ -133,15 +132,6 @@ impl<'d> conn::Kind<'d> for Carrier<'d> {
     const BESIDE: bool = true;
 }
 
-enum After {
-    Rest,
-    /// at rest with a due of its own
-    Due,
-    Read,
-    Wait,
-    Close,
-}
-
 #[derive(Hash)]
 pub(super) struct Probe<const D: bool, const F: bool> {
     pub(super) id: u8,
@@ -155,13 +145,16 @@ pub(super) struct Job {
     count: u8,
 }
 
-fn put<B>(
-    mut space: io::Space<'_, B>,
-    out: &mut Vec<u8>,
+/// writes `bytes`, and records them
+fn put<'w, L>(
+    out: &mut impl io::Out<'w, L>,
+    log: &mut Vec<u8>,
     bytes: &[u8],
-) -> Result<(), io::Stall<B>> {
-    space.put(bytes)?;
-    out.extend(bytes);
+) -> Result<(), io::Step> {
+    if out.space().put(bytes).is_err() {
+        return Err(out.tide().full());
+    }
+    log.extend(bytes);
     Ok(())
 }
 
@@ -171,10 +164,11 @@ impl<'d, const D: bool, const F: bool> Probe<D, F> {
         due.rest(now) < timer::Span::ms(900_000)
     }
 
-    fn step<I: io::Io<'d, Peer = ()>>(
+    /// an error is the step of a turn that could not go on, or none for a failure
+    fn step<'w, O: io::Out<'w, &'d [u8]>>(
         &mut self,
-        turn: &mut crate::io::Turn<'_, 'd, Self, I>,
-    ) -> Result<After, Option<io::Stall<I::Brand>>> {
+        turn: &mut crate::io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, Option<io::Step>> {
         use crate::desk::Look;
         let crate::io::Turn { work, host, io, .. } = turn;
         let users = &mut host.users;
@@ -187,25 +181,25 @@ impl<'d, const D: bool, const F: bool> Probe<D, F> {
         let (last, pass) = (host.turns, host.pass);
         let host = &mut host.logs[at];
         assert!(pass == 0 || host.spent != pass, "a second share in a pass");
-        host.wake = Some(io.wake());
+        host.wake = Some(io.seen.wake());
         host.turns += 1;
         host.last = last;
         host.owns = false;
         let (keep::Plain(job), (first, both)) = work.lend().keep();
         if !self.greeted {
-            put(io.space(), &mut host.out, b"H")?;
+            put(&mut io.out, &mut host.out, b"H")?;
             self.greeted = true;
         }
         if host.push {
-            match put(io.space(), &mut host.out, b"P") {
+            match put(&mut io.out, &mut host.out, b"P") {
                 Ok(()) => host.push = false,
                 Err(_) if matches!(job.order, b'a' | b'w' | b'f' | b'j') => {}
-                Err(stall) => return Err(Some(stall)),
+                Err(step) => return Err(Some(step)),
             }
         }
         if job.order == 0 {
-            let Some(&mut [order, number]) = io.input().take(2) else {
-                return Ok(After::Rest);
+            let Some(&mut [order, number]) = io.input.take(2) else {
+                return Ok(crate::io::Step::Rest.into());
             };
             *job = Job {
                 order,
@@ -215,48 +209,46 @@ impl<'d, const D: bool, const F: bool> Probe<D, F> {
         }
         let digit = job.number;
         let query = 10 * self.id + (digit - b'0');
-        let wake = io.wake();
+        let wake = io.seen.wake();
         match job.order {
             // rings its own bell, answers afterwards
             b'b' if job.count == 0 => {
                 job.count = 1;
                 wake.wake();
-                return Ok(After::Wait);
+                return Ok(crate::io::Step::Wait.into());
             }
-            b'b' | b'd' | b'e' => put(io.space(), &mut host.out, &[digit, job.order])?,
+            b'b' | b'd' | b'e' => put(&mut io.out, &mut host.out, &[digit, job.order])?,
             // two pages of output for one letter
             b'l' => {
                 while job.count < 4 {
-                    put(io.space(), &mut host.out, &[digit, b'l'])?;
+                    put(&mut io.out, &mut host.out, &[digit, b'l'])?;
                     job.count += 1;
                 }
             }
             b's' => {
                 while job.count < 3 {
-                    if let Err(stall) = io.spend() {
+                    if io.units.spend().is_err() {
                         host.spent = pass;
-                        return Err(Some(stall));
+                        return Err(Some(crate::io::Step::Spent));
                     }
                     job.count += 1;
                 }
-                put(io.space(), &mut host.out, &[digit, b's'])?;
+                put(&mut io.out, &mut host.out, &[digit, b's'])?;
             }
             b'g' => {
-                let mut input = io.input();
                 while job.count < 3 {
-                    if input.take(1).is_none() {
-                        return Ok(After::Read);
+                    if io.input.take(1).is_none() {
+                        return Ok(crate::io::Step::Read.into());
                     }
                     job.count += 1;
                 }
-                put(io.space(), &mut host.out, &[digit, b'g'])?;
+                put(&mut io.out, &mut host.out, &[digit, b'g'])?;
             }
             b'q' => {
-                let space = io.space();
                 if let Look::Idle(idle) = first.look(users) {
                     idle.ask(users, wake, query);
                 }
-                put(space, &mut host.out, &[digit, b'q'])?;
+                put(&mut io.out, &mut host.out, &[digit, b'q'])?;
             }
             b'f' => {
                 if job.count == 0 {
@@ -264,36 +256,36 @@ impl<'d, const D: bool, const F: bool> Probe<D, F> {
                         idle.ask(users, wake, query);
                     }
                     job.count = 1;
-                    return Ok(After::Wait);
+                    return Ok(crate::io::Step::Wait.into());
                 }
-                put(io.space(), &mut host.out, &[digit, b'f'])?;
+                put(&mut io.out, &mut host.out, &[digit, b'f'])?;
             }
             b'a' | b'w' => {
                 if job.order == b'w' && job.count == 0 {
-                    put(io.space(), &mut host.out, b"~")?;
+                    put(&mut io.out, &mut host.out, b"~")?;
                     job.count = 1;
                 }
-                let space = io.space();
                 match first.look(users) {
                     Look::Idle(idle) => {
                         idle.ask(users, wake, query);
-                        return Ok(After::Wait);
+                        return Ok(crate::io::Step::Wait.into());
                     }
-                    Look::Busy(_) => return Ok(After::Wait),
+                    Look::Busy(_) => return Ok(crate::io::Step::Wait.into()),
                     Look::Done(answer, busy) => {
                         let byte = if answer.is_ok() {
                             busy.bytes()[0]
                         } else {
                             b'!'
                         };
-                        put(space, &mut host.out, &[digit, byte])?;
+                        put(&mut io.out, &mut host.out, &[digit, byte])?;
                     }
                 }
             }
             b'j' => {
-                let space = io.space();
                 if job.count == 0 {
-                    space.fits(2)?;
+                    if io.out.space().spare() < 2 {
+                        return Err(Some(io.out.tide().full()));
+                    }
                     job.count = 1;
                 }
                 let mut bytes = [b'!'; 2];
@@ -310,25 +302,28 @@ impl<'d, const D: bool, const F: bool> Probe<D, F> {
                     }
                 }
                 if !all {
-                    return Ok(After::Wait);
+                    return Ok(crate::io::Step::Wait.into());
                 }
-                put(space, &mut host.out, &bytes)?;
+                put(&mut io.out, &mut host.out, &bytes)?;
             }
             b'c' => {
-                put(io.space(), &mut host.out, &[digit, b'c'])?;
-                return Ok(After::Close);
+                put(&mut io.out, &mut host.out, &[digit, b'c'])?;
+                return Ok(crate::io::Step::Close.into());
             }
             b'x' => return Err(None),
             _ => panic!("bad order {}", job.order),
         }
         host.owns = matches!(job.order, b'b' | b'd');
-        let after = if host.owns { After::Due } else { After::Rest };
         *job = Job::default();
         if host.push {
-            put(io.space(), &mut host.out, b"P")?;
+            put(&mut io.out, &mut host.out, b"P")?;
             host.push = false;
         }
-        Ok(after)
+        Ok(if host.owns {
+            crate::io::Step::Rest.by(io.seen.now.after(timer::Span::ms(500_000)))
+        } else {
+            crate::io::Step::Rest.into()
+        })
     }
 }
 
@@ -354,22 +349,12 @@ impl<'d, const D: bool, const F: bool> io::Protocol<'d> for Probe<D, F> {
         }
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
-        mut turn: crate::io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, ()> {
-        match self.step(&mut turn) {
-            Ok(After::Rest) => Ok(turn.io.rest()),
-            Ok(After::Due) => {
-                let due = turn.io.now().after(timer::Span::ms(500_000));
-                Ok(turn.io.rest().by(due))
-            }
-            Ok(After::Read) => Ok(turn.io.read()),
-            Ok(After::Wait) => Ok(turn.io.wait()),
-            Ok(After::Close) => Ok(turn.io.close()),
-            Err(Some(stall)) => Ok(turn.io.again(stall)),
-            Err(None) => Err(()),
-        }
+        mut turn: crate::io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, ()> {
+        let pause = self.step(&mut turn);
+        pause.or_else(|step| step.map(Into::into).ok_or(()))
     }
 }
 

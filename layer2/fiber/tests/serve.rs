@@ -55,12 +55,12 @@ impl dope_fiber::Op for Copy {
     fn poll(mut self: pin::Pin<&mut Self>, turn: &mut dope_fiber::Turn<'_>) -> task::Poll<()> {
         let io = &mut turn.io;
         while self.0 != 0 {
-            let n = match io.space.left() {
+            let n = match io.space.spare() {
                 0 => self.0,
                 left => self.0.min(left),
             };
-            if let Err(stall) = io.space.put(&io.input.bytes()[..n]) {
-                io.stall(stall);
+            if io.space.put(&io.input.bytes()[..n]).is_err() {
+                io.full();
                 return task::Poll::Pending;
             }
             io.input.take(n).expect("copied");
@@ -163,7 +163,7 @@ impl place::Show<Case> for Write {
     where
         Case: 'l,
     {
-        let at = text.len().min(turn.io.space.left());
+        let at = text.len().min(turn.io.space.spare());
         assert!(turn.io.space.put(&text[..at]).is_ok());
         Talk::Send { text, at }
     }
@@ -213,37 +213,45 @@ impl<'d> io::Protocol<'d> for Talk {
         assert_eq!(cause, io::Cause::Peer);
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
-        io::Turn { host, mut io, .. }: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, ()> {
+        io::Turn { host, io, .. }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, ()> {
+        use dope_manifold::io::Step;
         if matches!(self, Self::Both) {
-            if io.input().is_empty() {
-                return Ok(io.read());
+            if io.input.is_empty() {
+                return Ok(Step::Read.into());
             }
-            assert!(io.space().put(&[b'y'; stand::PAGE]).is_ok());
+            assert!(io.out.space().put(&[b'y'; stand::PAGE]).is_ok());
             *self = Self::body(Case::Both);
         }
         if let Self::Body(cell) = self {
-            use dope_fiber::ask::Asks as _;
+            use dope_fiber::{Lent, ask::Asks as _};
             use dope_manifold::keep::Use;
             let (table, mut asks, mut used) = (<()>::table(host), (), Use::Live);
-            let mut turn = dope_fiber::Turn::on(&mut io, &mut host.0, &table, &mut asks, &mut used);
-            let task::Poll::Ready(send) = cell.as_mut().poll(&mut turn, Write) else {
-                return Ok(turn.rest().answer(io));
+            let time = (io.seen.now, io.seen.wake());
+            let lent = Lent::on(io);
+            let mut turn =
+                dope_fiber::Turn::new(time, lent, &mut host.0, (&table, &mut asks), &mut used);
+            let poll = cell.as_mut().poll(&mut turn, Write);
+            let took = turn.io.input.at();
+            let rest = turn.rest();
+            io.input.take((took - io.input.at()) as usize);
+            let task::Poll::Ready(send) = poll else {
+                return Ok(rest);
             };
             *self = send;
         } else if let Self::Send { text, at } = self {
-            match io.pour((), &text[*at..]) {
-                Ok(n) => *at += n,
-                Err(stall) => return Ok(io.again(stall)),
+            use dope_manifold::io::Text;
+            if let Err(step) = io.out.send(Text::Bytes(text, at)) {
+                return Ok(step.into());
             }
         }
-        use dope_manifold::io::{Stall, Why};
         Ok(match self {
-            Self::Send { text, at } if *at < text.len() => io.again(Stall::new(Why::Room)),
-            _ => io.rest(),
-        })
+            Self::Send { text, at } if *at < text.len() => Step::Room,
+            _ => Step::Rest,
+        }
+        .into())
     }
 }
 

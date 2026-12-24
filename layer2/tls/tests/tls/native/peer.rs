@@ -64,7 +64,7 @@ impl<'d> conn::Kind<'d> for Lane {
 }
 
 impl<'d> desk::Carry<'d, Lane> for Caller<'d> {
-    fn blame(cause: io::Cause<&io::Why>) -> Fault {
+    fn blame(cause: io::Cause<&io::Step>) -> Fault {
         match cause {
             io::Cause::Peer => Fault::Desk(desk::Miss::Lost),
             other => panic!("lane {other:?}"),
@@ -87,7 +87,7 @@ impl<'d> io::Protocol<'d> for Caller<'d> {
     type Hold = desk::Lane<'d, Lane>;
     type Work = ();
     type Load = &'static [u8];
-    type Error = io::Why;
+    type Error = io::Step;
     const RX: usize = 4096;
     const TX: usize = 2;
     const DUPLEX: bool = true;
@@ -102,31 +102,35 @@ impl<'d> io::Protocol<'d> for Caller<'d> {
         Self(None)
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
         io::Turn {
-            host, hold, mut io, ..
-        }: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, Self::Error> {
+            host,
+            hold,
+            io: wire,
+            ..
+        }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, Self::Error> {
         use dope_manifold::desk::Next;
         if let Some((_, n)) = &self.0 {
             let count = usize::from(n.get());
-            let mut input = io.input();
-            if input.bytes().len() < count {
-                return Ok(io.read());
+            if wire.input.bytes().len() < count {
+                return Ok(io::Step::Read.into());
             }
             let (tag, _) = self.0.take().expect("asked");
-            assert!(tag.open(&mut host.pool).part(&mut input, count).is_ok());
+            let part = tag.open(&mut host.pool).part(&mut wire.input, count);
+            assert!(part.is_ok());
             tag.done(&mut host.pool, ());
         }
-        if let Some(Next::Query(pull)) = hold.pull(&mut host.pool, io.wake()) {
+        if let Some(Next::Query(pull)) = hold.pull(&mut host.pool, wire.seen.wake()) {
             let asked = pull.mark(usize::MAX);
             let bytes = asked.1.get().to_be_bytes();
-            io.space().put(&bytes).map_err(|s| s.why())?;
+            let said = wire.out.space().put(&bytes);
+            said.or(Err(io::Step::Stuck))?;
             self.0 = Some(asked);
-            return Ok(io.read());
+            return Ok(io::Step::Read.into());
         }
-        Ok(io.rest())
+        Ok(io::Step::Rest.into())
     }
 }
 

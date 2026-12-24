@@ -29,7 +29,7 @@ impl fmt::Display for Refuse {
                 "this user has reached the limit on locked memory, which all its processes share \
                  (ulimit -l, LimitMEMLOCK=, --ulimit memlock=)",
             ),
-            Self::Old => write!(f, "Linux 6.18 or newer is needed, this is {}", release()),
+            Self::Old => write!(f, "Linux 6.17 or newer is needed, this is {}", release()),
             Self::Bare(what) => f.write_str(what),
             Self::Files(cause) => write!(f, "it takes no table of so many files: {cause}"),
             Self::Failed(cause) => cause.fmt(f),

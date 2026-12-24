@@ -1,5 +1,5 @@
 use crate::common;
-use dope::timer;
+use dope::{queue, timer};
 use dope_manifold::{io, post};
 
 pub(super) trait Mail {
@@ -7,6 +7,8 @@ pub(super) trait Mail {
     const BLANKS: u32 = 66;
     const RETRY: bool = false;
     const REST: timer::Span = timer::Span::NEVER;
+    /// what a turn that finds no room answers, `Room` behind these
+    const STEPS: &[io::Step] = &[];
 
     fn read<'d>(
         &self,
@@ -17,7 +19,11 @@ pub(super) trait Mail {
         panic!("unexpected packet")
     }
 
-    fn write<'d, M: post::Post<'d>>(&self, _: &mut common::Log, _: &mut M) -> common::Sent<'d, M> {
+    fn write<'d, M: post::Post<'d>>(
+        &self,
+        _: &mut common::Log,
+        _: &mut M,
+    ) -> Result<(), queue::Full> {
         Ok(())
     }
 }
@@ -52,17 +58,18 @@ struct Timer;
 
 impl Mail for Timer {
     const REST: timer::Span = timer::Span::ms(4);
+    const STEPS: &[io::Step] = &[io::Step::Room, io::Step::Stuck, io::Step::Spent];
+
     fn write<'d, M: post::Post<'d>>(
         &self,
         host: &mut common::Log,
         _: &mut M,
-    ) -> common::Sent<'d, M> {
-        let stalls = [io::Why::Room, io::Why::Never, io::Why::Spent];
-        if let Some(&why) = stalls.get(host.turns) {
-            use dope_manifold::io::Stall;
-            return Err(Stall::new(why));
+    ) -> Result<(), queue::Full> {
+        if host.turns < Self::STEPS.len() {
+            Err(queue::Full)
+        } else {
+            Ok(())
         }
-        Ok(())
     }
 }
 
@@ -87,7 +94,7 @@ impl Mail for Again {
         &self,
         host: &mut common::Log,
         mail: &mut M,
-    ) -> common::Sent<'d, M> {
+    ) -> Result<(), queue::Full> {
         if host.turns == 0 {
             let way = post::Way {
                 to: common::peer(1),
@@ -130,7 +137,7 @@ impl Mail for Back {
         &self,
         host: &mut common::Log,
         mail: &mut M,
-    ) -> common::Sent<'d, M> {
+    ) -> Result<(), queue::Full> {
         match host.turns {
             0 => {
                 for i in 0..10 {
@@ -151,7 +158,7 @@ impl Mail for Back {
                 assert!(mail.edit(&held).is_none());
                 host.held.insert(0, held);
                 mail.drop(host.held.pop().expect("last"));
-                assert_eq!(mail.blank().err().expect("kept").why(), io::Why::Room);
+                assert!(mail.blank().is_err(), "kept");
             }
             _ => {
                 assert_eq!(mail.left(), 1);

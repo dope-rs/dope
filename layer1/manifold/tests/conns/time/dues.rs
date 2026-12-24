@@ -1,5 +1,5 @@
 use crate::common;
-use dope::timer;
+use dope::{queue, timer};
 use dope_manifold::{conn, io};
 use std::ops;
 
@@ -15,7 +15,7 @@ impl<'d> io::Protocol<'d> for Alarm {
     type Hold = ();
     type Work = ();
     type Load = &'d [u8];
-    type Error = io::Why;
+    type Error = queue::Full;
     const RX: usize = 16;
     const TX: usize = 1;
     const DUPLEX: bool = false;
@@ -30,23 +30,24 @@ impl<'d> io::Protocol<'d> for Alarm {
         }
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
-        io::Turn { host, mut io, .. }: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, io::Why> {
+        io::Turn { host, io: wire, .. }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, queue::Full> {
+        use dope_manifold::io::Step;
         use std::mem::take;
         if take(&mut self.is_late) {
             host.0.1.push(self.number);
         }
-        let now = io.now();
-        let Some(&mut [high, low]) = io.input().take(2) else {
-            return Ok(io.rest());
+        let now = wire.seen.now;
+        let Some(&mut [high, low]) = wire.input.take(2) else {
+            return Ok(Step::Rest.into());
         };
         let ms = u16::from_be_bytes([high, low]);
         Ok(if ms == u16::MAX {
-            io.rest()
+            Step::Rest.into()
         } else {
-            io.rest().by(now.after(timer::Span::ms(ms.into())))
+            Step::Rest.by(now.after(timer::Span::ms(ms.into())))
         })
     }
 

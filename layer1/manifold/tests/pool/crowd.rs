@@ -133,7 +133,7 @@ impl<'d> io::Protocol<'d> for Pipe<'d> {
     type Hold = desk::Lane<'d, Upstream>;
     type Work = ();
     type Load = &'d [u8];
-    type Error = io::Why;
+    type Error = dope_manifold::io::Step;
     const RX: usize = 256 * SIZE;
     const TX: usize = 256 * SIZE;
     const DUPLEX: bool = true;
@@ -143,15 +143,13 @@ impl<'d> io::Protocol<'d> for Pipe<'d> {
         Self((0..256).map(|_| None).collect())
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
-        io::Turn {
-            hold, host, mut io, ..
-        }: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, io::Why> {
+        io::Turn { hold, host, io, .. }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, dope_manifold::io::Step> {
         use dope_manifold::desk::Next;
-        let wake = io.wake();
-        let mut input = io.input();
+        let wake = io.seen.wake();
+        let input = &mut io.input;
         while let Some(bytes) = input.take(SIZE) {
             let (number, value) = parse(bytes);
             let tag = self.0[usize::from(number)].take().expect("an order");
@@ -165,11 +163,12 @@ impl<'d> io::Protocol<'d> for Pipe<'d> {
         while let Some(Next::Query(pull)) = hold.pull(&mut host.desk, wake) {
             let (tag, query) = pull.mark(usize::MAX);
             let number = tag.number();
-            let put = io.space().put(&word(number, query));
-            put.map_err(|stall| stall.why())?;
+            if io.out.space().put(&word(number, query)).is_err() {
+                return Err(io.out.tide().full());
+            }
             self.0[usize::from(number)] = Some(tag);
         }
-        Ok(io.rest())
+        Ok(dope_manifold::io::Step::Rest.into())
     }
 }
 
@@ -186,7 +185,7 @@ fn parse(bytes: &[u8]) -> (u8, u32) {
 }
 
 impl<'d> desk::Carry<'d, Upstream> for Pipe<'d> {
-    fn blame(_: io::Cause<&io::Why>) -> Fault {
+    fn blame(_: io::Cause<&dope_manifold::io::Step>) -> Fault {
         Fault::Never
     }
 }
@@ -356,7 +355,7 @@ impl<'d> io::Protocol<'d> for Client {
     type Hold = ();
     type Work = keep::Streams<'d, Stream, keep::Plain<()>, 2>;
     type Load = &'d [u8];
-    type Error = io::Why;
+    type Error = dope_manifold::io::Step;
     const RX: usize = 1;
     const TX: usize = 1;
     const DUPLEX: bool = false;
@@ -366,17 +365,17 @@ impl<'d> io::Protocol<'d> for Client {
         Self(Some(alloc::Span::begin()))
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
-        io::Turn { host, work, io, .. }: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, io::Why> {
+        io::Turn { host, work, .. }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, dope_manifold::io::Step> {
         let streams = work.keep();
         for _ in 0..2 {
             assert!(streams.open(keep::Plain(()), host).is_some());
         }
         let span = self.0.take().expect("one turn");
         host.all.push(span.finish());
-        Ok(io.wait())
+        Ok(dope_manifold::io::Step::Wait.into())
     }
 }
 
@@ -385,7 +384,7 @@ impl<'d> io::Protocol<'d> for Stream {
     type Hold = ();
     type Work = desk::Wait<'d, Upstream>;
     type Load = &'d [u8];
-    type Error = io::Why;
+    type Error = dope_manifold::io::Step;
     const RX: usize = 1;
     const TX: usize = 1;
     const DUPLEX: bool = false;
@@ -395,11 +394,11 @@ impl<'d> io::Protocol<'d> for Stream {
         Self
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
-        turn: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, io::Why> {
-        Ok(turn.io.wait())
+        _: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, dope_manifold::io::Step> {
+        Ok(dope_manifold::io::Step::Wait.into())
     }
 }
 

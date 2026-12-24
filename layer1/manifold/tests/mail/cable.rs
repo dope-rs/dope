@@ -1,4 +1,5 @@
 use crate::{common, lane, rows};
+use dope::queue;
 use dope_manifold::{desk, io, keep, post};
 use dope_sys::socket::addr;
 use dope_test::play;
@@ -10,7 +11,7 @@ impl<'d> io::Protocol<'d> for Ask {
     type Hold = ();
     type Work = desk::Wait<'d, lane::Pool<1>>;
     type Load = &'d [u8];
-    type Error = io::Why;
+    type Error = queue::Full;
     const RX: usize = 32;
     const TX: usize = 32;
     const DUPLEX: bool = true;
@@ -20,30 +21,31 @@ impl<'d> io::Protocol<'d> for Ask {
         Self
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
         io::Turn {
-            host, work, mut io, ..
-        }: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, io::Why> {
+            host,
+            work,
+            io: wire,
+            ..
+        }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, Self::Error> {
         use dope_manifold::desk::Look;
         match work.keep().look(&host.desk) {
             Look::Idle(idle) => {
-                if let Some(query) = io.input().take(1).map(|b| b[0]) {
-                    idle.ask(&mut host.desk, io.wake(), query);
+                if let Some(query) = wire.input.take(1).map(|b| b[0]) {
+                    idle.ask(&mut host.desk, wire.seen.wake(), query);
                 } else {
-                    io.wake().wake();
+                    wire.seen.wake().wake();
                 }
-                Ok(io.wait())
+                Ok(io::Step::Wait.into())
             }
-            Look::Busy(_) => Ok(io.wait()),
+            Look::Busy(_) => Ok(io::Step::Wait.into()),
             Look::Done(answer, mut busy) => {
                 answer.expect("reply");
-                io.space()
-                    .put(&[b'=', busy.take(1)[0]])
-                    .map_err(|s| s.why())?;
+                wire.out.space().put(&[b'=', busy.take(1)[0]])?;
                 busy.end();
-                Ok(io.rest())
+                Ok(io::Step::Rest.into())
             }
         }
     }
@@ -56,9 +58,9 @@ struct Parts;
 
 impl<'d> rows::Check<'d> for Parts {
     type Work = Peers<'d>;
-    fn check(&self, work: &mut Self::Work, host: &mut rows::Host<'d>, mail: &impl post::Post<'d>) {
+    fn check(&self, work: &mut Self::Work, host: &mut rows::Host<'d>, seen: &io::Seen<'_, 'd>) {
         if host.turns == 0 {
-            let mut pipe = play::Wire::new(mail.wake(), 32);
+            let mut pipe = play::Wire::new(seen.wake(), 32);
             for row in 0..2 {
                 let member = work.open(host).expect("peer");
                 for at in 0..2 {
@@ -67,7 +69,7 @@ impl<'d> rows::Check<'d> for Parts {
                     if (row, at) == (1, 1) {
                         let _ = stream
                             .live
-                            .turn::<lane::Pool<1>, _>(&mut Ask, &mut (), host, pipe.lend())
+                            .turn::<lane::Pool<1>, _>(&mut Ask, &mut (), host, &mut pipe.lend())
                             .expect("wake");
                     }
                 }
@@ -76,7 +78,7 @@ impl<'d> rows::Check<'d> for Parts {
             let member = work.ready().expect("peer");
             assert_eq!(member.row(), 1);
             let streams = &mut member.own.1;
-            let mut round = streams.round(mail.now());
+            let mut round = streams.round(seen.now);
             assert_eq!(streams.next(&mut round).expect("stream").at, 1);
             assert!(streams.next(&mut round).is_none());
             assert!(work.ready().is_none());
@@ -105,7 +107,7 @@ impl<'d> post::Courier<'d> for Cable {
         work: &mut Self::Work,
         host: &mut Self::Host,
         packet: &mut post::Packet<'_, 'd>,
-        mail: &mut M,
+        wire: &mut post::Wire<'d, M>,
     ) -> Option<post::Way> {
         let from = packet.from;
         let [name, id, kind, byte] = *packet.bytes() else {
@@ -138,13 +140,13 @@ impl<'d> post::Courier<'d> for Cable {
                 sent: Vec::new(),
             };
             let stream = streams.open(flow, host).expect("stream");
-            let mut pipe = play::Wire::new(mail.wake(), 32);
+            let mut pipe = play::Wire::new(wire.wake(), 32);
             pipe.land(&[byte]);
             let said = stream
                 .live
-                .turn::<lane::Pool<1>, _>(&mut Ask, &mut (), host, pipe.lend())
+                .turn::<lane::Pool<1>, _>(&mut Ask, &mut (), host, &mut pipe.lend())
                 .expect("ask");
-            assert_eq!(said.step(), io::Step::Wait);
+            assert_eq!(said.pause.step, io::Step::Wait);
             return None;
         }
         let at = at.expect("sent");
@@ -155,7 +157,7 @@ impl<'d> post::Courier<'d> for Cable {
             assert!(streams.at(at).is_none());
             host.closed += 1;
         } else {
-            assert!(mail.pour(from, sent).is_ok());
+            assert!(wire.out.space(from).put(sent).is_ok());
         }
         None
     }
@@ -164,23 +166,24 @@ impl<'d> post::Courier<'d> for Cable {
         &mut self,
         work: &mut Self::Work,
         host: &mut Self::Host,
-        mail: &mut M,
-    ) -> common::Sent<'d, M> {
-        let mut pipe = play::Wire::new(mail.wake(), 32);
+        wire: &mut post::Wire<'d, M>,
+    ) -> Result<(), io::Step> {
+        let mut pipe = play::Wire::new(wire.wake(), 32);
         while let Some(member) = work.ready() {
             let (peer, streams) = member.own;
             let (name, from) = peer.expect("sender");
-            let mut round = streams.round(mail.now());
+            let mut round = streams.round(wire.pass.now);
             while let Some(stream) = streams.next(&mut round) {
                 let flow = &mut *stream.own;
                 let said = stream
                     .live
-                    .turn::<lane::Pool<1>, _>(&mut Ask, &mut (), host, pipe.lend())
+                    .turn::<lane::Pool<1>, _>(&mut Ask, &mut (), host, &mut pipe.lend())
                     .expect("answer");
-                assert_eq!(said.step(), io::Step::Rest);
+                assert_eq!(said.pause.step, io::Step::Rest);
                 flow.sent.extend([name, flow.id]);
                 flow.sent.extend(pipe.send());
-                mail.pour(from, &flow.sent)?;
+                let put = wire.out.space(from).put(&flow.sent);
+                put.map_err(|queue::Full| io::Step::Room)?;
             }
         }
         Ok(())

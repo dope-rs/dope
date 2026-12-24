@@ -1,8 +1,6 @@
-use crate::{record, server::line};
+use crate::{server::line, wire::record};
 use dope::timer;
 use dope_manifold::io;
-
-const MOST: usize = 0xffff;
 
 pub(crate) struct Hello<'d, S: crate::Side<'d>> {
     /// taken on the first error
@@ -48,40 +46,42 @@ impl<'d, S: crate::Side<'d>> Hello<'d, S> {
     }
 
     /// `None` once the handshake is done
-    pub(crate) fn turn<I: io::Io<'d, Peer = ()>>(
+    pub(crate) fn turn<'w, L, O>(
         &mut self,
-        wire: &mut I,
-    ) -> Result<Option<io::Step>, rustls::Error> {
+        wire: &mut io::Io<'w, 'd, O>,
+    ) -> Result<Option<io::Step>, rustls::Error>
+    where
+        L: AsRef<[u8]> + Clone,
+        O: io::Out<'w, L>,
+    {
         let mut wrote = false;
         loop {
-            use crate::record::{SHAKE, whole};
+            use crate::wire::record::{KEPT, SHAKE, whole};
             use rustls::ProtocolVersion;
-            while !self.output.is_empty() {
-                match wire.pour((), &self.output) {
-                    Ok(n) => {
-                        self.output.drain(..n);
-                        wrote = true;
-                    }
-                    Err(stall) => return Ok(Some(io::Step::Again(stall.why()))),
+            if !self.output.is_empty() {
+                use dope_manifold::io::Text;
+                let mut count = 0;
+                let sent = wire.out.send(Text::Bytes(&self.output, &mut count));
+                self.output.drain(..count);
+                wrote |= count != 0;
+                if let Err(step) = sent {
+                    return Ok(Some(step));
                 }
             }
             if wrote && self.fault().is_some() {
                 return Ok(Some(if S::SERVER {
                     io::Step::Close
                 } else {
-                    use dope_manifold::io::Why;
-                    io::Step::Again(Why::Room)
+                    io::Step::Room
                 }));
             }
             if let Some(end) = self.end.take() {
                 return end.map(|()| None);
             }
-            let (now, wake) = (wire.now(), wire.wake());
-            let mut input = wire.input();
-            let Some(record) = whole(input.bytes()) else {
+            let Some(record) = whole(wire.input.bytes()) else {
                 return Ok(Some(io::Step::Read));
             };
-            if self.input.len() > MOST {
+            if self.input.len() > KEPT {
                 use rustls::InvalidMessage;
                 return Err(InvalidMessage::HandshakePayloadTooLarge.into());
             }
@@ -99,7 +99,7 @@ impl<'d, S: crate::Side<'d>> Hello<'d, S> {
                 part = !record.body.is_empty() && (got < 4 || bytes[1] == 0 && got < size);
                 if part {
                     self.front = Front { bytes, got };
-                } else if matches!(place.stand(now, wake), Stand::Wait) {
+                } else if matches!(place.stand(wire.seen.now, wire.seen.wake()), Stand::Wait) {
                     return Ok(Some(io::Step::Wait));
                 }
             }
@@ -110,24 +110,21 @@ impl<'d, S: crate::Side<'d>> Hello<'d, S> {
                 self.step();
                 self.skip();
             }
-            input.take(size);
+            wire.input.take(size);
             if self.conn.protocol_version() == Some(ProtocolVersion::TLSv1_2)
                 || self.conn.negotiated_key_exchange_group().is_some()
             {
                 self.place = None;
             }
-            if let Err(stall) = wire.spend()
-                && self.output.is_empty()
-                && self.end.is_none()
-            {
-                return Ok(Some(io::Step::Again(stall.why())));
+            if wire.units.spend().is_err() && self.output.is_empty() && self.end.is_none() {
+                return Ok(Some(io::Step::Spent));
             }
         }
     }
 
     /// drops a record of refused early data, which rustls leaves behind zeroed
     fn skip(&mut self) {
-        use crate::record::{DATA, TAG};
+        use crate::wire::record::{DATA, TAG};
         let Some((&[kind, ..], body)) = self.input.split_first_chunk::<{ record::HEAD }>() else {
             return;
         };
@@ -151,21 +148,13 @@ impl<'d, S: crate::Side<'d>> Hello<'d, S> {
 
     fn step(&mut self) {
         loop {
+            use crate::Conn as _;
             use rustls::unbuffered::{ConnectionState, UnbufferedStatus};
-            let UnbufferedStatus { discard, state } = S::step(&mut self.conn, &mut self.input);
+            let UnbufferedStatus { discard, state } = self.conn.step(&mut self.input);
             let more = match state {
                 Ok(ConnectionState::EncodeTlsData(mut data)) => {
-                    use dope_sys::kernel::raw::Native;
-                    use rustls::unbuffered::EncodeError;
-                    let Err(EncodeError::InsufficientSize(size)) = data.encode(&mut []) else {
-                        Native::invalid(format_args!("TLS encoded length"))
-                    };
-                    let at = self.output.len();
-                    self.output.resize(at + size.required_size, 0);
-                    if !matches!(data.encode(&mut self.output[at..]), Ok(n) if n == size.required_size)
-                    {
-                        Native::invalid(format_args!("TLS encode"))
-                    }
+                    use crate::wire::record::encode;
+                    encode(&mut data, &mut self.output);
                     self.end.is_none() || self.conn.wants_write()
                 }
                 Ok(ConnectionState::TransmitTlsData(data)) => {

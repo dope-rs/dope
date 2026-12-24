@@ -1,7 +1,7 @@
 use crate::wire::ask;
 use dope::timer;
-use rustls::{client, kernel, server, unbuffered};
-use std::ops;
+use dope_manifold::io::layer;
+use rustls::{client, server};
 
 /// default time limit for a handshake
 pub(crate) const LIMIT: timer::Span = timer::Span::ms(10_000);
@@ -10,11 +10,10 @@ pub(crate) fn offers(names: &[&[u8]]) -> Vec<Vec<u8>> {
     names.iter().map(|name| name.to_vec()).collect()
 }
 
-type Split<D> = (rustls::ExtractedSecrets, kernel::KernelConnection<D>);
-
 pub trait Side<'d>: Clone {
-    type Data;
-    type Conn: ops::Deref<Target = unbuffered::UnbufferedConnectionCommon<Self::Data>>;
+    type Conn: crate::Conn;
+    /// who makes the records after the handshake
+    type Layer: layer::Records<Error = rustls::Error> + TryFrom<Self::Conn, Error = rustls::Error>;
     /// the part of a failure that travels in the error
     type Cause;
     const SERVER: bool;
@@ -31,23 +30,18 @@ pub trait Side<'d>: Clone {
     fn again(&self, _: &rustls::Error) -> Option<Self::Conn> {
         None
     }
-    fn step<'c, 'i>(
-        conn: &'c mut Self::Conn,
-        bytes: &'i mut [u8],
-    ) -> unbuffered::UnbufferedStatus<'c, 'i, Self::Data>;
-    fn split(conn: Self::Conn) -> Result<Split<Self::Data>, rustls::Error>;
-    fn ticket(
-        more: &mut kernel::KernelConnection<Self::Data>,
-        bytes: &[u8],
-    ) -> Result<(), rustls::Error>;
     /// what the error carries, and what the connection keeps
     fn part(cause: rustls::Error) -> (Self::Cause, Option<rustls::Error>);
     fn told(cause: &Self::Cause) -> Option<&rustls::Error>;
 }
 
-impl<'d> Side<'d> for crate::Server<'d> {
-    type Data = server::ServerConnectionData;
+impl<'d, R> Side<'d> for crate::Server<'d, R>
+where
+    R: layer::Records<Error = rustls::Error>
+        + TryFrom<server::UnbufferedServerConnection, Error = rustls::Error>,
+{
     type Conn = server::UnbufferedServerConnection;
+    type Layer = R;
     type Cause = ();
     const SERVER: bool = true;
 
@@ -67,22 +61,6 @@ impl<'d> Side<'d> for crate::Server<'d> {
         Self::Conn::new(self.door.again(cause)?.clone()).ok()
     }
 
-    fn step<'c, 'i>(
-        conn: &'c mut Self::Conn,
-        bytes: &'i mut [u8],
-    ) -> unbuffered::UnbufferedStatus<'c, 'i, Self::Data> {
-        conn.process_tls_records(bytes)
-    }
-
-    fn split(conn: Self::Conn) -> Result<Split<Self::Data>, rustls::Error> {
-        conn.dangerous_into_kernel_connection()
-    }
-
-    fn ticket(_: &mut kernel::KernelConnection<Self::Data>, _: &[u8]) -> Result<(), rustls::Error> {
-        use rustls::InvalidMessage;
-        Err(InvalidMessage::UnexpectedMessage("NewSessionTicket").into())
-    }
-
     fn part(cause: rustls::Error) -> ((), Option<rustls::Error>) {
         ((), Some(cause))
     }
@@ -92,9 +70,13 @@ impl<'d> Side<'d> for crate::Server<'d> {
     }
 }
 
-impl<'d> Side<'d> for crate::Client {
-    type Data = client::ClientConnectionData;
+impl<'d, R> Side<'d> for crate::Client<R>
+where
+    R: layer::Records<Error = rustls::Error>
+        + TryFrom<client::UnbufferedClientConnection, Error = rustls::Error>,
+{
     type Conn = client::UnbufferedClientConnection;
+    type Layer = R;
     type Cause = Box<rustls::Error>;
     const SERVER: bool = false;
 
@@ -108,24 +90,6 @@ impl<'d> Side<'d> for crate::Client {
 
     fn start(&self) -> Result<Self::Conn, rustls::Error> {
         Self::Conn::new(self.config.clone(), self.name.clone())
-    }
-
-    fn step<'c, 'i>(
-        conn: &'c mut Self::Conn,
-        bytes: &'i mut [u8],
-    ) -> unbuffered::UnbufferedStatus<'c, 'i, Self::Data> {
-        conn.process_tls_records(bytes)
-    }
-
-    fn split(conn: Self::Conn) -> Result<Split<Self::Data>, rustls::Error> {
-        conn.dangerous_into_kernel_connection()
-    }
-
-    fn ticket(
-        more: &mut kernel::KernelConnection<Self::Data>,
-        bytes: &[u8],
-    ) -> Result<(), rustls::Error> {
-        more.handle_new_session_ticket(bytes)
     }
 
     fn part(cause: rustls::Error) -> (Self::Cause, Option<rustls::Error>) {

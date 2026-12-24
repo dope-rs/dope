@@ -25,7 +25,7 @@ impl desk::Pool for Pool {
 pub(super) struct Host<'d> {
     desk: desk::Desk<'d, Pool>,
     loans: usize,
-    pub(super) ends: Vec<(usize, io::Cause<io::Why>)>,
+    pub(super) ends: Vec<(usize, io::Cause<dope::queue::Full>)>,
     pub(super) doors: Vec<u8>,
     pub(super) gauge: common::Gauge,
     /// calls of `Protocol::lost`
@@ -71,7 +71,7 @@ impl<'d> io::Protocol<'d> for Peer {
     type Hold = ();
     type Work = [desk::Wait<'d, Pool>; 2];
     type Load = &'d [u8];
-    type Error = io::Why;
+    type Error = dope::queue::Full;
     const RX: usize = 64;
     const TX: usize = 64;
     const DUPLEX: bool = true;
@@ -87,35 +87,35 @@ impl<'d> io::Protocol<'d> for Peer {
         }
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
-        io::Turn { io: mut wire, .. }: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, io::Why> {
-        let (mut input, mut out) = wire.split(());
+        io::Turn { io: wire, .. }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, dope::queue::Full> {
+        use dope_manifold::io::Step;
+        let (input, mut out) = (&mut wire.input, wire.out.space());
         if input.bytes().first() == Some(&b'?') {
-            return Ok(wire.read());
+            return Ok(Step::Read.into());
         }
         let byte = input.take(1).map(|b| b[0]);
         if byte == Some(b'+') || self.stream {
             self.stream = true;
-            out.put(&[1; 64]).map_err(|s| s.why())?;
-            use dope_manifold::io::Stall;
-            return Ok(wire.again(Stall::new(io::Why::Room)));
+            out.put(&[1; 64])?;
+            return Ok(Step::Room.into());
         }
         match byte {
-            Some(b'-') => out.put(&[1; 64]).map_err(|s| s.why())?,
+            Some(b'-') => out.put(&[1; 64])?,
             Some(b'b') => self.bye = true,
-            Some(b'w') => return Ok(wire.wait()),
-            Some(b'r') => return Ok(wire.rest()),
+            Some(b'w') => return Ok(Step::Wait.into()),
+            Some(b'r') => return Ok(Step::Rest.into()),
             Some(b't') => {
-                let due = wire.now().after(timer::Span::ms(30_000));
-                return Ok(wire.rest().by(due));
+                let due = wire.seen.now.after(timer::Span::ms(30_000));
+                return Ok(Step::Rest.by(due));
             }
-            Some(c) => out.put(&[c]).map_err(|s| s.why())?,
-            None if self.bye => out.put(b"bye").map_err(|s| s.why())?,
+            Some(c) => out.put(&[c])?,
+            None if self.bye => out.put(b"bye")?,
             None => {}
         }
-        Ok(wire.rest())
+        Ok(Step::Rest.into())
     }
 
     fn late(&mut self, work: Option<&mut Self::Work>) -> ops::ControlFlow<()> {
@@ -126,7 +126,7 @@ impl<'d> io::Protocol<'d> for Peer {
         }
     }
 
-    fn end(self, host: &mut Self::Host, cause: io::Cause<io::Why>) {
+    fn end(self, host: &mut Self::Host, cause: io::Cause<dope::queue::Full>) {
         host.ends.push((self.id, cause));
     }
 }

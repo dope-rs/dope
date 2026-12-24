@@ -101,6 +101,8 @@ pub(super) enum Event {
     Answer,
     Dead,
     Hold,
+    /// one more event in the landing that is held
+    And,
     Empty,
     /// memory is short from here on, or there is enough again
     Short(bool),
@@ -208,7 +210,8 @@ impl fmt::Display for Game {
         let (scripts, budget) = match self {
             Self::Lent(case) => {
                 let stays = if case.stays { "+" } else { "" };
-                write!(f, "lent {}{stays}", case.windows)?;
+                let full = if case.is_full { " full" } else { "" };
+                write!(f, "lent {}{stays}{full}", case.windows)?;
                 (&case.scripts[..], &case.budget)
             }
             Self::Rows(case) => {
@@ -617,7 +620,7 @@ impl<const D: bool, const B: bool, const F: bool, const S: bool> Run<'_, D, B, F
         let prior = work.kinds.0.sweep.get(0);
         let mut short = false;
         match event {
-            Event::Desk(_) | Event::Many(_) | Event::Lent(..) | Event::Short(_) => {
+            Event::Desk(_) | Event::Many(_) | Event::Lent(..) | Event::And | Event::Short(_) => {
                 std::panic!("wrong world")
             }
             Event::Hold => return self.held = Some(event),

@@ -72,7 +72,7 @@ impl place::Make for Case {
             Self::Inner => inner(fiber).await,
             Self::Call => call(fiber).await,
             Self::One => One.serve(4, fiber).await,
-            Self::Three => Three.serve((1, 2, 3), fiber).await,
+            Self::Three => Three.serve((1, (2, 3)), fiber).await,
             Self::Named => Named.serve(7, fiber).await,
             Self::Near => near(fiber).await,
             Self::Far => Far.serve(7, fiber).await,
@@ -163,6 +163,18 @@ fn nested() {
     assert_eq!(check(Case::Inner, 3), 5);
     assert_eq!(run(local(Err(3)), 1), Err(4));
     assert_eq!(run(local(Ok(())), 2), Ok(2));
+}
+
+/// a block at the end of a block is its value
+#[test]
+fn last() {
+    let op = dope_fiber::block! {
+        let child = {
+            dope_fiber::block! { stand::Count(1).await }
+        };
+        child.await
+    };
+    assert_eq!(run(op, 2), 2);
 }
 
 /// answers at the `await`

@@ -171,8 +171,7 @@ impl<'d, U: Files, H: desk::Lend<'d, U, I>, N: worker::Nat, I> Disk<'d, U, H, N,
                 use crate::io::Input;
                 let len = n as usize;
                 job.memory.space().land(len);
-                let mut start = 0;
-                let mut input = Input::new(job.memory.get_mut(), &mut start);
+                let mut input = Input::new(job.memory.get_mut(), 0);
                 if tag.open(desk).part(&mut input, len).is_err() {
                     kernel::raw::Native::invalid(format_args!("disk read {n}"))
                 }

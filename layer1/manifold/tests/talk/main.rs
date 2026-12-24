@@ -1,7 +1,7 @@
 use dope::{native, timer};
 use dope_manifold::{conn, io, worker};
 use dope_sys::ring;
-use std::{marker, os::unix, thread};
+use std::{convert, marker, os::unix, thread};
 
 const ROWS: u32 = 8;
 const PAGE: usize = 16_384;
@@ -25,7 +25,7 @@ impl<'d> io::Protocol<'d> for Echo {
     type Hold = ();
     type Work = ();
     type Load = &'d [u8];
-    type Error = io::Why;
+    type Error = convert::Infallible;
     const RX: usize = PAGE;
     const TX: usize = PAGE;
     const DUPLEX: bool = true;
@@ -35,36 +35,31 @@ impl<'d> io::Protocol<'d> for Echo {
         Self { rung: false }
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
-        io::Turn {
-            host, io: mut wire, ..
-        }: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, io::Why> {
-        let is_late = wire
-            .input()
-            .bytes()
-            .first()
-            .is_some_and(|byte| byte % 2 == 1);
+        io::Turn { host, io: wire, .. }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, Self::Error> {
+        use dope_manifold::io::Step;
+        let is_late = wire.input.bytes().first().is_some_and(|byte| byte % 2 == 1);
         if is_late && !self.rung {
             self.rung = true;
-            wire.wake().wake();
-            return Ok(wire.wait());
+            wire.seen.wake().wake();
+            return Ok(Step::Wait.into());
         }
         self.rung = false;
-        let (mut input, mut out) = wire.split(());
-        host.0 += usize::from(out.left() < PAGE);
-        let count = input.bytes().len().min(out.left().max(1));
-        if let Err(stall) = out.put(&input.bytes()[..count]) {
-            return Ok(wire.again(stall));
+        let mut out = wire.out.space();
+        host.0 += usize::from(out.spare() < PAGE);
+        let count = wire.input.bytes().len().min(out.spare().max(1));
+        if out.put(&wire.input.bytes()[..count]).is_err() {
+            return Ok(wire.out.tide().full().into());
         }
-        input.take(count).expect("what was said back");
-        Ok(if input.bytes().is_empty() {
-            wire.rest()
+        wire.input.take(count).expect("what was said back");
+        let step = if wire.input.is_empty() {
+            Step::Rest
         } else {
-            use dope_manifold::io::Stall;
-            wire.again(Stall::new(io::Why::Room))
-        })
+            Step::Room
+        };
+        Ok(step.into())
     }
 }
 

@@ -1,4 +1,5 @@
 use crate::{common, wrap::layers};
+use dope::queue;
 use dope_manifold::{conn, desk, io, keep, worker};
 use dope_test::play;
 use std::collections;
@@ -60,7 +61,7 @@ impl<'d> io::Protocol<'d> for Deaf {
     type Hold = ();
     type Work = desk::Wait<'d, Far>;
     type Load = &'d [u8];
-    type Error = io::Why;
+    type Error = queue::Full;
     const RX: usize = 64;
     const TX: usize = 64;
     const DUPLEX: bool = false;
@@ -70,31 +71,34 @@ impl<'d> io::Protocol<'d> for Deaf {
         Self
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
         io::Turn {
-            work, host, mut io, ..
-        }: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, io::Why> {
+            work,
+            host,
+            io: wire,
+            ..
+        }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, queue::Full> {
         use dope_manifold::desk::Look;
         match work.keep().look(&host.desk) {
             Look::Idle(idle) => {
-                let Some(&mut [query]) = io.input().take(1) else {
-                    return Ok(io.rest());
+                let Some(&mut [query]) = wire.input.take(1) else {
+                    return Ok(io::Step::Rest.into());
                 };
-                idle.ask(&mut host.desk, io.wake(), query);
+                idle.ask(&mut host.desk, wire.seen.wake(), query);
             }
             Look::Done(answer, mut busy) => {
                 assert_eq!(answer, &Ok(()));
                 if busy.bytes().first() == Some(&9) {
                     assert_eq!(busy.take(MOST), &[9; MOST]);
-                    io.space().put(&[9]).map_err(|s| s.why())?;
-                    return Ok(io.rest());
+                    wire.out.space().put(&[9])?;
+                    return Ok(io::Step::Rest.into());
                 }
             }
             Look::Busy(_) => {}
         }
-        Ok(io.wait())
+        Ok(io::Step::Wait.into())
     }
 }
 
@@ -107,7 +111,7 @@ impl<'d> io::Protocol<'d> for Lane<'d> {
     type Hold = desk::Lane<'d, Far>;
     type Work = ();
     type Load = &'d [u8];
-    type Error = io::Why;
+    type Error = queue::Full;
     const RX: usize = 2 * MOST;
     const TX: usize = 64;
     const DUPLEX: bool = true;
@@ -119,33 +123,36 @@ impl<'d> io::Protocol<'d> for Lane<'d> {
         }
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
         io::Turn {
-            host, hold, mut io, ..
-        }: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, io::Why> {
-        let mut input = io.input();
+            host,
+            hold,
+            io: wire,
+            ..
+        }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, queue::Full> {
+        let input = &mut wire.input;
         while input.bytes().len() >= MOST {
             let tag = self.tags.pop_front().expect("order");
             let mut order = tag.open(&mut host.desk);
             assert!(
-                order.part(&mut input, MOST).is_ok(),
+                order.part(input, MOST).is_ok(),
                 "the lane waits for a reader"
             );
             tag.done(&mut host.desk, ());
         }
-        while let Some(desk::Next::Query(pull)) = hold.pull(&mut host.desk, io.wake()) {
+        while let Some(desk::Next::Query(pull)) = hold.pull(&mut host.desk, wire.seen.wake()) {
             let (tag, query) = pull.mark(usize::MAX);
             self.tags.push_back(tag);
-            io.space().put(&[query]).map_err(|stall| stall.why())?;
+            wire.out.space().put(&[query])?;
         }
-        Ok(io.rest())
+        Ok(io::Step::Rest.into())
     }
 }
 
 impl<'d> desk::Carry<'d, Far> for Lane<'d> {
-    fn blame(_: io::Cause<&io::Why>) -> desk::Miss {
+    fn blame(_: io::Cause<&queue::Full>) -> desk::Miss {
         desk::Miss::Lost
     }
 }

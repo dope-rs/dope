@@ -82,7 +82,7 @@ fn law() -> desk::Retry {
 fn ends<'a, U: pools::Bytes>(
     t: &'a world::World<'_, '_, U>,
     row: usize,
-) -> &'a [io::Cause<io::Why>] {
+) -> &'a [io::Cause<io::Step>] {
     &t.lab.work.host.lines[row].book.ends
 }
 

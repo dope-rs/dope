@@ -1,10 +1,10 @@
 use crate::{common, wrap::layers};
-use dope::wake;
-use dope_manifold::{
-    io::{self, Io as _},
-    keep,
-};
+use dope::{queue, wake};
+use dope_manifold::{io, keep};
 use dope_test::play;
+
+type Load = &'static [u8];
+type Record<'a, O, const HEAD: usize, const TAIL: usize> = io::Frame<'a, O, HEAD, TAIL>;
 
 /// runs a protocol until it rests; returns it, its output and its turns
 fn run<'d, P>(
@@ -19,7 +19,7 @@ where
             Host = <layers::Echo as io::Protocol<'d>>::Host,
             Hold = &'d [u8],
             Load = &'d [u8],
-            Error = io::Why,
+            Error = queue::Full,
         >,
 {
     let mut wire = play::Wire::new(wake, 256);
@@ -39,13 +39,13 @@ where
         wire.units = 8;
         turns += 1;
         assert!(turns <= input.len() + 10);
-        let turn = io::Turn {
+        let said = p.turn(io::Turn {
             hold: &mut load,
             work: keep::Work::Kept(&mut work),
             host: &mut host,
-            io: wire.lend(),
-        };
-        let step = p.turn(turn).expect("turn").open().step();
+            io: &mut wire.lend(),
+        });
+        let step = said.expect("turn").step;
         out.extend(wire.send());
         is_read = step == io::Step::Read;
         match step {
@@ -54,10 +54,7 @@ where
                 assert!(wire.input.ended);
                 return (p, out, turns);
             }
-            step => assert!(matches!(
-                step,
-                io::Step::Again(io::Why::Room | io::Why::Spent)
-            )),
+            step => assert!(matches!(step, io::Step::Room | io::Step::Spent)),
         }
     }
 }
@@ -114,30 +111,31 @@ fn tight() {
     for size in 1..=64 {
         let mut wire = play::Wire::new(bell.wake(0), size);
         wire.output.bytes.fill(99);
-        for (front, why) in [(0, io::Why::Never), (1, io::Why::Room)] {
-            let mut link = wire.lend::<&[u8]>();
+        for (front, step) in [(0, io::Step::Stuck), (1, io::Step::Room)] {
+            let mut link = wire.lend();
             if front != 0 {
-                assert!(link.space().put(&[88]).is_ok());
+                assert!(link.out.space().put(&[88]).is_ok());
             }
-            let mut frame = io::Frame::<2, 4>::new(0, 1, false);
-            let mut top = frame.io(&mut link, ()).expect("open");
+            let mut top = Record::<_, 2, 4>::new::<Load>(&mut link.out, 1);
             let spare = size - front;
-            assert_eq!(top.space().left(), usize::from(spare >= 7));
-            assert_eq!(top.space().fits(1).is_ok(), spare >= 7);
+            assert_eq!(
+                io::Out::<Load>::space(&mut top).spare(),
+                usize::from(spare >= 7)
+            );
             if spare < 7 {
-                let short = top.space().put(&[7]);
-                assert_eq!(short.map_err(|stall| stall.why()), Err(why));
-                assert!(frame.seal(&mut link, ()).is_none());
+                assert_eq!(io::Out::<Load>::space(&mut top).put(&[7]), Err(queue::Full));
+                assert_eq!(io::Out::<Load>::tide(&mut top).full(), step);
+                assert!(top.seal::<Load>().is_none());
             } else {
-                assert!(top.space().put(&[7]).is_ok());
-                let full = top.space().put(&[8]);
-                assert_eq!(full.map_err(|stall| stall.why()), Err(io::Why::Room));
-                let (head, body, tail) = frame.seal(&mut link, ()).expect("record");
+                assert_eq!(io::Out::<Load>::space(&mut top).put(&[7]), Ok(()));
+                assert_eq!(io::Out::<Load>::space(&mut top).put(&[8]), Err(queue::Full));
+                assert_eq!(io::Out::<Load>::tide(&mut top).full(), io::Step::Room);
+                let (head, body, tail) = top.seal::<Load>().expect("record");
                 assert_eq!(body, &[7]);
                 head.fill(1);
                 tail.fill(2);
-                assert!(frame.seal(&mut link, ()).is_none());
             }
+            drop(link);
             let sent = wire.send();
             let body = &sent[front as usize..];
             if spare >= 7 {
@@ -148,11 +146,10 @@ fn tight() {
             assert!(wire.output.bytes[sent.len()..].iter().all(|b| *b == 99));
             wire.output.bytes.fill(99);
         }
-        let mut link = wire.lend::<&[u8]>();
-        let mut outer = io::Frame::<0, 0>::new(0, 6, false);
-        let mut top = outer.io(&mut link, ()).expect("open");
-        let mut inner = io::Frame::<2, 4>::new(0, 1, false);
-        assert_eq!(inner.io(&mut top, ()).expect("open").space().left(), 0);
+        let mut link = wire.lend();
+        let mut outer = Record::<_, 0, 0>::new::<Load>(&mut link.out, 6);
+        let mut inner = Record::<_, 2, 4>::new::<Load>(&mut outer, 1);
+        assert_eq!(io::Out::<Load>::space(&mut inner).spare(), 0);
     }
 }
 
@@ -161,20 +158,21 @@ fn half() {
     let bell = dope::wake::Bell::new().expect("bell");
     let mut wire = play::Wire::new(bell.wake(0), 16);
     wire.land(b"lastmore");
-    let mut link = wire.lend::<&[u8]>();
-    let mut frame = io::Frame::<1, 1>::new(4, 8, true);
-    let mut top = frame.io(&mut link, ()).expect("open");
-    assert!(top.is_ended());
-    assert!(top.space().put(b"end").is_ok());
-    top.fin();
-    assert!(frame.is_fin());
-    assert_eq!(frame.seal(&mut link, ()).expect("end").1, b"end");
-    let mut top = frame.io(&mut link, ()).expect("open");
-    assert_eq!(top.input().take(1).expect("one"), b"l");
-    assert_eq!(top.input().bytes(), b"ast");
-    assert!(top.input().take(3).is_some());
-    assert_eq!(frame.close(&mut link, ()), 4);
-    assert_eq!(link.input().bytes(), b"more");
+    let mut link = wire.lend();
+    let mut top = Record::<_, 1, 1>::new::<Load>(&mut link.out, 8);
+    assert_eq!(io::Out::<Load>::space(&mut top).put(b"end"), Ok(()));
+    io::Out::<Load>::fin(&mut top);
+    assert!(top.is_fin());
+    assert_eq!(top.seal::<Load>().expect("end").1, b"end");
+    let mut front = link.input.front(4).expect("open");
+    assert_eq!(front.take(1).expect("one"), b"l");
+    assert_eq!(front.bytes(), b"ast");
+    assert!(front.take(3).is_some());
+    let took = (front.at() - link.input.at()) as usize;
+    assert_eq!(took, 4);
+    assert!(link.input.take(took).is_some());
+    assert_eq!(link.input.bytes(), b"more");
+    drop(link);
     assert!(!wire.output.fin);
 }
 
@@ -182,16 +180,14 @@ fn half() {
 fn nested() {
     let bell = dope::wake::Bell::new().expect("bell");
     let mut wire = play::Wire::new(bell.wake(0), 64);
-    let mut link = wire.lend::<&[u8]>();
-    let mut frame = io::Frame::<3, 1>::new(0, 64, false);
-    let mut top = frame.io(&mut link, ()).expect("open");
-    assert_eq!(top.space().left(), 60);
-    assert!(top.space().put(&[7; 6]).is_ok());
-    assert_eq!(top.space().left(), 54);
-    assert!(top.space().fits(54).is_ok());
-    assert!(top.space().fits(55).is_err());
-    let mut inner = io::Frame::<2, 2>::new(0, 64, false);
-    assert_eq!(inner.io(&mut top, ()).expect("open").space().left(), 50);
+    let mut link = wire.lend();
+    let mut top = Record::<_, 3, 1>::new::<Load>(&mut link.out, 64);
+    assert_eq!(io::Out::<Load>::space(&mut top).spare(), 60);
+    assert_eq!(io::Out::<Load>::space(&mut top).put(&[7; 6]), Ok(()));
+    assert_eq!(io::Out::<Load>::space(&mut top).spare(), 54);
+    let mut inner = Record::<_, 2, 2>::new::<Load>(&mut top, 64);
+    assert_eq!(io::Out::<Load>::space(&mut inner).spare(), 50);
+    drop(link);
     assert_eq!(&wire.output.bytes[3..9], &[7; 6]);
 }
 
@@ -210,11 +206,11 @@ fn acked() {
         let mut ack = 0;
         while ack < bytes.len() {
             if sent < bytes.len() {
-                use dope_manifold::io::{Apart, Space};
+                use dope::queue::Space;
                 let free = 64 - (sent - ack);
-                let mut space = Space::<Apart>::new(page.get_mut(), &mut end);
-                assert_eq!(space.left(), free);
-                let wrote = space.pour(&bytes[sent..]).ok().expect("free");
+                let mut space = Space::new(page.get_mut(), &mut end);
+                assert_eq!(space.spare(), free);
+                let wrote = space.pour(&bytes[sent..]);
                 assert_eq!(wrote, free.min(bytes.len() - sent));
                 sent += wrote;
             }
@@ -234,38 +230,33 @@ fn far() {
     let bell = dope::wake::Bell::new().expect("bell");
     let mut wire = play::Wire::new(bell.wake(0), 16);
     wire.land(b"four");
-    let mut link = wire.lend::<&[u8]>();
+    let mut link = wire.lend();
     for open in [5, u32::MAX as usize, (1 << 32) + 4, usize::MAX] {
-        assert!(
-            io::Frame::<1, 1>::new(open, 8, false)
-                .io(&mut link, ())
-                .is_none()
-        );
+        assert!(link.input.front(open).is_none());
     }
-    let mut frame = io::Frame::<1, 1>::new(4, 8, false);
-    let mut top = frame.io(&mut link, ()).expect("open");
-    assert_eq!(top.input().take(4).expect("four"), b"four");
-    let mut inner = io::Frame::<1, 1>::new(1, 8, false);
-    assert!(inner.io(&mut top, ()).is_none());
+    let mut front = link.input.front(4).expect("open");
+    assert_eq!(front.take(4).expect("four"), b"four");
+    assert!(front.front(1).is_none());
 }
 
 #[test]
 fn piece() {
     let bell = dope::wake::Bell::new().expect("bell");
     let mut wire = play::Wire::new(bell.wake(0), 16);
-    let mut link = wire.lend::<&[u8]>();
+    let mut link = wire.lend();
     let load = &b"a load that is longer"[..];
     for (from, most, size) in [(2, 4, 4), (6, usize::MAX, 8)] {
         use o3::data::bytes::Rest;
         let mut rest = Rest::from(load);
         rest.take(from);
-        let (head, count) = link.frame((), &mut rest, most).ok().expect("room");
+        let (head, count) = io::Out::<Load>::frame(&mut link.out, &mut rest, most).expect("room");
         assert_eq!(count, size);
         *head = [b'0' + size as u8, b':'];
         assert_eq!(rest.as_ref(), &load[from + size..]);
     }
-    let full = link.frame::<2>((), &mut load.into(), 1);
-    assert_eq!(full.map_err(|stall| stall.why()), Err(io::Why::Room));
+    assert!(io::Out::<Load>::frame::<2>(&mut link.out, &mut load.into(), 1).is_err());
+    assert_eq!(link.out.tide().full(), io::Step::Room);
+    drop(link);
     assert_eq!(wire.send(), b"4:load8: that is");
 }
 
@@ -287,19 +278,19 @@ fn late() {
     ] {
         use dope_test::Clock;
         wire.now = Clock::tick(ms);
-        let turn = io::Turn {
+        let said = mux.turn(io::Turn {
             hold: &mut (),
             host: &mut host,
             work: keep::Work::Kept(&mut work),
-            io: wire.lend(),
-        };
-        let said = mux.turn(turn).expect("mux").open();
-        assert_eq!(said.step(), io::Step::Read);
+            io: &mut wire.lend(),
+        });
+        let said = said.expect("mux");
+        assert_eq!(said.step, io::Step::Read);
         if due == 0 {
-            assert!(said.due().is_none());
+            assert!(said.due.is_none());
         } else {
             use dope::timer::Span;
-            assert_eq!(said.due(), start.after(Span::ms(due)));
+            assert_eq!(said.due, start.after(Span::ms(due)));
         }
         assert_eq!(work.each().count(), left);
         assert_eq!(wire.send(), send);
@@ -331,14 +322,13 @@ fn under() {
             for part in bytes.chunks(land) {
                 wire.land(part);
                 wire.units = 64;
-                let turn = io::Turn {
+                let said = tls.turn(io::Turn {
                     hold: &mut hold,
                     work: keep::Work::Kept(&mut work),
                     host: &mut host,
-                    io: wire.lend(),
-                };
-                let said = tls.turn(turn).expect("tls").open();
-                assert_eq!(said.step(), io::Step::Read);
+                    io: &mut wire.lend(),
+                });
+                assert_eq!(said.expect("tls").step, io::Step::Read);
                 out.extend(layers::plain(&wire.send()));
             }
             assert_eq!(out, text);

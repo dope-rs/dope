@@ -4,58 +4,48 @@ use crate::{
 };
 use dope::queue;
 use dope_sys::ring;
+use o3::proof::outcome;
 use std::mem;
 
 /// shared by all rows of a kind
 pub trait Seats<'d, P: io::Protocol<'d>>: Sized {
     const EAGER: bool = false;
     /// receive buffers shared by all rows
-    const LIMIT: usize = 0;
+    const LIMIT: usize = usize::MAX;
     type Field: queue::Field;
     type Wire;
     /// what a message keeps of its wire between turns
     type Own: Default;
-    type Lane;
+    type Lane: AsMut<seat::Tally>;
     type Wave;
 
-    /// bytes taken since memory was last checked
-    fn growth(&mut self) -> &mut u64;
-    fn grown(_: &mut Self::Lane) -> &mut u64;
     fn once(&mut self) {}
-    fn is_full(&self) -> bool {
-        false
-    }
     fn handed(&mut self, _: &queue::Handed<'_, 'd>) {}
     fn is_ready(&self) -> bool {
         true
     }
+    /// room for one more answer; submits the ring if there is none
+    fn ready<K: ring::raw::Kernel>(
+        &mut self,
+        _: &mut queue::Ring<'d, K>,
+    ) -> Result<(), outcome::Dry> {
+        Ok(())
+    }
     fn is_told(&self) -> bool {
         true
-    }
-    fn is_awake(&self) -> bool {
-        false
     }
     /// asks whether the kernel has taken every entry
     fn check<K: ring::raw::Kernel>(&mut self, _: &queue::Ring<'d, K>) {}
     /// ends the turns of a pass; returned buffers may be used again
     fn publish(&mut self) {}
-    /// the first row that continues after its own answer, with the pass of that answer
-    fn front(&self) -> Option<(u32, life::Spoke)> {
-        None
-    }
-    fn pop(&mut self) {}
-    /// the next row to receive; `left`: receives of this pass, and how many for peers that never pause
-    fn next(&mut self, _: &mut [usize; 2]) -> Option<u32> {
-        None
-    }
+    /// receives for a row that stood in the line, if it still wants to
     fn ask(
         &mut self,
-        _: (u32, queue::Slot<'d>),
-        _: &mut Self::Wire,
-        _: usize,
-        _: queue::Slots<'_, 'd, queue::One>,
-    ) {
-    }
+        at: (u32, queue::Slot<'d>),
+        wire: &mut Self::Wire,
+        kept: usize,
+        slots: queue::Slots<'_, 'd, queue::One>,
+    );
     fn make(&mut self, row: u32) -> Self::Wire;
     fn parts(&mut self) -> (&mut Self::Lane, &mut Self::Wave);
 }
@@ -112,5 +102,19 @@ impl<'d, P: io::Protocol<'d>, S: seat::Seats<'d, P>> Spare<'d, P, S> {
         let (guest, mut bare) = seat.take();
         guest.message.far.over(&mut bare.keep, host);
         self.free.push(mem::replace(&mut self.next, bare));
+    }
+}
+
+/// free rows, files and seats
+pub(crate) struct Stock<'d, P: io::Protocol<'d>, S: seat::Seats<'d, P>> {
+    pub(crate) free: Vec<u32>,
+    pub(crate) most: u32,
+    pub(crate) files: queue::Files<'d>,
+    pub(crate) spare: seat::Spare<'d, P, S>,
+}
+
+impl<'d, P: io::Protocol<'d>, S: seat::Seats<'d, P>> Stock<'d, P, S> {
+    pub(crate) const fn is_full(&self, rows: usize) -> bool {
+        self.free.is_empty() && rows as u32 == self.most
     }
 }

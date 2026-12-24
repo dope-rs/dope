@@ -273,7 +273,7 @@ impl Scale {
                     return None;
                 }
                 scale.read::<<P::Host as worker::Host>::Log, _>(
-                    conns.seats.growth(),
+                    &mut conns.seats.parts().0.as_mut().growth,
                     &mut door.limit,
                     now,
                 );

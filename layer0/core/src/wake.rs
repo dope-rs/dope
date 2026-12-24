@@ -34,7 +34,7 @@ pub struct Rows {
 /// a handle that rings one bell
 #[derive(Clone, Copy)]
 pub struct Wake<'d> {
-    bell: &'d Bell,
+    pub bell: &'d Bell,
     pub at: At,
 }
 

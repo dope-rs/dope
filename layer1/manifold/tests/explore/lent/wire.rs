@@ -5,9 +5,9 @@ use dope_test::play;
 #[derive(Default)]
 pub(super) struct Wire {
     /// bytes accepted of each answer
-    pub(super) sends: [Option<usize>; 2],
+    pub(super) sends: [Option<usize>; lent::ROWS],
     /// the row that input or an end arrives for
-    pub(super) here: [bool; 2],
+    pub(super) here: [bool; lent::ROWS],
     /// the last answer was a short send
     pub(super) full: bool,
 }
@@ -42,7 +42,7 @@ impl Wire {
                         search::Event::Lent(slot, lent::Move::Take(0)),
                         search::Event::Lent(slot, lent::Move::Take(n)),
                     ];
-                    if n > 1 {
+                    if n > 1 && !run.case.is_full {
                         choices.push(search::Event::Lent(slot, lent::Move::Take(1)));
                     }
                     return Err(choices);
@@ -53,21 +53,24 @@ impl Wire {
             wire.sends[at] = Some(count);
         }
         // rows with a receive in it
-        let asks = [0, 1].map(|at| {
+        use std::array::from_fn;
+        let asks: [bool; lent::ROWS] = from_fn(|at| {
             use crate::conn::seat::pick::Rx;
             let row = work.kinds.0.rows.get(at);
             let is_away = row.is_some_and(|row| matches!(row.wire, Rx::Away(_)));
             is_away && !run.net.at(at as u32 + 2).is_flying(play::What::Pick)
         });
-        for at in (0..2).filter(|&at| asks[at]) {
-            let is_alone = !asks[1 - at] && wire.sends == [None; 2];
-            if !is_alone {
+        let count = asks.iter().filter(|asks| **asks).count();
+        if count > 1 || wire.sends != [None; lent::ROWS] {
+            for at in (0..lent::ROWS).filter(|&at| asks[at]) {
                 wire.here[at] = Self::here(run, at)?;
             }
         }
-        for at in 0..2 {
-            if wire.here[1 - at] && wire.sends[at].is_none() && !asks[at] {
-                wire.here[at] = Self::beside(run, at)?;
+        if wire.here != [false; lent::ROWS] {
+            for at in 0..work.kinds.0.rows.len() {
+                if wire.sends[at].is_none() && !asks[at] {
+                    wire.here[at] = Self::beside(run, at)?;
+                }
             }
         }
         Ok(wire)
@@ -102,7 +105,7 @@ impl Wire {
                 if most > 0 {
                     moves.push(lent::Move::Here(most));
                 }
-                if most > 1 {
+                if most > 1 && !run.case.is_full {
                     moves.push(lent::Move::Here(1));
                 }
                 let choice = |action| search::Event::Lent(slot, action);
@@ -112,7 +115,7 @@ impl Wire {
         }
     }
 
-    /// input for the idle row while the other one answers
+    /// input for an idle row while others answer
     fn beside<const W: usize, const D: bool, const B: bool, const F: bool, const S: bool>(
         run: &mut lent::Run<'_, W, D, B, F, S>,
         at: usize,

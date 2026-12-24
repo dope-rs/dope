@@ -29,7 +29,7 @@ pub(super) struct Host<'d, const R: u32> {
 }
 
 impl<const R: u32> worker::Host for Host<'_, R> {
-    type Log = ();
+    type Log = dope_test::Told;
 }
 
 impl<'d, const R: u32> desk::Lend<'d, lane::Pool<R>> for Host<'d, R> {
@@ -50,8 +50,6 @@ impl<const R: u32> Host<'_, R> {
         desk.group(0).expect("group").aim(desk, &[peer(100)], None);
     }
 }
-
-pub(super) type Sent<'d, M> = Result<(), io::Stall<<M as io::Io<'d>>::Brand>>;
 
 pub(super) type Log<'d> = Host<'d, 2>;
 
@@ -79,10 +77,10 @@ impl<'d, T: turn::Mail> post::Courier<'d> for Common<T> {
         _: &mut Self::Work,
         host: &mut Self::Host,
         packet: &mut post::Packet<'_, 'd>,
-        mail: &mut M,
+        wire: &mut post::Wire<'d, M>,
     ) -> Option<post::Way> {
         self.body
-            .read(&mut host.seen, packet, mail)
+            .read(&mut host.seen, packet, &mut wire.out)
             .map(|flow| post::Way {
                 to: packet.from,
                 flow,
@@ -93,16 +91,18 @@ impl<'d, T: turn::Mail> post::Courier<'d> for Common<T> {
         &mut self,
         _: &mut Self::Work,
         host: &mut Self::Host,
-        mail: &mut M,
-    ) -> Sent<'d, M> {
+        wire: &mut post::Wire<'d, M>,
+    ) -> Result<(), io::Step> {
         self.due = if T::REST == timer::Span::NEVER {
             timer::Due::NONE
         } else {
-            mail.now().after(T::REST)
+            wire.pass.now.after(T::REST)
         };
-        let result = self.body.write(host, mail);
+        let result = self.body.write(host, &mut wire.out);
+        let step = T::STEPS.get(host.turns).copied();
         host.turns += 1;
-        result
+        use dope::queue::Full;
+        result.map_err(|Full| step.unwrap_or(io::Step::Room))
     }
 
     fn due(&self, _: &Self::Work) -> timer::Due {

@@ -33,39 +33,41 @@ impl<'d> io::Protocol<'d> for Back {
         Self
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Vec<u8>>>(
+    fn turn<'w, O: io::Out<'w, Vec<u8>>>(
         &mut self,
-        io::Turn { hold, mut io, .. }: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, Self::Error> {
+        io::Turn { hold, io: wire, .. }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, Self::Error> {
         loop {
             if hold.left == 0 {
-                let (mut input, mut space) = io.split(());
-                let Some(size) = input.bytes().first_chunk() else {
-                    return Ok(io.read());
+                let Some(size) = wire.input.bytes().first_chunk() else {
+                    return Ok(io::Step::Read.into());
                 };
                 let size = u32::from_be_bytes(*size) as usize;
-                if let Err(stall) = space.put(&vec![b'l'; hold.lead]) {
-                    return Ok(io.again(stall));
+                if wire.out.space().put(&vec![b'l'; hold.lead]).is_err() {
+                    return Ok(wire.out.tide().full().into());
                 }
-                assert!(input.take(4).is_some());
+                assert!(wire.input.take(4).is_some());
                 (hold.left, hold.asked) = (size, hold.asked + 1);
                 continue;
             }
-            let count = hold.left.min(io.input().bytes().len());
+            use dope_manifold::io::Text;
+            let count = hold.left.min(wire.input.bytes().len());
             if count == 0 {
-                return Ok(io.read());
+                return Ok(io::Step::Read.into());
             }
             let sent = if hold.copy {
-                let bytes = io.input().bytes()[..count].to_vec();
-                io.pour((), &bytes).inspect(|&count| {
-                    assert!(io.input().take(count).is_some());
-                })
+                let bytes = wire.input.bytes()[..count].to_vec();
+                let mut count = 0;
+                let sent = wire.out.send(Text::Bytes(&bytes, &mut count));
+                assert!(wire.input.take(count).is_some());
+                hold.left -= count;
+                sent
             } else {
-                io.echo((), hold.left)
+                let text = Text::Came(&mut wire.input, &mut hold.left);
+                wire.out.send(text)
             };
-            match sent {
-                Ok(count) => hold.left -= count,
-                Err(stall) => return Ok(io.again(stall)),
+            if let Err(step) = sent {
+                return Ok(step.into());
             }
         }
     }
@@ -101,7 +103,6 @@ fn talk(suite: rustls::SupportedCipherSuite, lead: usize, copy: bool) -> Vec<usi
     let mut rest = Vec::new();
     for _ in 0..200 {
         use crate::peer::{read, send};
-        use dope_manifold::io::Step;
         if !conn.is_handshaking() && !asked {
             conn.writer().write_all(&asks).expect("write");
             asked = true;
@@ -110,7 +111,7 @@ fn talk(suite: rustls::SupportedCipherSuite, lead: usize, copy: bool) -> Vec<usi
         let count = rest.len().min(30_000 - row.wire.input.left().len());
         row.wire.input.land(&rest[..count]);
         rest.drain(..count);
-        assert_ne!(row.step(&mut host), Step::Close);
+        assert_ne!(row.step(&mut host), io::Step::Close);
         let sent = row.wire.output.send(usize::MAX);
         if asked {
             use crate::peer::sizes;

@@ -29,21 +29,21 @@ impl<'d> dope_tls::Secure<'d, dope_tls::Server<'d>> for Files {
 }
 
 impl Files {
-    fn run<'d, I: io::Io<'d, Peer = (), Load = Vec<u8>>>(
+    fn run<'w, O: io::Out<'w, Vec<u8>>>(
         plan: &mut Plan,
-        wire: &mut I,
-    ) -> Result<(), io::Stall<I::Brand>> {
-        wire.spend()?;
-        let ended = wire.is_ended();
-        let mut input = wire.input();
-        let count = input.bytes().len();
-        input.take(count);
+        wire: &mut io::Io<'w, '_, O>,
+    ) -> Result<(), io::Step> {
+        wire.units.spend().or(Err(io::Step::Spent))?;
+        let count = wire.input.bytes().len();
+        wire.input.take(count);
         if plan.fin == Some(plan.runs.len()) {
-            wire.fin();
+            wire.out.fin();
         }
-        plan.runs.push((count, ended));
+        plan.runs.push((count, wire.seen.ended));
         if plan.head != 0 {
-            wire.space().put(&vec![b'h'; plan.head])?;
+            if wire.out.space().put(&vec![b'h'; plan.head]).is_err() {
+                return Err(wire.out.tide().full());
+            }
             plan.head = 0;
         }
         let next = 1 - plan.last;
@@ -53,7 +53,9 @@ impl Files {
             };
             plan.last = at;
             while !rest.as_ref().is_empty() {
-                let (head, _) = wire.frame::<HEAD>((), rest, PLAIN)?;
+                let Ok((head, _)) = wire.out.frame::<HEAD>(rest, PLAIN) else {
+                    return Err(wire.out.tide().full());
+                };
                 *head = [b'0' + at as u8; HEAD];
             }
             plan.left[at] = None;
@@ -77,14 +79,12 @@ impl<'d> io::Protocol<'d> for Files {
         Self
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Vec<u8>>>(
+    fn turn<'w, O: io::Out<'w, Vec<u8>>>(
         &mut self,
-        io::Turn { hold, mut io, .. }: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, Self::Error> {
-        Ok(match Self::run(hold, &mut io) {
-            Ok(()) => io.read(),
-            Err(stall) => io.again(stall),
-        })
+        io::Turn { hold, io: wire, .. }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, Self::Error> {
+        let said = Self::run(hold, wire);
+        Ok(said.err().unwrap_or(io::Step::Read).into())
     }
 }
 
@@ -157,7 +157,8 @@ impl<'d> Side<'d> {
 
     fn turn(&mut self) -> Said {
         use std::io::Read as _;
-        let step = self.row.run(&mut self.host).ok().map(|said| said.step());
+        let step = self.row.run(&mut self.host).ok();
+        let step = step.map(|said| said.pause.step);
         let bytes = self.row.wire.output.send(usize::MAX);
         let mut rest = &bytes[..];
         let (mut records, mut texts) = (Vec::new(), Vec::new());
@@ -195,8 +196,8 @@ impl<'d> Side<'d> {
 }
 
 const FULL: usize = 16_406;
-const ROOM: Option<io::Step> = Some(io::Step::Again(io::Why::Room));
-const SPENT: Option<io::Step> = Some(io::Step::Again(io::Why::Spent));
+const ROOM: Option<io::Step> = Some(io::Step::Room);
+const SPENT: Option<io::Step> = Some(io::Step::Spent);
 const READ: Option<io::Step> = Some(io::Step::Read);
 
 /// with one record left on the key, the KeyUpdate comes before the next text
@@ -211,7 +212,7 @@ fn renewal() {
             &[(b'h', PLAIN), (b'0', 10)][..],
             READ,
         ),
-        (2, &[FULL, 27], &[(b'h', PLAIN)], SPENT),
+        (2, &[FULL], &[(b'h', PLAIN)], SPENT),
     ] {
         let mut side = Side::new(&bell, &line, true, 15);
         side.write(b"ask");
@@ -221,11 +222,16 @@ fn renewal() {
         assert_eq!((&said.records[..], &said.texts[..]), (records, texts));
         assert_eq!(said.step, step);
     }
-    let mut side = Side::new(&bell, &line, false, 14);
+    let mut side = Side::new(&bell, &line, false, 15);
     side.write(b"ask");
     side.land();
     let said = side.go([16_312, 0]);
-    assert_eq!((said.records, said.step), (vec![FULL + 7], None), "no key");
+    let step = Some(io::Step::Close);
+    assert_eq!(
+        (said.records, said.step),
+        (vec![FULL + 7, 31], step),
+        "no key"
+    );
 }
 
 /// what follows a full window of text, still encrypted
@@ -289,7 +295,8 @@ fn unopened() {
         assert_eq!((said.step, &side.row.plan.runs[..]), (step, runs));
         if last != 0 {
             side.row.wire.input.land(late);
-            assert_eq!(side.turn().records, [27], "{behind:?}");
+            assert_eq!(side.turn().records, [], "{behind:?}");
+            assert_eq!(side.go([1, 0]).records, [27, 32], "{behind:?}");
         }
     }
 }
@@ -297,7 +304,7 @@ fn unopened() {
 /// space left after a full record: a one-byte frame needs ten, and no record is empty
 #[test]
 fn least() {
-    const MARGIN: usize = 60;
+    const MARGIN: usize = 94;
     let bell = wake::Bell::new().expect("bell");
     let line = dope_tls::Line::new();
     for (more, runs) in (0..=10).zip([1].into_iter().chain([2; 10])) {
@@ -334,7 +341,7 @@ fn fin() {
     side.row.plan.fin = Some(0);
     let full = side.row.wire.output.bytes.len() as u32;
     side.row.wire.output.end = full;
-    let said = side.row.run(&mut side.host).expect("turn").step();
+    let said = side.row.run(&mut side.host).expect("turn").pause.step;
     assert_eq!((Some(said), side.row.wire.output.end), (ROOM, full));
     side.row.wire.output.end = 0;
     let said = side.go([16_376, 0]);

@@ -15,7 +15,7 @@ pub(in crate::endpoint) struct Next {
 pub(in crate::endpoint) fn visit<'d, A: app::App<'d>, I: post::Post<'d>, const N: usize>(
     seat: &mut link::Seat<'_, 'd, A, I, N>,
 ) -> Result<Next, fault::Fault<A::Error>> {
-    let now = seat.core.io.now();
+    let now = seat.core.wire.pass.now;
     let state = &mut seat.core.own.net;
     state.draft.left = state.road.burst();
     let is_odd = seat.core.open.keys.is_past()
@@ -105,8 +105,8 @@ fn first<'d, A: app::App<'d>, I: post::Post<'d>, const N: usize>(
     seat: &mut link::Seat<'_, 'd, A, I, N>,
 ) -> Result<Option<net::Block>, codec::Code> {
     let core = &mut seat.core;
-    core.own.net.packets.rekey(&mut core.open.keys, core.io);
-    let mut stop = caught(core.own.net.shake(core.io))?;
+    core.own.net.packets.rekey(&mut core.open.keys, core.wire);
+    let mut stop = caught(core.own.net.shake(core.wire))?;
     if stop.is_none() {
         let mut out = core.out();
         if out.net.draft.open.is_none() {
@@ -156,7 +156,7 @@ fn stuck<'d, A: app::App<'d>, I: post::Post<'d>, const N: usize>(
     let mut left = seat.core.own.stuck;
     while let Some(at) = Bits(left).after(seat.core.own.next) {
         use crate::{endpoint::link::turn::again, packet::PIECE};
-        if seat.core.io.spend().is_err() {
+        if seat.core.wire.units.spend().is_err() {
             return Ok(Some(net::Block::Enough));
         }
         let ready = seat.core.out().ready(PIECE);
@@ -195,10 +195,10 @@ fn turns<'d, A: app::App<'d>, I: post::Post<'d>, const N: usize>(
 ) -> Result<(Option<net::Block>, bool), fault::Fault<A::Error>> {
     let mut stop = None;
     let mut more = false;
-    let mut round = seat.streams.round(seat.core.io.now());
+    let mut round = seat.streams.round(seat.core.wire.pass.now);
     while let Some(place) = seat.streams.next(&mut round) {
         use crate::endpoint::link::{
-            lane::Source,
+            piece::Source,
             turn::{done, turn},
         };
         let at = place.at;
@@ -244,7 +244,7 @@ fn call<'d, A: app::App<'d>, I: post::Post<'d>, const N: usize>(
         own,
         all,
         host,
-        io,
+        wire,
         ..
     } = &mut seat.core;
     let mut view = Conn::<A, I> {
@@ -252,7 +252,8 @@ fn call<'d, A: app::App<'d>, I: post::Post<'d>, const N: usize>(
             net: &mut own.net,
             keys: &mut open.keys,
             all,
-            io: &mut **io,
+            now: wire.pass.now,
+            mail: &mut wire.out,
         },
         side: own.hold.side,
         wake: seat.wake,
@@ -275,9 +276,9 @@ fn call<'d, A: app::App<'d>, I: post::Post<'d>, const N: usize>(
 pub(in crate::endpoint) fn shakes<'d, A: app::App<'d>, I: post::Post<'d>, const N: usize>(
     hands: &mut link::Hands<'_, 'd, A, I, N>,
 ) -> Result<Next, codec::Code> {
-    let now = hands.io.now();
+    let now = hands.wire.pass.now;
     let state = &mut hands.link.own.net;
-    let stop = caught(state.shake(hands.io))?;
+    let stop = caught(state.shake(hands.wire))?;
     let mut clock = None;
     if let Some(net::Block::Clock(at)) = stop {
         clock = Some(at);
@@ -305,7 +306,7 @@ pub(in crate::endpoint) fn last<'d, A: app::App<'d>, I: post::Post<'d>, const N:
         link: peer,
         all,
         host,
-        io,
+        wire,
     } = hands;
     let state = &mut peer.own.net;
     let mut dry = false;
@@ -320,11 +321,12 @@ pub(in crate::endpoint) fn last<'d, A: app::App<'d>, I: post::Post<'d>, const N:
                         net: state,
                         keys,
                         all,
-                        io,
+                        now: wire.pass.now,
+                        mail: &mut wire.out,
                     };
                     out.tell(how)
                 } else {
-                    state.tell(how, io)
+                    state.tell(how, &mut wire.out)
                 };
                 dry = matches!(result, Err(net::Stop::Block(net::Block::Page)));
             }
@@ -334,12 +336,12 @@ pub(in crate::endpoint) fn last<'d, A: app::App<'d>, I: post::Post<'d>, const N:
     }
     if let Some(app) = peer.stage.left() {
         use crate::endpoint::link::gone::all;
-        if all(app, (&mut peer.own, &peer.table), host, streams, io) {
+        if all(app, (&mut peer.own, &peer.table), host, streams, &wire.pass) {
             due = streams.due();
         } else {
             peer.stage.done();
             use dope::timer::Span;
-            due = due.or(io.now().after(Span::ZERO));
+            due = due.or(wire.pass.now.after(Span::ZERO));
         }
     }
     Next {

@@ -32,15 +32,12 @@ pub trait Sealed: Sized {
     where
         K: conn::Kind<'d, Intake = Self>;
 
-    /// the fast path of a turn; on `Dry` nothing has happened
-    fn calm<'d, K, N: worker::Nat>(
+    /// the short way of a turn; on `Dry` nothing has happened
+    fn calm<'d, K, N: worker::Nat, Y: pick::Why<'d, N, K::Protocol>>(
         _: &mut conn::Conns<'d, K, N>,
         _: u32,
-        _: pick::Why<'d, N, K::Protocol>,
-        _: (
-            &io::Shared<'d>,
-            &mut <K::Protocol as io::Protocol<'d>>::Host,
-        ),
+        _: Y,
+        _: (&io::Pass<'d>, &mut <K::Protocol as io::Protocol<'d>>::Host),
         _: queue::Slots<'_, 'd, queue::Two>,
     ) -> Result<(), outcome::Dry>
     where

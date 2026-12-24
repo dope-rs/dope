@@ -1,4 +1,5 @@
 use crate::common;
+use dope::queue;
 use dope_manifold::{conn, io};
 use dope_sys::ring;
 use dope_test::play;
@@ -87,7 +88,7 @@ pub(super) struct Book<L> {
     pub(super) load: L,
     reply: Reply,
     seen: Vec<u8>,
-    ends: Vec<io::Cause<io::Why>>,
+    ends: Vec<io::Cause<queue::Full>>,
 }
 
 pub(super) struct File<L, const BOTH: bool> {
@@ -100,7 +101,7 @@ impl<'d, L: Load + 'd, const BOTH: bool> io::Protocol<'d> for File<L, BOTH> {
     type Host = common::Host<Book<L>>;
     type Hold = ();
     type Work = ();
-    type Error = io::Why;
+    type Error = queue::Full;
     type Load = L;
     const RX: usize = 16;
     const TX: usize = SIZE;
@@ -115,68 +116,67 @@ impl<'d, L: Load + 'd, const BOTH: bool> io::Protocol<'d> for File<L, BOTH> {
         }
     }
 
-    fn end(self, host: &mut Self::Host, cause: io::Cause<io::Why>) {
+    fn end(self, host: &mut Self::Host, cause: io::Cause<queue::Full>) {
         host.0.ends.push(cause);
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = L>>(
+    fn turn<'w, O: io::Out<'w, L>>(
         &mut self,
-        io::Turn {
-            io: mut wire, host, ..
-        }: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, io::Why> {
+        io::Turn { io: wire, host, .. }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, queue::Full> {
+        use dope_manifold::io::{Step, Text};
         use o3::data::bytes::Rest;
         let book = &mut host.0;
         let load = &book.load;
         if book.reply == Reply::Read {
-            if wire.is_ended() {
-                wire.fin();
+            if wire.seen.ended {
+                wire.out.fin();
             }
-            return Ok(wire.read());
+            return Ok(Step::Read.into());
         }
         if self.sent {
-            if book.reply == Reply::File && wire.is_ended() {
-                return Ok(wire.close());
+            if book.reply == Reply::File && wire.seen.ended {
+                return Ok(Step::Close.into());
             }
-            let mut input = wire.input();
+            let input = &mut wire.input;
             book.seen
                 .extend_from_slice(input.take(input.bytes().len()).expect("input"));
             if book.reply == Reply::After {
-                assert_eq!(wire.space().left(), SIZE);
-                let busy = wire.carry((), &mut load.same().into());
-                assert_eq!(busy.map_err(|s| s.why()), Err(io::Why::Room));
-                wire.space().put(b"after").map_err(|s| s.why())?;
-                return Ok(wire.wait());
+                assert_eq!(wire.out.space().spare(), SIZE);
+                let busy = wire.out.send(Text::Load(&mut load.same().into()));
+                assert_eq!(busy, Err(Step::Room));
+                wire.out.space().put(b"after")?;
+                return Ok(Step::Wait.into());
             }
-            assert_eq!(wire.space().left(), 0);
-            let put = wire.space().put(b"x");
-            let carry = wire.carry((), &mut load.same().into());
-            assert_eq!(put.map_err(|s| s.why()), Err(io::Why::Never));
-            assert_eq!(carry.map_err(|s| s.why()), Err(io::Why::Never));
-            wire.fin();
-            return Ok(if wire.is_ended() {
-                wire.close()
+            assert_eq!(wire.out.space().spare(), 0);
+            assert_eq!(wire.out.space().put(b"x"), Err(queue::Full));
+            assert_eq!(wire.out.tide().full(), Step::Stuck);
+            let sent = wire.out.send(Text::Load(&mut load.same().into()));
+            assert_eq!(sent, Err(Step::Stuck));
+            wire.out.fin();
+            return Ok(if wire.seen.ended {
+                Step::Close.into()
             } else if book.seen.len() == 2 {
-                wire.rest()
+                Step::Rest.into()
             } else {
-                wire.read()
+                Step::Read.into()
             });
         }
         if matches!(book.reply, Reply::Fin | Reply::Empty) {
             if book.reply == Reply::Fin {
-                wire.space().put(&HEAD).map_err(|s| s.why())?;
+                wire.out.space().put(&HEAD)?;
             }
-            wire.fin();
-            wire.fin();
+            wire.out.fin();
+            wire.out.fin();
             self.sent = true;
-            return Ok(wire.read());
+            return Ok(Step::Read.into());
         }
         let len = load.as_ref().len();
         if self.offset == 0 && book.reply != Reply::Frames {
             let mut rest = Rest::from(load.same());
             rest.take(len);
-            wire.carry((), &mut rest).map_err(|s| s.why())?;
-            wire.space().put(&HEAD).map_err(|s| s.why())?;
+            assert_eq!(wire.out.send(Text::Load(&mut rest)), Ok(()));
+            wire.out.space().put(&HEAD)?;
         }
         let twice = book.reply == Reply::Twice;
         let end = if twice { 2 * len - 7 } else { len };
@@ -188,21 +188,21 @@ impl<'d, L: Load + 'd, const BOTH: bool> io::Protocol<'d> for File<L, BOTH> {
             };
             let mut rest = Rest::from(load.same());
             rest.take(at);
-            let said = wire.carry((), &mut rest);
+            let said = wire.out.send(Text::Load(&mut rest));
             self.offset += len - at - rest.as_ref().len();
-            if let Err(stall) = said {
-                assert_eq!(stall.why(), io::Why::Room);
-                return Ok(wire.again(stall));
+            if let Err(step) = said {
+                assert_eq!(step, Step::Room);
+                return Ok(step.into());
             }
             assert_eq!(rest.as_ref().len(), 0);
             if twice && self.offset == len {
-                assert_eq!(wire.space().left(), 0);
-                let put = wire.space().put(b"x");
-                assert_eq!(put.map_err(|s| s.why()), Err(io::Why::Room));
+                assert_eq!(wire.out.space().spare(), 0);
+                assert_eq!(wire.out.space().put(b"x"), Err(queue::Full));
+                assert_eq!(wire.out.tide().full(), Step::Room);
             }
         }
         self.sent = true;
-        Ok(wire.read())
+        Ok(Step::Read.into())
     }
 }
 

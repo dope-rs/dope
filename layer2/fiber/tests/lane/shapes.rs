@@ -1,6 +1,7 @@
 use crate::lane;
+use dope::queue;
 use dope_fiber::ask;
-use dope_manifold::{desk, io};
+use dope_manifold::desk;
 
 fn text(bytes: &[u8]) -> &str {
     use std::str::from_utf8;
@@ -106,13 +107,9 @@ impl<U: desk::Pool<Reply = u8, Fault = desk::Miss>> ask::Shape<U> for Lines {
 pub struct Noted(pub &'static str);
 
 impl ask::Note<lane::Bad> for Noted {
-    fn note(
-        &self,
-        from: usize,
-        sheet: &mut io::Space<'_, io::Apart>,
-    ) -> Result<Option<usize>, lane::Bad> {
+    fn note(&self, from: usize, sheet: &mut queue::Space<'_>) -> Result<Option<usize>, lane::Bad> {
         let rest = &self.0.as_bytes()[from..];
-        let count = sheet.left().min(rest.len());
+        let count = sheet.spare().min(rest.len());
         sheet.put(&rest[..count]).map_err(|_| lane::Bad::Note)?;
         Ok((count != rest.len()).then_some(from + count))
     }

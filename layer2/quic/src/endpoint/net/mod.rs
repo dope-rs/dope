@@ -82,9 +82,9 @@ impl<'d> Draft<'d> {
         }
     }
 
-    fn datagram<B>(&mut self, size: usize) -> Option<io::Space<'_, B>> {
+    fn datagram(&mut self, size: usize) -> Option<queue::Space<'_>> {
         let room = self.open.as_mut()?.datagram(size)?;
-        Some(io::Space::new(room, &mut self.wrote))
+        Some(queue::Space::new(room, &mut self.wrote))
     }
 
     /// takes back `count` bytes written into the packet
@@ -247,8 +247,8 @@ impl<'d, P: app::Path> Net<'d, P> {
         self.packets.due(&self.road.pace, self.crypto.sure)
     }
 
-    pub(super) fn expire<I: post::Post<'d>>(&mut self, io: &mut I) {
-        let now = io.now();
+    pub(super) fn expire<I: post::Post<'d>>(&mut self, wire: &mut post::Wire<'d, I>) {
+        let now = wire.pass.now;
         let is_late = |due: Option<u64>| due.is_some_and(|at| at <= now.ns());
         if is_late(self.crypto.due(&self.road.pace))
             && let Some(hand) = &mut self.crypto.hand
@@ -260,7 +260,7 @@ impl<'d, P: app::Path> Net<'d, P> {
         let due = self.due();
         if is_late(self.road.due()) {
             let moved = self.road.back();
-            self.moved(moved, io);
+            self.moved(moved, &mut wire.out);
         }
         if !is_late(due) {
             return;
@@ -282,11 +282,11 @@ impl<'d, P: app::Path> Net<'d, P> {
         place: Place<P>,
         to: packet::Id,
         all: &mut shared::Shared<'d>,
-        io: &mut I,
+        wire: &mut post::Wire<'d, I>,
     ) -> Result<(), codec::Code> {
         let asks = [(); 2].map(|()| all.names.random().to_be_bytes());
-        let moved = self.road.follow(place, asks, io.now().ns());
-        self.moved(moved, io);
+        let moved = self.road.follow(place, asks, wire.pass.now.ns());
+        self.moved(moved, &mut wire.out);
         if to != self.ids.used {
             all.names.forget(&self.ids.peer);
             let gone = self.ids.peer.fresh();
@@ -298,24 +298,24 @@ impl<'d, P: app::Path> Net<'d, P> {
         Ok(())
     }
 
-    pub(super) fn moved<I: post::Post<'d>>(&mut self, moved: Move, io: &mut I) {
+    pub(super) fn moved<I: post::Post<'d>>(&mut self, moved: Move, mail: &mut I) {
         match moved {
             Move::Same => return,
             Move::Near => {}
             Move::Far => self.packets.moved(),
         }
         if let Some(open) = self.draft.open.take() {
-            let page = io.keep(open.page);
+            let page = mail.keep(open.page);
             let next = self.packets.next;
             self.packets
                 .put(next, page, open.spot.base, open.spot.frames);
         }
     }
 
-    pub(super) fn clear<I: post::Post<'d>>(&mut self, io: &mut I) {
-        self.packets.clear(io);
+    pub(super) fn clear<I: post::Post<'d>>(&mut self, mail: &mut I) {
+        self.packets.clear(mail);
         if let Some(open) = self.draft.open.take() {
-            io.free(open.page);
+            mail.free(open.page);
         }
         self.draft.owed.clear();
     }
@@ -369,13 +369,16 @@ impl<'d, P: app::Path> Net<'d, P> {
         front.left().min(peer as usize)
     }
 
-    pub(super) fn shake<I: post::Post<'d>>(&mut self, io: &mut I) -> Result<(), Stop> {
+    pub(super) fn shake<I: post::Post<'d>>(
+        &mut self,
+        wire: &mut post::Wire<'d, I>,
+    ) -> Result<(), Stop> {
         let way = self.way();
         let Some(hand) = &mut self.crypto.hand else {
             return Ok(());
         };
         let spaces = &mut hand.spaces;
-        let now = io.now();
+        let now = wire.pass.now;
         loop {
             use crate::path::Width;
             let mut asks = spaces.is_asking();
@@ -389,12 +392,12 @@ impl<'d, P: app::Path> Net<'d, P> {
             if !asks && !spaces.is_owed() {
                 return stop;
             }
-            let mut page = sheet::Sheet::new(&self.road, io)?;
+            let mut page = sheet::Sheet::new(&self.road, &mut wire.out)?;
             let own = self.ids.own.first().into();
             let ids = (self.ids.peer.now(), &own);
             let size = spaces.write(ids, page.bytes(), asks, &mut self.road.pace, now);
             let count = size.as_ref().ok().copied().flatten().unwrap_or(0);
-            page.send(count, (&mut self.road.budget, way), io);
+            page.send(count, (&mut self.road.budget, way), &mut wire.out);
             if size?.is_none() {
                 return Err(Block::Budget.into());
             }
@@ -404,7 +407,7 @@ impl<'d, P: app::Path> Net<'d, P> {
     pub(super) fn tell<I: post::Post<'d>>(
         &mut self,
         (top, code): (bool, codec::Varint),
-        io: &mut I,
+        mail: &mut I,
     ) -> Result<(), Stop> {
         let way = self.way();
         let Some(hand) = &mut self.crypto.hand else {
@@ -415,11 +418,11 @@ impl<'d, P: app::Path> Net<'d, P> {
         } else {
             code.get()
         };
-        let mut page = sheet::Sheet::new(&self.road, io)?;
+        let mut page = sheet::Sheet::new(&self.road, mail)?;
         let own = self.ids.own.first().into();
         let ids = (self.ids.peer.now(), &own);
         let size = hand.spaces.close(ids, code as u16, page.bytes());
-        page.send(size, (&mut self.road.budget, way), io);
+        page.send(size, (&mut self.road.budget, way), mail);
         Ok(())
     }
 }

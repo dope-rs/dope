@@ -10,14 +10,14 @@ pub(super) struct Sheet<'d, B> {
 }
 
 impl<'d, B> Sheet<'d, B> {
-    pub(super) fn new<P: app::Path, I: post::Post<'d, Brand = B>>(
+    pub(super) fn new<P: app::Path, I: post::Post<'d, Turn = B>>(
         road: &net::Road<'_, P>,
-        io: &mut I,
+        mail: &mut I,
     ) -> Result<Self, net::Block> {
         use crate::path::Width;
-        let right = io.right().or(Err(net::Block::Page))?;
-        let Ok(mut page) = io.blank() else {
-            io.back(right);
+        let right = mail.right().or(Err(net::Block::Page))?;
+        let Ok(mut page) = mail.blank() else {
+            mail.back(right);
             return Err(net::Block::Page);
         };
         let head = road.path.head();
@@ -34,20 +34,20 @@ impl<'d, B> Sheet<'d, B> {
         &mut self.page.get_mut()[self.base..self.end]
     }
 
-    pub(super) fn send<I: post::Post<'d, Brand = B>>(
+    pub(super) fn send<I: post::Post<'d, Turn = B>>(
         self,
         size: usize,
         (budget, way): (&mut net::Budget, post::Way),
-        io: &mut I,
+        mail: &mut I,
     ) {
         let mut page = self.page;
         if size == 0 {
-            io.back(self.right);
-            return io.free(page);
+            mail.back(self.right);
+            return mail.free(page);
         }
         budget.spend(size);
         page.mark(0..self.base + size);
-        let held = io.send(self.right, page, way);
-        io.drop(held);
+        let held = mail.send(self.right, page, way);
+        mail.drop(held);
     }
 }

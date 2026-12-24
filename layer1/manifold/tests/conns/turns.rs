@@ -1,5 +1,5 @@
 use crate::{common, own, wrap::layers};
-use dope::wake;
+use dope::{queue, wake};
 use dope_manifold::{io, keep};
 use dope_test::play;
 
@@ -10,7 +10,7 @@ impl<'d> io::Protocol<'d> for Sum {
     type Hold = ();
     type Work = ();
     type Load = &'d [u8];
-    type Error = io::Why;
+    type Error = queue::Full;
     const RX: usize = 256;
     const TX: usize = 256;
     const DUPLEX: bool = false;
@@ -20,23 +20,23 @@ impl<'d> io::Protocol<'d> for Sum {
         Self
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
-        io::Turn { mut io, .. }: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, io::Why> {
-        let (mut input, mut out) = io.split(());
+        io::Turn { io: wire, .. }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, queue::Full> {
+        let (input, mut out) = (&mut wire.input, wire.out.space());
         let Some(end) = input.bytes().iter().position(|&b| b == b'\n') else {
-            return Ok(io.rest());
+            return Ok(io::Step::Rest.into());
         };
         let line = str::from_utf8(&input.bytes()[..end]).expect("line");
         let (a, b) = line.split_once(' ').expect("pair");
         let sum =
             a.parse::<u64>().expect("first number") + b.parse::<u64>().expect("second number");
-        if let Err(stall) = out.put(format!("{sum}\n").as_bytes()) {
-            return Ok(io.again(stall));
+        if out.put(format!("{sum}\n").as_bytes()).is_err() {
+            return Ok(wire.out.tide().full().into());
         }
         input.take(end + 1).expect("line");
-        Ok(io.rest())
+        Ok(io::Step::Rest.into())
     }
 }
 
@@ -76,7 +76,7 @@ impl<'d> io::Protocol<'d> for Echo {
     type Hold = ();
     type Work = ();
     type Load = &'d [u8];
-    type Error = io::Why;
+    type Error = queue::Full;
     const RX: usize = 64;
     const TX: usize = 64;
     const DUPLEX: bool = false;
@@ -86,21 +86,21 @@ impl<'d> io::Protocol<'d> for Echo {
         Self
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
-        io::Turn { mut io, .. }: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, io::Why> {
+        io::Turn { io: wire, .. }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, queue::Full> {
         use o3::data::bytes::write::Scribe;
-        let (mut input, out) = io.split(());
+        let (input, out) = (&mut wire.input, wire.out.space());
         let len = match input.bytes() {
             [len, rest @ ..] if rest.len() > usize::from(*len) => usize::from(*len),
-            _ => return Ok(io.rest()),
+            _ => return Ok(io::Step::Rest.into()),
         };
-        if let Err(stall) = out.fits(len as u32 + 1) {
-            return Ok(io.again(stall));
+        if out.spare() < len + 1 {
+            return Ok(wire.out.tide().full().into());
         }
         let Some([len, key, body @ ..]) = input.take(len + 2) else {
-            return Err(Self::Error::Never);
+            return Err(queue::Full);
         };
         let mut back = out.window();
         back.put([*len]).expect("length");
@@ -108,7 +108,7 @@ impl<'d> io::Protocol<'d> for Echo {
             back.put([*b ^ *key]).expect("payload");
         }
         back.keep();
-        Ok(io.rest())
+        Ok(io::Step::Rest.into())
     }
 }
 
@@ -139,7 +139,7 @@ impl<'d> io::Protocol<'d> for Put {
     type Hold = ();
     type Work = keep::Plain<(Option<usize>, u64)>;
     type Load = &'d [u8];
-    type Error = io::Why;
+    type Error = queue::Full;
     const RX: usize = 16;
     const TX: usize = 32;
     const DUPLEX: bool = false;
@@ -149,15 +149,15 @@ impl<'d> io::Protocol<'d> for Put {
         Self
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
-        io::Turn { mut io, work, .. }: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, io::Why> {
+        io::Turn { io: wire, work, .. }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, queue::Full> {
         let (left, sum) = &mut work.keep().0;
-        let mut input = io.input();
+        let input = &mut wire.input;
         if left.is_none() {
             let Some(end) = input.bytes().iter().position(|&b| b == b'\n') else {
-                return Ok(io.rest());
+                return Ok(io::Step::Rest.into());
             };
             let head = input.take(end + 1).expect("head");
             let digits = str::from_utf8(&head[..end]).expect("digits");
@@ -170,11 +170,11 @@ impl<'d> io::Protocol<'d> for Put {
         }
         *left -= n;
         if *left > 0 {
-            return Ok(io.read());
+            return Ok(io::Step::Read.into());
         }
-        match io.space().put(format!("{sum}\n").as_bytes()) {
-            Ok(()) => Ok(io.rest()),
-            Err(stall) => Ok(io.again(stall)),
+        match wire.out.space().put(format!("{sum}\n").as_bytes()) {
+            Ok(()) => Ok(io::Step::Rest.into()),
+            Err(queue::Full) => Ok(wire.out.tide().full().into()),
         }
     }
 }
@@ -197,7 +197,7 @@ impl<'d> io::Protocol<'d> for Hello {
     type Hold = ();
     type Work = (keep::Plain<keep::Message>, ());
     type Load = &'d [u8];
-    type Error = io::Why;
+    type Error = queue::Full;
     const RX: usize = layers::Tls::<Sum>::RX;
     const TX: usize = layers::Tls::<Sum>::TX;
     const DUPLEX: bool = false;
@@ -207,15 +207,15 @@ impl<'d> io::Protocol<'d> for Hello {
         Self(None)
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
         io::Turn {
-            io: mut link,
+            io: link,
             hold,
             host,
             work,
-        }: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, io::Why> {
+        }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, queue::Full> {
         use crate::common::FROM;
         if let Some(tls) = &mut self.0 {
             return tls.turn(io::Turn {
@@ -225,10 +225,10 @@ impl<'d> io::Protocol<'d> for Hello {
                 work,
             });
         }
-        assert_eq!(link.input().take(1).expect("hello"), b"C");
-        link.space().put(b"S").map_err(|s| s.why())?;
+        assert_eq!(link.input.take(1).expect("hello"), b"C");
+        link.out.space().put(b"S")?;
         self.0 = Some(layers::Tls::open(host, hold, FROM));
-        Ok(link.rest())
+        Ok(io::Step::Rest.into())
     }
 }
 
@@ -257,7 +257,7 @@ impl<'d> io::Protocol<'d> for Tell {
     type Hold = ();
     type Work = ();
     type Load = &'d [u8];
-    type Error = io::Why;
+    type Error = queue::Full;
     const RX: usize = 16;
     const TX: usize = 16;
     const DUPLEX: bool = true;
@@ -267,21 +267,24 @@ impl<'d> io::Protocol<'d> for Tell {
         Self
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
-        io::Turn { host, mut io, .. }: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, io::Why> {
-        use dope_manifold::io::Stall;
+        io::Turn { host, io: wire, .. }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, queue::Full> {
         let (first, seen) = &mut host.0;
-        let Some(&mut [byte]) = io.input().take(1) else {
-            first.get_or_insert(io.wake());
-            return Ok(if io.is_ended() { io.close() } else { io.rest() });
+        let Some(&mut [byte]) = wire.input.take(1) else {
+            first.get_or_insert(wire.seen.wake());
+            return Ok(if wire.seen.ended {
+                io::Step::Close.into()
+            } else {
+                io::Step::Rest.into()
+            });
         };
         seen.push(byte);
         if byte.is_ascii_uppercase() {
-            io.space().put(&[byte]).map_err(|s| s.why())?;
+            wire.out.space().put(&[byte])?;
         }
-        Ok(io.again(Stall::new(Self::Error::Spent)))
+        Ok(io::Step::Spent.into())
     }
 }
 

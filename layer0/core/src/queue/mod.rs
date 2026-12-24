@@ -6,7 +6,9 @@ pub use sealed::{
     basin::{Basin, Came, Next, Pick, Picked, Window},
     cargo::{Cargo, Haul},
     groups::{Group, Packets},
-    pages::{Half, Inbox, Input, Packet, Page, Pages, Pool, Recv, Room, Send, Space, Step, Torn},
+    pages::{
+        Full, Half, Inbox, Input, Packet, Page, Pages, Pool, Recv, Room, Send, Space, Step, Torn,
+    },
     ring::{Batch, Files, Handed, Ring, Slot, Start},
     rows::{Accept, Connect, Lane, Lease, Loan, Loans, Peer, Poll, Shut},
     slots::{Event, Flight, Opened, Receipt, Slots},

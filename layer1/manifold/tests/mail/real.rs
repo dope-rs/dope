@@ -1,5 +1,5 @@
 use crate::{common, turn};
-use dope::{timer, wake};
+use dope::{queue, timer, wake};
 use dope_manifold::{chore, post, worker};
 use dope_sys::socket::addr;
 use dope_test::play;
@@ -145,7 +145,7 @@ impl turn::Mail for Flows {
         &self,
         _: &mut common::Log,
         mail: &mut M,
-    ) -> common::Sent<'d, M> {
+    ) -> Result<(), queue::Full> {
         let to = self.0;
         for flow in [1, 2, 1, 2, 1] {
             let mut page = mail.blank()?;

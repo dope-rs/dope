@@ -23,7 +23,10 @@ pub use net::Net;
 pub use script::Script;
 pub use sealed::engine::Engine;
 pub use slot::Slot;
-pub use wire::{Wire, lent::Lent};
+pub use wire::{
+    Wire,
+    lent::{Lent, Pen},
+};
 
 thread_local! {
     static NEXT: cell::Cell<Option<Net>> = const { cell::Cell::new(None) };

@@ -1,6 +1,6 @@
 use crate::kernel;
 use o3::proof::range;
-use std::{cell, marker};
+use std::{cell, error, fmt, marker};
 
 mod timespec;
 
@@ -53,6 +53,19 @@ pub enum Watchdog {
     Create(kernel::Error),
     Arm(kernel::Error),
 }
+
+impl fmt::Display for Watchdog {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Range { .. } => f.write_str("the period is longer than a timer can wait"),
+            Self::Platform { .. } => f.write_str("this system has no timer that ends a process"),
+            Self::Create(cause) => write!(f, "cannot create the timer: {cause}"),
+            Self::Arm(cause) => write!(f, "cannot start the timer: {cause}"),
+        }
+    }
+}
+
+impl error::Error for Watchdog {}
 
 const _: () = {
     use std::mem::needs_drop;

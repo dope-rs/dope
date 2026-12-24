@@ -1,16 +1,26 @@
 use crate::wire;
 use dope::timer;
-use rustls::{crypto, pki_types};
-use std::{path, sync};
+use rustls::{client, crypto, pki_types};
+use std::{marker, path, sync};
 
-/// TLS settings for outgoing connections to one peer
-#[derive(Clone)]
-pub struct Client {
+/// TLS settings for outgoing connections to one peer; `R` makes the records
+pub struct Client<R = crate::Library<client::UnbufferedClientConnection>> {
     pub(crate) config: sync::Arc<rustls::ClientConfig>,
     pub(crate) name: pki_types::ServerName<'static>,
     /// time limit for the handshake
     pub limit: timer::Span,
     pub(crate) ask: Option<wire::ask::Ask>,
+    layer: marker::PhantomData<fn() -> R>,
+}
+
+impl<R> Clone for Client<R> {
+    fn clone(&self) -> Self {
+        Self {
+            config: self.config.clone(),
+            name: self.name.clone(),
+            ..*self
+        }
+    }
 }
 
 impl Client {
@@ -45,16 +55,40 @@ impl Client {
         config.alpn_protocols = offers(alpn);
         Ok(config)
     }
+}
 
+impl Client {
+    /// records by rustls, which keeps the secrets
     pub fn new(mut config: rustls::ClientConfig, name: pki_types::ServerName<'_>) -> Self {
         use crate::side::LIMIT;
         config.enable_early_data = false;
-        config.enable_secret_extraction = true;
         Self {
             config: config.into(),
             name: name.to_owned(),
             limit: LIMIT,
             ask: None,
+            layer: marker::PhantomData,
+        }
+    }
+}
+
+impl<R> Client<R> {
+    /// records by `R`, to which rustls hands the secrets of the connection
+    pub fn over(mut config: rustls::ClientConfig, name: pki_types::ServerName<'_>) -> Self {
+        config.enable_secret_extraction = true;
+        let Client {
+            config,
+            name,
+            limit,
+            ask,
+            ..
+        } = Client::new(config, name);
+        Self {
+            config,
+            name,
+            limit,
+            ask,
+            layer: marker::PhantomData,
         }
     }
 

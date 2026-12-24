@@ -1,24 +1,53 @@
 use dope_manifold::log;
-use rustls::crypto;
-use std::{rc, sync};
+use rustls::{crypto, server};
+use std::{marker, rc, sync};
 
 pub(crate) mod certs;
 pub(crate) mod door;
 pub(crate) mod line;
 
-/// TLS settings for incoming connections, and the queue for their handshakes
-#[derive(Clone)]
-pub struct Server<'d> {
+/// TLS settings for incoming connections, and the queue for their handshakes; `R` makes the records
+pub struct Server<'d, R = crate::Library<server::UnbufferedServerConnection>> {
     pub(crate) door: rc::Rc<crate::Door>,
     pub(crate) line: &'d crate::Line<'d>,
+    layer: marker::PhantomData<fn() -> R>,
+}
+
+impl<R> Clone for Server<'_, R> {
+    fn clone(&self) -> Self {
+        Self {
+            door: self.door.clone(),
+            ..*self
+        }
+    }
+}
+
+impl<'d, R> Server<'d, R> {
+    /// records by `R`, to which rustls hands the secrets of the connection
+    pub fn over(door: impl Into<crate::Door>, line: &'d crate::Line<'d>) -> Self {
+        let mut door = door.into();
+        door.tells();
+        let Server { door, line, .. } = Server::new(door, line);
+        Self {
+            door,
+            line,
+            layer: marker::PhantomData,
+        }
+    }
 }
 
 impl<'d> Server<'d> {
+    /// records by rustls, which keeps the secrets
     pub fn new(door: impl Into<crate::Door>, line: &'d crate::Line<'d>) -> Self {
-        let door = rc::Rc::new(door.into());
-        Self { door, line }
+        Self {
+            door: rc::Rc::new(door.into()),
+            line,
+            layer: marker::PhantomData,
+        }
     }
+}
 
+impl Server<'_> {
     pub fn provider() -> crypto::CryptoProvider {
         use crate::crypto::packet::provide;
         use rustls::{NamedGroup, crypto::aws_lc_rs::default_provider};
@@ -45,11 +74,11 @@ impl<'d> Server<'d> {
         let own = Self::provider();
         let mut all = own.clone();
         all.kx_groups = ALL_KX_GROUPS.to_vec();
-        let last = Self::with(all, certs.clone(), alpn, ca.clone())?;
-        Ok(crate::Door::new(Self::with(own, certs, alpn, ca)?, last))
+        let last = Self::build(all, certs.clone(), alpn, ca.clone())?;
+        Ok(crate::Door::new(Self::build(own, certs, alpn, ca)?, last))
     }
 
-    fn with<L: log::Log>(
+    fn build<L: log::Log>(
         provider: crypto::CryptoProvider,
         certs: sync::Arc<certs::Own<L>>,
         alpn: &[&[u8]],

@@ -1,8 +1,6 @@
 use crate::{ask, file};
-use dope_manifold::{
-    desk::{self, disk},
-    io,
-};
+use dope::queue;
+use dope_manifold::desk::{self, disk};
 use std::marker;
 
 /// a question whose bytes come from `K` slices
@@ -15,9 +13,9 @@ impl<'n, T, P, const K: usize> Pieces<'n, T, P, K> {
 }
 
 impl<T, P, E: From<desk::Miss>, const K: usize> ask::Note<E> for Pieces<'_, T, P, K> {
-    fn note(&self, _: usize, sheet: &mut io::Space<'_, io::Apart>) -> Result<Option<usize>, E> {
+    fn note(&self, _: usize, sheet: &mut queue::Space<'_>) -> Result<Option<usize>, E> {
         for bytes in self.0 {
-            sheet.put(bytes).map_err(|_stall| desk::Miss::Long)?;
+            sheet.put(bytes).map_err(|_full| desk::Miss::Long)?;
         }
         Ok(None)
     }

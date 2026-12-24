@@ -1,5 +1,5 @@
 use crate::{ask, sealed::gate};
-use dope::{timer, wake};
+use dope::{queue, timer, wake};
 use dope_manifold::{io, keep};
 
 pub(crate) mod lent;
@@ -15,34 +15,24 @@ pub struct Turn<'t> {
 
 impl<'t> Turn<'t> {
     #[inline(always)]
-    pub fn on<'d: 't, I: io::Io<'d, Peer = ()>, W: ask::Places>(
-        io: &'t mut I,
+    pub fn new<'d: 't, W: ask::Places>(
+        (now, wake): (timer::Tick, wake::Wake<'d>),
+        io: crate::Lent<'t>,
         gate: &'t mut gate::Gate<'d>,
-        table: &'t ask::Table<W>,
-        places: &'t mut W,
+        (table, places): (&'t ask::Table<W>, &'t mut W),
         used: &'t mut keep::Use,
     ) -> Self {
-        use dope_manifold::io::Step;
-        let now = io.now();
-        let wake = io.wake();
-        let ended = io.is_ended();
-        let (input, space) = io.split(());
         Self {
             now,
             due: timer::Due::NONE,
             wake,
             key: &mut gate.key,
             asks: ask::Reach::new(table, places, used),
-            io: crate::Lent {
-                input,
-                space: space.apart(),
-                ended,
-                step: Step::Wait,
-            },
+            io,
         }
     }
 
-    pub fn space<T>(write: impl FnOnce(&mut io::Space<'_, io::Apart>) -> T) -> Option<T> {
+    pub fn space<T>(write: impl FnOnce(&mut queue::Space<'_>) -> T) -> Option<T> {
         use crate::sealed::held::Held;
         let mut held = Held::take()?;
         let value = write(&mut held.get_mut().io.space);

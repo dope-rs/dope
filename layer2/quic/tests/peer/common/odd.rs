@@ -20,18 +20,18 @@ pub(crate) struct Work {
 }
 
 impl Work {
-    pub(crate) fn read<'d, I: io::Io<'d, Peer = ()>>(
+    pub(crate) fn read<O>(
         &self,
-        pipe: &mut I,
+        pipe: &mut io::Io<'_, '_, O>,
         got: &mut Vec<u8>,
         count: usize,
-    ) -> Result<(), io::Stall<I::Brand>> {
+    ) -> Result<(), io::Step> {
         if self.kind == b'U' {
             for _ in 0..count {
-                got.extend_from_slice(pipe.input().take(1).expect("one input byte"));
-                pipe.spend()?;
+                got.extend_from_slice(pipe.input.take(1).expect("one input byte"));
+                pipe.units.spend().or(Err(io::Step::Spent))?;
             }
-        } else if let Some(bytes) = pipe.input().take(count) {
+        } else if let Some(bytes) = pipe.input.take(count) {
             got.extend_from_slice(bytes);
         }
         Ok(())
@@ -45,17 +45,16 @@ impl Work {
 }
 
 impl<'d> Odd<'d> {
-    pub(crate) fn turn<I: io::Io<'d, Peer = ()>>(
+    pub(crate) fn turn<'w, L, O: io::Out<'w, L>>(
         &mut self,
         work: &mut Work,
         hold: &mut app::Hold,
-        mut pipe: I,
-    ) -> io::Answer<I> {
+        pipe: &mut io::Io<'w, 'd, O>,
+    ) -> io::Step {
         self.turns += 1;
-        self.rings.push(pipe.wake());
-        let ended = pipe.is_ended();
-        let mut input = pipe.input();
-        let bytes = input.get_mut();
+        self.rings.push(pipe.seen.wake());
+        let ended = pipe.seen.ended;
+        let bytes = pipe.input.get_mut();
         let count = bytes.len();
         let old = bytes.get(..work.marked);
         let is_same = old.is_some_and(|old| old.iter().all(|byte| byte & 0x80 != 0));
@@ -64,23 +63,23 @@ impl<'d> Odd<'d> {
             *byte |= 0x80;
         }
         let most = if work.taken == 0 { 1 } else { count };
-        assert!(input.take(most).is_some(), "input");
+        assert!(pipe.input.take(most).is_some(), "input");
         work.taken += most;
         work.marked = count - most;
         if work.kind == b'X' && !ended {
-            return pipe.read();
+            return io::Step::Read;
         }
         self.lies += u32::from(work.kind != b'X' && ended);
         if work.kind == b'T' && self.turns == 1 {
             hold.stop(5u8.into());
             work.marked = 0;
-            return pipe.wait();
+            return io::Step::Wait;
         }
         if work.kind == b'W' {
-            return pipe.wait();
+            return io::Step::Wait;
         }
-        let said = pipe.space().put(b"early");
+        let said = pipe.out.space().put(b"early");
         assert!(said.is_ok(), "room");
-        pipe.close()
+        io::Step::Close
     }
 }

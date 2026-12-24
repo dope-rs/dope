@@ -1,6 +1,5 @@
 use crate::{io, keep};
 use dope::{timer, wake};
-use o3::data::bytes;
 use std::ops;
 
 /// round robin: the last stream served, and the one being served
@@ -23,12 +22,6 @@ pub struct Live<'a, 'd, P: io::Protocol<'d>> {
     pub(super) marks: &'a mut Marks<[timer::Due]>,
     pub(super) at: u32,
     pub(super) part: u32,
-}
-
-/// the wire of a stream, which rings a bell of its own
-pub(super) struct Link<I> {
-    pub(super) io: I,
-    pub(super) bell: u32,
 }
 
 impl Walk {
@@ -79,13 +72,13 @@ impl<'d, P: io::Protocol<'d>> Live<'_, 'd, P> {
         wake.part(self.part)
     }
 
-    pub fn wait<A: io::Pace>(mut self, step: crate::io::Step, until: timer::Due, now: timer::Tick) {
+    pub fn wait<A: io::Pace>(mut self, step: io::Step, until: timer::Due, now: timer::Tick) {
         self.stand::<A>(step, until, true, now);
     }
 
     fn stand<A: io::Pace>(
         &mut self,
-        step: crate::io::Step,
+        step: io::Step,
         until: timer::Due,
         moved: bool,
         now: timer::Tick,
@@ -96,115 +89,47 @@ impl<'d, P: io::Protocol<'d>> Live<'_, 'd, P> {
         self.marks.dues.set(self.at as usize, due);
     }
 
-    pub fn turn<A: io::Pace, I: io::Io<'d, Peer = (), Load = P::Load>>(
+    pub fn turn<'w, A: io::Pace, O: io::Out<'w, P::Load>>(
         mut self,
         inner: &mut P,
         hold: &mut P::Hold,
         host: &mut P::Host,
-        io: I,
-    ) -> Result<io::Said<I::Brand>, io::Cause<P::Error>> {
+        io: &mut io::Io<'w, 'd, O>,
+    ) -> Result<keep::Said, io::Cause<P::Error>> {
         let bit = 1u128 << self.at;
-        let now = io.now();
         self.marks.held |= bit;
         if self.marks.late & bit != 0 && self.message.late(self.own, inner).is_break() {
             self.marks.late &= !bit;
             self.marks.ready &= !bit;
             return Err(crate::io::Cause::Late);
         }
-        let bell = self.part;
-        let said = self
-            .message
-            .run(self.own, inner, (hold, host), &mut Link { io, bell })
-            .map_err(crate::io::Cause::Protocol)?;
-        self.keep::<A, _>(&said, now);
+        io.seen.part += self.part;
+        let said = self.message.run(self.own, inner, (hold, host), io);
+        io.seen.part -= self.part;
+        let said = said.map_err(crate::io::Cause::Protocol)?;
+        self.keep::<A>(&said, io.seen.now);
         Ok(said)
     }
 
-    pub(super) fn keep<A: io::Pace, B>(&mut self, said: &io::Said<B>, now: timer::Tick) {
+    pub(super) fn keep<A: io::Pace>(
+        &mut self,
+        keep::Said { pause, moved }: &keep::Said,
+        now: timer::Tick,
+    ) {
         let bit = 1u128 << self.at;
         let marks = &mut *self.marks;
         if marks.walk.given == Some(self.at) {
             marks.walk.given = None;
         }
         marks.late &= !bit;
-        if matches!(said.step(), crate::io::Step::Again(_)) {
+        if matches!(
+            pause.step,
+            io::Step::Room | io::Step::Stuck | io::Step::Spent
+        ) {
             marks.ready |= bit;
         } else {
             marks.ready &= !bit;
         }
-        self.stand::<A>(said.step(), said.due(), said.is_moved(), now);
-    }
-}
-
-impl<'d, I: io::Io<'d, Peer = ()>> io::Io<'d> for Link<I> {
-    const GONE: bool = I::GONE;
-
-    type Peer = ();
-    type Brand = I::Brand;
-    type Load = I::Load;
-    type Room<'r>
-        = I::Room<'r>
-    where
-        Self: 'r;
-
-    fn now(&self) -> timer::Tick {
-        self.io.now()
-    }
-
-    fn landed(&self) -> timer::Tick {
-        self.io.landed()
-    }
-
-    fn wake(&self) -> wake::Wake<'d> {
-        self.io.wake().part(self.bell)
-    }
-
-    fn is_ended(&self) -> bool {
-        self.io.is_ended()
-    }
-
-    fn taken(&self) -> u32 {
-        self.io.taken()
-    }
-
-    fn spend(&mut self) -> Result<(), io::Stall<I::Brand>> {
-        self.io.spend()
-    }
-
-    fn parts(&mut self, (): ()) -> (io::Input<'_>, I::Room<'_>) {
-        self.io.parts(())
-    }
-
-    fn fin(&mut self) {
-        self.io.fin();
-    }
-
-    fn came(&mut self, (): ()) -> io::Input<'_> {
-        self.io.came(())
-    }
-
-    fn pour(&mut self, (): (), bytes: &[u8]) -> Result<usize, io::Stall<I::Brand>> {
-        self.io.pour((), bytes)
-    }
-
-    fn carry(
-        &mut self,
-        (): (),
-        rest: &mut bytes::Rest<I::Load>,
-    ) -> Result<(), io::Stall<I::Brand>> {
-        self.io.carry((), rest)
-    }
-
-    fn echo(&mut self, (): (), count: usize) -> Result<usize, io::Stall<I::Brand>> {
-        self.io.echo((), count)
-    }
-
-    fn frame<const HEAD: usize>(
-        &mut self,
-        (): (),
-        rest: &mut bytes::Rest<I::Load>,
-        most: usize,
-    ) -> Result<(&mut [u8; HEAD], usize), io::Stall<I::Brand>> {
-        self.io.frame((), rest, most)
+        self.stand::<A>(pause.step, pause.due, *moved, now);
     }
 }

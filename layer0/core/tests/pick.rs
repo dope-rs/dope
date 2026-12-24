@@ -80,7 +80,7 @@ impl<'d, K: ring::raw::Kernel> Desk<'_, 'd, K> {
     }
 
     fn both(&mut self, peer: &mut net::TcpStream, stays: bool) {
-        use dope_sys::ring::Full;
+        use dope::queue::Full;
         use std::net::Shutdown;
         self.ask(queue::Next::Wait, 78, 4);
         peer.write_all(b"one ").expect("write peer input");

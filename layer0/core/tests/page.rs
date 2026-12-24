@@ -1,5 +1,4 @@
 use dope::queue;
-use dope_sys::ring;
 use dope_test::play;
 use o3::proof::region;
 
@@ -35,12 +34,12 @@ fn window() {
     assert_eq!(input.at(), 2);
     assert_eq!(page.pack(), 13);
     assert_eq!(page.rest(), b"llo");
-    assert_eq!(page.push(&[1; 14]), Err(ring::Full));
+    assert_eq!(page.push(&[1; 14]), Err(queue::Full));
     page.push(&[1; 13]).expect("fits");
     page.restart(4);
     page.push(b"body").expect("body");
     page.prepend(b"hd: ").expect("head");
-    assert_eq!(page.prepend(b"x"), Err(ring::Full));
+    assert_eq!(page.prepend(b"x"), Err(queue::Full));
     assert_eq!(page.as_ref(), b"hd: body");
     page.mark(8..13);
     assert_eq!(page.rest(), &[1; 5]);
@@ -51,7 +50,7 @@ fn ends() {
     let mut room = common::Setup::room::<2, 16>();
     let mut page = room.pages().next().expect("page");
     page.push(b"out").expect("out");
-    assert_eq!(page.push(&[0; 14]), Err(ring::Full));
+    assert_eq!(page.push(&[0; 14]), Err(queue::Full));
     page.push(b"put++").expect("fits");
     assert_eq!(page.space().spare(), 8);
     page.input().take(3);

@@ -12,8 +12,14 @@ use dope_test::play;
 use o3::proof::region;
 use std::{mem, net, sync::atomic};
 
+mod key;
 pub(super) mod line;
 mod wire;
+
+/// the most rows of a game
+const ROWS: usize = 4;
+/// the client of a row that has had none
+const NONE: usize = usize::MAX;
 
 /// set when a row with a limit of its own has to wait for the next pass
 pub(super) static OWED: atomic::AtomicBool = atomic::AtomicBool::new(false);
@@ -43,10 +49,27 @@ pub(super) enum Move {
 #[derive(Debug)]
 pub(super) struct Case {
     pub windows: u32,
+    /// a row for each client, and nothing goes in parts; else there is one row less
+    pub is_full: bool,
     pub stays: bool,
     pub scripts: Vec<&'static [u8]>,
     pub expected: Vec<Vec<u8>>,
     pub budget: search::Budget,
+}
+
+impl Case {
+    const fn rows(&self) -> u32 {
+        self.scripts.len() as u32 - !self.is_full as u32
+    }
+
+    /// answers that fit into two submissions
+    const fn berths(&self) -> usize {
+        if self.is_full {
+            2 * self.windows as usize
+        } else {
+            4
+        }
+    }
 }
 
 struct Side<const W: usize, const D: bool, const B: bool, const F: bool, const S: bool>;
@@ -55,7 +78,7 @@ impl<'d, const W: usize, const D: bool, const B: bool, const F: bool, const S: b
     for Side<W, D, B, F, S>
 {
     type Protocol = rows::Probe<D, F>;
-    type Intake = conn::Pick<2, W>;
+    type Intake = conn::Pick<4, W>;
     type Pace = rows::Slow<S, W>;
     type Door = conn::Listen<'d, rows::Space, 1>;
     const BESIDE: bool = B;
@@ -68,11 +91,13 @@ struct Path<'a> {
     now: timer::Tick,
     /// how long the worker may sleep
     until: timer::Due,
+    /// further events of the same landing
+    more: u32,
 }
 
 /// the peer of each row, and the next one
 struct Clients {
-    ids: [usize; 2],
+    ids: [usize; ROWS],
     next: usize,
     line: line::Line,
     left: line::Left,
@@ -85,7 +110,7 @@ struct Run<'a, const W: usize, const D: bool, const B: bool, const F: bool, cons
     peers: [search::Peer; 3],
     clients: Clients,
     /// when the message of a row began
-    begun: [Option<timer::Tick>; 2],
+    begun: [Option<timer::Tick>; ROWS],
     orders: Vec<u8>,
     lane: u32,
 }
@@ -103,7 +128,7 @@ fn receive(rx: &pick::Rx) -> (Option<queue::Next>, bool, bool) {
 }
 
 /// whether a row waits for a window
-fn is_queued(line: &pick::Line, row: u32) -> bool {
+fn is_queued(line: &seat::Line, row: u32) -> bool {
     line.rows.iter().any(|other| other.0 == row) || line.over.contains(&row)
 }
 
@@ -116,7 +141,7 @@ pub(super) fn replay<const W: usize, const D: bool, const B: bool, const F: bool
 ) -> (u128, Vec<search::Event>) {
     net.late();
     assert!(net.seen().is_empty());
-    let lane = case.scripts.len() as u32 + 1;
+    let lane = case.rows() + 2;
     let run = Run::<W, D, B, F, S> {
         case,
         net,
@@ -124,18 +149,19 @@ pub(super) fn replay<const W: usize, const D: bool, const B: bool, const F: bool
             way,
             now: dope_test::Clock::tick(0),
             until: timer::Due::NONE,
+            more: 0,
             budget: case.budget,
             held: None,
         },
         lane,
         peers: Default::default(),
         clients: Clients {
-            ids: [3; 2],
+            ids: [NONE; ROWS],
             next: 0,
             line: line::Line::default(),
             left: line::Left::default(),
         },
-        begun: [None; 2],
+        begun: [None; ROWS],
         orders: Vec::new(),
     };
     queue::Ring::mount(plan, store, run).expect("mount")
@@ -149,8 +175,8 @@ impl<const W: usize, const D: bool, const B: bool, const F: bool, const S: bool>
         = (
         (
             (
-                [mem::MaybeUninit<queue::Cargo<'d, queue::Tag<0>, seat::Out<&'d [u8]>>>; 2],
-                [mem::MaybeUninit<queue::Load<&'d [u8]>>; 4],
+                [mem::MaybeUninit<queue::Cargo<'d, queue::Tag<0>, seat::Out<&'d [u8]>>>; ROWS],
+                [mem::MaybeUninit<queue::Load<&'d [u8]>>; 16],
             ),
             [mem::MaybeUninit<queue::Peer>; 1],
         ),
@@ -181,7 +207,7 @@ impl<const W: usize, const D: bool, const B: bool, const F: bool, const S: bool>
             worker::Worker,
         };
         use std::num::NonZeroU32;
-        for bit in 0..=2 {
+        for bit in 0..=ROWS as u32 {
             dope_test::Ear(bell).hush(bit);
         }
         let port = ring.files(1).expect("port").at(0);
@@ -209,7 +235,7 @@ impl<const W: usize, const D: bool, const B: bool, const F: bool, const S: bool>
                 ring.lease().expect("fast"),
             ),
             &mut slow[..count as usize],
-            loads,
+            &mut loads[..self.case.berths()],
             ring,
         )
         .expect("pick");
@@ -243,7 +269,7 @@ impl<const W: usize, const D: bool, const B: bool, const F: bool, const S: bool>
             self.drain(&mut work);
             return (0, Vec::new());
         }
-        let key = self.key(&mut work);
+        let key = key::key(&self, &mut work);
         let events = self.events(&work);
         (key, events)
     }
@@ -270,9 +296,11 @@ impl<const W: usize, const D: bool, const B: bool, const F: bool, const S: bool>
 
     /// it goes on as soon as there is room, with no request pending: it waits for the worker, not for its peer
     fn is_ours(row: &life::Row<'_, Side<W, D, B, F, S>, worker::Zero>) -> bool {
-        use crate::io::Step;
         let own = row.seat().map(|seat| &seat.guest.own);
-        own.is_some_and(|own| matches!(own.gone, Some(Step::Again(_))) && !own.is_out())
+        own.is_some_and(|own| {
+            use crate::io::Step;
+            matches!(own.gone, Some(Step::Room | Step::Stuck | Step::Spent)) && !own.is_out()
+        })
     }
 
     fn settle(&mut self, work: &mut Work<'_, '_, W, D, B, F, S>) -> Option<Vec<search::Event>> {
@@ -281,12 +309,13 @@ impl<const W: usize, const D: bool, const B: bool, const F: bool, const S: bool>
         }
         for _ in 0..200 {
             use crate::{
+                conn::seat::pick::Tx,
                 lent::wire::Wire,
                 view::{check, pieces},
             };
-            use std::ops::ControlFlow;
-            let mut space = [None; 2];
-            for event in self.path.way.steps.iter().take(4) {
+            use std::{array::from_fn, ops::ControlFlow};
+            let mut space = [None; ROWS];
+            for event in self.path.way.steps.iter().take(2 * ROWS) {
                 let (slot, n) = match *event {
                     search::Event::Lent(slot, Move::Take(n)) => (slot, n),
                     search::Event::Lent(_, Move::Here(_) | Move::Hush | Move::Beside(_)) => {
@@ -308,7 +337,7 @@ impl<const W: usize, const D: bool, const B: bool, const F: bool, const S: bool>
                 .clients
                 .ids
                 .map(|id| work.host.logs.get(id).map(|log| log.turns));
-            let ready = [0, 1].map(|at| dope_test::Ear(work.bell).is_rung(at));
+            let ready: [bool; ROWS] = from_fn(|at| dope_test::Ear(work.bell).is_rung(at as u32));
             let blank = self
                 .clients
                 .ids
@@ -326,8 +355,8 @@ impl<const W: usize, const D: bool, const B: bool, const F: bool, const S: bool>
                 };
                 assert!(left.came.rest.as_ref().len() <= if self.case.stays { 7 } else { 4 });
                 let waiting = match left.tx {
-                    pick::Tx::None => 0,
-                    pick::Tx::Bytes(_, _, n) => n,
+                    Tx::None => 0,
+                    Tx::Bytes(_, _, n) => n,
                     _ => panic!("unexpected cargo"),
                 };
                 assert!(waiting + left.behind.len() <= 4);
@@ -342,13 +371,17 @@ impl<const W: usize, const D: bool, const B: bool, const F: bool, const S: bool>
                 .filter(|&at| blank[at] && !work.host.logs[self.clients.ids[at]].out.is_empty())
                 .collect();
             spoke.sort_by_key(|&at| work.host.logs[self.clients.ids[at]].last);
+            let read = self.net.seen();
             let Wire { sends, here, full } = match Wire::new(self, work, spoke) {
                 Ok(wire) => wire,
                 Err(choices) => return Some(choices),
             };
             work.ring.enter(self.path.now, timer::Due::PAST);
             if self.path.way.tale.is_told() {
-                use crate::view::{borrows, stands};
+                use crate::{
+                    tale::due,
+                    view::{borrows, stands},
+                };
                 let now = self.path.now;
                 let rows = [borrows(&work.kinds.0, now), stands(&work.kinds.1, now)];
                 let turns = work
@@ -357,13 +390,13 @@ impl<const W: usize, const D: bool, const B: bool, const F: bool, const S: bool>
                     .iter()
                     .map(|log| format!("turns {}", log.turns));
                 let rows = rows.into_iter().flatten().chain(turns);
-                self.path.way.tale.pass(&tale::due(until, now), rows);
+                self.path.way.tale.pass(&due(until, now), rows);
             }
-            // whoever is over the share may be passed, and is the first of the next pass (`LEFT`)
-            let over = work.kinds.0.seats.lane.line.over.iter();
+            // whoever is over the share may be passed, and is the first of the next pass (`MOST`)
+            let over = work.kinds.0.seats.lane.tally.line.over.iter();
             let over: Vec<_> = over.map(|&row| row as usize).collect();
             assert!(over.is_empty() || W == 8, "stepped aside without need");
-            let waits = [0, 1].map(|at| {
+            let waits: [bool; ROWS] = from_fn(|at| {
                 let row = work.kinds.0.rows.get(at).filter(|_| !over.contains(&at));
                 row.is_some_and(|row| {
                     let kept = row.seat().map_or(0, |seat| seat.guest.own.kept());
@@ -371,9 +404,9 @@ impl<const W: usize, const D: bool, const B: bool, const F: bool, const S: bool>
                     stands && matches!(row.stage, life::Stage::Open(..))
                 })
             });
-            self.clients.line.check(&self.net, waits);
+            self.clients.line.check(&read, &self.net.seen(), waits);
             // what did not fit is not recorded
-            for at in (0..2).filter(|&at| here[at]) {
+            for at in (0..ROWS).filter(|&at| here[at]) {
                 let line = self.net.at(at as u32 + 2);
                 self.peers[self.clients.ids[at]].sent -= line.back().len();
             }
@@ -401,18 +434,21 @@ impl<const W: usize, const D: bool, const B: bool, const F: bool, const S: bool>
             let dial = lanes.crowds.rest(&lanes.wants, self.path.now);
             assert!(until.rest(self.path.now) <= dial.rest(self.path.now));
             let mut busy = 0;
-            let line = &side.seats.lane.line;
+            let line = &side.seats.lane.tally.line;
             let count = line.rows.len() + line.over.len() + line.after.len();
             assert_eq!(line.count, count);
-            let mut left = [[None; 2]; 2];
             let mut flying = usize::from(self.net.at(1).is_flying(play::What::Poll));
             for (at, row) in side.rows.iter().enumerate() {
+                use crate::{
+                    conn::life::{Ebb, Phase},
+                    rows::Pass,
+                    view::{is_shut, tells},
+                };
                 let (stage, rx) = (&row.stage, &row.wire);
                 let slot = 2 + at as u32;
                 let id = self.clients.ids[at];
                 let due = side.sweep.get(at);
-                use crate::view::{is_shut, tells};
-                let fall = matches!(stage, life::Stage::Ebb(life::Ebb::Fall(..)));
+                let fall = matches!(stage, life::Stage::Ebb(Ebb::Fall(..)));
                 if fall && is_short {
                     self.peers[id].hurt = true;
                 }
@@ -421,7 +457,7 @@ impl<const W: usize, const D: bool, const B: bool, const F: bool, const S: bool>
                     !due.is_none(),
                     matches!(
                         stage,
-                        life::Stage::Open(..) | life::Stage::Ebb(life::Ebb::Shut(..))
+                        life::Stage::Open(..) | life::Stage::Ebb(Ebb::Shut(..))
                     )
                 );
                 flying += usize::from(shut) + usize::from(matches!(stage, life::Stage::Await));
@@ -448,14 +484,14 @@ impl<const W: usize, const D: bool, const B: bool, const F: bool, const S: bool>
                     }
                     life::Stage::Open(life::Talk {
                         protocol: p,
-                        phase: phase @ (life::Phase::Idle | life::Phase::Rest(_)),
-                        pass: rows::Pass,
+                        phase: phase @ (Phase::Idle | Phase::Rest(_)),
+                        pass: Pass,
                     }) => {
                         let calm = matches!(rx, pick::Rx::Away(_) | pick::Rx::Soon(_))
                             && matches!(row.fin, crate::io::tcp::Fin::Open);
                         // a row with a limit of its own is not at rest
                         let is_own = rows::Probe::<D, F>::is_own(due, self.path.now);
-                        assert_eq!(matches!(phase, life::Phase::Idle), calm && !is_own);
+                        assert_eq!(matches!(phase, Phase::Idle), calm && !is_own);
                         assert_eq!(p.id as usize, id + 1);
                         assert!(row.is_quiet() != is_own && !due.is_none());
                         let is_up = matches!(rx, pick::Rx::Away(_) | pick::Rx::Soon(_));
@@ -470,14 +506,14 @@ impl<const W: usize, const D: bool, const B: bool, const F: bool, const S: bool>
                     }
                     life::Stage::Open(life::Talk {
                         protocol: p,
-                        phase: life::Phase::Held(s) | life::Phase::Live(s),
-                        pass: rows::Pass,
+                        phase: Phase::Held(s) | Phase::Live(s),
+                        pass: Pass,
                     }) => {
                         assert_eq!(p.id as usize, id + 1);
                         assert!(!due.is_none());
                         s
                     }
-                    life::Stage::Ebb(life::Ebb::Fall(s, _) | life::Ebb::Shut(s, _)) => s,
+                    life::Stage::Ebb(Ebb::Fall(s, _) | Ebb::Shut(s, _)) => s,
                     _ => panic!("stage"),
                 };
                 busy += 1;
@@ -491,7 +527,7 @@ impl<const W: usize, const D: bool, const B: bool, const F: bool, const S: bool>
                 let waits = matches!(rx, pick::Rx::Soon(_));
                 let read = matches!(rx, pick::Rx::Away(_));
                 if let life::Stage::Open(life::Talk {
-                    phase: life::Phase::Held(_),
+                    phase: Phase::Held(_),
                     ..
                 }) = stage
                 {
@@ -500,7 +536,7 @@ impl<const W: usize, const D: bool, const B: bool, const F: bool, const S: bool>
                     assert!(matches!(row.fin, crate::io::tcp::Fin::Open));
                 }
                 let rest = block.left.as_ref();
-                let send = rest.is_some_and(|left| matches!(left.tx, pick::Tx::Bytes(..)));
+                let send = rest.is_some_and(|left| matches!(left.tx, Tx::Bytes(..)));
                 let kept = rest.map_or(0, |left| left.came.rest.as_ref().len());
                 assert!(!waits || !fall && is_queued(line, at as u32));
                 let flight = self.net.at(slot).peek(play::What::Pick);
@@ -513,13 +549,13 @@ impl<const W: usize, const D: bool, const B: bool, const F: bool, const S: bool>
                     assert!(left != 0 && kept + left <= 4);
                     assert_eq!(flight.stays, self.case.stays);
                     let room = if flight.stays { 4 } else { left };
-                    assert!(self.net.at(slot).room() == room || here != [false; 2]);
+                    assert!(self.net.at(slot).room() == room || here != [false; ROWS]);
                 }
                 if let Some(send) = self.net.at(slot).peek(play::What::Send) {
                     tells(stage, &self.net, slot, send.told);
                     assert!(work.host.logs[id].out.starts_with(&send.bytes));
                     let tx = &rest.expect("left").tx;
-                    assert!(matches!(tx, pick::Tx::Bytes(_, _, n) if *n == send.bytes.len()));
+                    assert!(matches!(tx, Tx::Bytes(_, _, n) if *n == send.bytes.len()));
                 }
                 if Self::is_ours(row) {
                     if work.host.logs[id].owns {
@@ -528,17 +564,14 @@ impl<const W: usize, const D: bool, const B: bool, const F: bool, const S: bool>
                     }
                     let is_own = rows::Probe::<D, F>::is_own(due, self.path.now);
                     assert!(!is_own, "waits for the worker under a limit of its own");
-                    let is_there = side.seats.lane.line.after.contains(&(at as u32, row.spoke));
+                    let is_there = side
+                        .seats
+                        .lane
+                        .tally
+                        .line
+                        .after
+                        .contains(&(at as u32, row.spoke));
                     assert!(is_there, "waits for the worker, and is in no line");
-                }
-                if seat.guest.own.gone.is_some() && !seat.guest.own.is_out() {
-                    use crate::conn::seat::Seats as _;
-                    if pass.is_heard(row.spoke) && side.seats.is_ready() {
-                        left[0][at] = Some(work.host.logs[id].turns);
-                    }
-                }
-                if line.over.contains(&(at as u32)) && waits {
-                    left[1][at] = Some(work.host.logs[id].turns);
                 }
                 let live = matches!(stage, life::Stage::Open(..));
                 if live && kept != 0 && !block.wait && block.gone.is_none() && !send {
@@ -557,8 +590,19 @@ impl<const W: usize, const D: bool, const B: bool, const F: bool, const S: bool>
                     }
                 }
             }
-            self.clients.left.check(left, W == 8);
             let seats = &side.seats;
+            let after = line.after.iter().filter(|&&(row, word)| {
+                use crate::conn::seat::Seats as _;
+                let row = &side.rows[row as usize];
+                seats.is_ready() && pass.is_heard(word) && row.is_open() && row.spoke == word
+            });
+            let logs = &work.host.logs;
+            let turns = |&row| (row, logs[self.clients.ids[row as usize]].turns);
+            let left = [
+                after.map(|(row, _)| turns(row)).collect(),
+                line.over.iter().map(turns).collect(),
+            ];
+            self.clients.left.check(left, W == 8);
             assert!(busy <= side.rows.len());
             if self.net.at(self.lane).is_flying(play::What::Connect) {
                 self.net.at(self.lane).done(play::What::Connect);
@@ -572,7 +616,10 @@ impl<const W: usize, const D: bool, const B: bool, const F: bool, const S: bool>
             );
             if self.net.is_told() {
                 work.ring.enter(self.path.now, timer::Due::PAST);
-            } else if !until.is_past(self.path.now) && sends == [None; 2] && here == [false; 2] {
+            } else if !until.is_past(self.path.now)
+                && sends == [None; ROWS]
+                && here == [false; ROWS]
+            {
                 use crate::{conn::seat::Seats as _, view::lines};
                 assert!(work.bell.is_empty() && !lent && line.count == 0);
                 assert!(seats.is_ready());
@@ -595,7 +642,7 @@ impl<const W: usize, const D: bool, const B: bool, const F: bool, const S: bool>
             {
                 add(Move::Come);
             }
-            if id == 3 {
+            if id == NONE {
                 continue;
             }
             for what in [play::What::Pick, play::What::Send] {
@@ -604,7 +651,7 @@ impl<const W: usize, const D: bool, const B: bool, const F: bool, const S: bool>
                 };
                 if what == play::What::Send {
                     add(Move::Sent(flight.bytes.len()));
-                    if flight.bytes.len() > 1 {
+                    if flight.bytes.len() > 1 && !self.case.is_full {
                         add(Move::Sent(1));
                     }
                 } else {
@@ -616,7 +663,7 @@ impl<const W: usize, const D: bool, const B: bool, const F: bool, const S: bool>
                             add(Move::Dry);
                         } else {
                             add(Move::Bytes(n));
-                            if n > 1 {
+                            if n > 1 && !self.case.is_full {
                                 add(Move::Bytes(1));
                             }
                         }
@@ -654,8 +701,11 @@ impl<const W: usize, const D: bool, const B: bool, const F: bool, const S: bool>
         if self.is_short(work) {
             events.push(search::Event::Short(false));
         }
-        if self.path.held.is_none() {
-            events.push(search::Event::Hold);
+        match self.path.held {
+            None => events.push(search::Event::Hold),
+            Some(search::Event::Hold) => {}
+            Some(_) if self.path.more + 2 < self.case.rows() => events.push(search::Event::And),
+            Some(_) => {}
         }
         events.push(search::Event::Empty);
         events
@@ -669,8 +719,9 @@ impl<const W: usize, const D: bool, const B: bool, const F: bool, const S: bool>
         use dope::timer::Span;
         let mut short = None;
         match event {
-            search::Event::Hold => {
-                self.path.held = Some(event);
+            search::Event::Hold | search::Event::And => {
+                self.path.more += u32::from(event == search::Event::And);
+                self.path.held = Some(search::Event::Hold);
                 return None;
             }
             search::Event::Lent(slot, action) => {
@@ -762,10 +813,9 @@ impl<const W: usize, const D: bool, const B: bool, const F: bool, const S: bool>
                 self.net.at(self.lane).bytes(&[]);
             }
             search::Event::Short(is_short) => {
-                use crate::conn::seat::Seats as _;
                 let side = &mut work.kinds.0;
                 side.door.limit.0 = Some(u64::from(!is_short));
-                *side.seats.growth() += 1;
+                side.tally().growth += 1;
                 if is_short {
                     self.path.budget.short -= 1;
                 } else {
@@ -784,7 +834,7 @@ impl<const W: usize, const D: bool, const B: bool, const F: bool, const S: bool>
             self.path.held = Some(event);
             return None;
         }
-        self.path.held = None;
+        (self.path.held, self.path.more) = (None, 0);
         self.path.now = dope_test::Clock::end(self.path.now, Span::ms(1));
         let choices = self.settle(work);
         if let Some((at, prior)) = short {
@@ -792,120 +842,6 @@ impl<const W: usize, const D: bool, const B: bool, const F: bool, const S: bool>
             assert_eq!(prior, work.kinds.0.sweep.get(at), "short send moved SEND");
         }
         choices
-    }
-
-    fn key(&self, work: &mut Work<'_, '_, W, D, B, F, S>) -> u128 {
-        use crate::view::{self, key};
-        use std::hash::Hash;
-        let mut hashes = view::hashes();
-        for h in &mut hashes {
-            use crate::{rows::orders, view::pool};
-            view::stage(&mut work.kinds.1, h);
-            let held = rows::held(&work.kinds.0.rows);
-            pool(&work.host.users, &held, h);
-            orders(&work.kinds.1.rows, &work.host.users, &held, h);
-            let side = &work.kinds.0;
-            side.stock.free.hash(h);
-            let lane = &side.seats.lane;
-            // the share of a pass is larger than any crowd here: who came full is as all others
-            let waits = lane.line.rows.iter().map(|row| row.0);
-            (waits.collect::<Vec<_>>(), lane.line.had, &lane.line.over).hash(h);
-            for (at, row) in side.rows.iter().enumerate() {
-                use std::mem::discriminant;
-                let stage = &row.stage;
-                discriminant(stage).hash(h);
-                let due = side.sweep.get(at);
-                due.is_none().hash(h);
-                rows::Probe::<D, F>::is_own(due, self.path.now).hash(h);
-                let seat = match stage {
-                    life::Stage::Open(life::Talk {
-                        protocol: p,
-                        phase,
-                        pass: rows::Pass,
-                    }) => {
-                        p.hash(h);
-                        let (kind, seat) = match phase {
-                            life::Phase::Idle | life::Phase::Rest(_) => (0u8, None),
-                            life::Phase::Held(s) | life::Phase::Live(s) => (1, Some(s)),
-                            life::Phase::Bye(s) => (2, Some(s)),
-                        };
-                        kind.hash(h);
-                        let Some(seat) = seat else {
-                            row.is_quiet().hash(h);
-                            receive(&row.wire).hash(h);
-                            continue;
-                        };
-                        seat
-                    }
-                    life::Stage::Ebb(ebb) => {
-                        discriminant(ebb).hash(h);
-                        match ebb {
-                            life::Ebb::Fall(s, _) | life::Ebb::Shut(s, _) => s,
-                        }
-                    }
-                    _ => continue,
-                };
-                let (b, message) = (&seat.guest.own, &seat.guest.message);
-                (
-                    message.far.blank,
-                    &seat.keep.0.0,
-                    b.wait,
-                    seat.guest.until.is_none(),
-                    message.read.is_none(),
-                )
-                    .hash(h);
-                if let Some(left) = &b.left {
-                    (left.came.rest.as_ref(), &left.behind).hash(h);
-                    discriminant(&left.tx).hash(h);
-                    if let pick::Tx::Bytes(_, step, n) = left.tx {
-                        (step, n).hash(h);
-                    }
-                }
-                receive(&row.wire).hash(h);
-                (b.left.is_some(), b.gone.is_some()).hash(h);
-            }
-            for log in &work.host.logs {
-                (log.wake.is_some(), log.push, &log.out).hash(h);
-            }
-            for bit in 0..=2 {
-                dope_test::Ear(work.bell).is_rung(bit).hash(h);
-            }
-            if self.case.budget.short != 0 {
-                use crate::tale::plain;
-                let until = format!("sleeps {}", tale::due(self.path.until, self.path.now));
-                let dues = [0, 1].map(|at| side.sweep.get(at));
-                (side.door.limit.0, plain(&until), dues[0] < dues[1]).hash(h);
-            }
-            self.net.at(1).is_flying(play::What::Poll).hash(h);
-            self.net.at(self.lane).is_flying(play::What::Recv).hash(h);
-            for slot in 2..self.lane {
-                let flight = self.net.at(slot).peek(play::What::Pick);
-                flight.map_or(0, |held| held.left).hash(h);
-                for what in [
-                    play::What::Accept,
-                    play::What::Pick,
-                    play::What::Send,
-                    play::What::Shut,
-                    play::What::End,
-                ] {
-                    self.net
-                        .at(slot)
-                        .peek(what)
-                        .map(|f| (f.told, f.bytes))
-                        .hash(h);
-                }
-            }
-            (
-                &self.peers,
-                self.clients.ids,
-                self.clients.next,
-                &self.orders,
-                self.path.budget,
-                self.path.held,
-            )
-                .hash(h);
-        }
-        key(hashes)
     }
 
     fn drain(&mut self, work: &mut Work<'_, '_, W, D, B, F, S>) {

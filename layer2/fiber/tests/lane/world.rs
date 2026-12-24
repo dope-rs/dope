@@ -51,29 +51,29 @@ where
         }
     }
 
-    fn turn<I: io::Io<'d, Peer = (), Load = Self::Load>>(
+    fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
-        io::Turn {
-            host, work, mut io, ..
-        }: io::Turn<'_, 'd, Self, I>,
-    ) -> Result<io::Answer<I>, ()> {
-        use dope_fiber::Turn;
+        io::Turn { host, work, io, .. }: io::Turn<'_, 'w, 'd, Self, O>,
+    ) -> Result<io::Pause, ()> {
+        use dope_fiber::{Lent, Turn};
         use dope_test::alloc::Span;
         use std::mem::take;
-        if io.is_ended() {
-            return Ok(io.close());
+        if io.seen.ended {
+            return Ok(dope_manifold::io::Step::Close.into());
         }
         let (job, asks) = work.keep();
         let mut job = job.pin();
         if let Some(input) = self.input.take() {
-            assert_eq!(io.space().left(), TX);
+            assert_eq!(io.out.space().spare(), TX);
             job.as_mut().begin(input);
         }
         let span = Span::begin();
         let table = W::table(host);
         use dope_manifold::keep::Use;
         let mut used = Use::Live;
-        let mut turn = Turn::on(&mut io, &mut host.gate, &table, asks, &mut used);
+        let time = (io.seen.now, io.seen.wake());
+        let lent = Lent::on(io);
+        let mut turn = Turn::new(time, lent, &mut host.gate, (&table, asks), &mut used);
         if !turn.io.input.is_empty() {
             turn.io.input.take(1).expect("byte");
         }
@@ -82,22 +82,25 @@ where
             assert!(turn.io.space.put(&[b'o'; TX][..fill]).is_ok());
         }
         let poll = job.poll(&mut turn, S::default());
+        let took = turn.io.input.at();
         let rest = turn.rest();
+        io.input.take((took - io.input.at()) as usize);
         asks.back(host);
         let allocs = span.finish().allocs;
-        let said = rest.answer(&mut io).open();
         host.test.turns.push(Said {
             who: self.who,
             poll,
-            left: io.space().left(),
-            due: said.due(),
-            step: said.step(),
+            left: io.out.space().spare(),
+            due: rest.due,
+            step: rest.step,
             allocs,
         });
-        Ok(if said.step() == dope_manifold::io::Step::Wait {
-            io.read().by(said.due())
-        } else {
-            said.pass(io)
+        Ok(match rest.step {
+            dope_manifold::io::Step::Wait => dope_manifold::io::Step::Read.by(rest.due),
+            dope_manifold::io::Step::Rest if !io.input.is_empty() => {
+                dope_manifold::io::Step::Read.by(rest.due)
+            }
+            _ => rest,
         })
     }
 
