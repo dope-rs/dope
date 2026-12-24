@@ -108,9 +108,11 @@ impl<'d> desk::Carry<'d, Users> for Carrier<'d> {
     }
 }
 
-pub(super) struct Slow<const SHUT: bool>;
+/// eight `WINDOWS`: rows that continue get one turn and one window a pass
+pub(super) struct Slow<const SHUT: bool, const WINDOWS: usize = 0>;
 
-impl<const SHUT: bool> io::Pace for Slow<SHUT> {
+impl<const SHUT: bool, const WINDOWS: usize> io::Pace for Slow<SHUT, WINDOWS> {
+    const SHARE: u32 = if WINDOWS == 8 { 1 } else { 128 << 10 };
     const IDLE: timer::Span = timer::Span::ms(1_000_000);
     const READ: timer::Span = timer::Span::ms(1_100_000);
     const WAIT: timer::Span = timer::Span::ms(1_200_000);

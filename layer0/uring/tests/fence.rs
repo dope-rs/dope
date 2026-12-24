@@ -70,10 +70,7 @@ fn port<K: ring::raw::Kernel>(files: u32) -> ring::raw::Port<K> {
         returns: Depth::fixed::<64>(),
         files: num::NonZeroU32::new(files).expect("files"),
     };
-    let mut port = ring::raw::Port::open(&plan).expect("open");
-    // the thread of a polled ring frees the place of the first entry after its return
-    port.flush();
-    port
+    ring::raw::Port::open(&plan).expect("open")
 }
 
 #[test]

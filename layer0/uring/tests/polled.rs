@@ -1,5 +1,5 @@
 use dope_sys::{ring, thread::affinity};
-use std::{num, os::unix::net};
+use std::{num, os::unix::net, time};
 
 const PLAN: ring::Plan = {
     use dope_sys::ring::Depth;
@@ -77,8 +77,8 @@ where
         assert_eq!((row.word, row.value), (word, 1));
         peer.read_exact(&mut [0]).expect("a letter");
         if word % 5 == 0 {
-            use std::{thread::sleep, time::Duration};
-            sleep(Duration::from_millis(40));
+            use std::thread::sleep;
+            sleep(time::Duration::from_millis(40));
         }
     }
     assert_eq!(threads(), [u64::from(cpu).to_string()]);
@@ -86,8 +86,7 @@ where
 
 #[test]
 fn asleep() {
-    use native::Sleep;
-    rounds::<native::Polled<Sleep>>();
+    rounds::<native::Polled<native::Sleep>>();
     rounds::<Looks>();
     assert!(threads().is_empty(), "a thread outlives its ring");
 }
@@ -102,12 +101,10 @@ fn full() {
     let (mut asked, mut told, mut waits) = (0, 0, 0);
     while told < COUNT {
         while asked < COUNT && port.room() != 0 {
-            use dope_sys::ring::raw::POLL;
-            use libc::POLLOUT;
             let poll = ring::raw::Entry {
-                options: POLLOUT as u32,
+                options: libc::POLLOUT as u32,
                 word: asked,
-                ..ring::raw::Entry::new(POLL, own.as_raw_fd())
+                ..ring::raw::Entry::new(ring::raw::POLL, own.as_raw_fd())
             };
             // SAFETY: a free place and an entry that lends nothing
             unsafe { port.entries().push(poll) };
@@ -121,6 +118,71 @@ fn full() {
         }
     }
     assert!(waits > COUNT / 100, "the queue was full {waits} times");
+}
+
+/// fills the queue of returns and reads it while eight more come
+fn crowd<K: ring::raw::Kernel>() {
+    use std::os::fd::AsRawFd as _;
+    let mut port = ring::raw::Port::<K>::open(&PLAN).expect("open");
+    let (own, _peer) = net::UnixStream::pair().expect("pair");
+    let (mut asked, mut told) = (0, 0);
+    for round in 0..20_000 {
+        for part in 1..=3 {
+            while port.room() < 8 {
+                port.enter(ring::raw::Until::Taken);
+            }
+            for _ in 0..8 {
+                let poll = ring::raw::Entry {
+                    options: libc::POLLOUT as u32,
+                    word: asked,
+                    ..ring::raw::Entry::new(ring::raw::POLL, own.as_raw_fd())
+                };
+                // SAFETY: a free place and an entry that lends nothing
+                unsafe { port.entries().push(poll) };
+                asked += 1;
+            }
+            port.enter(ring::raw::Until::Commit);
+            while part == 2
+                && let count = port.batch(0).count()
+                && count.is_none_or(|count| count.made.wrapping_sub(count.read) < 16)
+            {
+                port.enter(ring::raw::Until::Commit);
+            }
+        }
+        for _ in 0..round % 1000 {
+            use std::hint::spin_loop;
+            spin_loop();
+        }
+        while told < asked {
+            let mut batch = port.batch(0);
+            if batch.front().is_none() {
+                port.enter(ring::raw::Until::Event);
+                continue;
+            }
+            while let Some(head) = batch.front() {
+                assert_eq!(head.take().0.word, told);
+                told += 1;
+            }
+        }
+    }
+}
+
+fn heard<K: ring::raw::Kernel>() {
+    use std::{sync::mpsc::channel, thread::spawn};
+    let (told, end) = channel();
+    spawn(move || {
+        crowd::<K>();
+        let _ = told.send(());
+    });
+    let end = end.recv_timeout(time::Duration::from_secs(60));
+    end.expect("a return that found no room is never heard");
+}
+
+/// a return that finds no room is heard, however the worker waits
+#[test]
+fn crowded() {
+    heard::<native::Polled<native::Sleep>>();
+    heard::<Looks>();
 }
 
 #[test]

@@ -521,7 +521,13 @@ where
     });
     let mut lines: Vec<_> = lines.collect();
     let lane = &rows.seats.lane;
-    let after: Vec<_> = lane.after.iter().map(|(row, _)| row).collect();
-    lines.push(format!("after {after:?} line {:?}", lane.line.rows));
+    let after: Vec<_> = lane.line.after.iter().map(|(row, _)| row).collect();
+    let line = lane
+        .line
+        .over
+        .iter()
+        .chain(lane.line.rows.iter().map(|row| &row.0));
+    let line: Vec<_> = line.collect();
+    lines.push(format!("after {after:?} line {line:?}"));
     lines
 }

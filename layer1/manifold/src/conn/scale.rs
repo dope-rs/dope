@@ -4,7 +4,7 @@ use crate::{
 };
 use dope::{queue, timer, wake};
 use dope_sys::ring;
-use std::{num, ops};
+use std::num;
 
 pub(crate) const RX: u64 = 131_072;
 const BATCH: usize = 64;
@@ -63,6 +63,14 @@ impl Scale {
     #[inline(always)]
     pub(crate) const fn is_due(&self, count: u64) -> bool {
         count >= self.next
+    }
+
+    /// the next look while memory is short and nobody is left to reset
+    pub(crate) const fn due(&self) -> timer::Due {
+        match self.mode {
+            Mode::Pause(due) => due,
+            _ => timer::Due::NONE,
+        }
     }
 
     pub(crate) fn check<G: log::Log, L: conn::Limit>(
@@ -238,7 +246,7 @@ impl Scale {
         }
     }
 
-    /// resets waiting connections while memory is short; breaks while no new one may be accepted
+    /// resets waiting connections while memory is short; `Some` while no new one may be accepted
     #[cold]
     #[inline(never)]
     pub(crate) fn pause<'d, P, K, N, R, L, const D: usize>(
@@ -247,7 +255,7 @@ impl Scale {
         host: &mut P::Host,
         ring: &mut queue::Ring<'d, R>,
         bell: &'d wake::Bell,
-    ) -> ops::ControlFlow<timer::Due, timer::Due>
+    ) -> Option<timer::Due>
     where
         P: io::Protocol<'d, Host: worker::Host>,
         K: conn::Kind<'d, Protocol = P, Door = conn::Listen<'d, L, D>>,
@@ -262,7 +270,7 @@ impl Scale {
                 if let Mode::Pause(due) = scale.mode
                     && !due.is_past(now)
                 {
-                    return ops::ControlFlow::Continue(due);
+                    return None;
                 }
                 scale.read::<<P::Host as worker::Host>::Log, _>(
                     conns.seats.growth(),
@@ -283,18 +291,18 @@ impl Scale {
                 use crate::keep::after;
                 let delay = timer::Span::ms(100);
                 scale.mode = Mode::Pause(after(now, delay));
-                return ops::ControlFlow::Continue(now.until(delay));
+                return None;
             }
             scale.mode = Mode::Reset(scale.look.len());
         }
         let Mode::Reset(mut left) = conns.door.scale.mode else {
-            return ops::ControlFlow::Continue(timer::Due::NONE);
+            return None;
         };
         while left > 0 {
             use dope::queue::Three;
             let Ok(slots) = ring.room::<Three>() else {
                 conns.door.scale.mode = Mode::Reset(left);
-                return ops::ControlFlow::Break(timer::Due::PAST);
+                return Some(timer::Due::PAST);
             };
             left -= 1;
             let item = &conns.door.scale.look[left];
@@ -319,11 +327,11 @@ impl Scale {
                 Stage::Ebb(Ebb::Fall(..))
             ) {
                 scale.mode = Mode::Reset(0);
-                return ops::ControlFlow::Break(timer::Due::NONE);
+                return Some(timer::Due::NONE);
             }
             scale.look.pop();
         }
         scale.mode = Mode::Flush;
-        ops::ControlFlow::Break(timer::Due::PAST)
+        Some(timer::Due::PAST)
     }
 }

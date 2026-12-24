@@ -44,8 +44,8 @@ pub trait Seats<'d, P: io::Protocol<'d>>: Sized {
         None
     }
     fn pop(&mut self) {}
-    /// the next row to receive; `left`: receives still allowed in this pass
-    fn next(&mut self, _: &mut usize) -> Option<u32> {
+    /// the next row to receive; `left`: receives of this pass, and how many for peers that never pause
+    fn next(&mut self, _: &mut [usize; 2]) -> Option<u32> {
         None
     }
     fn ask(

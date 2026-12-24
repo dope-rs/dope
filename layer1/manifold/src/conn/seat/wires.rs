@@ -7,7 +7,7 @@ use o3::proof::outcome;
 
 /// the receive and send side of a row
 pub trait Wires<'d, P: io::Protocol<'d>>: seat::Seats<'d, P> {
-    fn open(_: &mut Self::Wire) {}
+    fn open(_: &mut Self::Wire, _: &mut Self::Lane, _: u32) {}
     /// whether a receive is under way or queued for the end of the pass
     fn is_up(_: &Self::Wire) -> bool {
         false

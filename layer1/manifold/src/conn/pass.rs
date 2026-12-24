@@ -2,7 +2,7 @@ use crate::conn::life;
 
 /// counts passes to know which answers are out
 #[derive(Clone, Copy)]
-pub(crate) struct Pass {
+pub struct Pass {
     now: u32,
     /// passes whose answers may still be out, this one included
     out: u32,
@@ -18,6 +18,11 @@ impl Pass {
     /// whether the last answer of a row has completed
     pub(crate) const fn is_heard(self, row: life::Spoke) -> bool {
         self.now.wrapping_sub(row.0) >= self.out
+    }
+
+    /// whether a queued row that spoke at `one` stays ahead of a new one that spoke at `other`
+    pub(crate) const fn is_ahead(self, one: life::Spoke, other: life::Spoke) -> bool {
+        self.is_heard(one) || !self.is_heard(other) && one.0 != self.now
     }
 
     /// the kernel has taken every entry, so all earlier answers have completed

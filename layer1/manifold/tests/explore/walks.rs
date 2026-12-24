@@ -1,4 +1,5 @@
-use crate::{search, table};
+use crate::{lent::line, search, table};
+use std::sync::atomic;
 
 /// a walk over two rows that borrow their windows
 fn walk<const D: bool, const B: bool, const F: bool, const S: bool>(
@@ -18,6 +19,8 @@ fn walk<const D: bool, const B: bool, const F: bool, const S: bool>(
         12 => vec![&b"e1"[..], b"e2", b"e3"],
         13 => vec![&b"l1l2"[..], b"c1", b"e5"],
         14 => vec![&b"a1"[..], b"e2", b"e3"],
+        15 => vec![&b"e1e2"[..], b"e3e4", b"e5"],
+        16 => vec![&b"e1e2e3"[..], b"e4e5e6", b"e7"],
         _ => SCRIPTS[index].map(str::as_bytes).to_vec(),
     };
     let expected = scripts
@@ -55,9 +58,8 @@ fn owed() {
     let ways = [(4, false), (4, true)];
     table::all(ways.map(|way| walk::<true, true, false, false>(way, 11, budget)));
     use crate::lent::OWED;
-    use std::sync::atomic::Ordering;
     assert!(
-        OWED.load(Ordering::Relaxed),
+        OWED.load(atomic::Ordering::Relaxed),
         "no row had to wait for the next pass"
     );
 }
@@ -67,6 +69,27 @@ fn owed() {
 fn after() {
     let ways = [(4, false), (4, true)];
     table::all(ways.map(|way| walk::<true, true, false, false>(way, 13, search::CALM)));
+}
+
+/// eight windows: a pass gives rows that continue one turn and one window
+const SMALL: [(u32, bool); 2] = [(8, false), (8, true)];
+
+/// who is left over is the next
+#[test]
+fn share() {
+    table::all(SMALL.map(|way| walk::<false, false, false, false>(way, 15, search::CALM)));
+    let [writes, _] = &line::LEFT;
+    assert!(writes.load(atomic::Ordering::Relaxed), "nobody left over");
+}
+
+/// the same with more input, and with more output than fits
+#[test]
+#[ignore = "all of them: --release -- --include-ignored"]
+fn shares() {
+    table::all(SMALL.map(|way| walk::<false, false, false, false>(way, 16, search::CALM)));
+    table::all(SMALL.map(|way| walk::<true, true, false, false>(way, 13, search::CALM)));
+    let [_, reads] = &line::LEFT;
+    assert!(reads.load(atomic::Ordering::Relaxed), "nobody left over");
 }
 
 /// two inputs at once and one window: the row that found none gets the next

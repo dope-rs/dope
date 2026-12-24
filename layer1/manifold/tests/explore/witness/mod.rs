@@ -1,4 +1,4 @@
-use crate::{lent, search, tale};
+use crate::{conn::seat::pick, lent, search, tale};
 
 mod side;
 
@@ -231,19 +231,39 @@ fn home() {
 /// the line for windows: first the rows that found none in this pass, never ahead of earlier ones
 #[test]
 fn queue() {
-    use crate::conn::seat::pick::Line;
-    let mut line = Line::new(3);
-    line.had(0);
+    let mut line = pick::Line::new(3);
+    line.had(0, false);
     line.dry(1);
-    assert_eq!(line.rows, [1, 0]);
-    let mut line = Line::new(3);
-    line.had(0);
-    line.over();
+    assert_eq!(all(&mut line, [3, 0]), [1, 0]);
+    line.had(0, false);
+    line.pass();
     line.dry(1);
-    assert_eq!(line.rows, [0, 1]);
-    let mut line = Line::new(3);
-    line.had(0);
-    line.had(1);
+    assert_eq!(all(&mut line, [3, 0]), [0, 1]);
+    line.pass();
+    line.had(0, false);
+    line.had(1, false);
     line.dry(2);
-    assert_eq!(line.rows, [2, 1, 0]);
+    assert_eq!(all(&mut line, [3, 0]), [2, 1, 0]);
+}
+
+/// rows over the share of a pass step aside, and are the first of the next
+#[test]
+fn aside() {
+    let mut line = pick::Line::new(5);
+    for (row, is_full) in [(0, true), (1, true), (2, false), (3, true)] {
+        line.had(row, is_full);
+    }
+    assert_eq!(all(&mut line, [2, 1]), [0, 2]);
+    line.pass();
+    line.had(4, false);
+    assert_eq!(all(&mut line, [2, 1]), [1, 4]);
+    assert_eq!(line.over, [3]);
+    assert_eq!(all(&mut line, [2, 1]), [3]);
+    assert_eq!(line.count, 0);
+}
+
+/// the rows of one pass
+fn all(line: &mut pick::Line, mut left: [usize; 2]) -> Vec<u32> {
+    use std::iter::from_fn;
+    from_fn(|| line.next(&mut left)).collect()
 }

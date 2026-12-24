@@ -18,8 +18,8 @@ pub(crate) mod scale;
 pub(crate) mod seat;
 
 pub use conns::Conns;
-pub(crate) use field::slow::Slow;
 pub use field::{at::At, gate::Gate};
+pub(crate) use field::{gate::Gates, slow::Slow};
 pub use intake::Intake;
 pub use kind::Kind;
 pub use limit::Limit;

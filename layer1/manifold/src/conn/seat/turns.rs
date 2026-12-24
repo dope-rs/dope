@@ -1,5 +1,5 @@
 use crate::{
-    conn::{self, life, seat},
+    conn::{self, life, pass, seat},
     io,
 };
 use dope::{queue, timer};
@@ -25,15 +25,17 @@ pub trait Turns<'d, P: io::Protocol<'d>>: seat::Wires<'d, P> {
     fn kept(_: &Self::Own) -> usize {
         0
     }
+    /// bytes that turns have sent so far, wrapping
+    fn said(&self) -> usize {
+        0
+    }
     /// queues `step` after the row's last answer, which may be of an earlier pass
     fn follow(
         _: &mut seat::Place<'_, 'd, P, Self>,
         _: io::Step,
-        (_word, _now): (life::Spoke, life::Spoke),
+        (_word, _pass): (life::Spoke, pass::Pass),
     ) {
     }
-    /// queues the row first: its last answer is already out
-    fn again(_: &mut seat::Place<'_, 'd, P, Self>, _: life::Spoke) {}
     fn can_go(_: &seat::Place<'_, 'd, P, Self>, _: io::Step) -> bool {
         true
     }

@@ -16,7 +16,7 @@ pub struct Conns<'d, K: conn::Kind<'d>, N: worker::Nat + 'd> {
     pub(crate) rows: Vec<life::Row<'d, K, N>>,
     pub(crate) seats: life::Seats<'d, K, N>,
     pub(crate) stock: Stock<'d, K::Protocol, life::Seats<'d, K, N>>,
-    pub(crate) gates: Gates<'d, N>,
+    pub(crate) gates: conn::Gates<'d, N>,
     pub(crate) sweep: blocks::Blocks,
     pub(crate) quiet: quiet::Quiet,
     pub(crate) round: pass::Round,
@@ -29,13 +29,6 @@ pub(crate) struct Stock<'d, P: io::Protocol<'d>, S: seat::Seats<'d, P>> {
     pub(crate) most: u32,
     pub(crate) files: queue::Files<'d>,
     pub(crate) spare: seat::Spare<'d, P, S>,
-}
-
-/// accepts and connects under way; `sent`: row and door of an accept, lane of a connect
-pub(crate) struct Gates<'d, N> {
-    pub(crate) lane: queue::Lane<'d, conn::Gate<N>, queue::Peer>,
-    pub(crate) blank: Vec<queue::Loan<'d, conn::Gate<N>, queue::Peer>>,
-    pub(crate) sent: Vec<(u32, u8)>,
 }
 
 impl<'d, K: conn::Kind<'d>, N: worker::Nat> worker::Wide for Conns<'d, K, N> {
@@ -54,6 +47,10 @@ impl<'d, K: conn::Kind<'d>, N: worker::Nat> worker::Wide for Conns<'d, K, N> {
 }
 
 impl<'d, P: io::Protocol<'d>, K: conn::Kind<'d, Protocol = P>, N: worker::Nat> Conns<'d, K, N> {
+    const SHARE: usize = <K::Pace as io::Pace>::SHARE as usize;
+    /// what a turn that sends less counts as
+    const LEAST: usize = 512;
+
     pub(crate) fn new(
         rows: u32,
         seats: life::Seats<'d, K, N>,
@@ -66,10 +63,9 @@ impl<'d, P: io::Protocol<'d>, K: conn::Kind<'d, Protocol = P>, N: worker::Nat> C
         host: &mut P::Host,
     ) -> Self {
         use crate::{conn::pass::Pass, io::Pace, keep::Kept, worker::Wide};
-        use std::iter::repeat;
         const {
             assert!(P::RX > 0 && P::TX > 0 && P::TX <= u32::MAX as usize);
-            assert!(K::Pace::UNITS > 0);
+            assert!(K::Pace::UNITS > 0 && K::Pace::SHARE > 0);
             assert!(N::BELL.after(Self::BELLS).fits());
             let _ = Self::MORE;
         }
@@ -81,10 +77,6 @@ impl<'d, P: io::Protocol<'d>, K: conn::Kind<'d, Protocol = P>, N: worker::Nat> C
         // one more for the seat kept ready
         P::Work::reserve(host, rows + 1);
         K::Door::reserve(host, rows);
-        let (gate, loans) = gate.0.lane(gate.1, repeat(queue::Peer::BLANK));
-        let mut blank = Vec::with_capacity(depth);
-        blank.extend(loans);
-        blank.reverse();
         let count = rows as usize;
         Self {
             rows: Vec::with_capacity(count),
@@ -95,11 +87,7 @@ impl<'d, P: io::Protocol<'d>, K: conn::Kind<'d, Protocol = P>, N: worker::Nat> C
                 files,
                 spare: seat::Spare::new(count, host),
             },
-            gates: Gates {
-                lane: gate,
-                blank,
-                sent: vec![(0, 0); depth],
-            },
+            gates: conn::Gates::new(gate),
             sweep: blocks::Blocks::new(count),
             quiet: quiet::Quiet::new(count),
             round: pass::Round {
@@ -157,7 +145,7 @@ impl<'d, P: io::Protocol<'d>, K: conn::Kind<'d, Protocol = P>, N: worker::Nat> C
         }
         let at = &mut self.rows[row as usize];
         let protocol = P::open(host, &mut at.hold, from);
-        at.open(protocol, pass);
+        at.open(row, (protocol, pass), &mut self.seats);
         if P::FIRST {
             self.step(row, life::Event::Open, now, host, bell, slots);
         } else {
@@ -245,7 +233,7 @@ impl<'d, P: io::Protocol<'d>, K: conn::Kind<'d, Protocol = P>, N: worker::Nat> C
         }
     }
 
-    /// turns of rows that continue as soon as their own last answer is out
+    /// turns of rows whose own last answer is out, until they have sent one `SHARE`
     pub(crate) fn after<R: ring::raw::Kernel>(
         &mut self,
         now: timer::Tick,
@@ -253,7 +241,9 @@ impl<'d, P: io::Protocol<'d>, K: conn::Kind<'d, Protocol = P>, N: worker::Nat> C
         ring: &mut queue::Ring<'d, R>,
         bell: &'d wake::Bell,
     ) {
-        while let Some((row, word)) = self.seats.front()
+        let mut left = Self::SHARE;
+        while left != 0
+            && let Some((row, word)) = self.seats.front()
             && self.ready(ring).is_ok()
             && self.round.pass.is_heard(word)
             && let Ok(slots) = ring.room()
@@ -262,7 +252,10 @@ impl<'d, P: io::Protocol<'d>, K: conn::Kind<'d, Protocol = P>, N: worker::Nat> C
             let at = &self.rows[row as usize];
             // if it has answered since, a later entry stands for it
             if at.is_open() && at.spoke == word {
+                let said = self.seats.said();
                 self.step(row, life::Event::After, now, host, bell, slots);
+                let said = self.seats.said().wrapping_sub(said);
+                left = left.saturating_sub(said.max(Self::LEAST));
             }
         }
     }
@@ -270,7 +263,7 @@ impl<'d, P: io::Protocol<'d>, K: conn::Kind<'d, Protocol = P>, N: worker::Nat> C
     /// submits receives after all answers, so what a pass reads arrived before its `now`
     #[inline(never)]
     fn ask<R: ring::raw::Kernel>(&mut self, ring: &mut queue::Ring<'d, R>) {
-        let mut left = life::Seats::<'d, K, N>::LIMIT;
+        let mut left = [life::Seats::<'d, K, N>::LIMIT, Self::SHARE.div_ceil(P::RX)];
         while let Ok(slots) = ring.room()
             && let Some(row) = self.seats.next(&mut left)
         {
@@ -426,7 +419,9 @@ impl<'d, P: io::Protocol<'d>, K: conn::Kind<'d, Protocol = P>, N: worker::Nat> w
         if self.seats.is_told() {
             self.round.pass.told();
         }
-        self.after(now, host, ring, bell);
+        if self.seats.is_awake() {
+            self.after(now, host, ring, bell);
+        }
         if !bell.is_empty() {
             self.hear(now, host, ring, bell);
         }

@@ -195,7 +195,7 @@ dependencies = [
 
 [[package]]
 name = "dope"
-version = "0.81.0"
+version = "0.81.1"
 dependencies = [
  "dope-kqueue",
  "dope-sys",
@@ -207,7 +207,7 @@ dependencies = [
 
 [[package]]
 name = "dope-dns"
-version = "0.81.0"
+version = "0.81.1"
 dependencies = [
  "dope",
  "dope-manifold",
@@ -219,7 +219,7 @@ dependencies = [
 
 [[package]]
 name = "dope-fiber"
-version = "0.81.0"
+version = "0.81.1"
 dependencies = [
  "dope",
  "dope-dns",
@@ -235,7 +235,7 @@ dependencies = [
 
 [[package]]
 name = "dope-gen"
-version = "0.81.0"
+version = "0.81.1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -244,7 +244,7 @@ dependencies = [
 
 [[package]]
 name = "dope-kqueue"
-version = "0.81.0"
+version = "0.81.1"
 dependencies = [
  "dope-sys",
  "libc",
@@ -253,7 +253,7 @@ dependencies = [
 
 [[package]]
 name = "dope-manifold"
-version = "0.81.0"
+version = "0.81.1"
 dependencies = [
  "dope",
  "dope-sys",
@@ -264,7 +264,7 @@ dependencies = [
 
 [[package]]
 name = "dope-quic"
-version = "0.81.0"
+version = "0.81.1"
 dependencies = [
  "dope",
  "dope-manifold",
@@ -277,7 +277,7 @@ dependencies = [
 
 [[package]]
 name = "dope-runtime"
-version = "0.81.0"
+version = "0.81.1"
 dependencies = [
  "clap",
  "dope",
@@ -287,7 +287,7 @@ dependencies = [
 
 [[package]]
 name = "dope-sys"
-version = "0.81.0"
+version = "0.81.1"
 dependencies = [
  "libc",
  "o3",
@@ -295,7 +295,7 @@ dependencies = [
 
 [[package]]
 name = "dope-test"
-version = "0.81.0"
+version = "0.81.1"
 dependencies = [
  "dope",
  "dope-manifold",
@@ -306,7 +306,7 @@ dependencies = [
 
 [[package]]
 name = "dope-tls"
-version = "0.81.0"
+version = "0.81.1"
 dependencies = [
  "aws-lc-rs",
  "aws-lc-sys",
@@ -324,7 +324,7 @@ dependencies = [
 
 [[package]]
 name = "dope-uring"
-version = "0.81.0"
+version = "0.81.1"
 dependencies = [
  "dope-sys",
  "libc",

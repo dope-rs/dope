@@ -33,6 +33,11 @@ impl<'w, 'd, N: worker::Nat, P: io::Protocol<'d>> Full<'w, 'd, N, P> {
         (fin, turn.taken as usize, Self { berth, load })
     }
 
+    pub(crate) fn size(&self) -> usize {
+        let load = self.load.as_ref().map_or(0, |load| load.as_ref().len());
+        self.berth.as_ref().len() + load
+    }
+
     pub(crate) const fn is_none(&self) -> bool {
         self.berth.is_blank() && self.load.is_none()
     }

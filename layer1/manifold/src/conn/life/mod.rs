@@ -1,7 +1,7 @@
 use crate::{
     conn::{
         self,
-        seat::{self, Turns as _, Wires as _, sealed},
+        seat::{self, Seats as _, Turns as _, Wires as _, sealed},
     },
     io::{self, tcp},
     keep, worker,
@@ -107,10 +107,15 @@ impl<'d, K: conn::Kind<'d>, N: worker::Nat> Row<'d, K, N> {
     pub(crate) const BELLS: wake::Rows = N::BELL.rows(Self::PARTS);
 
     /// a new connection takes the row
-    pub(crate) fn open(&mut self, protocol: K::Protocol, pass: Pass<'d, K>) {
+    pub(crate) fn open(
+        &mut self,
+        row: u32,
+        (protocol, pass): (K::Protocol, Pass<'d, K>),
+        seats: &mut Seats<'d, K, N>,
+    ) {
         self.spoke = Default::default();
         self.fin = tcp::Fin::Open;
-        Seats::<'d, K, N>::open(&mut self.wire);
+        Seats::<'d, K, N>::open(&mut self.wire, seats.parts().0, row);
         let phase = Phase::Rest(true);
         self.stage = Stage::Open(Talk {
             phase,

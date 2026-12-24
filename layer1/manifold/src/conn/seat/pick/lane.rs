@@ -1,21 +1,20 @@
 use crate::{
     conn::{
-        self, life,
+        self,
         seat::{self, pick},
     },
     io, worker,
 };
 use dope::{queue, timer};
 use o3::data::bytes;
-use std::collections;
 
 pub struct Lane<'d, N, P: io::Protocol<'d>, const W: usize> {
     pub(crate) growth: u64,
     pub(crate) basin: queue::Basin<'d, seat::Lent<N, P>, W>,
     pub(crate) slow: seat::Stack<'d, conn::Slow<N>, queue::Tag<0>, P::Load>,
     pub(crate) line: pick::Line,
-    /// rows that continue once their last answer is out, ordered by the pass of that answer
-    pub(crate) after: collections::VecDeque<(u32, life::Spoke)>,
+    /// bytes that turns have sent, copied or lent, wrapping
+    pub(crate) said: usize,
     pub(crate) told: bool,
 }
 
@@ -26,19 +25,8 @@ impl<'d, N: worker::Nat, P: io::Protocol<'d>, const W: usize> Lane<'d, N, P, W> 
             && kept < P::RX
         {
             *rx = pick::Rx::Soon(next);
-            self.line.had(row);
+            self.line.had(row, next == queue::Next::Now);
         }
-    }
-
-    /// queues a row before all that answered in this pass if its own answer is older
-    pub(crate) fn follow(&mut self, row: u32, word: life::Spoke, now: life::Spoke) {
-        let last = self.after.len();
-        let mut at = last;
-        if word != now {
-            at = self.after.partition_point(|other| other.1 != now);
-        }
-        self.after.push_back((row, word));
-        self.after.swap(at, last);
     }
 
     /// copies unread bytes out of a window

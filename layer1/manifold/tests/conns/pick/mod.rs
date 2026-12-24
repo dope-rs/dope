@@ -12,6 +12,7 @@ mod fair;
 mod late;
 mod pool;
 pub(super) mod real;
+mod share;
 mod spill;
 
 const DEPTH: [ring::Depth; 2] = [ring::Depth::fixed::<4096>(); 2];

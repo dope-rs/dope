@@ -21,7 +21,7 @@ pub(super) fn system() -> Result<(), ring::Refuse> {
     Ok(())
 }
 
-/// a multishot receive with a byte limit, new in Linux 6.17: a kernel that knows it answers that the file is bad
+/// asks for a multishot receive with a byte limit: a kernel that knows it answers that the file is bad
 pub(super) fn known<K: ring::raw::Kernel>(
     port: &mut ring::raw::Port<K>,
 ) -> Result<(), ring::Refuse> {
@@ -37,6 +37,10 @@ pub(super) fn known<K: ring::raw::Kernel>(
     unsafe { port.entries().push(entry) };
     port.enter(Until::Event);
     let answer = port.batch(0).front().map(|head| head.take().0.value);
+    // the polling thread frees the place of an entry after its return
+    while !port.is_told() {
+        port.enter(Until::Commit);
+    }
     if answer == Some(-EBADF) {
         Ok(())
     } else {

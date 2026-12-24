@@ -12,7 +12,7 @@ use dope_test::play;
 use o3::proof::region;
 use std::{mem, net, sync::atomic};
 
-mod line;
+pub(super) mod line;
 mod wire;
 
 /// set when a row with a limit of its own has to wait for the next pass
@@ -56,7 +56,7 @@ impl<'d, const W: usize, const D: bool, const B: bool, const F: bool, const S: b
 {
     type Protocol = rows::Probe<D, F>;
     type Intake = conn::Pick<2, W>;
-    type Pace = rows::Slow<S>;
+    type Pace = rows::Slow<S, W>;
     type Door = conn::Listen<'d, rows::Space, 1>;
     const BESIDE: bool = B;
 }
@@ -75,6 +75,7 @@ struct Clients {
     ids: [usize; 2],
     next: usize,
     line: line::Line,
+    left: line::Left,
 }
 
 struct Run<'a, const W: usize, const D: bool, const B: bool, const F: bool, const S: bool> {
@@ -99,6 +100,11 @@ fn receive(rx: &pick::Rx) -> (Option<queue::Next>, bool, bool) {
         pick::Rx::Soon(next) => (Some(*next), true, false),
         pick::Rx::Ended => (None, false, true),
     }
+}
+
+/// whether a row waits for a window
+fn is_queued(line: &pick::Line, row: u32) -> bool {
+    line.rows.iter().any(|other| other.0 == row) || line.over.contains(&row)
 }
 
 pub(super) fn replay<const W: usize, const D: bool, const B: bool, const F: bool, const S: bool>(
@@ -127,6 +133,7 @@ pub(super) fn replay<const W: usize, const D: bool, const B: bool, const F: bool
             ids: [3; 2],
             next: 0,
             line: line::Line::default(),
+            left: line::Left::default(),
         },
         begun: [None; 2],
         orders: Vec::new(),
@@ -352,8 +359,12 @@ impl<const W: usize, const D: bool, const B: bool, const F: bool, const S: bool>
                 let rows = rows.into_iter().flatten().chain(turns);
                 self.path.way.tale.pass(&tale::due(until, now), rows);
             }
+            // whoever is over the share may be passed, and is the first of the next pass (`LEFT`)
+            let over = work.kinds.0.seats.lane.line.over.iter();
+            let over: Vec<_> = over.map(|&row| row as usize).collect();
+            assert!(over.is_empty() || W == 8, "stepped aside without need");
             let waits = [0, 1].map(|at| {
-                let row = work.kinds.0.rows.get(at);
+                let row = work.kinds.0.rows.get(at).filter(|_| !over.contains(&at));
                 row.is_some_and(|row| {
                     let kept = row.seat().map_or(0, |seat| seat.guest.own.kept());
                     let stands = matches!(row.wire, pick::Rx::Soon(_)) && kept < 4;
@@ -391,6 +402,9 @@ impl<const W: usize, const D: bool, const B: bool, const F: bool, const S: bool>
             assert!(until.rest(self.path.now) <= dial.rest(self.path.now));
             let mut busy = 0;
             let line = &side.seats.lane.line;
+            let count = line.rows.len() + line.over.len() + line.after.len();
+            assert_eq!(line.count, count);
+            let mut left = [[None; 2]; 2];
             let mut flying = usize::from(self.net.at(1).is_flying(play::What::Poll));
             for (at, row) in side.rows.iter().enumerate() {
                 let (stage, rx) = (&row.stage, &row.wire);
@@ -444,10 +458,10 @@ impl<const W: usize, const D: bool, const B: bool, const F: bool, const S: bool>
                         assert_eq!(matches!(phase, life::Phase::Idle), calm && !is_own);
                         assert_eq!(p.id as usize, id + 1);
                         assert!(row.is_quiet() != is_own && !due.is_none());
-                        let stands = matches!(rx, pick::Rx::Away(_) | pick::Rx::Soon(_));
-                        assert!(stands, "{:?} {}", receive(rx), row.is_quiet());
+                        let is_up = matches!(rx, pick::Rx::Away(_) | pick::Rx::Soon(_));
+                        assert!(is_up, "{:?} {}", receive(rx), row.is_quiet());
                         let waits = matches!(rx, pick::Rx::Soon(_));
-                        assert!(!waits || line.rows.contains(&(at as u32)));
+                        assert!(!waits || is_queued(line, at as u32));
                         let is_out = self.net.at(slot).is_flying(play::What::Pick);
                         assert!(is_out == !waits || here[at] && !waits);
                         flying += usize::from(is_out);
@@ -488,7 +502,7 @@ impl<const W: usize, const D: bool, const B: bool, const F: bool, const S: bool>
                 let rest = block.left.as_ref();
                 let send = rest.is_some_and(|left| matches!(left.tx, pick::Tx::Bytes(..)));
                 let kept = rest.map_or(0, |left| left.came.rest.as_ref().len());
-                assert!(!waits || !fall && line.rows.contains(&(at as u32)));
+                assert!(!waits || !fall && is_queued(line, at as u32));
                 let flight = self.net.at(slot).peek(play::What::Pick);
                 flying += usize::from(flight.is_some()) + usize::from(send);
                 assert!(flight.is_some() == read || here[at] && read);
@@ -514,13 +528,17 @@ impl<const W: usize, const D: bool, const B: bool, const F: bool, const S: bool>
                     }
                     let is_own = rows::Probe::<D, F>::is_own(due, self.path.now);
                     assert!(!is_own, "waits for the worker under a limit of its own");
-                    let is_there = side.seats.lane.after.contains(&(at as u32, row.spoke));
+                    let is_there = side.seats.lane.line.after.contains(&(at as u32, row.spoke));
                     assert!(is_there, "waits for the worker, and is in no line");
                 }
                 if seat.guest.own.gone.is_some() && !seat.guest.own.is_out() {
                     use crate::conn::seat::Seats as _;
-                    let goes = pass.is_heard(row.spoke) && side.seats.is_ready();
-                    assert!(!goes, "its answer is sent, and it is held back");
+                    if pass.is_heard(row.spoke) && side.seats.is_ready() {
+                        left[0][at] = Some(work.host.logs[id].turns);
+                    }
+                }
+                if line.over.contains(&(at as u32)) && waits {
+                    left[1][at] = Some(work.host.logs[id].turns);
                 }
                 let live = matches!(stage, life::Stage::Open(..));
                 if live && kept != 0 && !block.wait && block.gone.is_none() && !send {
@@ -539,6 +557,7 @@ impl<const W: usize, const D: bool, const B: bool, const F: bool, const S: bool>
                     }
                 }
             }
+            self.clients.left.check(left, W == 8);
             let seats = &side.seats;
             assert!(busy <= side.rows.len());
             if self.net.at(self.lane).is_flying(play::What::Connect) {
@@ -548,14 +567,14 @@ impl<const W: usize, const D: bool, const B: bool, const F: bool, const S: bool>
                 self.orders.extend(self.net.at(self.lane).sent(usize::MAX));
             }
             assert!(
-                line.is_empty() || until.is_past(self.path.now),
+                line.count == 0 || until.is_past(self.path.now),
                 "sleeps over a dry row"
             );
             if self.net.is_told() {
                 work.ring.enter(self.path.now, timer::Due::PAST);
             } else if !until.is_past(self.path.now) && sends == [None; 2] && here == [false; 2] {
                 use crate::{conn::seat::Seats as _, view::lines};
-                assert!(work.bell.is_empty() && !lent && line.is_empty());
+                assert!(work.bell.is_empty() && !lent && line.count == 0);
                 assert!(seats.is_ready());
                 assert_eq!(self.net.count(), flying + usize::from(!input.is_empty()));
                 lines(desk);
@@ -788,7 +807,9 @@ impl<const W: usize, const D: bool, const B: bool, const F: bool, const S: bool>
             let side = &work.kinds.0;
             side.stock.free.hash(h);
             let lane = &side.seats.lane;
-            (&lane.line.rows, lane.line.had).hash(h);
+            // the share of a pass is larger than any crowd here: who came full is as all others
+            let waits = lane.line.rows.iter().map(|row| row.0);
+            (waits.collect::<Vec<_>>(), lane.line.had, &lane.line.over).hash(h);
             for (at, row) in side.rows.iter().enumerate() {
                 use std::mem::discriminant;
                 let stage = &row.stage;

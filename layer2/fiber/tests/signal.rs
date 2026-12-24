@@ -51,7 +51,12 @@ impl dope_fiber::Service for Late {
         use dope_fiber::{Await, Op};
         send("-TERM");
         let span = std::time::Duration::from_millis(10);
-        dope_fiber::time::sleep(span).wait(fiber).await;
+        for _ in 0..500 {
+            dope_fiber::time::sleep(span).wait(fiber).await;
+            if stop.told().now_or_never().wait(fiber).await.is_some() {
+                break;
+            }
+        }
         for _ in 0..2 {
             let now = stop.told().now_or_never().wait(fiber).await;
             assert_eq!(now, Some(()));

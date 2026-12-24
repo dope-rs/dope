@@ -16,6 +16,8 @@ pub trait Pace {
     const SEND: timer::Span = timer::Span::ms(30_000);
     /// how long the peer may take to close after us; `None`: no waiting
     const SHUT: Option<timer::Span> = Some(timer::Span::ms(1_000));
+    /// bytes that connections which continue may send in one pass, and as many to receive
+    const SHARE: u32 = 128 << 10;
     /// further messages in one turn before other connections get theirs
     const UNITS: u32 = 16;
     /// idle time before TCP keepalive probes; `None`: no probes

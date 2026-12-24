@@ -251,26 +251,21 @@ where
             }
             return;
         }
-        let mut next = timer::Due::NONE;
         if conns.door.scale.is_due(*conns.seats.growth()) {
             if conns.ready(ring).is_err() {
                 return;
             }
-            use std::ops::ControlFlow;
-            match scale::Scale::pause(conns, now, host, ring, bell) {
-                ControlFlow::Continue(due) => next = due,
-                ControlFlow::Break(due) => {
-                    conns.door.due = due;
-                    conns.door.calm = false;
-                    return;
-                }
+            if let Some(due) = scale::Scale::pause(conns, now, host, ring, bell) {
+                conns.door.due = due;
+                conns.door.calm = false;
+                return;
             }
-            conns.door.due = next;
+            conns.door.due = conns.door.scale.due();
         }
         if conns.door.calm {
             return;
         }
-        conns.door.due = next;
+        conns.door.due = conns.door.scale.due();
         while let Some(&door) = conns.door.line.front() {
             let Ok(slots) = ring.room() else { return };
             let Some(row) = conns.reserve(host) else {

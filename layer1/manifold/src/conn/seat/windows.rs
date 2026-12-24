@@ -1,6 +1,6 @@
 use crate::{
     conn::{
-        self, life,
+        self, life, pass,
         seat::{self, pick},
     },
     io::{self, tcp},
@@ -29,9 +29,8 @@ impl<'d, P: io::Protocol<'d>, N: worker::Nat, const W: usize> Windows<'d, P, N, 
         loads: &'d mut [mem::MaybeUninit<queue::Load<P::Load>>],
         ring: &mut queue::Ring<'d, K>,
     ) -> Result<Self, conn::Miss> {
-        use crate::conn::seat::Stack;
+        use crate::conn::seat::{Stack, pick::Line};
         use dope::queue::Basin;
-        use std::collections::VecDeque;
         let count = waiting.len();
         let basin = Basin::open(pages, come.bytes(), ring).map_err(conn::Miss::Pool)?;
         Ok(Self {
@@ -39,8 +38,8 @@ impl<'d, P: io::Protocol<'d>, N: worker::Nat, const W: usize> Windows<'d, P, N, 
                 growth: 0,
                 basin,
                 slow: Stack::new(slow, waiting),
-                line: pick::Line::new(count),
-                after: VecDeque::with_capacity(count),
+                line: Line::new(count),
+                said: 0,
                 told: true,
             },
             wave: queue::Wave::new(fast, gone.bytes(), loads),
@@ -132,7 +131,7 @@ impl<'d, P: io::Protocol<'d>, N: worker::Nat, const W: usize> seat::Seats<'d, P>
     }
 
     fn is_awake(&self) -> bool {
-        !self.lane.line.is_empty() || !self.lane.after.is_empty()
+        self.lane.line.count != 0
     }
 
     fn check<K: ring::raw::Kernel>(&mut self, ring: &queue::Ring<'d, K>) {
@@ -140,19 +139,19 @@ impl<'d, P: io::Protocol<'d>, N: worker::Nat, const W: usize> seat::Seats<'d, P>
     }
 
     fn publish(&mut self) {
-        self.lane.line.over();
+        self.lane.line.pass();
         self.lane.basin.publish();
     }
 
     fn front(&self) -> Option<(u32, life::Spoke)> {
-        self.lane.after.front().copied()
+        self.lane.line.after.front().copied()
     }
 
     fn pop(&mut self) {
-        pick::Line::first(&mut self.lane.after);
+        self.lane.line.pop();
     }
 
-    fn next(&mut self, left: &mut usize) -> Option<u32> {
+    fn next(&mut self, left: &mut [usize; 2]) -> Option<u32> {
         self.lane.line.next(left)
     }
 
@@ -187,9 +186,10 @@ impl<'d, P: io::Protocol<'d>, N: worker::Nat, const W: usize> seat::Seats<'d, P>
 impl<'d, P: io::Protocol<'d>, N: worker::Nat, const W: usize> seat::Wires<'d, P>
     for Windows<'d, P, N, W>
 {
-    fn open(rx: &mut pick::Rx) {
+    fn open(rx: &mut pick::Rx, lane: &mut Self::Lane, row: u32) {
         use dope::queue::Next;
-        *rx = pick::Rx::Idle(Next::Now);
+        *rx = pick::Rx::Soon(Next::Now);
+        lane.line.had(row, false);
     }
 
     fn is_up(rx: &pick::Rx) -> bool {
@@ -256,22 +256,21 @@ impl<'d, P: io::Protocol<'d>, N: worker::Nat, const W: usize> seat::Turns<'d, P>
         own.kept()
     }
 
+    fn said(&self) -> usize {
+        self.lane.said
+    }
+
     fn follow(
         place: &mut seat::Place<'_, 'd, P, Self>,
         step: io::Step,
-        (word, now): (life::Spoke, life::Spoke),
+        (word, pass): (life::Spoke, pass::Pass),
     ) {
         place.block.guest.own.gone = Some(step);
-        place.lane.follow(place.row, word, now);
-    }
-
-    fn again(place: &mut seat::Place<'_, 'd, P, Self>, word: life::Spoke) {
-        place.block.guest.own.gone = Some(io::Step::Again(io::Why::Room));
-        place.lane.after.push_front((place.row, word));
+        place.lane.line.follow(place.row, word, pass);
     }
 
     fn can_go(place: &seat::Place<'_, 'd, P, Self>, step: io::Step) -> bool {
-        use crate::io::tcp::Fin;
+        use crate::io::{Why, tcp::Fin};
         if !matches!(place.fin, Fin::Open) {
             return true;
         }
@@ -279,7 +278,7 @@ impl<'d, P: io::Protocol<'d>, N: worker::Nat, const W: usize> seat::Turns<'d, P>
             io::Step::Rest | io::Step::Read => {
                 matches!(place.wire, pick::Rx::Ended) || place.block.guest.own.kept() >= P::RX
             }
-            io::Step::Wait | io::Step::Again(io::Why::Spent) => false,
+            io::Step::Wait | io::Step::Again(Why::Spent) => false,
             io::Step::Close | io::Step::Again(_) => true,
         }
     }
@@ -393,6 +392,7 @@ impl<'d, P: io::Protocol<'d>, N: worker::Nat, const W: usize> seat::Turns<'d, P>
                 None => seat::Fly::None(slots),
             };
         };
+        place.lane.said = place.lane.said.wrapping_add(full.size());
         let at = (place.row, place.slot);
         match full.send(at, slots) {
             Ok((_, slots)) => seat::Fly::Gone(slots),

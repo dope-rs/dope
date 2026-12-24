@@ -48,7 +48,7 @@ pub struct Thread {
 pub trait Wait {
     /// returns when something in `come` is unread, or at the deadline
     fn wait(
-        ring: &mut engine::Engine,
+        inner: &mut engine::Engine,
         come: &[ring::raw::Index; 2],
         until: ring::raw::Until,
     ) -> Result<(), kernel::Error>;
@@ -62,16 +62,18 @@ fn is_dry([read, made]: &[ring::raw::Index; 2]) -> bool {
 impl Wait for Look {
     #[inline]
     fn wait(
-        _: &mut engine::Engine,
+        inner: &mut engine::Engine,
         come: &[ring::raw::Index; 2],
         until: ring::raw::Until,
     ) -> Result<(), kernel::Error> {
-        use dope_sys::System;
+        use dope_sys::{System, ring::raw::Kernel as _};
         let end = match until {
             ring::raw::Until::At(at) => at.nanos(),
             _ => u64::MAX,
         };
         while is_dry(come) && System::mono() < end {
+            // the kernel keeps returns that found no room until it is asked
+            inner.enter(0, ring::raw::Until::Commit)?;
             hint::spin_loop();
         }
         Ok(())
@@ -81,13 +83,13 @@ impl Wait for Look {
 impl Wait for Sleep {
     #[inline]
     fn wait(
-        ring: &mut engine::Engine,
+        inner: &mut engine::Engine,
         come: &[ring::raw::Index; 2],
         until: ring::raw::Until,
     ) -> Result<(), kernel::Error> {
         use dope_sys::ring::raw::Kernel as _;
         if is_dry(come) {
-            ring.enter(0, until)?;
+            inner.enter(0, until)?;
         }
         Ok(())
     }

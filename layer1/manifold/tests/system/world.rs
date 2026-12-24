@@ -172,10 +172,6 @@ impl World<'_> {
         assert!(size >= 2048 * 64 + 4096 * 16);
         let mut idle = Idle::NEW;
         let now = work.ring.now();
-        // a polled ring may still hold the entry that was asked at its start
-        while !work.ring.is_told() {
-            work.ring.enter(now, Due::PAST);
-        }
         let rest = work.step(now, &mut idle).expect("initial");
         work.ring.enter(now, Due::PAST);
         // SAFETY: it names the thread that asks

@@ -151,11 +151,7 @@ where
                     Landed::Lost(e) => Err(io::Cause::Native(e)),
                     Landed::Failed(e) if !(S::EAGER && spoke) => Err(io::Cause::Native(e)),
                     Landed::Sent(None, _) if S::EAGER || spoke => {
-                        if spoke {
-                            self.next();
-                        } else {
-                            S::again(&mut self.place, *self.spoke);
-                        }
+                        self.next();
                         let due = keep::after(self.cx.shared.now, K::Pace::SEND);
                         return ((self.stays(), due), self.lend());
                     }
@@ -416,14 +412,14 @@ where
     /// continues in the next pass; until then the protocol's own due is paused
     fn follow(&mut self, step: io::Step) -> timer::Due {
         use crate::io::Pace;
-        S::follow(&mut self.place, step, (*self.spoke, self.cx.pass.word()));
+        S::follow(&mut self.place, step, (*self.spoke, self.cx.pass));
         keep::after(self.cx.shared.now, K::Pace::SEND)
     }
 
     fn next(&mut self) {
         if S::EAGER {
             let step = io::Step::Again(io::Why::Spent);
-            S::follow(&mut self.place, step, (*self.spoke, self.cx.pass.word()));
+            S::follow(&mut self.place, step, (*self.spoke, self.cx.pass));
         } else {
             self.cx.shared.wake(self.place.row).wake();
         }

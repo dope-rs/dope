@@ -392,6 +392,7 @@ pub(super) fn play<const D: bool, const B: bool, const F: bool, const S: bool>(
             Game::Lent(case) => match case.windows {
                 1 => lent::replay::<1, D, B, F, S>(case, net, way, store, &plan),
                 2 => lent::replay::<2, D, B, F, S>(case, net, way, store, &plan),
+                8 => lent::replay::<8, D, B, F, S>(case, net, way, store, &plan),
                 _ => lent::replay::<4, D, B, F, S>(case, net, way, store, &plan),
             },
             Game::Desk(b) => {
