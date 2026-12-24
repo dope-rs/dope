@@ -3,7 +3,7 @@ use crate::{
     conn::{self, life, seat},
     lent, many, rows, worker,
 };
-use dope::{queue, random, timer, wake};
+use dope::{limit, queue, random, timer, wake};
 use o3::proof::region;
 use std::{fmt, mem, num};
 
@@ -260,7 +260,7 @@ pub(super) fn store(game: &Game) -> Store {
     rooms(sizes, cut)
 }
 
-fn rooms(sizes: [[(u32, u32); 2]; 3], cut: Cut) -> Store {
+pub(super) fn rooms(sizes: [[(u32, u32); 2]; 3], cut: Cut) -> Store {
     let rooms = sizes.map(|pair| {
         pair.map(|(n, size)| {
             queue::Room::new(
@@ -292,10 +292,16 @@ pub(super) const WIDE: Cut = Cut {
     tails: u32::MAX,
 };
 
-pub(super) fn purse(Cut { pool, tails }: Cut) -> conn::Purse {
+/// a seat for each row
+pub(super) fn purse(cut: Cut) -> conn::Purse {
+    use dope_test::HOUSE;
+    housed(cut, HOUSE)
+}
+
+pub(super) fn housed(Cut { pool, tails }: Cut, house: limit::House) -> conn::Purse {
     use dope::limit::Purse;
     let cut = Purse {
-        seats: u32::MAX,
+        house,
         line: num::NonZeroU32::MAX,
         tails,
         windows: 256,

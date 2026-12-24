@@ -132,7 +132,6 @@ impl<'d, F: queue::Size, const N: usize> Basin<'d, F, N> {
         for id in 0..N {
             basin.put(id as u16);
         }
-        basin.publish();
         Ok(basin)
     }
 
@@ -160,8 +159,20 @@ impl<'d, F: queue::Size, const N: usize> Basin<'d, F, N> {
         self.table.put(unsafe { bytes.as_mut() }, window.id);
     }
 
-    pub fn publish(&self) {
+    /// the kernel may use what has come back, until `most` windows lie with it
+    pub fn publish(&mut self, most: u32) {
+        self.lay(most);
         self.table.publish();
+    }
+
+    /// the same, told at the next `publish`
+    pub const fn lay(&mut self, most: u32) {
+        self.table.lay(most);
+    }
+
+    /// how many windows lie with the kernel, those told next among them
+    pub const fn out(&self) -> u32 {
+        self.table.out()
     }
 
     pub const fn once(&mut self) {

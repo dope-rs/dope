@@ -1,3 +1,4 @@
+use crate::conn::life;
 use dope::{limit, random, timer};
 use std::{cell, rc};
 
@@ -39,6 +40,9 @@ pub(crate) struct Pot {
     /// whether a pass has to ask who goes, or whose width is new
     is_low: cell::Cell<bool>,
     tails: tails::Tails,
+    /// what rows and seats may take; the first kind behind a door has it
+    cut: limit::Purse,
+    is_let: cell::Cell<bool>,
     /// what the kernel holds of them beyond their seats
     roads: road::Store,
 }
@@ -50,6 +54,8 @@ impl Purse {
             guests: Guests::new(seed),
             is_low: cell::Cell::new(false),
             tails: tails::Tails::new(cut),
+            cut,
+            is_let: cell::Cell::new(false),
             roads: road::Store::default(),
         }))
     }
@@ -57,6 +63,23 @@ impl Purse {
     /// takes room for somebody with a bound of its own, before the doors open; at most an eighth of what is there
     pub fn buy(&self, most: u64) -> u64 {
         self.0.sums.buy(most)
+    }
+
+    /// `None`: there is a seat for each row of this kind
+    pub(crate) fn house(&self, rows: u32, windows: usize) -> Option<Box<life::House>> {
+        if self.0.is_let.replace(true) {
+            return None;
+        }
+        life::House::new(&self.0.cut.house, rows, windows)
+    }
+
+    pub(crate) fn seats(&self) -> u32 {
+        self.0.cut.house.seats
+    }
+
+    /// what a row takes that comes in by the dearest door
+    pub(crate) fn row(&self) -> u32 {
+        self.0.cut.house.row
     }
 
     /// whether a gift of `size` stays when it is the only one

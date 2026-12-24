@@ -1,5 +1,4 @@
 use dope_sys::{
-    kernel,
     ring::{self, soft},
     socket::addr,
 };
@@ -7,22 +6,28 @@ use std::{cell, collections, ptr};
 
 mod flight;
 mod kept;
+mod kernel;
 mod lab;
 mod mail;
 mod net;
+mod queue;
 mod script;
 mod sealed;
 mod slot;
 mod table;
 mod trace;
+mod what;
 mod wire;
 
+pub use kernel::Kernel;
 pub use lab::Lab;
 pub use mail::Mail;
 pub use net::Net;
+pub use queue::Queue;
 pub use script::Script;
 pub use sealed::engine::Engine;
 pub use slot::Slot;
+pub use what::What;
 pub use wire::{
     Wire,
     lent::{Lent, Pen},
@@ -30,37 +35,6 @@ pub use wire::{
 
 thread_local! {
     static NEXT: cell::Cell<Option<Net>> = const { cell::Cell::new(None) };
-}
-
-/// the operation the played kernel took from a queue entry
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum What {
-    Accept,
-    Connect,
-    /// receive into the caller's buffer
-    Recv,
-    /// receive into a page picked from a buffer group
-    Pick,
-    /// receive datagrams into pages from a buffer group
-    Listen,
-    Send,
-    /// send without waiting for the peer to make room
-    Now,
-    /// send a batch of datagrams to one destination
-    Packets,
-    Write,
-    Read,
-    /// shut down one direction
-    Shut,
-    /// shut down both directions and notify outstanding operations
-    End,
-    Reset,
-    Poll,
-    Close,
-    /// bound what the kernel holds of a connection
-    Set,
-    /// ask how much its peer has not taken
-    Untaken,
 }
 
 /// what an option of a connection bounds
@@ -150,6 +124,8 @@ struct Order {
     turn: usize,
     late: bool,
     blind: bool,
+    /// tells that nothing is left of a send, whatever is
+    lies: bool,
     /// entries reported as taken but held back
     owed: u32,
 }
@@ -167,6 +143,8 @@ enum Life {
 #[derive(Default)]
 struct Peer {
     space: Option<usize>,
+    /// bytes of the one send that the kernel holds for it; `None`: it never says so
+    queue: Option<usize>,
     got: Vec<u8>,
     said: Vec<u8>,
     /// the peer has ended its side
@@ -257,10 +235,15 @@ impl State {
                 if let Some(peer) = self.peers.get_mut(&slot) {
                     // unread bytes are dropped with the connection
                     peer.said.clear();
+                    peer.queue = peer.queue.and(Some(0));
                     peer.is_over = false;
                 }
             }
             What::Set => {}
+            What::Untaken if let Some(held) = held(self, slot) => {
+                let told = if self.order.lies { 0 } else { held };
+                self.land(flight, told as i32, 0);
+            }
             // a peer that takes all at once has left nothing
             What::Untaken if !self.order.late => drop(self.land(flight, 0, 0)),
             What::Reset => self.tell(&flight),
@@ -292,6 +275,7 @@ impl State {
                 }
                 self.flying.push(flight);
                 self.hear(slot);
+                fill(self, slot);
             }
         }
     }
@@ -345,6 +329,7 @@ impl State {
                         self.land(f, -ENOBUFS, 0);
                         return None;
                     };
+                    table.taken = table.taken.wrapping_add(1);
                     put(page.room, bytes);
                     f.taken.advance(page.land(), bytes.len() as u32)
                 }
@@ -359,7 +344,15 @@ impl State {
 
     fn now(&mut self, slot: u32, bytes: &[u8]) -> i32 {
         let peer = self.peers.entry(slot).or_default();
-        let count = peer.space.unwrap_or(usize::MAX).min(bytes.len());
+        let room = match &mut peer.queue {
+            Some(held @ 0) => {
+                *held = bytes.len();
+                usize::MAX
+            }
+            Some(_) => 0,
+            None => peer.space.unwrap_or(usize::MAX),
+        };
+        let count = room.min(bytes.len());
         if count == 0 && !bytes.is_empty() {
             use libc::EAGAIN;
             return -EAGAIN;
@@ -395,7 +388,7 @@ impl State {
         &mut self,
         group: u16,
         count: ring::Depth,
-    ) -> Result<ptr::NonNull<ring::raw::Buf>, kernel::Error> {
+    ) -> Result<ptr::NonNull<ring::raw::Buf>, dope_sys::kernel::Error> {
         let table = table::Table::new(count)?;
         let base = table.rows.base();
         let prior = self.tables.insert(group, table);
@@ -429,6 +422,11 @@ impl State {
         };
         for _ in 0..now {
             self.submit(rows.next().expect("published entry"));
+        }
+        let mut from = 0;
+        while let Some((&slot, _)) = self.peers.range(from..).next() {
+            fill(self, slot);
+            from = slot + 1;
         }
         let back = self.tables.values_mut().map(table::Table::back);
         let back = back.map(u32::from).sum();
@@ -471,4 +469,21 @@ fn put(room: &mut [u8], bytes: &[u8]) {
     let (size, count) = (room.len(), bytes.len());
     assert!(count <= size, "receive room {size} for {count} bytes");
     room[..count].copy_from_slice(bytes);
+}
+
+/// bytes of a send that a peer has not taken, if the kernel says so
+fn held(state: &State, slot: u32) -> Option<usize> {
+    state.peers.get(&slot)?.queue
+}
+
+/// a send that waits goes into the queue as soon as that is empty, whole
+fn fill(state: &mut State, slot: u32) {
+    if held(state, slot) == Some(0)
+        && let Ok(at) = state.at(slot, &[What::Send])
+    {
+        let mut flight = state.flying.remove(at);
+        let bytes = flight.read(usize::MAX).expect("bytes");
+        let count = state.now(slot, &bytes);
+        state.land(flight, count, 0);
+    }
 }

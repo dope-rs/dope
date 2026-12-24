@@ -74,7 +74,8 @@ impl<'d, P: io::Protocol<'d>, N: worker::Nat> Owned<'d, P, N> {
                             Err(event) => match event.once::<conn::Slow<N>, Untaken>() {
                                 Ok((receipt, _)) => {
                                     let (row, left, _) = receipt.read();
-                                    conns.home(row, left, now);
+                                    use crate::conn::purse::Roads;
+                                    Roads::heard(conns, row, left, now);
                                     return Ok(());
                                 }
                                 Err(event) => {
@@ -377,6 +378,7 @@ impl<'d, P: io::Protocol<'d>, N: worker::Nat> seat::Turns<'d, P> for Owned<'d, P
                     }
                     Ok(count) => {
                         block.guest.own = Some(now);
+                        let _ = pass.owner(*row).fills(count.into());
                         pass.owner(*row).came(count);
                         seat::Landed::Read
                     }

@@ -81,6 +81,7 @@ impl<'d, F: queue::Field, const N: usize> Pool<'d, F, N> {
         let bytes = page.row.leave();
         // SAFETY: leave marks the consumed page OUT and yields its exclusive initialized tail
         self.table.put(unsafe { &mut *bytes }, id);
+        self.table.lay_all();
         self.table.publish();
     }
 

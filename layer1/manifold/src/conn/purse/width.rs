@@ -4,7 +4,11 @@ use o3::proof::outcome;
 
 /// what a seat has paid for, each way
 pub(super) const SEAT: u32 = queue::Bound::FIRST.get();
-/// the kernel takes so much at once, however little room there is
+/// who sends more at once pays a sixth more for each question behind the first window, at 1,500 bytes a packet
+pub(super) const TRAIN: u32 = 3_328;
+/// so much goes in one send above any bound, on a new connection too
+const ALONE: u32 = 32 << 10;
+/// the most of one send that the kernel takes so
 pub(super) const SEGMENT: u32 = 64 << 10;
 const MOST: u32 = 4 << 20;
 const SECOND: u64 = 1_000_000_000;
@@ -52,12 +56,14 @@ impl Way {
         }
     }
 
-    /// at once for a length that is known
-    const fn told(self) -> u32 {
-        match self {
+    /// how wide at once: a window for whatever comes, a queue for one answer
+    const fn whole(self, size: usize) -> queue::Bound {
+        const MOST: usize = 4 * SEGMENT as usize;
+        queue::Bound::of(match self {
             Self::Come => SEGMENT,
-            Self::Gone => 4 * SEGMENT,
-        }
+            Self::Gone if size > MOST => MOST as u32,
+            Self::Gone => size as u32,
+        })
     }
 
     /// what the kernel then holds beyond the seat
@@ -104,26 +110,36 @@ impl Width {
         self.way.price(size.get()) - self.held()
     }
 
+    /// whether the kernel knows how wide it is
+    const fn is_told(&self) -> bool {
+        match self.way {
+            Way::Come => self.size > SEAT,
+            Way::Gone => self.size > ALONE,
+        }
+    }
+
     const fn hold(&mut self, size: queue::Bound, now: timer::Tick) {
+        self.size = size.get();
         self.asks = match self.way {
             Way::Come => BUFFER | WINDOW,
-            Way::Gone => BUFFER,
+            Way::Gone if self.is_told() => BUFFER,
+            Way::Gone => 0,
         };
-        self.size = size.get();
         (self.moved, self.since) = (0, self.way.begin(now));
     }
 
     /// as narrow as its seat again
     pub(super) fn home(&mut self, now: timer::Tick) {
-        if self.size > SEAT {
-            *self = Self::new(self.way, now);
-            self.asks = BUFFER;
-        }
+        let asks = if self.is_told() { BUFFER } else { 0 };
+        *self = Self {
+            asks,
+            ..Self::new(self.way, now)
+        };
     }
 
     /// room for `size` bytes that nobody has moved yet; `Dry`: there is none
     pub(super) fn lend(&mut self, size: usize, own: owner::Owner<'_>) -> Result<(), outcome::Dry> {
-        let size = queue::Bound::of(size.min(self.way.told() as usize) as u32);
+        let size = self.way.whole(size);
         if size.get() <= self.size {
             return Ok(());
         }
@@ -191,7 +207,8 @@ impl Width {
             });
         }
         self.asks = self.asks.checked_sub(WINDOW)?;
-        Some(queue::Set::Open(size))
+        // the buffer bounds it; a clamp no wider than that would keep the window half shut
+        Some(queue::Set::Open(queue::Bound::of(2 * self.size)))
     }
 }
 

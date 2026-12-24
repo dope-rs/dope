@@ -6,8 +6,7 @@ use crate::{
     io::{self, tcp},
     keep, worker,
 };
-use dope::{queue, timer, wake};
-use dope_sys::ring;
+use dope::{queue, timer};
 use o3::proof::outcome;
 use std::mem;
 
@@ -15,100 +14,6 @@ type Came<'d, N, P> = queue::Came<'d, seat::Lent<N, P>>;
 
 /// what a turn leaves: its `Fin`, how much input it read, its answer
 type Behind<'w, 'd, N, P> = (tcp::Fin, usize, pick::Full<'w, 'd, N, P>);
-
-#[inline(never)]
-pub(crate) fn go<'d, P, K, N, X: ring::raw::Kernel, const R: u32, const W: usize>(
-    conns: &mut conn::Conns<'d, K, N>,
-    batch: &mut worker::Batch<'_, 'd, X>,
-    now: timer::Tick,
-    host: &mut P::Host,
-    bell: &'d wake::Bell,
-) -> worker::Run
-where
-    P: io::Protocol<'d>,
-    K: conn::Kind<'d, Protocol = P, Intake = conn::Pick<R, W>>,
-    N: worker::Nat,
-{
-    let shared = conns.shared(now, bell);
-    let mut run = worker::Run::None;
-    while let Some(event) = batch.front() {
-        use dope::queue::{Pick, Picked};
-        match event.once::<seat::Lent<N, P>, Pick>() {
-            Ok((receipt, slots)) => match conns.seats.lane.basin.land(receipt) {
-                (row, Picked::Came(came), _) => {
-                    let _done = enter(conns, row, pick::Lands(came), (&shared, host), slots.skip());
-                }
-                (row, Picked::Over(end), _) => {
-                    let event = life::Event::Land(pick::Land::Over(end));
-                    conns.step(row, event, now, host, bell, slots.skip());
-                }
-            },
-            Err(event) => {
-                if other(conns, event, now, host, bell).is_err() {
-                    return run;
-                }
-            }
-        }
-        if conns.seats.wave.is_full() {
-            return worker::Run::Full;
-        }
-        run = worker::Run::Some;
-    }
-    worker::Run::Dry
-}
-
-/// handles the other completions of its lanes
-#[inline(never)]
-fn other<'d, P, K, N, const R: u32, const W: usize>(
-    conns: &mut conn::Conns<'d, K, N>,
-    event: worker::Other<'_, 'd>,
-    now: timer::Tick,
-    host: &mut P::Host,
-    bell: &'d wake::Bell,
-) -> Result<(), outcome::Dry>
-where
-    P: io::Protocol<'d>,
-    K: conn::Kind<'d, Protocol = P, Intake = conn::Pick<R, W>>,
-    N: worker::Nat,
-{
-    use crate::conn::{Slow, life::Door, seat::pick::Fast};
-    use dope::queue::{Haul, Now, Shut, Untaken};
-    let (row, land, slots) = match event.once::<Fast<N, P>, Now>() {
-        Ok((receipt, slots)) => {
-            let (row, short, _) = conns.seats.wave.land(receipt);
-            (row, pick::Land::Short(short), slots)
-        }
-        Err(event) => match event.once::<seat::Lent<N, P>, Shut>() {
-            Ok((receipt, slots)) => {
-                let (row, result, _) = receipt.read();
-                (row, pick::Land::Shut(result), slots)
-            }
-            Err(event) => match event.once::<Slow<N>, Haul>() {
-                Ok((receipt, slots)) => {
-                    let (row, landing) = conns.seats.lane.slow.home(receipt);
-                    (row, pick::Land::Haul(landing), slots)
-                }
-                Err(event) => match event.once::<seat::Lent<N, P>, Untaken>() {
-                    Ok((receipt, slots)) => {
-                        let (row, left, _) = receipt.read();
-                        (row, pick::Land::Left(left), slots)
-                    }
-                    Err(event) => match event.once::<Slow<N>, Untaken>() {
-                        Ok((receipt, _)) => {
-                            let (row, left, _) = receipt.read();
-                            conns.home(row, left, now);
-                            return Ok(());
-                        }
-                        Err(event) => return K::Door::land(conns, event, now, host, bell),
-                    },
-                },
-            },
-        },
-    };
-    let land = life::Event::Land(land);
-    conns.step(row, land, now, host, bell, slots.skip());
-    Ok(())
-}
 
 /// the short way of a row that is idle or whose message waits
 #[inline(always)]
@@ -175,7 +80,8 @@ where
         let why = pick::Lands(came);
         return turn::<false, _, _, _, _, _, _>(conns, row, why, (shared, host), slots);
     }
-    let event = life::Event::Land(pick::Land::Came(came));
+    use crate::conn::{life::Event, seat::pick::Land};
+    let event = Event::Land(Land::Came(came));
     conns.step(row, event, shared.now, host, shared.bell, slots);
     Ok(())
 }
@@ -236,7 +142,7 @@ where
             if let Some(seat) = &mut held {
                 seat.guest.until = timer::Due::NONE;
                 if seat.guest.message.late(&mut seat.keep, protocol).is_break() {
-                    let full = pick::Full { berth, more: None };
+                    let full = pick::Full { berth, load: None };
                     let new = (keep::Far::default(), None);
                     break 'left (Err(io::Cause::Late), new, (fin, 0, full), slots);
                 }
@@ -247,6 +153,7 @@ where
             Some(came) => came.window.as_mut(),
             None => &mut [],
         };
+        let most = shared.owner(row).most();
         let mut visit = Io {
             seen: io::Seen {
                 now,
@@ -258,7 +165,7 @@ where
             },
             units: &mut Units::new(K::Pace::UNITS),
             input: Input::new(bytes, 0),
-            out: Tcp::new(Fresh { fin, berth }),
+            out: Tcp::new(Fresh { fin, berth, most }),
         };
         let site = (&mut at.hold, &mut *host);
         let (went, begun) = if let Some(seat) = &mut held {

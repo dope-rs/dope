@@ -401,7 +401,7 @@ impl<'d, K: ring::raw::Kernel> Desk<'_, 'd, K> {
             assert_eq!(window.as_mut(), b"the next");
             assert_eq!(self.basin.behind(&mut window, b"x"), Err(Full));
             self.basin.give(window);
-            self.basin.publish();
+            self.basin.publish(4);
             assert!(self.take().is_empty());
             if is_short {
                 return;
@@ -434,6 +434,7 @@ impl<K: ring::raw::Kernel> queue::Start<K> for Run {
         let field = ring.lease().expect("windows");
         let mut basin =
             queue::Basin::open(field, windows.bytes(), ring).expect("register receive windows");
+        basin.publish(4);
         basin.once();
         let mut desk = Desk {
             ring,

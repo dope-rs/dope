@@ -167,6 +167,7 @@ impl<C, const WIDE: bool, const N: usize> Rig<C, WIDE, N> {
     {
         use dope::limit::Purse;
         use dope_sys::ring::{Depth, Plan};
+        use dope_test::HOUSE;
         use std::num::NonZeroU32;
         let sends = const {
             use std::num::NonZeroU8;
@@ -178,7 +179,7 @@ impl<C, const WIDE: bool, const N: usize> Rig<C, WIDE, N> {
             wake::Bell::new().expect("bell"),
             conn::Purse::new(
                 Purse {
-                    seats: 0,
+                    house: HOUSE,
                     line: NonZeroU32::MIN,
                     tails: 0,
                     windows: 0,

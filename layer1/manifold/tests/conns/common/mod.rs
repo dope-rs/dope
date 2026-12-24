@@ -11,6 +11,7 @@ pub(super) use host::Host;
 pub(super) use own::Own;
 pub(super) use pick::Pick;
 
+use dope::limit;
 use dope_manifold::{conn, io, keep, worker};
 use dope_sys::ring;
 use dope_test::play;
@@ -57,6 +58,36 @@ pub(super) fn within<T: play::Taker, K, P>(
     K: for<'d> conn::Kind<'d, Protocol = P, Door = conn::Listen<'d, Gauge, 1>>,
     P: for<'d> io::Protocol<'d, Hold = (), Host: Default + worker::Host>,
 {
+    use dope_test::HOUSE;
+    among::<T, K, P>((rows, pool, HOUSE), depth, test);
+}
+
+/// what a row and a seat take in a house that is made by hand
+pub(super) const ROW: u32 = 10;
+pub(super) const SEAT: u32 = 100;
+
+/// a house that is full with so many rows, and has `seats` for them then
+pub(super) const fn house(rows: u32, seats: u32) -> limit::House {
+    let most = (rows * ROW) as u64;
+    limit::House {
+        rows,
+        seats,
+        size: most + (seats * SEAT) as u64,
+        most,
+        row: ROW,
+        seat: SEAT,
+    }
+}
+
+/// the same, in a house of its own
+pub(super) fn among<T: play::Taker, K, P>(
+    (rows, pool, house): (u32, u64, limit::House),
+    depth: [ring::Depth; 2],
+    test: impl for<'r, 'd> FnOnce(&mut Game<'r, 'd, K, T>),
+) where
+    K: for<'d> conn::Kind<'d, Protocol = P, Door = conn::Listen<'d, Gauge, 1>>,
+    P: for<'d> io::Protocol<'d, Hold = (), Host: Default + worker::Host>,
+{
     use crate::common::{game::FIRST, rows::Rows};
     use dope_manifold::conn::Rooms;
     use dope_sys::ring::Plan;
@@ -77,6 +108,7 @@ pub(super) fn within<T: play::Taker, K, P>(
     let rows = Rows::<K> {
         rooms,
         pool,
+        house,
         kind: PhantomData,
     };
     rows.open::<Engine<T>, _>(&plan, |site| {

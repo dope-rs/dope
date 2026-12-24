@@ -173,48 +173,63 @@ fn memory() {
     assert_ne!(bytes, Some(0));
 }
 
-/// what is promised to strangers never passes seven eighths of the memory
+/// what is promised to strangers never passes seven eighths of the memory, by whichever door they come
 #[test]
 fn purse() {
-    use dope::limit::{Need, Purse};
+    use dope::limit::{House, Need, Purse};
     const SOCKET: u64 = 4 << 10;
     let need = Need {
-        row: 2 << 10,
+        rest: [4_660, 8_756],
+        work: 6 << 10,
         window: 2 * (33_100 + 65_700),
     };
+    let doors = need.rest.map(House::row);
     for size in [64 << 20, 512 << 20, 4 << 30, 64 << 30] {
         for workers in [1, 2, 16, 128] {
-            for wanted in [1, 1_000, 65_536] {
+            for wanted in [1, 1_000, 16_384, 65_536] {
                 let cut = Purse::cut(size, count(workers), count(wanted), need);
-                let kernel = u64::from(cut.seats) * (SOCKET + Purse::COME + Purse::GONE)
-                    + u64::from(cut.line.get()) * (SOCKET + Purse::COME)
-                    + u64::from(cut.tails) * (SOCKET + Purse::GONE);
-                let ours = u64::from(cut.seats) * u64::from(need.row)
-                    + u64::from(cut.windows) * u64::from(need.window)
-                    + (512 << 10);
+                let House { rows, seats, .. } = cut.house;
+                let seat = u64::from(cut.house.seat);
+                for row in doors.map(u64::from) {
+                    // so many come in by this door
+                    let come = u64::from(rows).min(cut.house.most / row);
+                    let all = come * row + u64::from(seats) * seat;
+                    assert!(all <= cut.house.size, "{size} {workers} {wanted} {cut:?}");
+                }
+                assert!(seats == rows || rows <= wanted && rows > 2 * seats.min(8));
+                let place = SOCKET + House::COME;
+                let tail = SOCKET + House::GONE;
+                let least = u64::from(cut.line.get()).saturating_sub(u64::from(cut.tails));
+                assert!(least <= 64 && u64::from(cut.tails) == u64::from(seats).div_ceil(8));
                 // the last seat of eight takes a whole place in the line and among the tails
-                let part = 2 * (SOCKET + Purse::GONE);
-                let all = u64::from(workers) * (kernel + ours + cut.pool);
-                let least = u64::from(workers) * (part + (512 << 10) + u64::from(need.window));
+                let part = place + tail;
+                let rooms = (512 << 10) + u64::from(cut.windows) * u64::from(need.window);
+                let all = cut.house.size + cut.pool + least * place + rooms + part;
+                let some = part + (512 << 10) + place + u64::from(need.window);
                 assert!(
-                    all <= (size - size / 8).max(least) + u64::from(workers) * part,
+                    u64::from(workers) * all
+                        <= (size - size / 8).max(u64::from(workers) * some)
+                            + u64::from(workers) * part,
                     "{size} {workers} {wanted} {cut:?}"
                 );
-                assert!(cut.seats <= wanted && cut.windows.is_power_of_two());
+                assert!(rows <= wanted && cut.windows.is_power_of_two());
             }
         }
     }
-    let four = Purse::cut(4 << 30, count(2), count(65_536), need);
-    assert!((14_000..18_000).contains(&four.seats), "{four:?}");
+    let cut = |size, workers, wanted| Purse::cut(size, count(workers), count(wanted), need);
+    // a small house has a seat for each, a full one for some, and never for less than two
+    assert_eq!(
+        [2, 9_000].map(|wanted| cut(4 << 30, 2, wanted).house.seats),
+        [2, 9_000]
+    );
+    let four = cut(4 << 30, 2, 65_536);
+    assert!((23_500..24_500).contains(&four.house.rows), "{four:?}");
+    assert!((3_000..3_200).contains(&four.house.seats), "{four:?}");
     assert_eq!(four.windows, 256);
-    // a small house in a large box has a door for a crowd, in a small box for as many as it can hold
-    let line = |size, wanted| Purse::cut(size, count(1), count(wanted), need).line.get();
-    assert_eq!(
-        [64, 512, 4_096].map(|wanted| line(4 << 30, wanted)),
-        [64, 64, 512]
-    );
-    assert_eq!(
-        line(64 << 20, 8),
-        (((56 << 20) - (512 << 10) - 32 * need.window) / 64 / (24 << 10)).max(1)
-    );
+    let tiny = cut(4 << 20, 2, 65_536).house;
+    assert!(tiny.rows > 2 && tiny.seats == 2, "{tiny:?}");
+    // a small house in a large box has a door for a crowd
+    let line = |wanted| cut(4 << 30, 1, wanted).line.get();
+    assert_eq!([64, 512, 4_096].map(line), [64, 64, 512]);
+    assert!((1..64).contains(&cut(64 << 20, 1, 8).line.get()));
 }

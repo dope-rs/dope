@@ -13,9 +13,10 @@ fn purse(pool: u64) -> conn::Purse {
 
 fn seeded(pool: u64, seed: u8) -> conn::Purse {
     use dope::{limit::Purse, random::Seed};
+    use dope_test::HOUSE;
     use std::num::NonZeroU32;
     let cut = Purse {
-        seats: 1,
+        house: HOUSE,
         line: NonZeroU32::MIN,
         tails: 1,
         windows: 1,

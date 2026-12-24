@@ -136,9 +136,10 @@ fn small() {
     for (pool, is_fine) in [(62 << 10, false), (64 << 10, true)] {
         use dope::{limit, random::Seed};
         use dope_manifold::conn;
+        use dope_test::HOUSE;
         use std::num::NonZeroU32;
         let cut = limit::Purse {
-            seats: 0,
+            house: HOUSE,
             line: NonZeroU32::MIN,
             tails: 0,
             windows: 0,

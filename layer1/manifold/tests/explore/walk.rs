@@ -1,6 +1,6 @@
 //! all states of a game, found by playing paths from its start
 use crate::{search, tale};
-use std::{collections, thread};
+use std::collections;
 
 /// how a state was reached: the state before it, and the events since
 struct Way {
@@ -133,13 +133,16 @@ impl<const D: bool, const B: bool, const F: bool, const S: bool> Walk<'_, D, B, 
 
     /// plays the next events of `front` on all threads, with results in its order
     fn layer(&self, front: &[Ahead]) -> Vec<Found> {
-        use std::{sync::atomic::AtomicUsize, thread::available_parallelism};
+        use std::{
+            sync::atomic::AtomicUsize,
+            thread::{available_parallelism, scope},
+        };
         let hands = available_parallelism().expect("threads").get();
         // small shares, so that no thread waits long for another
         let size = front.len().div_ceil(hands * 32);
         let shares: Vec<_> = front.chunks(size).collect();
         let taken = AtomicUsize::new(0);
-        let mut all: Vec<_> = thread::scope(|scope| {
+        let mut all: Vec<_> = scope(|scope| {
             let mut threads = Vec::new();
             for _ in 0..hands.min(shares.len()) {
                 threads.push(scope.spawn(|| {

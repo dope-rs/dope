@@ -16,6 +16,12 @@ impl Rx {
         }
     }
 
+    /// it found no window: the next one is given with a window
+    pub(crate) fn dries(&mut self) {
+        self.armed();
+        *self = Self::Soon(queue::Next::Now);
+    }
+
     pub(crate) fn armed(&self) {
         if !matches!(self, Self::Away(_)) {
             use dope_sys::kernel::raw::Native;

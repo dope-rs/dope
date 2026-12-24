@@ -32,11 +32,7 @@ impl<'d> Seen<'_, 'd> {
     /// so many bytes are still to come, as the peer has said
     #[inline]
     pub fn tell(&self, left: u64) {
-        use dope::queue::Bound;
-        // the first window holds them, else
-        if left > Bound::FIRST.get().into() {
-            self.owner().tell(left);
-        }
+        let _ = self.owner().fills(left);
     }
 }
 

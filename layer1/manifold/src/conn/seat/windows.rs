@@ -46,6 +46,7 @@ impl<'d, P: io::Protocol<'d>, N: worker::Nat, const W: usize> Windows<'d, P, N, 
                 slow: Stack::new(slow, waiting),
                 blank: Vec::with_capacity(BLANK),
                 told: true,
+                most: W as u32,
             },
             wave: queue::Wave::new(fast, gone.bytes(), loads),
         })
@@ -139,7 +140,16 @@ impl<'d, P: io::Protocol<'d>, N: worker::Nat, const W: usize> seat::Seats<'d, P>
     }
 
     fn publish(&mut self) {
-        self.lane.basin.publish();
+        self.lane.basin.publish(self.lane.most);
+    }
+
+    fn laid(&self) -> u32 {
+        self.lane.basin.out()
+    }
+
+    fn lays(&mut self, most: u32) {
+        self.lane.most = most;
+        self.lane.basin.lay(most);
     }
 
     fn ask(
@@ -390,8 +400,7 @@ impl<'d, P: io::Protocol<'d>, N: worker::Nat, const W: usize> seat::Turns<'d, P>
         {
             said.pause.step = io::Step::Spent;
         }
-        let more = load.map(tcp::More::Load);
-        let bytes = (page, taken as usize, pick::Full { berth, more });
+        let bytes = (page, taken as usize, pick::Full { berth, load });
         let (step, full) = Self::left::<A>(place, said, bytes, site.protocol);
         if !is_busy {
             return (step, full);
@@ -429,7 +438,7 @@ impl<'d, P: io::Protocol<'d>, N: worker::Nat, const W: usize> seat::Turns<'d, P>
                 let owner = place.owner();
                 let mut text = conn::Kept::new();
                 text.put(owner, full.berth.as_ref());
-                let left = (text, full.more.and_then(tcp::More::load));
+                let left = (text, full.load);
                 let own = &mut place.block.guest.own;
                 seat::Fly::New(
                     place

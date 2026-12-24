@@ -9,6 +9,8 @@ use std::ops;
 pub(crate) enum Event<L> {
     Open,
     Land(L),
+    /// the same, and its turn comes later
+    Keep(L),
     After,
     Wake,
     Call,
@@ -135,6 +137,17 @@ where
                 Ok(None)
             }
             Event::Late => self.late().map(|()| None),
+            Event::Keep(land) => {
+                let now = self.cx.shared.now;
+                if let Ok((_, page, slots)) =
+                    S::land::<K>(&mut self.place, wave, land, self.last, now, slots)
+                {
+                    S::hold(&mut self.place, page, now);
+                    self.arm(slots);
+                }
+                let goal = if self.last { Goal::Bye } else { Goal::Live };
+                return ((goal, self.cx.due), self.lend());
+            }
             Event::Land(land) => {
                 use crate::conn::seat::Landed;
                 let landed;

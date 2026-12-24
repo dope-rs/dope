@@ -4,8 +4,8 @@ use std::{mem, net, ops};
 /// a slot of the played kernel, and its peer
 #[derive(Clone, Copy)]
 pub struct Slot<'n> {
-    net: &'n play::Net,
-    at: u32,
+    pub(super) net: &'n play::Net,
+    pub(super) at: u32,
 }
 
 impl<'n> Slot<'n> {

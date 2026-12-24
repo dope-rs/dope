@@ -38,6 +38,12 @@ pub trait Seats<'d, P: io::Protocol<'d>>: Sized {
     fn check<K: ring::raw::Kernel>(&mut self, _: &queue::Ring<'d, K>) {}
     /// ends the turns of a pass; returned buffers may be used again
     fn publish(&mut self) {}
+    /// windows that lie with the kernel, or will at the end of the pass
+    fn laid(&self) -> u32 {
+        0
+    }
+    /// so many may
+    fn lays(&mut self, _: u32) {}
     /// receives for a row that stood in the line, if it still wants to
     fn ask(
         &mut self,
@@ -115,4 +121,6 @@ pub(crate) struct Stock<'d, P: io::Protocol<'d>, S: seat::Seats<'d, P>> {
     pub(crate) files: queue::Files<'d>,
     pub(crate) spare: seat::Spare<'d, P, S>,
     pub(crate) goes: goes::Goes,
+    /// if there are fewer seats than rows
+    pub(crate) house: Option<Box<life::House>>,
 }

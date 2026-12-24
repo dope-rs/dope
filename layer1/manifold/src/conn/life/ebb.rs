@@ -143,11 +143,11 @@ where
                 slots.end::<S::Field>(slot, row)
             }
             None => {
-                use crate::conn::Owner;
+                use crate::{conn::Owner, io::tcp::PIECE};
                 let owner @ Owner { purse, now, .. } = self.cx.shared.owner(row);
                 let is_paid = K::Door::DIAL
                     || last == Last::Reset
-                    || !owner.is_wide() && purse.choice().tail(now).is_ok();
+                    || owner.most() <= PIECE && purse.choice().tail(now).is_ok();
                 if is_paid {
                     return self.over(taken, slots);
                 }

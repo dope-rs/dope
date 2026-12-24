@@ -4,6 +4,7 @@ use crate::{
     worker,
 };
 use dope::queue;
+use o3::data::bytes;
 
 type Berth<'w, 'd, N, P> = queue::Berth<'w, 'd, pick::Fast<N, P>, <P as io::Protocol<'d>>::Load>;
 
@@ -16,7 +17,8 @@ type Way<'w, 'd, N, P> = tcp::Tcp<
 /// an answer that is not yet sent
 pub struct Full<'w, 'd, N, P: io::Protocol<'d>> {
     pub(crate) berth: Berth<'w, 'd, N, P>,
-    pub(crate) more: Option<tcp::More<P::Load>>,
+    /// a body behind it
+    pub(crate) load: Option<bytes::Rest<P::Load>>,
 }
 
 /// whether anything was sent; without a place the answer comes back unsent
@@ -29,21 +31,18 @@ impl<'w, 'd, N: worker::Nat, P: io::Protocol<'d>> Full<'w, 'd, N, P> {
     /// splits a finished turn: its `Fin`, the input it took, its answer
     #[inline(always)]
     pub(crate) fn behind(visit: io::Io<'_, 'd, Way<'w, 'd, N, P>>) -> (tcp::Fin, usize, Self) {
-        let tcp::Tcp { past, more } = visit.out;
-        let tcp::Fresh { fin, berth } = past;
-        (fin, visit.input.at() as usize, Self { berth, more })
+        let tcp::Tcp { past, load } = visit.out;
+        let tcp::Fresh { fin, berth, .. } = past;
+        (fin, visit.input.at() as usize, Self { berth, load })
     }
 
     pub(crate) fn size(&mut self) -> usize {
-        let load = match &self.more {
-            Some(tcp::More::Load(load)) => load.as_ref().len(),
-            _ => 0,
-        };
+        let load = self.load.as_ref().map_or(0, |load| load.as_ref().len());
         self.berth.space().count() as usize + load
     }
 
     pub(crate) const fn is_none(&self) -> bool {
-        self.berth.is_blank() && !matches!(self.more, Some(tcp::More::Load(_)))
+        self.berth.is_blank() && self.load.is_none()
     }
 
     /// the end of a short turn: whether anything was sent; the kernel hears first how much it may hold
@@ -54,36 +53,33 @@ impl<'w, 'd, N: worker::Nat, P: io::Protocol<'d>> Full<'w, 'd, N, P> {
         slots: queue::Slots<'q, 'd, queue::Two>,
         pass: &io::Pass<'d>,
     ) -> Result<bool, (Self, queue::Slots<'q, 'd, queue::Two>)> {
-        let Self { mut berth, more } = self;
-        let Some(more) = more else {
-            if berth.is_blank() {
+        let Self { mut berth, load } = self;
+        let mut size = berth.space().count() as usize;
+        let Some(load) = load else {
+            if size == 0 {
                 return Ok(false);
             }
-            berth.send(row, slots, slot);
-            return Ok(true);
-        };
-        match more {
-            tcp::More::Page => {
-                let (_, set) = pass.owner(row).gives(berth.space().count() as usize);
+            if size <= tcp::PIECE {
+                berth.send(row, slots, slot);
+            } else {
+                let (_, set) = pass.owner(row).gives(size);
                 berth.send(row, Self::told(slot, slots, set), slot);
             }
-            tcp::More::Load(load) => {
-                use crate::io::tcp::PIECE;
-                let size = berth.space().count() as usize + load.as_ref().len();
-                let hold = match berth.hold() {
-                    Ok(hold) => hold,
-                    Err(berth) => {
-                        let more = Some(tcp::More::Load(load));
-                        return Err((Self { berth, more }, slots));
-                    }
-                };
-                if size <= PIECE {
-                    hold.send(row, load, slots, slot);
-                } else {
-                    let (most, set) = pass.owner(row).gives(size);
-                    hold.piece(row, load, most, Self::told(slot, slots, set), slot);
-                }
+            return Ok(true);
+        };
+        size += load.as_ref().len();
+        let hold = match berth.hold() {
+            Ok(hold) => hold,
+            Err(berth) => {
+                let load = Some(load);
+                return Err((Self { berth, load }, slots));
             }
+        };
+        if size <= tcp::PIECE {
+            hold.send(row, load, slots, slot);
+        } else {
+            let (most, set) = pass.owner(row).gives(size);
+            hold.piece(row, load, most, Self::told(slot, slots, set), slot);
         }
         Ok(true)
     }
@@ -107,15 +103,15 @@ impl<'w, 'd, N: worker::Nat, P: io::Protocol<'d>> Full<'w, 'd, N, P> {
         slots: queue::Slots<'q, 'd, C>,
         pass: &io::Pass<'d>,
     ) -> Went<'q, 'w, 'd, N, P, C> {
-        let Self { mut berth, more } = self;
-        let mut size = berth.space().count() as usize;
-        if more.is_none() && size == 0 {
+        if self.is_none() {
             return Ok((false, slots.skip()));
         }
+        let Self { mut berth, load } = self;
+        let mut size = berth.space().count() as usize;
         let owner = pass.owner(row);
-        let Some(tcp::More::Load(load)) = more else {
+        let Some(load) = load else {
             owner.gave(size);
-            if more.is_some() {
+            if size > tcp::PIECE {
                 owner.widen();
             }
             return Ok((true, berth.send(row, slots, slot)));
@@ -129,8 +125,8 @@ impl<'w, 'd, N: worker::Nat, P: io::Protocol<'d>> Full<'w, 'd, N, P> {
                 Ok((true, hold.piece(row, load, most, slots, slot)))
             }
             Err(berth) => {
-                let more = Some(tcp::More::Load(load));
-                Err((Self { berth, more }, slots))
+                let load = Some(load);
+                Err((Self { berth, load }, slots))
             }
         }
     }

@@ -60,7 +60,7 @@ impl<'d, K: ring::raw::Kernel> Desk<'_, 'd, K> {
 
     fn give(&mut self, window: queue::Window<'d, Tag>) {
         self.basin.give(window);
-        self.basin.publish();
+        self.basin.publish(2);
     }
 
     fn last(&mut self, note: u32, bytes: &[u8]) -> queue::Window<'d, Tag> {
@@ -169,6 +169,7 @@ impl<K: ring::raw::Kernel> queue::Start<K> for Run {
         let field = ring.lease().expect("windows");
         let mut basin =
             queue::Basin::open(field, room.bytes(), ring).expect("register receive windows");
+        basin.publish(2);
         if let Self::Once = self {
             basin.once();
         }

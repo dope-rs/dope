@@ -108,6 +108,13 @@ where
         let (conns, now) = (&mut *self.conns, self.now);
         let (most, rows, door) = (conns.stock.most, &conns.rows, &mut conns.door);
         let free = conns.stock.free.len() + (most as usize - rows.len());
+        let free = match &conns.stock.house {
+            Some(house) => {
+                let prices = door.line.iter().map(|&at| door.rests[at as usize]);
+                free.min(house.bank.rooms(prices.max().unwrap_or(0)))
+            }
+            None => free,
+        };
         let cap = conn::Listen::<L, DOORS>::cap(most);
         let line = door.line.iter();
         let waves = line.map(|&at| door.ports[at as usize].wave.min(cap));

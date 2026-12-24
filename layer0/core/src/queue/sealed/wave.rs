@@ -305,12 +305,12 @@ impl<F: queue::Size, L> Berth<'_, '_, F, L> {
         }
     }
 
-    /// the same, no longer than `MOST`
+    /// the same, no longer than `most`
     #[inline]
-    pub const fn front<const MOST: usize>(&mut self) -> queue::Space<'_> {
+    pub const fn until(&mut self, most: usize) -> queue::Space<'_> {
         let mut space = self.space();
-        if MOST < F::SIZE {
-            space.size = MOST as u32;
+        if most < F::SIZE {
+            space.size = most as u32;
         }
         space
     }

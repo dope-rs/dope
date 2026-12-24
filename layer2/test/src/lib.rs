@@ -1,3 +1,5 @@
+use dope::limit;
+
 pub mod alloc;
 mod beside;
 mod book;
@@ -29,3 +31,13 @@ pub use live::Live;
 pub use site::{Site, ear::Ear, stock::Stock, turn::Turn};
 pub use spent::{resident::Resident, ticks::Ticks};
 pub use told::Told;
+
+/// a seat for each row, however many there are
+pub const HOUSE: limit::House = limit::House {
+    rows: u32::MAX,
+    seats: u32::MAX,
+    size: u64::MAX,
+    most: u64::MAX,
+    row: 0,
+    seat: 0,
+};

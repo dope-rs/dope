@@ -188,7 +188,7 @@ where
         {
             use crate::{io::Pace, keep::after};
             use dope::queue::Peer;
-            let Some(lane) = conns.reserve(host) else {
+            let Some(lane) = conns.reserve(host, 0) else {
                 if let Some(at) = conns.door.leaving
                     && matches!(
                         conns.rows[at as usize].stage,

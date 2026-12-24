@@ -1,5 +1,5 @@
 use crate::{
-    conn::{self, seat},
+    conn::{self, life, seat},
     io, log, worker,
 };
 use dope::{queue, timer, wake};
@@ -19,6 +19,14 @@ pub trait Door<'d, P: io::Protocol<'d>>: Sized {
     /// what the rows may hold; none for those that we dial, which are no strangers
     fn ranks(&self, _: u32) -> conn::Ranks<'d> {
         conn::Ranks::NONE
+    }
+    /// how many of them may be here if each has a seat for good
+    fn most(&self, rows: u32) -> u32 {
+        rows
+    }
+    /// what they may cause together, if there are fewer seats than rows; nobody counts those that we dial
+    fn house(&self, _: u32, _: usize) -> Option<Box<life::House>> {
+        None
     }
     fn expire(_: &P::Hold, _: &mut P::Host, _: timer::Tick) {}
     fn back<F: queue::Field>(

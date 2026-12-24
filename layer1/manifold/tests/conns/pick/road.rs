@@ -145,7 +145,7 @@ fn upload(t: &mut Game<'_, '_>, mut left: usize, trip: u64, now: &mut u64) -> Ve
         }
         for pair in asked(t, &["come", "open"]).chunks(2) {
             let size = pair[0].1;
-            assert_eq!(pair, said(&[("come", size), ("open", size)]));
+            assert_eq!(pair, said(&[("come", size), ("open", 2 * size)]));
             window = size;
         }
         *now += trip;
@@ -155,12 +155,12 @@ fn upload(t: &mut Game<'_, '_>, mut left: usize, trip: u64, now: &mut u64) -> Ve
     windows
 }
 
-/// a peer that says how much it sends has a window for it at once, any other behind its first bytes
+/// who sends more than goes well through the first window has a wide one at once, whether he says how much or not
 #[test]
 fn ups() {
     for (is_told, trip, first) in [
         (true, 50, &[8, 64, 128, 256][..]),
-        (false, 50, &[8, 8, 8, 16, 32, 64, 128, 256]),
+        (false, 50, &[8, 64, 128, 256]),
         (true, 1, &[8, 64, 128, 256]),
     ] {
         let up = 8 << 20;
@@ -187,6 +187,32 @@ fn ups() {
     }
 }
 
+/// a wide window is told once to each guest of a row, and the next one begins with a narrow one
+#[test]
+fn guests() {
+    let deal = Deal {
+        up: 200_000,
+        ..Deal::default()
+    };
+    run::<1>(1 << 40, deal, |t| {
+        for guest in 0..3 {
+            open(t);
+            t.peer(0).bytes(&BYTES[..3000]);
+            t.lab.pass();
+            assert!(asked(t, &["come", "open"]).is_empty(), "guest {guest}");
+            for turn in 0..3 {
+                t.peer(0).bytes(&BYTES[..4000]);
+                t.lab.pass();
+                let wide = [("come", 64 * KB), ("open", 128 * KB)];
+                let whole = if turn == 0 { &wide[..] } else { &[] };
+                assert_eq!(asked(t, &["come", "open"]), said(whole), "guest {guest}");
+            }
+            t.peer(0).fail(play::What::Pick, libc::ECONNRESET);
+            t.lab.calm();
+        }
+    });
+}
+
 /// who sends little, or no faster through a wider window, keeps the one he has
 #[test]
 fn chat() {
@@ -195,7 +221,7 @@ fn chat() {
         ..Deal::default()
     };
     // bytes each ms: too slow for a second window, or for a third
-    for (size, most) in [(7, &[][..]), (100, &[("come", 16 * KB), ("open", 16 * KB)])] {
+    for (size, most) in [(7, &[][..]), (100, &[("come", 16 * KB), ("open", 32 * KB)])] {
         run::<1>(1 << 40, deal, |t| {
             open(t);
             for ms in 1..3000 {
@@ -232,12 +258,13 @@ fn asks() {
     });
 }
 
-/// a longer answer is sent whole, and once the kernel hears before it how long its queue is
+/// a longer answer is sent whole; for one above 32 KB the kernel hears before it, once, how long its queue is
 #[test]
 fn downs() {
     for (down, queue) in [
         (PIECE, None),
-        (PIECE + 1, Some(16)),
+        (PIECE + 1, None),
+        (32_000, None),
         (40_000, Some(32)),
         (100_000, Some(64)),
         (300_000, Some(128)),
@@ -293,7 +320,36 @@ fn pages() {
     });
 }
 
-/// sends that find no room double the queue, until two long ones fit
+/// who has paid for a long answer gets the next one whole, and a turn that says nothing sends nothing
+#[test]
+fn again() {
+    let deal = Deal {
+        up: 100,
+        down: 60_000,
+        ..Deal::default()
+    };
+    run::<1>(1 << 40, deal, |t| {
+        open(t);
+        for turn in 0..3 {
+            t.peer(0).bytes(&BYTES[..50]);
+            t.lab.calm();
+            assert!(asked(t, &["now", "send", "gone"]).is_empty());
+            t.peer(0).bytes(&BYTES[..50]);
+            t.lab.calm();
+            let piece = PIECE as u32;
+            let first = [("now", piece), ("gone", 64 * KB), ("now", 60_000 - piece)];
+            let whole = if turn == 0 {
+                &first[..]
+            } else {
+                &[("now", 60_000)]
+            };
+            assert_eq!(asked(t, &["now", "send", "gone"]), said(whole));
+            assert_eq!(t.peer(0).got(), BYTES[..60_000]);
+        }
+    });
+}
+
+/// a send that finds no room gets a queue for a long one, and then for two
 #[test]
 fn shorts() {
     let deal = Deal {
@@ -308,7 +364,7 @@ fn shorts() {
             t.peer(0).bytes(&BYTES[..100]);
             t.lab.calm();
             let mut whole = vec![("now", 1000)];
-            if let Some(size) = [8, 16, 32, 64].get(turn) {
+            if let Some(size) = [32, 64].get(turn) {
                 whole.push(("gone", size * KB));
             }
             let mut seen = asked(t, &["now", "send", "gone"]);
@@ -411,7 +467,7 @@ fn homes() {
             open(t);
             t.peer(0).bytes(&BYTES[..100]);
             t.lab.pass();
-            let wide = [("come", 64 * KB), ("open", 64 * KB)];
+            let wide = [("come", 64 * KB), ("open", 128 * KB)];
             assert_eq!(asked(t, &["come", "open"]), said(&wide), "guest {guest}");
             if guest % 3 != 0 {
                 let mut left = deal.up - 100;
@@ -439,7 +495,7 @@ fn homes() {
     });
 }
 
-/// who rests gives his widths back when somebody else is refused, once his peer has taken all
+/// who rests gives his queue back when somebody else is refused, once his peer has taken all
 #[test]
 fn rests() {
     // enough for the widths of one, 112 and 176 KB
@@ -454,14 +510,6 @@ fn rests() {
         open(t);
         open(t);
         t.lab.net.late();
-        let send = |t: &mut Game<'_, '_, 2>, row: u32, mut left: usize| {
-            while left != 0 {
-                let count = left.min(t.peer(row).room());
-                t.peer(row).bytes(&BYTES[..count]);
-                t.lab.pass();
-                left -= count;
-            }
-        };
         send(t, 0, deal.up);
         assert_eq!(t.peer(0).got().len(), deal.down);
         let own = asked(t, &["come", "open", "gone"]);
@@ -476,20 +524,83 @@ fn rests() {
             if let Some(left) = left {
                 t.peer(0).answer(play::What::Untaken, left, 0);
                 t.lab.pass();
-                let all = said(&[("gone", 2 * KB), ("come", 8 * KB)]);
-                let mut back = asked(t, &["come", "open", "gone"]);
-                back.reverse();
+                let back = asked(t, &["come", "open", "gone"]);
+                let all = said(&[("gone", 2 * KB)]);
                 assert_eq!(back, if left == 0 { all } else { Vec::new() });
             }
         }
+        // what his queue held is room for a window
         send(t, 1, 100);
         assert_eq!(of(t, 1, &["come"]), said(&[("come", 64 * KB)]));
-        // the first one has his seat, and his widths again when the other one goes
-        t.peer(1).fail(play::What::Pick, libc::ECONNRESET);
-        t.lab.pass();
-        t.lab.time(1600);
-        send(t, 0, deal.up);
-        assert_eq!(t.peer(0).got().len(), deal.down);
-        assert_eq!(asked(t, &["come", "open", "gone"]).len(), 3);
     });
+}
+
+/// a window that was told is owed for as long as its guest is here: at any time he may fill it with one train
+#[test]
+fn owed() {
+    // enough for one window of 64 KB
+    let pool = 4 * 112 * u64::from(KB);
+    let deal = Deal {
+        up: 200_000,
+        down: 2,
+        is_told: true,
+        ..Deal::default()
+    };
+    run::<2>(pool, deal, |t| {
+        open(t);
+        open(t);
+        t.lab.net.late();
+        send(t, 0, deal.up);
+        assert_eq!(t.peer(0).got(), b"yy");
+        assert_eq!(of(t, 0, &["come"]), said(&[("come", 64 * KB)]));
+        for ms in (1000..20_000).step_by(500) {
+            t.lab.time(ms);
+            send(t, 1, 100);
+            // whatever the kernel holds of him now, it will take what he sends next
+            if t.peer(0).is_flying(play::What::Untaken) {
+                t.peer(0).answer(play::What::Untaken, 0, 0);
+            }
+            t.lab.pass();
+            assert!(
+                of(t, 1, &["come"]).is_empty(),
+                "paid once, told twice: {ms}"
+            );
+        }
+        t.peer(0).fail(play::What::Pick, libc::ECONNRESET);
+        t.lab.pass();
+        send(t, 1, 100);
+        assert_eq!(of(t, 1, &["come"]), said(&[("come", 64 * KB)]));
+    });
+}
+
+/// documents that come whole: one that does not go well through the first window brings the wide one, once
+#[test]
+fn half() {
+    for (up, is_wide) in [(3328, false), (3329, true), (7800, true), (16_000, true)] {
+        let deal = Deal {
+            up,
+            down: 100,
+            ..Deal::default()
+        };
+        run::<1>(1 << 40, deal, |t| {
+            open(t);
+            for turn in 0..5 {
+                t.lab.time(turn);
+                send(t, 0, up);
+                assert_eq!(t.peer(0).got().len(), 100);
+                let wide = [("come", 64 * KB), ("open", 128 * KB)];
+                let new = said(&wide[..if is_wide && turn == 0 { 2 } else { 0 }]);
+                assert_eq!(asked(t, &["come", "open", "gone"]), new, "{up}, {turn}");
+            }
+        });
+    }
+}
+
+fn send<const R: u32>(t: &mut Game<'_, '_, R>, row: u32, mut left: usize) {
+    while left != 0 {
+        let count = left.min(t.peer(row).room());
+        t.peer(row).bytes(&BYTES[..count]);
+        t.lab.pass();
+        left -= count;
+    }
 }

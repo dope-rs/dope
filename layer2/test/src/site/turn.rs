@@ -29,10 +29,11 @@ impl Turn {
 
     /// its worker has `pool` bytes to lend, at most half of them for what it makes itself
     pub fn lends(pool: u64) -> Self {
+        use crate::HOUSE;
         use dope::{limit::Purse, random::Seed};
         use std::num::NonZeroU32;
         let cut = Purse {
-            seats: 1,
+            house: HOUSE,
             line: NonZeroU32::MIN,
             tails: 1,
             windows: 1,

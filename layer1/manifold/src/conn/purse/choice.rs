@@ -1,4 +1,4 @@
-use crate::conn;
+use crate::conn::{self, purse};
 use dope::timer;
 use o3::proof::outcome;
 
@@ -21,6 +21,29 @@ impl Choice<'_> {
     pub(crate) fn can_grow(self, size: u32) -> bool {
         let purse = self.0.purse;
         purse.is_none_or(|purse| purse.0.sums.can_grow(size))
+    }
+
+    /// one seat more, a gift that no guest holds; `Dry`: what the pool has left is for loans
+    pub(crate) fn gives(self) -> Result<(), outcome::Dry> {
+        let Some(conn::Purse { 0: pot }) = self.0.purse else {
+            return Err(outcome::Dry);
+        };
+        let size = pot.cut.house.seat;
+        if !pot.sums.can_grow(size) {
+            return Err(outcome::Dry);
+        }
+        if pot.sums.take(purse::Kind::Given, size).is_err() {
+            pot.call();
+        }
+        Ok(())
+    }
+
+    /// it goes back
+    pub(crate) fn takes(self) {
+        if let Some(conn::Purse { 0: pot }) = self.0.purse {
+            let size = pot.cut.house.seat;
+            purse::Sums::back(&pot.sums.held, purse::Kind::Given, size);
+        }
     }
 
     /// a number below `count` that nobody can foretell

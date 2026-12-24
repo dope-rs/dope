@@ -60,7 +60,7 @@ impl<'d, K: ring::raw::Kernel> Desk<'_, 'd, K> {
 
     fn give(&mut self, window: queue::Window<'d, Tag>) {
         self.basin.give(window);
-        self.basin.publish();
+        self.basin.publish(4);
     }
 }
 
@@ -91,6 +91,7 @@ impl<K: ring::raw::Kernel> queue::Start<K> for Run {
         });
         let field = ring.lease().expect("field");
         let mut basin = queue::Basin::open(field, room.bytes(), ring).expect("table");
+        basin.publish(4);
         if !self.stands {
             basin.once();
         }
@@ -138,7 +139,7 @@ impl<K: ring::raw::Kernel> queue::Start<K> for Run {
         let (0, Err(dope_sys::ring::Inbound::Failed(_))) = desk.wait(1_000).expect("reset") else {
             panic!("a reset landed as something else")
         };
-        desk.basin.publish();
+        desk.basin.publish(4);
         let held = [(); 4].map(|()| {
             other.write_all(b"again").expect("again");
             desk.pick(1);

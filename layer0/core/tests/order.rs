@@ -110,7 +110,7 @@ impl<K: ring::raw::Kernel> Desk<'_, '_, K> {
                 }
             });
         }
-        self.basin.publish();
+        self.basin.publish(8);
         words
     }
 
@@ -176,7 +176,8 @@ impl<K: ring::raw::Kernel> queue::Start<K> for Run {
         let field = ring.lease().expect("answers");
         let wave = queue::Wave::new(field, answers.bytes(), loads);
         let field = ring.lease().expect("windows");
-        let basin = queue::Basin::open(field, windows.bytes(), ring).expect("windows");
+        let mut basin = queue::Basin::open(field, windows.bytes(), ring).expect("windows");
+        basin.publish(8);
         let mut desk = Desk {
             ring,
             wave,

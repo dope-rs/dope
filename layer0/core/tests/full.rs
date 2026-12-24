@@ -1,8 +1,9 @@
-//! what the kernel holds of a connection whose two sides send and do not read, against its place in `limit::Purse`
-use dope::queue;
+//! what the kernel holds of a connection whose two sides send and do not read, against its place in `limit::House`
+use dope::{limit, queue};
 use dope_sys::ring;
 use o3::proof::region;
-use std::{io, net, os::fd::AsFd as _};
+use sealed::tcp;
+use std::{env::consts, io, net, os::fd::AsFd as _};
 
 pub mod common;
 pub mod sealed;
@@ -88,12 +89,8 @@ fn pair() -> (net::TcpStream, net::TcpStream) {
 /// its sizes hang on the width of the network: it has to be run over 1,500, 9,001 and 65,536 bytes
 #[test]
 fn full() {
-    use dope::limit::Purse;
-    use std::{
-        env::consts::OS,
-        io::{Read as _, Write as _},
-    };
-    if OS != "linux" {
+    use std::io::{Read as _, Write as _};
+    if consts::OS != "linux" {
         return;
     }
     let bytes = vec![b'x'; 64 << 10];
@@ -108,9 +105,8 @@ fn full() {
         }
         for _ in 0..30 {
             fill(&bytes[..size], |piece| (&peer).write(piece));
-            use sealed::tcp::{held, send};
-            fill(&bytes[..SEND], |piece| send(&stream, piece));
-            let held = held(&stream);
+            fill(&bytes[..SEND], |piece| tcp::send(&stream, piece));
+            let held = tcp::held(&stream);
             most = [0, 1].map(|at| most[at].max(held[at]));
             // the peer takes a little now and then
             let _ = peer.read(&mut read[..3_000]);
@@ -118,6 +114,69 @@ fn full() {
     }
     eprintln!("came {}, to go {}", most[0], most[1]);
     let [come, gone] = most.map(u64::from);
-    assert!(come <= Purse::COME, "{come} bytes came");
-    assert!(gone <= Purse::GONE, "{gone} bytes to go");
+    assert!(come <= limit::House::COME, "{come} bytes came");
+    assert!(gone <= limit::House::GONE, "{gone} bytes to go");
+}
+
+/// one whole send above the smallest buffer: its bytes, and two pages
+#[test]
+fn long() {
+    use std::io::Read as _;
+    if consts::OS != "linux" {
+        return;
+    }
+    let bytes = vec![b'x'; 64 << 10];
+    for size in [16, 24, 32, 48, 64].map(|size| size << 10) {
+        let (stream, mut peer) = pair();
+        let mut most = 0;
+        for _ in 0..30 {
+            fill(&bytes[..size], |piece| tcp::send(&stream, piece));
+            let [_, gone] = tcp::held(&stream);
+            most = most.max(gone as usize);
+            let _ = peer.read(&mut [0; 3_000]);
+        }
+        assert!(most <= size + 8_192, "{size}: {most}");
+    }
+}
+
+/// what lands of a peer that breaks its window: one piece more, into a queue that is empty
+#[test]
+#[ignore = "a child"]
+fn breaks() {
+    let bytes = vec![b'x'; 64 << 10];
+    let mut most = 0;
+    for wide in [1_500, 9_001, 65_536] {
+        use sealed::tcp::up;
+        up(wide);
+        for size in [1, 1_000, 8_192, bytes.len()] {
+            use sealed::tcp::burst;
+            use std::io::Write as _;
+            let (stream, peer) = pair();
+            burst(&peer);
+            fill(&bytes[..size], |piece| (&peer).write(piece));
+            let [come, _] = tcp::held(&stream);
+            most = most.max(come);
+        }
+    }
+    assert!(u64::from(most) <= limit::House::COME, "{most} bytes came");
+}
+
+#[test]
+fn broken() {
+    use dope_test::Child;
+    use std::env::current_exe;
+    let own = || {
+        use std::process::Command;
+        let mut own = Command::new("unshare");
+        own.args(["--map-root-user", "--net"]);
+        own
+    };
+    if !own().arg("true").status().is_ok_and(|end| end.success()) {
+        eprintln!("not asked: no network of our own here");
+        return;
+    }
+    let mut test = own();
+    test.arg(current_exe().expect("this test"));
+    test.args(["--exact", "breaks", "--ignored"]);
+    Child::from(test).lives();
 }

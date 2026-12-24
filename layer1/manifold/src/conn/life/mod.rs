@@ -7,17 +7,22 @@ use crate::{
     keep, worker,
 };
 use dope::{queue, timer, wake};
+use std::mem;
 
 mod door;
 mod ebb;
+mod house;
 mod late;
 mod open;
+mod reads;
 mod spoke;
 
 pub(crate) use door::Door;
 pub(crate) use ebb::Ebb;
+pub(crate) use house::{Crowd, Gate, House, Mark};
 pub(crate) use late::Late;
 pub(crate) use open::{Cx, End, Event, Goal, Open};
+pub(crate) use reads::Reads;
 pub(crate) use spoke::Spoke;
 
 pub(crate) type Seats<'d, K, N> = <<K as conn::Kind<'d>>::Intake as sealed::Sealed>::Seats<
@@ -50,6 +55,7 @@ pub(crate) struct Row<'d, K: conn::Kind<'d>, N: worker::Nat + 'd> {
     pub(crate) slot: queue::Slot<'d>,
     pub(crate) fin: tcp::Fin,
     pub(crate) wire: Wire<'d, K, N>,
+    pub(crate) mark: Mark,
     pub(crate) seen: Option<timer::Tick>,
     pub(crate) hold: <K::Protocol as io::Protocol<'d>>::Hold,
     pub(crate) stage: Stage<'d, K, N>,
@@ -75,11 +81,11 @@ pub(crate) struct Talk<T, P, G> {
 }
 
 pub(crate) enum Phase<T> {
-    /// at rest, receive under way, both directions open, no due of the protocol
+    /// at rest with a seat, receive under way, both directions open, no due of the protocol
     Idle,
     /// at rest; `true`: no due of the protocol
     Rest(bool),
-    /// in a message, the wire as in `Idle`
+    /// in a message, the seat and the wire as in `Idle`
     Held(T),
     Live(T),
     /// closes when its answer is out
@@ -121,6 +127,7 @@ impl<'d, K: conn::Kind<'d>, N: worker::Nat> Row<'d, K, N> {
         seats: &mut Seats<'d, K, N>,
     ) {
         self.spoke = Default::default();
+        self.mark.less(Mark::WIDE);
         self.fin = tcp::Fin::Open;
         Seats::<'d, K, N>::open(&mut self.wire, seats.parts().0, row);
         let phase = Phase::Rest(true);
@@ -164,15 +171,39 @@ impl<'d, K: conn::Kind<'d>, N: worker::Nat> Row<'d, K, N> {
         )
     }
 
-    /// `Rest` becomes `Idle` once the receive is under way
+    /// `Rest` becomes `Idle` once it has a seat and its receive is under way
     pub(crate) fn calm(&mut self) {
         if let Stage::Open(Talk { phase, .. }) = &mut self.stage
+            && self.mark.contains(Mark::SITS)
             && matches!(phase, Phase::Rest(true))
             && matches!(self.fin, tcp::Fin::Open)
             && Seats::<'d, K, N>::is_up(&self.wire)
         {
             *phase = Phase::Idle;
         }
+    }
+
+    /// its seat has gone: whatever comes next goes the long way
+    pub(crate) fn rises(&mut self) {
+        if let Stage::Open(Talk { phase, .. }) = &mut self.stage {
+            *phase = match mem::replace(phase, Phase::Idle) {
+                Phase::Idle => Phase::Rest(true),
+                Phase::Held(seat) => Phase::Live(seat),
+                phase => phase,
+            };
+        }
+    }
+
+    /// whether something of it waits for room in the kernel
+    pub(crate) fn is_out(&self) -> bool {
+        let seat = self.seat();
+        seat.is_some_and(|seat| Seats::<'d, K, N>::is_out(&self.wire, &seat.guest.own))
+    }
+
+    /// whether what comes is for the message that it is in, if it is in one
+    pub(crate) fn can_take(&self) -> bool {
+        let seat = self.seat();
+        seat.is_none_or(|seat| Seats::<'d, K, N>::can_take(&seat.guest.own))
     }
 
     pub(crate) const fn seat(&self) -> Option<&Seat<'d, K, N>> {
@@ -271,8 +302,7 @@ where
             };
             return falls.step(event, wave, slots);
         };
-        use std::mem::replace;
-        let (rest, last, mut taken) = match replace(phase, Phase::Idle) {
+        let (rest, last, mut taken) = match mem::replace(phase, Phase::Idle) {
             Phase::Idle => (Some(true), false, spare.begin(cx.host)),
             Phase::Rest(quiet) => (Some(quiet), false, spare.begin(cx.host)),
             Phase::Held(taken) | Phase::Live(taken) => (None, false, taken),
@@ -349,7 +379,9 @@ where
         cx: Cx<'_, 'd, K>,
         (lane, spare): Both<'_, 'd, P, S>,
     ) -> timer::Due {
-        let is_calm = matches!(self.fin, tcp::Fin::Open) && S::is_up(&self.wire);
+        let is_calm = self.mark.contains(Mark::SITS)
+            && matches!(self.fin, tcp::Fin::Open)
+            && S::is_up(&self.wire);
         let next = match goal {
             Goal::Live => Phase::Live(seat),
             Goal::Wait if is_calm && S::is_still(&seat.guest.own) => Phase::Held(seat),

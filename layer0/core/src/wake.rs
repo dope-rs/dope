@@ -170,6 +170,28 @@ impl Bell {
         }
     }
 
+    /// takes a row that `within` leaves in, for nobody can hear it now; its bells stay rung until `loud`
+    pub fn hush(&self, rows: Rows, row: u32) {
+        if rows.wide != 1 {
+            let [first, last] = [0, rows.wide - 1].map(|at| Self::key(rows.word(row) + at));
+            while self.rung.within(first, last).is_ok() {}
+        }
+    }
+
+    /// puts back what `hush` took
+    pub fn loud(&self, rows: Rows, row: u32) {
+        for word in rows.word(row)..rows.word(row + 1) {
+            let mut bits = self.words.take(word);
+            if bits != 0 {
+                self.rung.insert(Self::key(word));
+            }
+            while bits != 0 {
+                self.words.put(word * WORD + bits.trailing_zeros());
+                bits &= bits - 1;
+            }
+        }
+    }
+
     /// silences the whole row
     pub fn clear(&self, rows: Rows, row: u32) {
         let _ = self.within(rows, row..row + 1);

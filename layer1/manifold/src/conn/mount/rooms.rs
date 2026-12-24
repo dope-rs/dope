@@ -24,14 +24,15 @@ impl Rooms {
         queue::Room::new(count, size)
     }
 
-    /// what a connection of this kind takes before its peer has sent a byte; `rest`: of ours, while it rests
-    pub const fn need<'x, K: conn::Kind<'x>>(rest: u32) -> limit::Need {
+    /// `rest`: what a connection keeps of ours, by the cheapest door and by the dearest; `work`: beyond that while it works
+    pub const fn need<'x, K: conn::Kind<'x>>(rest: [u32; 2], work: u32) -> limit::Need {
         let [come, gone] = [
             <K::Protocol as io::Protocol>::RX,
             <K::Protocol as io::Protocol>::TX,
         ];
         limit::Need {
-            row: rest,
+            rest,
+            work,
             window: 2 * (come + gone) as u32,
         }
     }

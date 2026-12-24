@@ -5,9 +5,6 @@ use crate::{
 use dope::queue;
 use o3::store::slot;
 
-/// more than a seat has paid for
-const WIDE: u64 = 64 << 10;
-
 /// one row and its message during a turn
 pub struct Place<'a, 'd, P: io::Protocol<'d>, S: seat::Seats<'d, P>> {
     pub(crate) row: u32,
@@ -44,7 +41,7 @@ impl<'d, P: io::Protocol<'d>, S: seat::Turns<'d, P>> Place<'_, 'd, P, S> {
             && S::is_out(self.wire, &self.block.guest.own)
         {
             // nobody reads beside its answer: the kernel at least has room for what its peer says of it
-            self.owner().tell(WIDE);
+            let _ = self.owner().opens();
         }
         slots
     }

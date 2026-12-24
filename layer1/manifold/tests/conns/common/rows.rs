@@ -6,6 +6,7 @@ pub(super) struct Rows<K> {
     pub(super) rooms: conn::Rooms,
     /// bytes that the worker may lend
     pub(super) pool: u64,
+    pub(super) house: limit::House,
     pub(super) kind: marker::PhantomData<fn(K)>,
 }
 
@@ -18,6 +19,7 @@ impl<K: for<'d> conn::Kind<'d>> dope_test::Stock for Rows<K> {
     fn purse(&self) -> limit::Purse {
         limit::Purse {
             pool: self.pool,
+            house: self.house,
             ..().purse()
         }
     }

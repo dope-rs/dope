@@ -3,6 +3,7 @@ use crate::{
     io::tcp,
 };
 use dope::{queue, timer};
+use o3::proof::outcome;
 
 /// a row in the purse of its worker, at this moment; one that we dial is held as wide as the kernel likes
 #[derive(Clone, Copy)]
@@ -13,16 +14,30 @@ pub(crate) struct Owner<'d> {
 }
 
 impl Owner<'_> {
-    /// `left` bytes are still to come, as its peer has said
+    /// `count` bytes have come at once, or are still to come: more than goes well through the first window brings a wide one
+    #[inline(always)]
+    pub(crate) fn fills(self, count: u64) -> Result<(), outcome::Dry> {
+        use crate::conn::purse::width::TRAIN;
+        if count > TRAIN.into() {
+            self.opens()
+        } else {
+            Err(outcome::Dry)
+        }
+    }
+
+    /// its peer gets a wide window, if it has none; `Dry`: without room it stays as it is
     #[inline(never)]
-    pub(crate) fn tell(self, left: u64) {
+    pub(crate) fn opens(self) -> Result<(), outcome::Dry> {
         if let Some((pot, at)) = self.purse.pot(self.row) {
             let mut book = pot.roads.book.borrow_mut();
-            let road = pot.roads.road(&mut book, at, self.now);
-            // without room its window stays as it is
-            let _ = road.come.lend(left as usize, self);
+            let come = &mut pot.roads.road(&mut book, at, self.now).come;
+            if come.size() >= width::SEGMENT {
+                return Ok(());
+            }
+            come.lend(width::SEGMENT as usize, self)?;
         }
         self.widen();
+        Ok(())
     }
 
     /// its peer sends a long message, and has not said how long
@@ -65,17 +80,17 @@ impl Owner<'_> {
         self.widen();
     }
 
-    /// it had no room for `count` of them: twice as much, until two of the longest sends stand side by side
+    /// it had no room for `count` of them: a long send fits next time, and then two side by side
     pub(crate) fn short(self, count: usize) {
         if let Some((pot, at)) = self.purse.pot(self.row) {
-            use crate::conn::purse::width::SEGMENT;
             let mut book = pot.roads.book.borrow_mut();
             let gone = &mut pot.roads.road(&mut book, at, self.now).gone;
             gone.back(count as u32);
             // a peer may wait for the second before it says that it has the first
-            if gone.size() < 2 * SEGMENT {
+            if gone.size() < 2 * width::SEGMENT {
+                let size = width::SEGMENT.max(2 * gone.size());
                 // without room it waits for its peer
-                let _ = gone.lend(2 * gone.size() as usize, self);
+                let _ = gone.lend(size as usize, self);
             }
         }
         self.widen();
@@ -110,22 +125,15 @@ impl Owner<'_> {
     }
 
     /// the longest send that it may give the kernel
+    #[inline]
     pub(crate) fn most(self) -> usize {
         let Some((pot, at)) = self.purse.pot(self.row) else {
             return usize::MAX;
         };
-        let mut book = pot.roads.book.borrow_mut();
-        book.get(at).map_or(tcp::PIECE, |road| road.most())
-    }
-
-    /// whether the kernel may hold more of its answers than its seat has paid for
-    pub(crate) fn is_wide(self) -> bool {
-        self.purse.pot(self.row).is_some_and(|(pot, at)| {
-            use crate::conn::purse::width::SEAT;
-            let mut book = pot.roads.book.borrow_mut();
-            let road = book.get(at);
-            road.is_some_and(|road| road.gone.size() > SEAT)
-        })
+        if pot.roads.is_empty() {
+            return tcp::PIECE;
+        }
+        pot.roads.most(at)
     }
 
     /// the kernel hears at the end of the pass what is new of its width
@@ -177,7 +185,7 @@ impl Owner<'_> {
         })
     }
 
-    /// the kernel holds nothing: its widths come back
+    /// the kernel holds nothing: its queue comes back
     pub(crate) fn home(self) {
         if let Some((pot, at)) = self.purse.pot(self.row)
             && let Some(road) = pot.roads.book.borrow_mut().get(at)

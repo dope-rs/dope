@@ -2,6 +2,7 @@
 pub mod manifold;
 pub use manifold::*;
 
+mod house;
 mod lent;
 mod many;
 mod orders;

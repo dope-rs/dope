@@ -153,7 +153,7 @@ fn one() {
         say(lab, 2, b"short\n");
         let short = [
             "now 2:6, back 1, sleep until 60001",
-            "send 2:4, gone 2:8192, sleep until 50000",
+            "send 2:4, gone 2:32768, sleep until 50000",
         ];
         assert_eq!(rest(lab), short);
         assert_eq!(
@@ -178,7 +178,8 @@ fn sum() {
         fill(lab, 1);
         let mut line = vec![b'x'; 4096];
         for (size, next) in [
-            (4000, ""),
+            // so long a line brings a wide window, once
+            (4000, "come 2:65536, open 2:131072, "),
             (96, "stand 2:4096 first, "),
             (4096, "stand 2:4096, "),
             (1, ""),
@@ -204,7 +205,9 @@ fn behind() {
         for bytes in [&line[..], &line, b"line\n"].into_iter().zip(2..) {
             say(lab, bytes.1, bytes.0);
         }
-        let answer = "now 2..=3:4096, now 4:5, stand 2..=3:4096, back 3, sleep until 60001";
+        let wide = "come 2:65536, open 2:131072, come 3:65536, open 3:131072";
+        let next = "stand 2..=3:4096, back 3, sleep until 60001";
+        let answer = format!("now 2..=3:4096, now 4:5, {wide}, {next}");
         assert_eq!(rest(lab), [answer]);
     });
 }
@@ -257,16 +260,15 @@ fn few() {
 fn full() {
     run(|lab| {
         fill(lab, 100);
-        let mut line = [b'x'; 4000];
-        line[3999] = b'\n';
+        let mut line = [b'x'; 3300];
+        line[3299] = b'\n';
         for slot in 2..102 {
             say(lab, slot, &line);
         }
         let lines = [
-            "now 2..=34:4000, take",
-            "now 35..=67:4000, take",
-            "now 68..=100:4000, take",
-            "now 101:4000, back 100, sleep until 60001",
+            "now 2..=41:3300, take",
+            "now 42..=81:3300, take",
+            "now 82..=101:3300, back 100, sleep until 60001",
         ];
         assert_eq!(rest(lab), lines);
     });

@@ -27,10 +27,7 @@ impl<'d, P: io::Protocol<'d>> Site<'_, 'd, P> {
         (seen, mut input): (io::Seen<'_, 'd>, io::Input<'_>),
         past: B,
     ) -> Done<'d, P> {
-        use crate::io::{
-            Io, Units,
-            tcp::{More, Tcp},
-        };
+        use crate::io::{Io, Units, tcp::Tcp};
         let mut visit = Io {
             seen,
             units: &mut Units::new(A::UNITS),
@@ -41,6 +38,6 @@ impl<'d, P: io::Protocol<'d>> Site<'_, 'd, P> {
         let said = message.run(work, self.protocol, site, &mut visit);
         message.far.settle(work, self.host, &visit.seen);
         let said = said.map_err(io::Cause::Protocol);
-        (said, visit.input.at(), visit.out.more.and_then(More::load))
+        (said, visit.input.at(), visit.out.load)
     }
 }

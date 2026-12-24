@@ -6,6 +6,8 @@ use dope_sys::{
 pub(super) struct Table {
     pub(super) rows: soft::Reader,
     tail: u16,
+    /// pages that receives have taken so far
+    pub(super) taken: u16,
 }
 
 impl Table {
@@ -20,7 +22,16 @@ impl Table {
             }
             None => soft::Reader::reserve(count)?,
         };
-        Ok(Self { rows, tail: 0 })
+        Ok(Self {
+            rows,
+            tail: 0,
+            taken: 0,
+        })
+    }
+
+    /// pages that lie here for the next receives
+    pub(super) fn free(&self) -> u16 {
+        self.rows.tail().wrapping_sub(self.taken)
     }
 
     pub(super) fn back(&mut self) -> u16 {

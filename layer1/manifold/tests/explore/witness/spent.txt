@@ -11,7 +11,7 @@
   after [0] line []
   turns 2
   turns 0
-  send 2:2, gone 2:8192, go
+  send 2:2, gone 2:32768, go
   sleeps 1000000
   live away open due 1300000 heard true gone None waits false kept 0 None behind 0 out 2 Again(Spent)
   turns 2

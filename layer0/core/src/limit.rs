@@ -65,8 +65,7 @@ impl Table {
 /// what one worker may let strangers fill, cut once from the memory that this process has
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Purse {
-    /// connections that have a seat
-    pub seats: u32,
+    pub house: House,
     /// connections that may stand before all doors together
     pub line: num::NonZeroU32,
     /// connections that have ended before their peers took all
@@ -79,13 +78,92 @@ pub struct Purse {
     pub workers: num::NonZeroU32,
 }
 
-/// what a kind of connection takes of ours before its peer has sent a byte
+/// who may come in, and who may be at work at the same time
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct House {
+    /// connections that are let in, if all come by the cheapest door
+    pub rows: u32,
+    /// of them with a turn or an answer under way when it is full; as many as `rows`: there is a seat for each
+    pub seats: u32,
+    /// bytes for both
+    pub size: u64,
+    /// what rows take of them at the most
+    pub most: u64,
+    /// one row that came in by the dearest door
+    pub row: u32,
+    /// one seat
+    pub seat: u32,
+}
+
+/// what a connection of a kind takes of ours, and when
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Need {
-    /// one connection at rest
-    pub row: u32,
+    /// from the accept to its end: by the cheapest door, and by the dearest
+    pub rest: [u32; 2],
+    /// beyond that from the first turn of a question until the kernel holds nothing of its answer
+    pub work: u32,
     /// one receive window, and what stands for it in the answers of a pass
     pub window: u32,
+}
+
+impl House {
+    /// a socket, its file and its requests
+    const SOCKET: u64 = 4 << 10;
+    /// received and not read, of a peer who breaks the window of `option::Set::serve`: one piece more
+    pub const COME: u64 = 24 << 10;
+    /// sent and not taken: one whole send of 16 KiB out of the smallest buffer
+    pub const GONE: u64 = 24 << 10;
+    /// one more stands before the doors, and one among the tails, for so many seats
+    const LINE: u64 = 8;
+    /// one that is accepted, or stands before a door
+    const PLACE: u64 = Self::SOCKET + Self::COME;
+    /// somebody always sits: so much of the house is never a row's
+    const SIT: u64 = 8;
+
+    /// what a connection takes from its accept to its end, `rest` of it ours
+    pub const fn row(rest: u32) -> u32 {
+        Self::PLACE as u32 + rest
+    }
+
+    /// what it takes beyond that while it works, `work` of it ours
+    pub const fn seat(work: u32) -> u32 {
+        let tail = Self::SOCKET + Self::GONE;
+        (Self::GONE + (Self::PLACE + tail) / Self::LINE) as u32 + work
+    }
+
+    const fn cut(size: u64, wanted: u32, need: Need) -> Self {
+        let [least, row] = [Self::row(need.rest[0]), Self::row(need.rest[1])];
+        let seat = Self::seat(need.work);
+        let all = wanted as u64 * row as u64;
+        let whole = all + wanted as u64 * seat as u64;
+        if whole <= size {
+            return Self {
+                rows: wanted,
+                seats: wanted,
+                size: whole,
+                most: all,
+                row,
+                seat,
+            };
+        }
+        // a window has a seat, and so has a bell
+        let (part, two) = (size / Self::SIT, 2 * seat as u64);
+        let most = size.saturating_sub(if part < two { two } else { part });
+        let rows = most / least as u64;
+        let taken = if all < most { all } else { most };
+        Self {
+            rows: if rows < wanted as u64 {
+                rows as u32
+            } else {
+                wanted
+            },
+            seats: ((size - taken) / seat as u64) as u32,
+            size,
+            most,
+            row,
+            seat,
+        }
+    }
 }
 
 impl Purse {
@@ -93,16 +171,9 @@ impl Purse {
     const OWN: u64 = 8;
     /// the two queues of a worker
     const RING: u64 = 512 << 10;
-    /// a socket, its file and its requests
-    const SOCKET: u64 = 4 << 10;
-    /// received and not read, sent and not taken: a socket with the buffers of `option::Set::serve`
-    pub const COME: u64 = 20 << 10;
-    pub const GONE: u64 = 24 << 10;
-    /// one more stands before the doors for so many seats
-    const LINE: u64 = 8;
-    /// at least so many, if a 64th of the memory holds them: who finds no place there asks again a second later
-    const LEAST: u64 = 64;
     const WINDOWS: u64 = 256;
+    /// at least so many stand in the line, if a 64th of the memory holds them: who finds no place asks a second later
+    const LEAST: u64 = 64;
 
     /// cuts what this process has of memory, or what is left of that if it is less
     pub fn claim(workers: num::NonZeroU32, wanted: num::NonZeroU32, need: Need) -> Self {
@@ -121,21 +192,16 @@ impl Purse {
     ) -> Self {
         let own = (size - size / Self::OWN) / workers.get() as u64;
         let own = own.saturating_sub(Self::RING);
-        // the rooms of a pass come first, half of the rest are seats
+        // the rooms of a pass come first, half of the rest is the guests'
         let windows = match (own / 8 / need.window as u64).checked_ilog2() {
             Some(bits) if 1 << bits < Self::WINDOWS => 1 << bits,
             Some(_) => Self::WINDOWS,
             None => 1,
         };
         let own = own.saturating_sub(windows * need.window as u64);
-        let place = Self::SOCKET + Self::COME;
-        let tail = (Self::SOCKET + Self::GONE) / Self::LINE;
-        let seat = place + Self::GONE + need.row as u64 + place / Self::LINE + tail;
-        let seats = own / 2 / seat;
-        let wanted = wanted.get() as u64;
-        let seats = if seats < wanted { seats } else { wanted };
-        let part = seats.div_ceil(Self::LINE);
-        let least = own / 64 / place;
+        let house = House::cut(own / 2, wanted.get(), need);
+        let part = (house.seats as u64).div_ceil(House::LINE);
+        let least = own / 64 / House::PLACE;
         let least = if least < Self::LEAST {
             least
         } else {
@@ -148,11 +214,11 @@ impl Purse {
             None => num::NonZeroU32::MIN,
         };
         Self {
-            seats: seats as u32,
+            house,
             line,
             tails: part as u32,
             windows: windows as u32,
-            pool: own - seats * seat - more * place,
+            pool: own - house.size - more * House::PLACE,
             workers,
         }
     }

@@ -47,27 +47,9 @@ pub(crate) trait Past {
     fn fin(&mut self) -> &mut Fin;
     /// with the length written before this turn
     fn out(&mut self) -> (queue::Space<'_>, u32);
-    /// whether `out` is a piece of the page, and `whole` all of it
-    const PIECE: bool = false;
-    fn whole(&mut self) -> queue::Space<'_> {
-        self.out().0
-    }
-}
-
-/// what an answer is beside one piece of a page
-pub(crate) enum More<L> {
-    /// the page may be longer
-    Page,
-    /// a body behind it
-    Load(bytes::Rest<L>),
-}
-
-impl<L> More<L> {
-    pub(crate) fn load(self) -> Option<bytes::Rest<L>> {
-        match self {
-            Self::Load(rest) => Some(rest),
-            Self::Page => None,
-        }
+    /// a longer page than now, if its row may send so much at once
+    fn widen(&mut self, _: &io::Seen<'_, '_>) -> Result<(), queue::Full> {
+        Err(queue::Full)
     }
 }
 
@@ -75,6 +57,8 @@ impl<L> More<L> {
 pub(crate) struct Fresh<'w, 'd, F, L> {
     pub(crate) fin: Fin,
     pub(crate) berth: queue::Berth<'w, 'd, F, L>,
+    /// how much of the page its row may send at once
+    pub(crate) most: usize,
 }
 
 pub(crate) struct Held<'a> {
@@ -86,12 +70,13 @@ pub(crate) struct Held<'a> {
 
 pub(crate) struct Tcp<L, B> {
     pub(crate) past: B,
-    pub(crate) more: Option<More<L>>,
+    /// a body behind the page
+    pub(crate) load: Option<bytes::Rest<L>>,
 }
 
 impl<L, B> Tcp<L, B> {
     pub(crate) const fn new(past: B) -> Self {
-        Self { past, more: None }
+        Self { past, load: None }
     }
 }
 
@@ -106,13 +91,19 @@ impl<F: queue::Size, L> Past for Fresh<'_, '_, F, L> {
 
     #[inline(always)]
     fn out(&mut self) -> (queue::Space<'_>, u32) {
-        (self.berth.front::<PIECE>(), 0)
+        (self.berth.until(self.most), 0)
     }
 
-    const PIECE: bool = true;
-
-    fn whole(&mut self) -> queue::Space<'_> {
-        self.berth.space()
+    fn widen(&mut self, seen: &io::Seen<'_, '_>) -> Result<(), queue::Full> {
+        if self.most >= F::SIZE {
+            return Err(queue::Full);
+        }
+        let most = seen.owner().room(F::SIZE);
+        if most <= self.most {
+            return Err(queue::Full);
+        }
+        self.most = most;
+        Ok(())
     }
 }
 
@@ -132,42 +123,28 @@ impl Past for Held<'_> {
 }
 
 impl<L, B: Past> Tcp<L, B> {
-    const fn has_load(&self) -> bool {
-        matches!(self.more, Some(More::Load(_)))
-    }
-
-    /// the free bytes of a page that is wide, or closed
+    /// nothing is free any more
     #[cold]
-    fn beyond(&mut self) -> queue::Space<'_> {
-        let is_wide = matches!(self.past.fin(), Fin::Open) && matches!(self.more, Some(More::Page));
-        let page = self.past.whole();
-        if is_wide { page } else { page.most(0) }
+    fn over(&mut self) -> queue::Space<'_> {
+        self.past.out().0.most(0)
     }
 }
 
 impl<'w, L: AsRef<[u8]> + Clone, B: Past> io::Out<'w, L> for Tcp<L, B> {
     #[inline]
     fn space(&mut self) -> queue::Space<'_> {
-        if matches!(self.past.fin(), Fin::Open) && self.more.is_none() {
+        if matches!(self.past.fin(), Fin::Open) && self.load.is_none() {
             return self.past.out().0;
         }
-        self.beyond()
+        self.over()
     }
 
     #[cold]
     fn widen(&mut self, seen: &io::Seen<'_, '_>) -> Result<(), queue::Full> {
-        let is_open = matches!(self.past.fin(), Fin::Open) && self.more.is_none();
-        if !B::PIECE || !is_open {
+        if !matches!(self.past.fin(), Fin::Open) || self.load.is_some() {
             return Err(queue::Full);
         }
-        let page = self.past.whole();
-        let size = page.count() as usize + page.spare();
-        let most = seen.owner().room(size);
-        if size <= PIECE || most < size {
-            return Err(queue::Full);
-        }
-        self.more = Some(More::Page);
-        Ok(())
+        self.past.widen(seen)
     }
 
     #[inline(always)]
@@ -187,10 +164,10 @@ impl<'w, L: AsRef<[u8]> + Clone, B: Past> io::Out<'w, L> for Tcp<L, B> {
         if !matches!(self.past.fin(), Fin::Open) {
             return Err(io::Step::Stuck);
         }
-        if self.past.is_busy() || self.has_load() {
+        if self.past.is_busy() || self.load.is_some() {
             return Err(io::Step::Room);
         }
-        self.more = Some(More::Load(rest.clone()));
+        self.load = Some(rest.clone());
         rest.take(left);
         Ok(())
     }
@@ -207,7 +184,7 @@ impl<'w, L: AsRef<[u8]> + Clone, B: Past> io::Out<'w, L> for Tcp<L, B> {
         if !matches!(self.past.fin(), Fin::Open) {
             return io::Tide::Shut;
         }
-        let is_busy = self.has_load() || self.past.is_busy();
+        let is_busy = self.load.is_some() || self.past.is_busy();
         let (out, from) = self.past.out();
         if is_busy || out.count() != from {
             io::Tide::Busy

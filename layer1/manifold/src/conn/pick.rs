@@ -61,8 +61,13 @@ impl<const R: u32, const W: usize> sealed::Sealed for Pick<R, W> {
     where
         K: conn::Kind<'d, Intake = Self>,
     {
-        use crate::conn::seat::pick::turn::go;
-        go(conns, batch, now, host, bell)
+        use crate::conn::seat::pick::go::go;
+        match &conns.stock.house {
+            Some(house) if !house.calm => {
+                go::<true, _, _, _, _, _, _>(conns, batch, now, host, bell)
+            }
+            _ => go::<false, _, _, _, _, _, _>(conns, batch, now, host, bell),
+        }
     }
 
     #[inline(always)]

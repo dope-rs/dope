@@ -37,6 +37,7 @@ impl queue::Start for Read {
         use std::os::fd::AsFd;
         let field = ring.lease::<Self>().expect("field");
         let mut basin = Basin::<_, 1>::open(field, room.bytes(), ring).expect("windows");
+        basin.publish(1);
         basin.once();
         let stream = self.0;
         let slot = ring.files(1).expect("slot").at(0);
@@ -60,7 +61,7 @@ impl queue::Start for Read {
             assert!(data.iter().copied().eq(bytes.by_ref().take(data.len())));
             total += data.len();
             basin.give(window);
-            basin.publish();
+            basin.publish(1);
         }
     }
 }

@@ -10,9 +10,10 @@ pub trait Stock: Sized {
 
     /// what strangers may fill; as good as no bound
     fn purse(&self) -> limit::Purse {
+        use crate::HOUSE;
         use std::num::NonZeroU32;
         limit::Purse {
-            seats: u32::MAX,
+            house: HOUSE,
             line: NonZeroU32::MAX,
             tails: u32::MAX,
             windows: 256,

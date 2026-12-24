@@ -53,6 +53,8 @@ pub struct Listen<'d, L, const DOORS: usize> {
     due: timer::Due,
     told: need::Told,
     purse: &'d conn::Purse,
+    /// what a row takes that comes in by each door
+    rests: Vec<u32>,
     limit: L,
 }
 
@@ -80,6 +82,7 @@ impl<'d, L: conn::Limit, const DOORS: usize> Listen<'d, L, DOORS> {
                 is_short: false,
             });
         }
+        let rests = vec![purse.row(); ports.len()];
         Self {
             ports,
             line: collections::VecDeque::with_capacity(DOORS),
@@ -87,8 +90,18 @@ impl<'d, L: conn::Limit, const DOORS: usize> Listen<'d, L, DOORS> {
             due: timer::Due::NONE,
             told: need::Told::default(),
             purse,
+            rests,
             limit,
         }
+    }
+
+    /// what `limit::House::row` says for each door; without it every row pays for the dearest
+    #[must_use]
+    pub fn rests(mut self, rests: impl IntoIterator<Item = u32>) -> Self {
+        for (own, rest) in self.rests.iter_mut().zip(rests) {
+            *own = rest;
+        }
+        self
     }
 
     fn heard<F: queue::Field>(&mut self, event: worker::Other<'_, 'd>) -> Result<(), outcome::Dry> {
@@ -162,6 +175,14 @@ where
 
     fn ranks(&self, rows: u32) -> conn::Ranks<'d> {
         self.purse.ranks(rows)
+    }
+
+    fn most(&self, rows: u32) -> u32 {
+        rows.min(self.purse.seats()).max(DOORS as u32)
+    }
+
+    fn house(&self, rows: u32, windows: usize) -> Option<Box<life::House>> {
+        self.purse.house(rows, windows)
     }
 
     fn make(&mut self, _: &mut P::Host) -> P::Hold {
@@ -294,7 +315,8 @@ where
         let Need { conns, host, .. } = need;
         while let Some(&door) = conns.door.line.front() {
             let Ok(slots) = ring.room() else { return };
-            let Some(row) = conns.reserve(host) else {
+            let price = conns.door.rests[usize::from(door)];
+            let Some(row) = conns.reserve(host, price) else {
                 break;
             };
             conns.door.line.pop_front();
@@ -317,7 +339,8 @@ where
             let Ok(slots) = ring.room::<queue::One>() else {
                 return;
             };
-            if space && let Some(row) = conns.reserve(host) {
+            let price = conns.door.rests[at];
+            if space && let Some(row) = conns.reserve(host, price) {
                 Self::arm(conns, at as u8, row, slots);
             } else {
                 space = false;
@@ -338,7 +361,7 @@ where
                         return;
                     }
                     let Ok(slots) = ring.room() else { return };
-                    let Some(row) = conns.reserve(host) else {
+                    let Some(row) = conns.reserve(host, conns.door.rests[at]) else {
                         return;
                     };
                     Self::arm(conns, at as u8, row, slots);

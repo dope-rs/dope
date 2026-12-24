@@ -15,6 +15,8 @@ pub struct Lane<'d, N, P: io::Protocol<'d>, const W: usize> {
     /// memory for what the next rows leave over
     pub(crate) blank: Vec<pick::Blank<P::Load>>,
     pub(crate) told: bool,
+    /// windows that may lie with the kernel: all, but in a house with fewer seats than rows
+    pub(crate) most: u32,
 }
 
 impl<'d, N, P: io::Protocol<'d>, const W: usize> AsMut<seat::Tally> for Lane<'d, N, P, W> {
