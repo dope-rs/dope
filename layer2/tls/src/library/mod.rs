@@ -1,5 +1,5 @@
 use crate::wire::record;
-use dope_manifold::io::{self, layer};
+use dope_manifold::{conn, io, io::layer};
 use rustls::{client, server, unbuffered};
 
 mod go;
@@ -12,7 +12,7 @@ pub(super) use plain::Plain;
 pub struct Library<C> {
     conn: C,
     /// a message of the handshake that has not come whole; rustls looks at its bytes again
-    kept: Vec<u8>,
+    kept: conn::Kept,
     /// sealed words of rustls' own that have not gone out
     owed: Vec<u8>,
     /// overhead of a record
@@ -66,8 +66,8 @@ fn look<C: crate::Conn>(
 }
 
 impl<C: crate::Conn> Library<C> {
-    fn new(mut conn: C) -> Result<Self, rustls::Error> {
-        let state = conn.step(&mut []).state?;
+    fn new(mut tls: C) -> Result<Self, rustls::Error> {
+        let state = tls.step(&mut []).state?;
         let unbuffered::ConnectionState::WriteTraffic(mut write) = state else {
             return Err(rustls::Error::HandshakeNotComplete);
         };
@@ -77,8 +77,8 @@ impl<C: crate::Conn> Library<C> {
             return Err(rustls::Error::EncryptError);
         };
         Ok(Self {
-            conn,
-            kept: Vec::new(),
+            conn: tls,
+            kept: conn::Kept::new(),
             owed: Vec::new(),
             around: size.required_size - 1,
         })
@@ -89,7 +89,7 @@ impl<C: crate::Conn> Library<C> {
     where
         O: io::Out<'w, L>,
     {
-        let state = self.conn.step(&mut self.kept).state;
+        let state = self.conn.step(self.kept.as_mut()).state;
         let Ok(unbuffered::ConnectionState::WriteTraffic(mut write)) = state else {
             return Err(unbuffered::EncryptError::EncryptExhausted);
         };
@@ -144,24 +144,28 @@ impl<C: crate::Conn> layer::Records for Library<C> {
         page: &mut Self::Page,
     ) -> Result<layer::Look, rustls::Error> {
         use crate::wire::record::{KEPT, whole};
-        let bytes = &mut wire.input.get_mut()[text.end()..];
-        let Some(record) = whole(bytes) else {
+        let mut came = wire.input.lend();
+        came.take(text.end());
+        let Some(record) = whole(came.bytes()) else {
             return Ok(layer::Look::None);
         };
         let size = record.bytes.len();
-        let is_last = size == bytes.len();
+        let record = came.take(size).unwrap_or_default();
+        let is_last = came.is_empty();
         let had = if self.kept.is_empty() {
-            let shown = &mut bytes[..size];
-            let had = look(&mut self.conn, shown, &mut page.0, &mut self.owed)?;
-            self.kept.extend_from_slice(&shown[had.gone..]);
+            let had = look(&mut self.conn, record, &mut page.0, &mut self.owed)?;
+            if had.gone < size {
+                self.kept.push(&wire.seen, &came, &record[had.gone..]);
+            }
             had
         } else if self.kept.len() > KEPT {
             use rustls::InvalidMessage;
             return Err(InvalidMessage::HandshakePayloadTooLarge.into());
         } else {
-            self.kept.extend_from_slice(&bytes[..size]);
-            let had = look(&mut self.conn, &mut self.kept, &mut page.0, &mut self.owed)?;
-            self.kept.drain(..had.gone);
+            self.kept.push(&wire.seen, &came, record);
+            let kept = self.kept.as_mut();
+            let had = look(&mut self.conn, kept, &mut page.0, &mut self.owed)?;
+            self.kept.leave(had.gone);
             had
         };
         text.lay(&mut wire.input, &page.0[..had.text], size);
@@ -199,7 +203,7 @@ impl<C: crate::Conn> layer::Records for Library<C> {
         if !self.owed.is_empty() || space.spare() < REST {
             return Err(wire.out.tide().full());
         }
-        let state = self.conn.step(&mut self.kept).state;
+        let state = self.conn.step(self.kept.as_mut()).state;
         if let Ok(unbuffered::ConnectionState::WriteTraffic(mut write)) = state
             && let Ok(size) = write.queue_close_notify(space.lend().rest())
         {
@@ -210,6 +214,7 @@ impl<C: crate::Conn> layer::Records for Library<C> {
 
     fn go<'t, 'w, 's, O, L>(
         &'t mut self,
+        seen: &'t io::Seen<'t, 't>,
         out: &'t mut O,
         page: &'t mut Self::Page,
     ) -> Self::Out<'t, 'w, 's, O, L>
@@ -217,6 +222,6 @@ impl<C: crate::Conn> layer::Records for Library<C> {
         O: io::Out<'w, L>,
         L: AsRef<[u8]> + Clone + 't,
     {
-        Go::new(self, out, &mut page.0)
+        Go::new(self, (seen, out), &mut page.0)
     }
 }

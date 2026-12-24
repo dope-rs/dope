@@ -1,5 +1,5 @@
 use crate::native::peer;
-use dope::{queue, timer, wake};
+use dope::{queue, random, timer, wake};
 use dope_manifold::{conn, desk, io, worker};
 use o3::{data::bytes, proof::region};
 use rustls::pki_types;
@@ -39,6 +39,7 @@ fn count(n: u32) -> num::NonZeroU32 {
 
 impl Start {
     pub(super) fn run(self) {
+        use dope::limit::Purse;
         use dope_sys::ring::{Depth, Plan};
         let plan = Plan {
             entries: Depth::fixed::<2048>(),
@@ -49,13 +50,24 @@ impl Start {
             conn::Rooms::new::<Start>(count(1024)).expect("front"),
             conn::Rooms::new::<peer::Lane>(count(2)).expect("dial"),
             wake::Bell::new().expect("bell"),
+            conn::Purse::new(
+                Purse {
+                    seats: 1024,
+                    line: count(1024),
+                    tails: 1024,
+                    windows: 256,
+                    pool: 1 << 30,
+                    workers: num::NonZeroU32::MIN,
+                },
+                &random::Seed::from_bytes([5; 16]),
+            ),
         );
         queue::Ring::mount(&plan, &mut store, self).expect("mount");
     }
 }
 
 impl queue::Start for Start {
-    type Store = (conn::Rooms, conn::Rooms, wake::Bell);
+    type Store = (conn::Rooms, conn::Rooms, wake::Bell, conn::Purse);
     type Bed<'d> = (
         conn::Bed<'d, Self, worker::Zero>,
         (
@@ -73,15 +85,18 @@ impl queue::Start for Start {
         self,
         ring: &mut queue::Ring<'d>,
         seed: region::Sprout<'d, ()>,
-        (front, back, bell): &'d mut Self::Store,
+        (front, back, bell, purse): &'d mut Self::Store,
         (a, (b, turns)): &'d mut Self::Bed<'d>,
     ) where
         Self: 'd,
     {
-        use dope::random::{Domain, Salt, Seed};
+        use dope::random::{Domain, Salt};
         use dope_manifold::worker::Worker;
         use std::os::fd::AsFd;
-        let salt = Salt::from_seed(&Seed::from_bytes([5; 16]), Domain::new(*b"tlsdials", 0));
+        let salt = Salt::from_seed(
+            &random::Seed::from_bytes([5; 16]),
+            Domain::new(*b"tlsdials", 0),
+        );
         let (mut pool, dial) = desk::Desk::open(seed, 1, salt, ());
         if let Some(to) = self.to {
             let group = pool.group(0).expect("group");
@@ -97,11 +112,7 @@ impl queue::Start for Start {
         let ports = ring.files(2).expect("ports");
         ring.install(ports.at(0), self.tls.as_fd()).expect("tls");
         ring.install(ports.at(1), self.asks.as_fd()).expect("plain");
-        let door = conn::Listen::new(
-            [(ports.at(0), 8), (ports.at(1), 1)],
-            (),
-            num::NonZeroU32::MIN,
-        );
+        let door = conn::Listen::new([(ports.at(0), 8), (ports.at(1), 1)], (), purse);
         let main = front.mount(a, ring, door, &mut host).expect("listen");
         let lanes = back.mount(b, ring, dial, &mut host).expect("dial");
         let mut worker = Worker {

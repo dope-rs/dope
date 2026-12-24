@@ -33,6 +33,8 @@ impl Flight {
                 soft::Flow::Connect(_) => play::What::Connect,
                 soft::Flow::Listen => play::What::Listen,
                 soft::Flow::Mail(_) | soft::Flow::Send(_) if is_now => play::What::Now,
+                soft::Flow::Option(..) => play::What::Set,
+                soft::Flow::Untaken => play::What::Untaken,
                 soft::Flow::Mail(message) => match message.view().expect("a segment").to {
                     Some(_) => play::What::Packets,
                     None => play::What::Send,
@@ -88,6 +90,22 @@ impl Flight {
             Ok(soft::Call::Flow(_, soft::Flow::Recv(room))) => Some(room),
             _ => None,
         }
+    }
+
+    /// which option it sets, and to what
+    pub(super) fn bound(&mut self) -> Result<(play::Bound, u32), play::What> {
+        use libc::{IPPROTO_TCP, SO_RCVBUF, SO_SNDBUF, SOL_SOCKET, c_int};
+        const WINDOW: c_int = 10;
+        let Ok(soft::Call::Flow(_, soft::Flow::Option(name, value))) = self.taken.call() else {
+            return Err(self.what);
+        };
+        let bound = match name {
+            [SOL_SOCKET, SO_RCVBUF] => play::Bound::Come,
+            [IPPROTO_TCP, WINDOW] => play::Bound::Open,
+            [SOL_SOCKET, SO_SNDBUF] => play::Bound::Gone,
+            _ => return Err(self.what),
+        };
+        Ok((bound, value.cast_unsigned()))
     }
 
     pub(super) fn greet(&mut self, name: &[u8]) -> Result<(), play::What> {

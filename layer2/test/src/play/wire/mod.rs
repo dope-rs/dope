@@ -26,10 +26,12 @@ pub struct Wire<'d> {
 }
 
 const fn pass(now: timer::Tick, wake: wake::Wake<'_>) -> io::Pass<'_> {
+    use dope_manifold::conn::Ranks;
     io::Pass {
         now,
         bell: wake.bell,
         bells: wake.at.rows(0),
+        purse: Ranks::NONE,
     }
 }
 

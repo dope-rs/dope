@@ -26,6 +26,6 @@ pub use clock::Clock;
 pub use dice::Dice;
 pub use files::{cert::Cert, dir::Dir};
 pub use live::Live;
-pub use site::{Site, ear::Ear, stock::Stock};
+pub use site::{Site, ear::Ear, stock::Stock, turn::Turn};
 pub use spent::{resident::Resident, ticks::Ticks};
 pub use told::Told;

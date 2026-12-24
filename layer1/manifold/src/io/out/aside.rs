@@ -18,6 +18,10 @@ where
         self.0.near(most)
     }
 
+    fn widen(&mut self, seen: &io::Seen<'_, '_>) -> Result<(), queue::Full> {
+        self.0.widen(seen)
+    }
+
     fn send(&mut self, text: io::Text<'_, 'f, L>) -> Result<(), io::Step> {
         match text {
             io::Text::Load(rest) => self.0.send(io::Text::Load(rest)),

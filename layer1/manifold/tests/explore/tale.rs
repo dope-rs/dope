@@ -63,6 +63,18 @@ impl Tale {
     }
 }
 
+impl Drop for Tale {
+    /// the pass in which a story falls
+    fn drop(&mut self) {
+        use std::thread::panicking;
+        if self.is_loud && panicking() {
+            for line in self.net.trace() {
+                eprintln!("  {line}");
+            }
+        }
+    }
+}
+
 /// the time left, in milliseconds
 pub(super) fn due(due: timer::Due, now: timer::Tick) -> String {
     use dope::timer::Span;

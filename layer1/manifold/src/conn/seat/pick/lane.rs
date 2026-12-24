@@ -5,7 +5,7 @@ use crate::{
     },
     io, worker,
 };
-use dope::{queue, timer};
+use dope::queue;
 use o3::data::bytes;
 
 pub struct Lane<'d, N, P: io::Protocol<'d>, const W: usize> {
@@ -54,7 +54,7 @@ impl<'d, N: worker::Nat, P: io::Protocol<'d>, const W: usize> Lane<'d, N, P, W> 
         }
     }
 
-    /// lays the unread bytes in front of a window; `Full`: they are more than it brought, and stay
+    /// lays the unread bytes in front of a window; `Full`: they are more than it brought, or too many for a turn
     pub(crate) fn whole(
         &mut self,
         own: &mut pick::Busy<P::Load>,
@@ -63,12 +63,13 @@ impl<'d, N: worker::Nat, P: io::Protocol<'d>, const W: usize> Lane<'d, N, P, W> 
         let Some(left) = &mut own.left else {
             return Ok(());
         };
-        let bytes = left.came.rest.as_ref();
+        let bytes = left.came.text.as_ref();
         let count = bytes.len();
         if count == 0 {
             return Ok(());
         }
-        if count > window.as_ref().len() {
+        let came = window.as_ref().len();
+        if count > came || count + came > P::RX {
             return Err(queue::Full);
         }
         self.basin.behind(window, bytes)?;
@@ -83,18 +84,11 @@ impl<'d, N: worker::Nat, P: io::Protocol<'d>, const W: usize> Lane<'d, N, P, W> 
         own: &mut pick::Busy<P::Load>,
         page: queue::Window<'d, seat::Lent<N, P>>,
         taken: usize,
-        now: timer::Tick,
+        owner: conn::Owner<'_>,
     ) {
         let rest = &page.as_ref()[taken..];
         if !rest.is_empty() {
-            let came = &mut self.left(own).came;
-            let had = came.rest.as_ref().len();
-            came.put(rest, now);
-            if had < P::RX && had + rest.len() >= P::RX {
-                use crate::conn::scale::RX;
-                // the receive stops, and the kernel buffers the rest
-                self.tally.growth += RX;
-            }
+            self.left(own).came.put(owner, rest);
         }
         self.basin.give(page);
     }
@@ -103,25 +97,26 @@ impl<'d, N: worker::Nat, P: io::Protocol<'d>, const W: usize> Lane<'d, N, P, W> 
     pub(crate) fn trail<'q, C: queue::More>(
         &mut self,
         own: &mut pick::Busy<P::Load>,
-        (row, slot): (u32, queue::Slot<'d>),
-        (bytes, load): (Vec<u8>, Option<bytes::Rest<P::Load>>),
+        (slot, owner): (queue::Slot<'d>, conn::Owner<'_>),
+        (text, load): (conn::Kept, Option<bytes::Rest<P::Load>>),
         step: io::Step,
         slots: queue::Slots<'q, 'd, C>,
     ) -> queue::Slots<'q, 'd, C::Less> {
         use crate::conn::seat::{Out, pick::Tx};
         use dope::queue::Haul;
-        let mut cargo = self.slow.take(row);
-        let count = bytes.len();
+        let mut cargo = self.slow.take(owner.row);
+        let count = text.len();
         let after = match load {
             Some(rest) if count == 0 => {
                 cargo.put(None, Out::Load(rest));
                 None
             }
             load => {
-                cargo.put(None, Out::Bytes(bytes));
+                cargo.put(None, Out::Text(text));
                 Some(load)
             }
         };
+        cargo.most = owner.most();
         let (flight, slots) = cargo.submit::<Haul, _>(slots, slot);
         self.left(own).tx = match after {
             None => Tx::Load(flight, step, P::TX as u32),

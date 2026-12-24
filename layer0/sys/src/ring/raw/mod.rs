@@ -101,9 +101,9 @@ pub struct Entry {
     pub index: u32,
 }
 
-/// one submission slot of 64 bytes
+/// one submission slot of 64 bytes; only a command has a value, and no other request reads it
 #[repr(C)]
-pub struct Cell(cell::Cell<Entry>, [u64; 2]);
+pub struct Cell(cell::Cell<Entry>, cell::Cell<u64>, u64);
 
 /// an io_uring_cqe completion, with the submission's user_data in `word`
 #[repr(C)]
@@ -148,6 +148,10 @@ pub const RENAME: u8 = 35;
 pub const UNLINK: u8 = 36;
 pub const FOLDER: u8 = 37;
 pub const LINK: u8 = 39;
+pub const COMMAND: u8 = 46;
+/// commands of a socket: how much its peer has not taken, and to set an option
+pub const UNTAKEN: u64 = 1;
+pub const OPTION: u64 = 3;
 pub const TABLE: u8 = 1;
 pub const ASYNC: u8 = 1 << 4;
 pub const SELECT: u8 = 1 << 5;

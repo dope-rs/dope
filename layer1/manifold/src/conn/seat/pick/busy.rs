@@ -1,5 +1,8 @@
 use crate::{
-    conn::seat::{self, pick},
+    conn::{
+        self,
+        seat::{self, pick},
+    },
     io, keep,
 };
 use dope::timer;
@@ -8,7 +11,7 @@ use dope::timer;
 pub(crate) struct Left<L> {
     pub(crate) came: pick::Came,
     /// output written while an earlier send is under way
-    pub(crate) behind: Vec<u8>,
+    pub(crate) behind: conn::Kept,
     pub(crate) tx: pick::Tx<L>,
 }
 
@@ -25,7 +28,7 @@ impl<L> Default for Left<L> {
     fn default() -> Self {
         Self {
             came: pick::Came::default(),
-            behind: Vec::new(),
+            behind: conn::Kept::new(),
             tx: pick::Tx::None,
         }
     }
@@ -38,7 +41,7 @@ impl<L> Left<L> {
     }
 
     pub(crate) fn blank(self: Box<Self>) -> Result<Blank<L>, Box<Self>> {
-        if self.is_bare() && self.came.rest.as_ref().is_empty() {
+        if self.is_bare() && self.came.text.is_empty() {
             Ok(Blank(self))
         } else {
             Err(self)
@@ -83,9 +86,7 @@ impl<L> Busy<L> {
 
     /// unread input bytes
     pub(crate) fn kept(&self) -> usize {
-        self.left
-            .as_ref()
-            .map_or(0, |left| left.came.rest.as_ref().len())
+        self.left.as_ref().map_or(0, |left| left.came.text.len())
     }
 
     pub(crate) fn is_out(&self) -> bool {

@@ -33,7 +33,7 @@ impl<'d, A: worker::Nat, const N: u32> worker::Kinds<'d, A> for Hear<N> {
 
     fn land<K: ring::raw::Kernel>(
         &mut self,
-        batch: &mut queue::Batch<'_, 'd, queue::Two, K>,
+        batch: &mut queue::Batch<'_, 'd, queue::Three, K>,
         _: timer::Tick,
         host: &mut Self::Host,
         _: &'d wake::Bell,

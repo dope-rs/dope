@@ -1,4 +1,4 @@
-use crate::keep;
+use crate::{io, keep};
 
 /// a work made on first use, its box taken from and returned to the host's `Stock`
 pub struct Lazy<T> {
@@ -13,7 +13,9 @@ impl<T> Lazy<T> {
         T: keep::Keep<'d, H>,
     {
         own.quit(host);
-        host.stock().free.push(own);
+        if let Some(own) = host.stock().give(own) {
+            (*own).free(host);
+        }
     }
 
     pub fn lend<'d, H: keep::Lent<Box<T>>>(&mut self, host: &mut H) -> &mut T
@@ -66,15 +68,15 @@ impl<'d, H: keep::Lent<Box<T>>, T: keep::Keep<'d, H>> keep::Kept<'d, H> for Lazy
     }
 
     #[inline(always)]
-    fn settle(&mut self, host: &mut H, growth: &mut u64) {
+    fn settle(&mut self, host: &mut H, seen: &io::Seen<'_, 'd>) {
         if let Some(own) = &mut self.own {
-            own.settle(host, growth);
+            own.settle(host, seen);
         }
     }
 
-    fn rung(&mut self, bit: Option<u32>, host: &mut H, growth: &mut u64) {
+    fn rung(&mut self, bit: Option<u32>, host: &mut H) {
         if let Some(own) = &mut self.own {
-            own.rung(bit, host, growth);
+            own.rung(bit, host);
         }
     }
 }

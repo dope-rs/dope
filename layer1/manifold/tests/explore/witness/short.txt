@@ -1,5 +1,5 @@
 [Lent(2, Come)]
-  poll 1, pick 2:4, go
+  gone 2:8192, poll 1, pick 2:4, go
   sleeps 1000001
   idle away open due 1000001 heard true
   turns 0
@@ -10,7 +10,7 @@
   idle away open due 1000001 heard true
   turns 1
   turns 0
-  send 2:2, go
+  send 2:2, gone 2:8192, go
   sleeps 1000000
   live away open due 1300000 heard true gone None waits false kept 0 None behind 0 out 2 Rest
   turns 1

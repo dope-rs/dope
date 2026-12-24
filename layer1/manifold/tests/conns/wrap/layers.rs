@@ -342,7 +342,7 @@ where
                 let at = work
                     .each()
                     .find_map(|(at, own)| (own.0 == name).then_some(at));
-                let at = at.or_else(|| Some(work.open(keep::Plain(name), host)?.at));
+                let at = at.or_else(|| Some(work.open(keep::Plain(name), host, &wire.seen)?.at));
                 let Some(stream) = at.and_then(|at| work.at(at)) else {
                     return Ok(io::Step::Close.into());
                 };

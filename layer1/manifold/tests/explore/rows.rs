@@ -24,6 +24,9 @@ impl desk::Pool for Users {
 
 pub(super) struct World<'d> {
     pub users: desk::Desk<'d, Users>,
+    pub purse: &'d conn::Purse,
+    /// bytes that bodies have earned in this pass
+    pub earned: u32,
     pub logs: Vec<Log<'d>>,
     pub opened: u8,
     pub turns: u32,
@@ -143,7 +146,29 @@ pub(super) struct Job {
     order: u8,
     number: u8,
     count: u8,
+    pub(super) held: Held,
 }
+
+/// what an exchange has on loan
+#[derive(Default)]
+pub(super) struct Held(Vec<conn::Loan>);
+
+impl Held {
+    pub(super) fn sum(&self) -> u32 {
+        self.0.iter().map(conn::Loan::size).sum()
+    }
+}
+
+impl hash::Hash for Held {
+    fn hash<H: hash::Hasher>(&self, h: &mut H) {
+        for loan in &self.0 {
+            loan.size().hash(h);
+        }
+    }
+}
+
+/// what a large text of a page asks for
+const GIFT: u32 = 12;
 
 /// writes `bytes`, and records them
 fn put<'w, L>(
@@ -172,6 +197,7 @@ impl<'d, const D: bool, const F: bool> Probe<D, F> {
         use crate::desk::Look;
         let crate::io::Turn { work, host, io, .. } = turn;
         let users = &mut host.users;
+        let earned = &mut host.earned;
         let at = if host.logs.len() == 1 {
             0
         } else {
@@ -204,7 +230,7 @@ impl<'d, const D: bool, const F: bool> Probe<D, F> {
             *job = Job {
                 order,
                 number,
-                count: 0,
+                ..Job::default()
             };
         }
         let digit = job.number;
@@ -243,6 +269,33 @@ impl<'d, const D: bool, const F: bool> Probe<D, F> {
                     job.count += 1;
                 }
                 put(&mut io.out, &mut host.out, &[digit, b'g'])?;
+            }
+            // a body in three pieces; each letter stands for four, and a buffer that doubles owes twice as much
+            b'p' => {
+                while job.count < 3 {
+                    if io.input.take(1).is_none() {
+                        return Ok(crate::io::Step::Read.into());
+                    }
+                    let loan = io.seen.pass.purse.earn(io.seen.row, 8, io.seen.now);
+                    *earned += loan.size();
+                    job.held.0.push(loan);
+                    job.count += 1;
+                }
+                put(&mut io.out, &mut host.out, &[digit, b'p'])?;
+            }
+            // two pages of output, as a gift; without room for it four times `!`
+            b'm' | b'n' => {
+                if job.order == b'm' && job.held.0.is_empty() {
+                    match io.seen.lend(GIFT) {
+                        Some(loan) => job.held.0.push(loan),
+                        None => job.order = b'n',
+                    }
+                }
+                let byte = if job.order == b'm' { b'm' } else { b'!' };
+                while job.count < 4 {
+                    put(&mut io.out, &mut host.out, &[digit, byte])?;
+                    job.count += 1;
+                }
             }
             b'q' => {
                 if let Look::Idle(idle) = first.look(users) {
@@ -370,17 +423,13 @@ impl<'d, const D: bool, const B: bool, const F: bool, const S: bool> conn::Kind<
     const BESIDE: bool = B;
 }
 
-/// the memory that the limit tells of, `None` if unknown
-pub(super) struct Space(pub(super) Option<u64>);
+/// lets everybody in
+pub(super) struct Space;
 
 pub(super) struct Pass;
 
 impl conn::Limit for Space {
     type Permit = Pass;
-
-    fn left(&mut self) -> Option<u64> {
-        self.0
-    }
 
     fn come(&mut self, _: &io::Origin) -> Option<Pass> {
         Some(Pass)

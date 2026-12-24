@@ -1,5 +1,12 @@
-use crate::desk::{self, lanes};
-use o3::data::{bytes, line};
+use crate::{
+    conn,
+    desk::{self, lanes},
+    io,
+};
+use o3::{
+    data::{bytes, line},
+    proof::outcome,
+};
 use std::cell;
 
 /// state that few questions need
@@ -50,12 +57,13 @@ impl<U: desk::Pool> Default for Rare<'_, U> {
     }
 }
 
-/// bytes of an answer that were copied aside
+/// bytes of an answer that were copied aside, and what their asker owes for them
 #[derive(Default)]
 pub(crate) struct Heap {
     bytes: bytes::Rest<Vec<u8>>,
     /// bytes read since the last `put`: they are still lent, so they stay in place
     gone: cell::Cell<u32>,
+    loan: Option<conn::Loan>,
 }
 
 impl Heap {
@@ -80,6 +88,24 @@ impl Heap {
 
     pub(crate) fn taken(&self, count: u32) {
         self.gone.set(self.gone.get() + count);
+    }
+
+    /// a gift for all that it may hold: the asker has moved no more than a question
+    pub(crate) fn owe(&mut self, seen: &io::Seen<'_, '_>) -> Result<(), outcome::Dry> {
+        let size = self.bytes.capacity() as u32;
+        let had = self.loan.as_ref().map_or(0, conn::Loan::size);
+        if size <= had {
+            return Ok(());
+        }
+        let more = seen.lend(size - had).ok_or(outcome::Dry)?;
+        match &mut self.loan {
+            // only who goes becomes another guest
+            Some(own) => own.join(more).map_err(|_other| outcome::Dry),
+            none => {
+                *none = Some(more);
+                Ok(())
+            }
+        }
     }
 
     /// whether it never held a byte

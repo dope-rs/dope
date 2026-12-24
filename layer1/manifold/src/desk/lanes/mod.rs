@@ -97,16 +97,6 @@ impl<'d, U: desk::Pool> Lanes<'d, U> {
         }
     }
 
-    /// a line shrank by more than one
-    pub(crate) fn waiting(&mut self, line: line::Key<Stand<'d, U>>) {
-        self.crews.ready(line, &mut self.wants);
-        if !U::WARM
-            && let Some(at) = self.crews.stands[line].crowd
-        {
-            self.short(at);
-        }
-    }
-
     /// lists the crowd if it needs one more lane, else unlists it
     pub(crate) fn short(&mut self, at: line::Key<Crowd<'d, U>>) {
         let crowd = &self.crowds.rows[at];
@@ -169,24 +159,18 @@ impl<'d, U: desk::Pool> Lanes<'d, U> {
         }
     }
 
-    /// the asker that kept the lane has left: the line it had
-    pub(crate) fn left(
-        &mut self,
-        lane: line::Key<Crew<'d, U>>,
-        why: U::Pin,
-    ) -> line::Key<Stand<'d, U>> {
-        let crew = &mut self.crews.rows[lane];
-        crew.pin = Pin::Left(why);
-        let line = crew.line();
-        if crew.peer.life == Life::Last {
-            let is_idle = crew.free.is_full();
-            self.live(lane, Life::Gone);
-            self.crews.unlink(lane, &mut self.wants);
-            if is_idle {
-                self.wants.call().over.push_back(&mut self.crews.rows, lane);
-            }
+    /// takes no more questions, and ends with the last that it has
+    pub(crate) fn gone(&mut self, lane: line::Key<Crew<'d, U>>) {
+        let crew = &self.crews.rows[lane];
+        let (arrived, is_idle) = (crew.peer.arrived, crew.free.is_full());
+        self.live(lane, Life::Gone);
+        self.crews.unlink(lane, &mut self.wants);
+        let lists = self.wants.call();
+        if !arrived {
+            lists.cut.push_back(&mut self.crews.rows, lane);
+        } else if is_idle {
+            lists.over.push_back(&mut self.crews.rows, lane);
         }
-        line
     }
 
     /// sets the peers and closes the lanes of removed ones, except kept lanes
@@ -213,20 +197,25 @@ impl<'d, U: desk::Pool> Lanes<'d, U> {
                 } else if matches!(crew.pin, Pin::Held(..)) {
                     self.live(lane, Life::Last);
                 } else {
-                    let (arrived, is_idle) = (crew.peer.arrived, crew.free.is_full());
-                    self.live(lane, Life::Gone);
-                    self.crews.unlink(lane, &mut self.wants);
-                    let lists = self.wants.call();
-                    if !arrived {
-                        lists.cut.push_back(&mut self.crews.rows, lane);
-                    } else if is_idle {
-                        lists.over.push_back(&mut self.crews.rows, lane);
-                    }
+                    self.gone(lane);
                 }
             }
         }
         self.short(group.at);
         change
+    }
+
+    /// the same by the word of its peer: its number is free at once for another
+    #[cold]
+    pub(crate) fn last(&mut self, lane: line::Key<Crew<'d, U>>) {
+        let crew = &self.crews.rows[lane];
+        let at = crew.peer.group.at;
+        if !crew.peer.life.is_counted() || crew.is_kept() {
+            return;
+        }
+        self.gone(lane);
+        self.release(lane, Loss::Given);
+        self.short(at);
     }
 
     /// dials `lane`: the address and the time limit of the connect

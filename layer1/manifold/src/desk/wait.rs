@@ -1,6 +1,6 @@
 use crate::{
     desk::{self, asks},
-    keep,
+    io, keep,
 };
 use dope::{queue, wake};
 use o3::{data::line, proof::region};
@@ -157,23 +157,25 @@ impl<'d, U: desk::Pool, I> Wait<'d, U, I> {
 
     /// a bell while the place keeps something
     #[cold]
-    fn woken(&mut self, desk: &mut desk::Desk<'d, U>, growth: &mut u64) {
+    fn woken(&mut self, desk: &mut desk::Desk<'d, U>) {
         let place = &desk.asks.places[self.spot.at];
         let is_open = place.is_open();
         if !U::ENDLESS && is_open && !place.kept().is_empty() {
-            desk.stow(self.spot.at, growth);
-        } else if is_open || matches!(place.state, asks::State::Done(_)) {
-            self.spot.mark = Mark::Shown;
+            desk.stow(self.spot.at);
+        } else if !is_open && !matches!(place.state, asks::State::Done(_)) {
+            return;
         }
+        self.spot.mark = Mark::Shown;
     }
 
     #[inline(never)]
-    fn turned(&mut self, desk: &mut desk::Desk<'d, U>, growth: &mut u64) {
+    fn turned(&mut self, desk: &mut desk::Desk<'d, U>, seen: &io::Seen<'_, 'd>) {
         let at = self.spot.at;
         if matches!(self.spot.mark, Mark::Over) {
             desk.clear(&mut self.spot, false);
         } else {
-            desk.stow(at, growth);
+            desk.stow(at);
+            desk.owe(at, seen);
             let place = &desk.asks.places[at];
             self.spot.mark = if place.is_open() {
                 Mark::Shown
@@ -183,7 +185,7 @@ impl<'d, U: desk::Pool, I> Wait<'d, U, I> {
                 Mark::Kept
             };
         }
-        desk.asks.settled(growth);
+        desk.asks.settled();
     }
 
     #[inline(never)]
@@ -221,26 +223,26 @@ impl<'d, U: desk::Pool, I, H: desk::Lend<'d, U, I>> keep::Kept<'d, H> for Wait<'
     }
 
     #[inline]
-    fn rung(&mut self, _: Option<u32>, host: &mut H, growth: &mut u64) {
+    fn rung(&mut self, _: Option<u32>, host: &mut H) {
         match self.spot.mark {
             Mark::Blank | Mark::Shown => {}
             Mark::Asked => self.spot.mark = Mark::Shown,
             Mark::Held | Mark::Kept | Mark::Over => {
-                self.woken(host.desk(), growth);
+                self.woken(host.desk());
             }
         }
     }
 
     #[inline]
-    fn settle(&mut self, host: &mut H, growth: &mut u64) {
+    fn settle(&mut self, host: &mut H, seen: &io::Seen<'_, 'd>) {
         if self.spot.mark.is_calm() {
             return;
         }
         let desk = host.desk();
         if matches!(self.spot.mark, Mark::Asked | Mark::Kept) {
-            desk.asks.settled(growth);
+            desk.asks.settled();
         } else {
-            self.turned(desk, growth);
+            self.turned(desk, seen);
         }
     }
 
@@ -249,5 +251,9 @@ impl<'d, U: desk::Pool, I, H: desk::Lend<'d, U, I>> keep::Kept<'d, H> for Wait<'
         if !matches!(self.spot.mark, Mark::Blank) {
             self.over(host.desk());
         }
+    }
+
+    fn free(self, host: &mut H) {
+        host.desk().asks.rid(self.spot.at);
     }
 }

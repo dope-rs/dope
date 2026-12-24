@@ -57,6 +57,21 @@ pub enum What {
     Reset,
     Poll,
     Close,
+    /// bound what the kernel holds of a connection
+    Set,
+    /// ask how much its peer has not taken
+    Untaken,
+}
+
+/// what an option of a connection bounds
+#[derive(Clone, Copy, Debug)]
+enum Bound {
+    /// received and not read
+    Come,
+    /// the window that the peer is told of
+    Open,
+    /// sent and not taken
+    Gone,
 }
 
 /// a request of a slot, or the result of its receive
@@ -142,7 +157,10 @@ struct Order {
 #[derive(Clone, Copy, Debug)]
 enum Life {
     Open,
+    /// both sides have ended
     Over,
+    /// the same, and its peer has not taken all
+    Left,
     Closed,
 }
 
@@ -189,6 +207,11 @@ impl State {
         if value >= 0 && matches!(flight.what, What::Accept | What::Connect) {
             self.lives[flight.slot as usize] = Life::Open;
         }
+        if flight.what == What::Untaken
+            && let life @ (Life::Over | Life::Left) = &mut self.lives[flight.slot as usize]
+        {
+            *life = if value > 0 { Life::Left } else { Life::Over };
+        }
         let (row, rest) = flight.answer(value, flags);
         self.ready.extend(row);
         rest
@@ -215,7 +238,8 @@ impl State {
             let life = self.lives[target as usize];
             let fits = match life {
                 Life::Open => true,
-                Life::Over => matches!(what, What::End | What::Close),
+                Life::Over => matches!(what, What::End | What::Close | What::Untaken),
+                Life::Left => matches!(what, What::Reset | What::Close | What::Untaken),
                 Life::Closed => what == What::Connect,
             };
             assert!(fits, "{what:?} on slot {target}, which is {life:?}");
@@ -236,6 +260,9 @@ impl State {
                     peer.is_over = false;
                 }
             }
+            What::Set => {}
+            // a peer that takes all at once has left nothing
+            What::Untaken if !self.order.late => drop(self.land(flight, 0, 0)),
             What::Reset => self.tell(&flight),
             What::End => {
                 self.tell(&flight);

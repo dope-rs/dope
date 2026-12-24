@@ -4,7 +4,7 @@ use crate::{
         seat::{self, pick},
     },
     io::{self, tcp},
-    keep, worker,
+    worker,
 };
 use dope::{queue, timer};
 use dope_sys::ring;
@@ -13,6 +13,8 @@ use std::{mem, ops};
 
 /// how many rows leave their memory to the next
 const BLANK: usize = 64;
+/// the most that a row reads beside an answer that waits
+const BESIDE: usize = 1 << 20;
 
 pub struct Windows<'d, P: io::Protocol<'d>, N, const W: usize> {
     pub(crate) lane: pick::Lane<'d, N, P, W>,
@@ -49,21 +51,22 @@ impl<'d, P: io::Protocol<'d>, N: worker::Nat, const W: usize> Windows<'d, P, N, 
         })
     }
 
-    /// stores what a turn left over
+    /// stores what a turn left of its input; its answer comes back
     pub(super) fn left<'w, A: io::Pace>(
         place: &mut seat::Place<'_, 'd, P, Self>,
-        said: Result<keep::Said, io::Cause<P::Error>>,
+        said: Result<crate::keep::Said, io::Cause<P::Error>>,
         (page, taken, full): (
             <Self as seat::Turns<'d, P>>::Page,
             usize,
             pick::Full<'w, 'd, N, P>,
         ),
-        (protocol, now): (&P, timer::Tick),
+        protocol: &P,
     ) -> (seat::Next<P::Error>, Option<pick::Full<'w, 'd, N, P>>) {
+        let owner = place.owner();
         let own = &mut place.block.guest.own;
         match page {
             Some(page) if matches!(&said, Ok(said) if said.pause.step != io::Step::Close) => {
-                place.lane.join(own, page, taken, now);
+                place.lane.join(own, page, taken, owner);
             }
             Some(page) => place.lane.basin.give(page),
             None => {
@@ -77,19 +80,13 @@ impl<'d, P: io::Protocol<'d>, N: worker::Nat, const W: usize> Windows<'d, P, N, 
             Ok(said) => said,
             Err(error) => return (Err(error), None),
         };
-        let full = match &mut own.left {
-            _ if full.is_none() => None,
-            Some(left) if left.tx.is_out() => {
-                let bytes = full.berth.as_ref();
-                place.lane.tally.growth += bytes.len() as u64;
-                left.behind.reserve_exact(bytes.len());
-                left.behind.extend_from_slice(bytes);
-                None
-            }
-            _ => Some(full),
-        };
-        let _due = place.block.guest.goes::<A, _>(said, protocol, now);
-        (Ok(Some(said.pause.step)), full)
+        if said.pause.step == io::Step::Room && !own.is_out() {
+            // it has more to say in the next pass, and a peer may answer the second send only
+            owner.room(2 * P::TX);
+            owner.widen();
+        }
+        let _due = place.block.guest.goes::<A, _>(said, protocol, owner.now);
+        (Ok(Some(said.pause.step)), (!full.is_none()).then_some(full))
     }
 }
 
@@ -155,8 +152,6 @@ impl<'d, P: io::Protocol<'d>, N: worker::Nat, const W: usize> seat::Seats<'d, P>
         if let pick::Rx::Soon(next) = *rx {
             *rx = if kept < P::RX {
                 let most = (P::RX - kept) as u32;
-                // counts all that may arrive, wherever it is kept: the last window may exceed `most`
-                self.lane.tally.growth += u64::from(most) + P::RX as u64;
                 pick::Rx::Away(self.lane.basin.pick(slots, slot, row, next, most).0)
             } else {
                 pick::Rx::Idle(next)
@@ -246,6 +241,21 @@ impl<'d, P: io::Protocol<'d>, N: worker::Nat, const W: usize> seat::Turns<'d, P>
         own.kept()
     }
 
+    fn held(own: &Self::Own, purse: &conn::Ranks<'d>) -> usize {
+        let kept = own.kept();
+        // a kernel full of unread bytes refuses its peer's packets, the word that the answer has come among them
+        let is_deaf = kept >= P::RX && own.is_out();
+        if is_deaf && kept < BESIDE && purse.choice().can_grow(P::RX as u32) {
+            0
+        } else {
+            kept
+        }
+    }
+
+    fn can_take(own: &Self::Own) -> bool {
+        !own.wait && !own.lost
+    }
+
     fn owe(place: &mut seat::Place<'_, 'd, P, Self>, step: io::Step) -> ops::ControlFlow<()> {
         place.block.guest.own.gone = Some(step);
         ops::ControlFlow::Continue(())
@@ -284,12 +294,14 @@ impl<'d, P: io::Protocol<'d>, N: worker::Nat, const W: usize> seat::Turns<'d, P>
             pick::Land::Short(short) => pick::Land::short(place, wave, short, ending, slots),
             pick::Land::Haul(landing) => pick::Land::haul(place, landing, ending, slots),
             pick::Land::Shut(result) => Ok((seat::Landed::Shut(result), None, slots)),
+            pick::Land::Left(left) => Ok((seat::Landed::Left(left), None, slots)),
         }
     }
 
-    fn hold(place: &mut seat::Place<'_, 'd, P, Self>, page: Self::Page, now: timer::Tick) {
+    fn hold(place: &mut seat::Place<'_, 'd, P, Self>, page: Self::Page, _: timer::Tick) {
         if let Some(page) = page {
-            place.lane.join(&mut place.block.guest.own, page, 0, now);
+            let owner = place.owner();
+            place.lane.join(&mut place.block.guest.own, page, 0, owner);
         }
     }
 
@@ -302,20 +314,23 @@ impl<'d, P: io::Protocol<'d>, N: worker::Nat, const W: usize> seat::Turns<'d, P>
     where
         Self: 'w,
     {
-        use crate::io::{Input, Seen};
+        use crate::{
+            conn::Owner,
+            io::{Input, Seen},
+        };
         use dope::queue::Full;
         use o3::store::slot::Lodge;
         let Some(mut berth) = wave.berth() else {
             Self::hold(place, page, site.shared.now);
             return (Ok(None), None);
         };
-        let now = site.shared.now;
+        let owner @ Owner { purse, row, now } = place.owner();
         let own = &mut place.block.guest.own;
         own.gone = None;
         if let Some(mut window) = page.take() {
             match place.lane.whole(own, &mut window) {
                 Ok(()) => page = Some(window),
-                Err(Full) => place.lane.join(own, window, 0, now),
+                Err(Full) => place.lane.join(own, window, 0, owner),
             }
         }
         let Lodge { guest, keep } = &mut *place.block;
@@ -323,37 +338,70 @@ impl<'d, P: io::Protocol<'d>, N: worker::Nat, const W: usize> seat::Turns<'d, P>
             Some(left) if page.is_none() => left.came.at,
             _ => None,
         };
-        let (is_busy, left, came): (_, _, &mut [u8]) = match &mut guest.own.left {
-            Some(left) => {
-                let room = left.tx.left(P::TX) - left.behind.len();
-                (left.tx.is_out(), room, left.came.rest.as_mut())
+        let is_busy = guest.own.is_out();
+        // what it says beside an earlier send has to be kept
+        let loan = match &guest.own.left {
+            Some(left) if is_busy => {
+                let size = left.tx.left(P::TX) - left.behind.len();
+                purse.lend(row, size as u32, now)
             }
-            None => (false, P::TX, &mut []),
+            _ => None,
+        };
+        let most = if is_busy {
+            use crate::conn::Loan;
+            loan.as_ref().map_or(0, Loan::size) as usize
+        } else {
+            owner.most()
         };
         let past = tcp::Held {
             busy: is_busy,
             from: 0,
             fin: &mut *place.fin,
-            out: berth.space().most(left),
+            out: berth.space().most(most),
         };
-        let bytes = match &mut page {
-            Some(page) => page.as_mut(),
-            None => came,
+        // more than a turn takes, if it has read on beside an answer that waited
+        let is_more = page.is_none() && guest.own.kept() > P::RX;
+        let bytes: &mut [u8] = match (&mut page, &mut guest.own.left) {
+            (Some(page), _) => page.as_mut(),
+            (None, Some(left)) if is_more => &mut left.came.text.as_mut()[..P::RX],
+            (None, Some(left)) => left.came.text.as_mut(),
+            (None, None) => &mut [],
         };
         let seen = Seen {
             now,
             landed,
-            ended: matches!(place.wire, pick::Rx::Ended),
+            // said with the last byte, not before
+            ended: matches!(place.wire, pick::Rx::Ended) && !is_more,
             part: 0,
-            row: place.row,
+            row,
             pass: site.shared,
         };
         let come = (seen, Input::new(bytes, 0));
         let message = (&mut guest.message, keep);
-        let (said, taken, load) =
-            site.turn::<A, _>(message, &mut place.lane.tally.growth, come, past);
-        let bytes = (page, taken as usize, pick::Full { berth, load });
-        Self::left::<A>(place, said, bytes, (site.protocol, now))
+        let (mut said, taken, load) = site.turn::<A, _>(message, come, past);
+        if is_more
+            && taken != 0
+            && let Ok(said) = &mut said
+            && match said.pause.step {
+                io::Step::Rest | io::Step::Read => true,
+                io::Step::Wait => site.protocol.is_duplex(),
+                _ => false,
+            }
+        {
+            said.pause.step = io::Step::Spent;
+        }
+        let more = load.map(tcp::More::Load);
+        let bytes = (page, taken as usize, pick::Full { berth, more });
+        let (step, full) = Self::left::<A>(place, said, bytes, site.protocol);
+        if !is_busy {
+            return (step, full);
+        }
+        if let (Some(full), Some(loan)) = (full, loan)
+            && let Some(left) = &mut place.block.guest.own.left
+        {
+            left.behind.add(loan, full.berth.as_ref());
+        }
+        (step, None)
     }
 
     #[inline(always)]
@@ -375,13 +423,19 @@ impl<'d, P: io::Protocol<'d>, N: worker::Nat, const W: usize> seat::Turns<'d, P>
         let tally = &mut place.lane.tally;
         tally.said = tally.said.wrapping_add(full.size());
         let at = (place.row, place.slot);
-        match full.send(at, slots) {
+        match full.send(at, slots, place.pass) {
             Ok((_, slots)) => seat::Fly::Gone(slots),
             Err((full, slots)) => {
-                let bytes = full.berth.as_ref().to_vec();
-                let left = (bytes, full.load);
+                let owner = place.owner();
+                let mut text = conn::Kept::new();
+                text.put(owner, full.berth.as_ref());
+                let left = (text, full.more.and_then(tcp::More::load));
                 let own = &mut place.block.guest.own;
-                seat::Fly::New(place.lane.trail(own, at, left, step, slots))
+                seat::Fly::New(
+                    place
+                        .lane
+                        .trail(own, (place.slot, owner), left, step, slots),
+                )
             }
         }
     }
@@ -401,7 +455,7 @@ impl<'d, P: io::Protocol<'d>, N: worker::Nat, const W: usize> seat::Turns<'d, P>
             *place.wire = pick::Rx::Ended;
         }
         if let Some(left) = &mut own.left {
-            left.behind = Vec::new();
+            left.behind = conn::Kept::new();
             place.lane.clear(own);
         }
     }

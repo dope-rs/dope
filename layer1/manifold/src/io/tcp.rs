@@ -2,6 +2,9 @@ use crate::io;
 use dope::queue;
 use o3::data::bytes;
 
+/// the longest send that a seat has paid for: a TLS record, with an alert and a new key behind it
+pub(crate) const PIECE: usize = (16 << 10) + 96;
+
 pub(crate) enum Fin {
     Open,
     Asked,
@@ -44,6 +47,28 @@ pub(crate) trait Past {
     fn fin(&mut self) -> &mut Fin;
     /// with the length written before this turn
     fn out(&mut self) -> (queue::Space<'_>, u32);
+    /// whether `out` is a piece of the page, and `whole` all of it
+    const PIECE: bool = false;
+    fn whole(&mut self) -> queue::Space<'_> {
+        self.out().0
+    }
+}
+
+/// what an answer is beside one piece of a page
+pub(crate) enum More<L> {
+    /// the page may be longer
+    Page,
+    /// a body behind it
+    Load(bytes::Rest<L>),
+}
+
+impl<L> More<L> {
+    pub(crate) fn load(self) -> Option<bytes::Rest<L>> {
+        match self {
+            Self::Load(rest) => Some(rest),
+            Self::Page => None,
+        }
+    }
 }
 
 /// nothing is left: the connection was at rest
@@ -61,12 +86,12 @@ pub(crate) struct Held<'a> {
 
 pub(crate) struct Tcp<L, B> {
     pub(crate) past: B,
-    pub(crate) load: Option<bytes::Rest<L>>,
+    pub(crate) more: Option<More<L>>,
 }
 
 impl<L, B> Tcp<L, B> {
     pub(crate) const fn new(past: B) -> Self {
-        Self { past, load: None }
+        Self { past, more: None }
     }
 }
 
@@ -81,7 +106,13 @@ impl<F: queue::Size, L> Past for Fresh<'_, '_, F, L> {
 
     #[inline(always)]
     fn out(&mut self) -> (queue::Space<'_>, u32) {
-        (self.berth.space(), 0)
+        (self.berth.front::<PIECE>(), 0)
+    }
+
+    const PIECE: bool = true;
+
+    fn whole(&mut self) -> queue::Space<'_> {
+        self.berth.space()
     }
 }
 
@@ -100,12 +131,43 @@ impl Past for Held<'_> {
     }
 }
 
+impl<L, B: Past> Tcp<L, B> {
+    const fn has_load(&self) -> bool {
+        matches!(self.more, Some(More::Load(_)))
+    }
+
+    /// the free bytes of a page that is wide, or closed
+    #[cold]
+    fn beyond(&mut self) -> queue::Space<'_> {
+        let is_wide = matches!(self.past.fin(), Fin::Open) && matches!(self.more, Some(More::Page));
+        let page = self.past.whole();
+        if is_wide { page } else { page.most(0) }
+    }
+}
+
 impl<'w, L: AsRef<[u8]> + Clone, B: Past> io::Out<'w, L> for Tcp<L, B> {
     #[inline]
     fn space(&mut self) -> queue::Space<'_> {
-        let is_shut = !matches!(self.past.fin(), Fin::Open) || self.load.is_some();
-        let (out, _) = self.past.out();
-        if is_shut { out.most(0) } else { out }
+        if matches!(self.past.fin(), Fin::Open) && self.more.is_none() {
+            return self.past.out().0;
+        }
+        self.beyond()
+    }
+
+    #[cold]
+    fn widen(&mut self, seen: &io::Seen<'_, '_>) -> Result<(), queue::Full> {
+        let is_open = matches!(self.past.fin(), Fin::Open) && self.more.is_none();
+        if !B::PIECE || !is_open {
+            return Err(queue::Full);
+        }
+        let page = self.past.whole();
+        let size = page.count() as usize + page.spare();
+        let most = seen.owner().room(size);
+        if size <= PIECE || most < size {
+            return Err(queue::Full);
+        }
+        self.more = Some(More::Page);
+        Ok(())
     }
 
     #[inline(always)]
@@ -125,10 +187,10 @@ impl<'w, L: AsRef<[u8]> + Clone, B: Past> io::Out<'w, L> for Tcp<L, B> {
         if !matches!(self.past.fin(), Fin::Open) {
             return Err(io::Step::Stuck);
         }
-        if self.past.is_busy() || self.load.is_some() {
+        if self.past.is_busy() || self.has_load() {
             return Err(io::Step::Room);
         }
-        self.load = Some(rest.clone());
+        self.more = Some(More::Load(rest.clone()));
         rest.take(left);
         Ok(())
     }
@@ -145,7 +207,7 @@ impl<'w, L: AsRef<[u8]> + Clone, B: Past> io::Out<'w, L> for Tcp<L, B> {
         if !matches!(self.past.fin(), Fin::Open) {
             return io::Tide::Shut;
         }
-        let is_busy = self.load.is_some() || self.past.is_busy();
+        let is_busy = self.has_load() || self.past.is_busy();
         let (out, from) = self.past.out();
         if is_busy || out.count() != from {
             io::Tide::Busy

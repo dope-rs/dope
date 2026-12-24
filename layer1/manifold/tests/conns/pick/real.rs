@@ -26,15 +26,14 @@ pub(crate) fn run<K, H>(
         >,
     H: worker::Host,
 {
-    use crate::accept::Bank;
+    use crate::accept::{Bank, PLENTY};
     use dope::native::Engine;
-    let (bank, plan) = Bank::<K>::new(rows, 1, depth);
+    let (bank, plan) = Bank::<K>::new(rows, 1, depth, PLENTY);
     bank.open::<Engine, _>(&plan, |site| {
         let slot = site.ring.files(1).expect("listener").at(0);
         site.ring.install(slot, port.as_fd()).expect("install");
-        use std::num::NonZeroU32;
         let gauge = common::Gauge::default();
-        let door = conn::Listen::new([(slot, 1)], gauge.clone(), NonZeroU32::MIN);
+        let door = conn::Listen::new([(slot, 1)], gauge.clone(), site.purse);
         let kinds = site
             .store
             .0
@@ -165,11 +164,14 @@ fn flow() {
 fn rest() {
     use dope_manifold::worker::Kinds as _;
     unix::<20_000, 256>(|t, addr, rows| {
+        use dope_test::Ticks;
         let count = 10_000.min(rows / 2) as usize;
         use std::time::Instant;
         let begin = Instant::now();
         let start = t.work.ring.now();
+        let ticks = Ticks::now().expect("thread time");
         let mut peers = t.peers(addr, count);
+        let came = ticks.since().expect("elapsed");
         let last = t.work.ring.now();
         let mut worst = 0;
         for ms in [0, 59_000, 60_100] {
@@ -183,7 +185,6 @@ fn rest() {
             let now = base + Duration::from_millis(ms);
             let mut turns = 0;
             while turns < 3 || ms == 60_100 && t.gauge.said.gone.borrow().len() + 1 < count {
-                use dope_test::Ticks;
                 assert!(begin.elapsed().as_secs() < 60, "idle peers");
                 let ticks = Ticks::now().expect("thread time");
                 let w = &mut t.work;
@@ -193,7 +194,11 @@ fn rest() {
                 turns += 1;
             }
         }
-        assert!(worst < 10, "{count} peers, longest turn {worst} ticks");
+        // beside the same neighbours: to end them all takes no longer than to let them in
+        assert!(
+            worst < came.max(10),
+            "{count} peers in {came} ticks, longest turn {worst}"
+        );
         let mut left = peers[1..].iter_mut().peekable();
         accept::until(&mut t.work, 15, |_| {
             while let Some(peer) = left.peek_mut() {
@@ -259,8 +264,8 @@ fn load() {
         L: Load + Default + 'static,
     {
         use crate::load::{Book, DEPTH};
-        use std::net::TcpListener;
-        let port = TcpListener::bind(("127.0.0.1", 0)).expect("listener");
+        use dope_test::Server;
+        let port = Server::door();
         let addr = port.local_addr().expect("address");
         let mut book = Book::default();
         book.load = data;

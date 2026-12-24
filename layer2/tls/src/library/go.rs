@@ -6,6 +6,7 @@ use o3::data::bytes;
 /// the output of the inner protocol, which rustls seals
 pub struct Go<'a, O, C> {
     from: &'a mut crate::Library<C>,
+    seen: &'a io::Seen<'a, 'a>,
     out: &'a mut O,
     /// the text of the open record
     plain: &'a mut [u8],
@@ -31,11 +32,12 @@ fn fits(mut spare: usize, around: usize, left: usize) -> usize {
 impl<'a, O, C: crate::Conn> Go<'a, O, C> {
     pub(super) const fn new(
         from: &'a mut crate::Library<C>,
-        out: &'a mut O,
+        (seen, out): (&'a io::Seen<'a, 'a>, &'a mut O),
         plain: &'a mut [u8],
     ) -> Self {
         Self {
             from,
+            seen,
             out,
             plain,
             text: 0,
@@ -87,7 +89,11 @@ where
         let left = text.bytes();
         let mut count = 0;
         if self.from.owed.is_empty() {
-            count = fits(self.out.space().spare(), self.from.around, left.len());
+            let around = self.from.around;
+            count = fits(self.out.space().spare(), around, left.len());
+            if count < left.len() && self.out.widen(self.seen).is_ok() {
+                count = fits(self.out.space().spare(), around, left.len());
+            }
         }
         if count != 0 && self.from.seal(self.out, &left[..count]).is_err() {
             self.is_spent = true;
@@ -106,6 +112,10 @@ where
         most: usize,
     ) -> Result<(&mut [u8; HEAD], usize), queue::Full> {
         io::Text::Load(rest).frame(io::Out::<L>::space(self), most)
+    }
+
+    fn widen(&mut self, seen: &io::Seen<'_, '_>) -> Result<(), queue::Full> {
+        self.out.widen(seen)
     }
 
     fn tide(&mut self) -> io::Tide {

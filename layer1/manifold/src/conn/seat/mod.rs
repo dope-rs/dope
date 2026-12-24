@@ -1,4 +1,4 @@
-use crate::{io, keep};
+use crate::{conn, io, keep};
 use dope::{queue, timer};
 use dope_sys::ring;
 use o3::{data::bytes, store::slot};
@@ -66,14 +66,14 @@ type Bare<'d, P, S> = Box<
 >;
 
 pub(crate) enum Out<L> {
-    Bytes(Vec<u8>),
+    Text(conn::Kept),
     Load(bytes::Rest<L>),
 }
 
 impl<L: AsRef<[u8]>> AsRef<[u8]> for Out<L> {
     fn as_ref(&self) -> &[u8] {
         match self {
-            Self::Bytes(bytes) => bytes,
+            Self::Text(text) => text.as_ref(),
             Self::Load(rest) => rest.as_ref(),
         }
     }

@@ -1,6 +1,7 @@
 use crate::{dial, far, link, pools, world};
 use dope::timer;
 use dope_manifold::{conn, desk, io};
+use std::num;
 
 const NOW: timer::Tick = dope_test::Clock::tick(0);
 
@@ -132,10 +133,9 @@ fn most() {
     world::run::<pools::Users>(2, 4, |t| {
         use crate::askers::Ask;
         for at in [0, 1] {
-            use std::num::NonZeroU32;
             let own = &mut t.lab.work.host.desk;
             let group = own.group(at).expect("a group");
-            group.most(own, NonZeroU32::MIN);
+            group.most(own, num::NonZeroU32::MIN);
             t.aim(at, &[1, 2]);
         }
         t.lab.calm();
@@ -163,6 +163,40 @@ fn most() {
         t.say(0, &[0, 1, 2, 3].map(|number| far::done(number, b"", 1)));
         t.lab.calm();
         assert_eq!(ports(t), [3]);
+    });
+}
+
+/// a lane whose peer takes no more ends with what it has, and its successor does not wait for that
+#[test]
+fn last() {
+    world::run::<pools::Users>(1, 2, |t| {
+        let own = &mut t.lab.work.host.desk;
+        let group = own.group(0).expect("a group");
+        group.most(own, num::NonZeroU32::MIN);
+        t.aim(0, &[1]);
+        t.ask(0, 1);
+        t.lab.calm();
+        assert_eq!(ports(t), [1]);
+        assert_eq!(dial::come(t, 0), "0:1\n");
+        t.say(0, &[far::hello(), far::last(), far::last()]);
+        t.lab.calm();
+        assert_eq!(ports(t), [], "nobody waits");
+        t.ask(1, 2);
+        t.lab.calm();
+        assert_eq!(t.got(0), "", "it is asked no more");
+        assert_eq!(ports(t), [1], "its number is free");
+        assert_eq!(dial::come(t, 1), "0:2\n");
+        assert_eq!(numbers(t, 0), [None, Some(0)]);
+        assert!(t.lab.work.host.lines[0].book.ends.is_empty(), "it is asked");
+        t.say(0, &[far::done(0, b"", 1)]);
+        t.lab.calm();
+        t.read(0, Ok(1), b"");
+        assert_eq!(live(t), [1]);
+        t.say(1, &[far::hello(), far::done(0, b"", 2), far::last()]);
+        t.lab.calm();
+        t.read(1, Ok(2), b"");
+        assert_eq!(live(t), [], "one that has nothing ends at once");
+        assert_eq!(ports(t), []);
     });
 }
 

@@ -172,3 +172,49 @@ fn memory() {
     assert_eq!(bytes.is_some(), path::Path::new("/proc/meminfo").exists());
     assert_ne!(bytes, Some(0));
 }
+
+/// what is promised to strangers never passes seven eighths of the memory
+#[test]
+fn purse() {
+    use dope::limit::{Need, Purse};
+    const SOCKET: u64 = 4 << 10;
+    let need = Need {
+        row: 2 << 10,
+        window: 2 * (33_100 + 65_700),
+    };
+    for size in [64 << 20, 512 << 20, 4 << 30, 64 << 30] {
+        for workers in [1, 2, 16, 128] {
+            for wanted in [1, 1_000, 65_536] {
+                let cut = Purse::cut(size, count(workers), count(wanted), need);
+                let kernel = u64::from(cut.seats) * (SOCKET + Purse::COME + Purse::GONE)
+                    + u64::from(cut.line.get()) * (SOCKET + Purse::COME)
+                    + u64::from(cut.tails) * (SOCKET + Purse::GONE);
+                let ours = u64::from(cut.seats) * u64::from(need.row)
+                    + u64::from(cut.windows) * u64::from(need.window)
+                    + (512 << 10);
+                // the last seat of eight takes a whole place in the line and among the tails
+                let part = 2 * (SOCKET + Purse::GONE);
+                let all = u64::from(workers) * (kernel + ours + cut.pool);
+                let least = u64::from(workers) * (part + (512 << 10) + u64::from(need.window));
+                assert!(
+                    all <= (size - size / 8).max(least) + u64::from(workers) * part,
+                    "{size} {workers} {wanted} {cut:?}"
+                );
+                assert!(cut.seats <= wanted && cut.windows.is_power_of_two());
+            }
+        }
+    }
+    let four = Purse::cut(4 << 30, count(2), count(65_536), need);
+    assert!((14_000..18_000).contains(&four.seats), "{four:?}");
+    assert_eq!(four.windows, 256);
+    // a small house in a large box has a door for a crowd, in a small box for as many as it can hold
+    let line = |size, wanted| Purse::cut(size, count(1), count(wanted), need).line.get();
+    assert_eq!(
+        [64, 512, 4_096].map(|wanted| line(4 << 30, wanted)),
+        [64, 64, 512]
+    );
+    assert_eq!(
+        line(64 << 20, 8),
+        (((56 << 20) - (512 << 10) - 32 * need.window) / 64 / (24 << 10)).max(1)
+    );
+}

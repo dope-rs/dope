@@ -42,7 +42,7 @@ impl Wire {
                         search::Event::Lent(slot, lent::Move::Take(0)),
                         search::Event::Lent(slot, lent::Move::Take(n)),
                     ];
-                    if n > 1 && !run.case.is_full {
+                    if n > 1 && !run.case.is_whole {
                         choices.push(search::Event::Lent(slot, lent::Move::Take(1)));
                     }
                     return Err(choices);
@@ -105,7 +105,7 @@ impl Wire {
                 if most > 0 {
                     moves.push(lent::Move::Here(most));
                 }
-                if most > 1 && !run.case.is_full {
+                if most > 1 && !run.case.is_whole {
                     moves.push(lent::Move::Here(1));
                 }
                 let choice = |action| search::Event::Lent(slot, action);
@@ -149,4 +149,33 @@ impl Wire {
             other => panic!("expected what comes beside {slot} {other:?}"),
         }
     }
+}
+
+/// the worker ends: what the kernel still sends comes back, or its memory would stay for ever
+pub(super) fn back<const W: usize, const D: bool, const B: bool, const F: bool, const S: bool>(
+    run: &lent::Run<'_, W, D, B, F, S>,
+    work: &mut lent::Work<'_, '_, W, D, B, F, S>,
+) {
+    let lines = || (2..run.lane).map(|slot| run.net.at(slot));
+    for line in lines() {
+        line.space(None);
+    }
+    for _ in 0..=2 * lent::ROWS {
+        use crate::{chore::Idle, conn::life::Row};
+        use dope::timer::Due;
+        let mut seats = work.kinds.0.rows.iter().filter_map(Row::seat);
+        if !seats.any(|seat| seat.guest.own.is_out()) {
+            return;
+        }
+        work.ring.enter(run.path.now, Due::PAST);
+        for line in lines().filter(|line| line.is_flying(play::What::Send)) {
+            use libc::ECONNRESET;
+            line.fail(play::What::Send, ECONNRESET);
+        }
+        work.ring.enter(run.path.now, Due::PAST);
+        work.host.pass += 1;
+        let mut idle = Idle::NEW;
+        let _ = work.step(run.path.now, &mut idle);
+    }
+    panic!("a send that never ends");
 }

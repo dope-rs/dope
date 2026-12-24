@@ -1,5 +1,5 @@
 use crate::{
-    conn::{self, life, scale, seat::Seats as _},
+    conn::{self, life},
     io,
     log::Log as _,
     worker,
@@ -7,7 +7,12 @@ use crate::{
 use dope::{queue, timer, wake};
 use dope_sys::{kernel, ring};
 use o3::proof::outcome;
-use std::{collections, num};
+use std::collections;
+
+mod need;
+
+/// most accepts of a door under way
+const CAP: u32 = 256;
 
 /// the poll of a listening socket while no row is free
 enum Poll {
@@ -27,6 +32,10 @@ struct Port<'d> {
     /// accepts under way
     flying: u32,
     poll: Poll,
+    /// the poll is as young as this pass
+    is_new: bool,
+    /// rows for those who wait, when the poll has found one
+    wave: u32,
     /// no accepts until then, after an accept failed for lack of resources
     pause: timer::Due,
     /// that failure is logged
@@ -39,24 +48,20 @@ pub struct Listen<'d, L, const DOORS: usize> {
     ports: Vec<Port<'d>>,
     /// doors with a client waiting for a row
     line: collections::VecDeque<u8>,
-    /// rows already told to go for those in `line`
-    asked: usize,
-    /// logged that all rows are taken, and none has been free since
-    warned: bool,
     /// nothing to do until a completion
     calm: bool,
     due: timer::Due,
-    /// closes connections when memory runs short
-    pub(crate) scale: scale::Scale,
-    pub(crate) limit: L,
+    told: need::Told,
+    purse: &'d conn::Purse,
+    limit: L,
 }
 
 impl<'d, L: conn::Limit, const DOORS: usize> Listen<'d, L, DOORS> {
-    /// `places`: sockets, each with its most accepts under way; `share`: workers in the same memory
+    /// `places`: sockets opened with `option::Set::serve`, and most accepts under way; `purse`: what guests may fill
     pub fn new(
         places: impl IntoIterator<Item = (queue::Slot<'d>, u32)>,
         limit: L,
-        share: num::NonZeroU32,
+        purse: &'d conn::Purse,
     ) -> Self {
         const { assert!(DOORS > 0 && DOORS <= 256) }
         let mut ports = Vec::with_capacity(DOORS);
@@ -69,6 +74,8 @@ impl<'d, L: conn::Limit, const DOORS: usize> Listen<'d, L, DOORS> {
                 depth,
                 flying: 0,
                 poll: Poll::Off,
+                is_new: false,
+                wave: 0,
                 pause: timer::Due::NONE,
                 is_short: false,
             });
@@ -76,11 +83,10 @@ impl<'d, L: conn::Limit, const DOORS: usize> Listen<'d, L, DOORS> {
         Self {
             ports,
             line: collections::VecDeque::with_capacity(DOORS),
-            asked: 0,
-            warned: false,
             calm: false,
             due: timer::Due::NONE,
-            scale: scale::Scale::new(share),
+            told: need::Told::default(),
+            purse,
             limit,
         }
     }
@@ -93,6 +99,9 @@ impl<'d, L: conn::Limit, const DOORS: usize> Listen<'d, L, DOORS> {
                 port.poll = match port.poll {
                     Poll::Shut => Poll::Shut,
                     Poll::Out if result.is_ok() => {
+                        // there was somebody at once: more of them stand in the line
+                        let more = if port.is_new { 2 * port.wave } else { 0 };
+                        port.wave = more.clamp(1, port.depth.min(CAP));
                         self.line.push_back(door as u8);
                         Poll::There
                     }
@@ -148,7 +157,11 @@ where
 
     fn depth(rows: u32) -> u32 {
         let doors = DOORS as u32;
-        rows.min(doors * Self::cap(rows).min(256))
+        rows.min(doors * Self::cap(rows).min(CAP))
+    }
+
+    fn ranks(&self, rows: u32) -> conn::Ranks<'d> {
+        self.purse.ranks(rows)
     }
 
     fn make(&mut self, _: &mut P::Host) -> P::Hold {
@@ -184,16 +197,7 @@ where
         port.flying -= 1;
         match result {
             Ok(()) => {
-                use crate::{
-                    conn::{scale::RX, seat::Seats},
-                    io::Origin,
-                };
-                let count = &mut conns.seats.parts().0.as_mut().growth;
-                *count += RX;
-                conns
-                    .door
-                    .scale
-                    .check::<Self::Log, _>(count, &mut conns.door.limit, now);
+                use crate::io::Origin;
                 if port.is_short {
                     port.is_short = false;
                     Self::Log::info(format_args!("accepts connections again"));
@@ -205,11 +209,25 @@ where
                     leaf: None,
                 };
                 conns.gates.blank.push(peer);
+                let slot = conns.stock.files.at(row);
                 if let Some(pass) = conns.door.limit.come(&from) {
+                    use dope::queue::{Bound, Set};
+                    let set = if from.peer.is_some() {
+                        // from here on the kernel no longer grows its buffer by itself
+                        Set::Come(Bound::FIRST)
+                    } else {
+                        // a Unix socket takes nothing from its listener, and is charged for what it sends
+                        Set::Gone(Bound::FIRST)
+                    };
+                    let slots = slots.set(slot, set);
                     conns.open(row, (from, pass), now, host, bell, slots);
                     return Ok(());
                 }
-                slots.close(conns.stock.files.at(row));
+                let slots = match conns.ranks.choice().tail(now) {
+                    Ok(()) => slots.skip(),
+                    Err(outcome::Dry) => slots.reset(slot),
+                };
+                slots.close(slot);
             }
             Err(error) => {
                 conns.gates.blank.push(peer);
@@ -238,6 +256,7 @@ where
         ring: &mut queue::Ring<'d, R>,
         bell: &'d wake::Bell,
     ) {
+        use crate::conn::listen::need::Need;
         if conns.round.leaves {
             conns.door.due = timer::Due::NONE;
             for (port, at) in conns.door.ports.iter_mut().zip(0..) {
@@ -250,55 +269,36 @@ where
             }
             return;
         }
-        let growth = conns.tally().growth;
-        if conns.door.scale.is_due(growth) {
-            if conns.seats.ready(ring).is_err() {
-                return;
-            }
-            if let Some(due) = scale::Scale::pause(conns, now, host, ring, bell) {
-                conns.door.due = due;
-                conns.door.calm = false;
-                return;
-            }
-            conns.door.due = conns.door.scale.due();
+        let mut need = Need {
+            conns,
+            now,
+            host,
+            bell,
+        };
+        if need.conns.ranks.is_short() {
+            need.short();
         }
-        if conns.door.calm {
+        if need.conns.door.calm {
             return;
         }
-        conns.door.due = conns.door.scale.due();
+        need.conns.door.due = timer::Due::NONE;
+        for port in &mut need.conns.door.ports {
+            port.is_new = false;
+        }
+        if !need.conns.door.told.ends.is_empty() {
+            need.ends(ring);
+        }
+        if !need.conns.door.line.is_empty() && need.turn(ring).is_err() {
+            return;
+        }
+        let Need { conns, host, .. } = need;
         while let Some(&door) = conns.door.line.front() {
             let Ok(slots) = ring.room() else { return };
             let Some(row) = conns.reserve(host) else {
-                if !conns.door.warned {
-                    conns.door.warned = true;
-                    let rows = conns.stock.most;
-                    Self::Log::warn(format_args!(
-                        "all {rows} connections are taken, a new one waits until one is free"
-                    ));
-                }
                 break;
             };
             conns.door.line.pop_front();
-            if conns.door.asked > 0 {
-                conns.door.asked -= 1;
-            }
             Self::arm(conns, door, row, slots);
-        }
-        while conns.door.asked < conns.door.line.len() && conns.seats.ready(ring).is_ok() {
-            use crate::conn::life::Event;
-            let Ok(slots) = ring.room() else { return };
-            let (row, event) = match scale::Scale::slow(conns, now) {
-                Some(row) => (row, Event::Spare),
-                None => match conns.quiet.oldest(&conns.rows, conns.round.pass, now) {
-                    Ok(row) => (row, Event::Tell),
-                    Err(delay) => {
-                        conns.door.due = conns.door.due.min(now.until(delay));
-                        break;
-                    }
-                },
-            };
-            conns.door.asked += 1;
-            conns.step(row, event, now, host, bell, slots);
         }
         let mut space = conns.door.line.is_empty();
         let mut all = true;
@@ -325,7 +325,7 @@ where
                 let port = &mut conns.door.ports[at];
                 if matches!(port.poll, Poll::Off) {
                     let _ = slots.ask::<queue::Poll, crate::conn::Gate<N>>(port.slot, at as u32);
-                    port.poll = Poll::Out;
+                    (port.poll, port.is_new) = (Poll::Out, true);
                 }
             }
         }
@@ -344,8 +344,7 @@ where
                     Self::arm(conns, at as u8, row, slots);
                 }
             }
-            conns.door.warned &= conns.stock.is_full(conns.rows.len());
-            conns.door.calm = !conns.door.warned;
+            conns.door.calm = conns.door.told.ends.is_empty();
         }
     }
 

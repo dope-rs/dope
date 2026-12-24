@@ -1,5 +1,5 @@
 use crate::{common, wrap::layers};
-use dope::queue;
+use dope::{limit, queue};
 use dope_manifold::{conn, desk, io, keep, worker};
 use dope_test::play;
 use std::collections;
@@ -7,10 +7,8 @@ use std::collections;
 const MOST: usize = 4096;
 const EACH: usize = 8;
 const LANE: u32 = 6;
-const SHARE: u32 = 1 << 26;
-/// the replies of the lane, and the window of the second connection
-const BOUND: u64 =
-    (EACH * MOST + 2 * <layers::Mux<Deaf, EACH> as io::Protocol<'static>>::RX) as u64;
+/// what the places of the deaf streams of one connection cost it
+const PLACES: u64 = ((EACH - 1) * Slot::SIZE) as u64;
 
 struct Far;
 
@@ -89,7 +87,11 @@ impl<'d> io::Protocol<'d> for Deaf {
                 idle.ask(&mut host.desk, wire.seen.wake(), query);
             }
             Look::Done(answer, mut busy) => {
-                assert_eq!(answer, &Ok(()));
+                if let Err(miss) = answer {
+                    assert_eq!(miss, &desk::Miss::Full);
+                    wire.out.space().put(&[0])?;
+                    return Ok(io::Step::Rest.into());
+                }
                 if busy.bytes().first() == Some(&9) {
                     assert_eq!(busy.take(MOST), &[9; MOST]);
                     wire.out.space().put(&[9])?;
@@ -182,16 +184,25 @@ type Next<'d> = worker::After<worker::Zero, Rows<'d>>;
 type Back<'d> = conn::Conns<'d, Lane<'d>, Next<'d>>;
 type Lab<'r, 'd> = play::Lab<'r, 'd, (Rows<'d>, Back<'d>)>;
 
-struct Rooms(conn::Rooms, conn::Rooms);
+/// the rows of both kinds, and how much strangers may fill
+struct Rooms(conn::Rooms, conn::Rooms, u64);
 
 impl dope_test::Stock for Rooms {
     type Bed<'d> = (
         conn::Bed<'d, Front, worker::Zero>,
         conn::Bed<'d, Lane<'d>, Next<'d>>,
     );
+
+    fn purse(&self) -> limit::Purse {
+        limit::Purse {
+            pool: self.2,
+            ..().purse()
+        }
+    }
 }
 
-fn run(next: u64, test: impl FnOnce(&mut Lab<'_, '_>, common::Gauge)) {
+/// one connection with deaf streams, one that reads, and a lane that answers both
+fn run(pool: u64, test: impl FnOnce(&mut Lab<'_, '_>, common::Gauge)) {
     use dope_sys::ring::{Depth, Plan};
     use dope_test::{
         Stock as _,
@@ -207,6 +218,7 @@ fn run(next: u64, test: impl FnOnce(&mut Lab<'_, '_>, common::Gauge)) {
     let rooms = Rooms(
         conn::Rooms::new::<Front>(NonZeroU32::new(4).expect("rows")).expect("rows"),
         conn::Rooms::new::<Lane>(one).expect("lane"),
+        pool,
     );
     let net = Net::new();
     rooms.open::<Engine, _>(&plan, |site| {
@@ -225,9 +237,7 @@ fn run(next: u64, test: impl FnOnce(&mut Lab<'_, '_>, common::Gauge)) {
         };
         let port = site.ring.files(1).expect("port").at(0);
         let gauge = common::Gauge::default();
-        gauge.said.left.set(Some(next * 2 * u64::from(SHARE)));
-        let share = NonZeroU32::new(SHARE).expect("share");
-        let door = conn::Listen::new([(port, 1)], gauge.clone(), share);
+        let door = conn::Listen::new([(port, 1)], gauge.clone(), site.purse);
         let kinds = (
             site.store
                 .0
@@ -267,8 +277,6 @@ fn run(next: u64, test: impl FnOnce(&mut Lab<'_, '_>, common::Gauge)) {
             t.net.at(LANE).bytes(&[7; 2 * MOST]);
             t.calm();
             assert!(t.net.at(LANE).is_flying(What::Recv));
-            assert_eq!(*gauge.said.reads.borrow(), [0, 0]);
-            assert!(gauge.said.gone.borrow().is_empty());
         }
         t.net.at(3).bytes(&[1, 1, 9]);
         t.calm();
@@ -277,34 +285,37 @@ fn run(next: u64, test: impl FnOnce(&mut Lab<'_, '_>, common::Gauge)) {
         t.net.at(LANE).bytes(&[9; MOST]);
         t.calm();
         assert_eq!(t.net.at(3).got(), [1, 1, 9]);
-        assert_eq!(*gauge.said.reads.borrow(), [0, 0]);
-        t.net.at(3).bytes(&[2, 1, 10]);
-        t.calm();
-        assert_eq!(t.net.at(LANE).sent(64), [10]);
-        t.calm();
         test(&mut t, gauge);
     });
 }
 
+/// a pool whose half for gifts has the places and `most` bytes, and an eighth of it on top
+const fn pool(most: usize) -> u64 {
+    2 * ((PLACES + most as u64) * 8 / 7 + 8)
+}
+
+/// replies that nobody reads are owed by the connection that asked for them, and those without room fail
 #[test]
 fn bound() {
-    run(BOUND + MOST as u64, |t, gauge| {
-        t.net.at(LANE).bytes(&[7; MOST]);
-        t.calm();
-        assert_eq!(*gauge.said.reads.borrow(), [0, 0, 0]);
+    run(pool(EACH * MOST), |t, gauge| {
+        assert_eq!(t.net.at(2).got(), [], "all are kept");
+        assert!(gauge.said.gone.borrow().is_empty());
+    });
+    run(pool(3 * MOST), |t, gauge| {
+        let lost = [4, 5, 6, 7, 8].map(|name| [name, 1, 0]);
+        assert_eq!(t.net.at(2).got(), lost.as_flattened());
+        assert!(gauge.said.gone.borrow().is_empty(), "nobody goes for it");
+    });
+}
+
+#[test]
+fn many() {
+    run(1 << 40, |t, gauge| {
         t.net.at(2).bytes(&[EACH as u8 + 1, 1, 1]);
         t.calm();
         assert_eq!(*gauge.said.gone.borrow(), [0], "one stream too many");
         t.time(11_001);
         t.calm();
         assert_eq!(*gauge.said.gone.borrow(), [0, 1], "nobody silent");
-    });
-    run(BOUND + 1, |t, gauge| {
-        gauge.said.left.set(Some(7));
-        t.net.at(LANE).bytes(&[7; MOST]);
-        t.calm();
-        assert_eq!(*gauge.said.gone.borrow(), [0, 1]);
-        // memory is read twice when it is short: before and after a trim
-        assert_eq!(*gauge.said.reads.borrow(), [0, 0, 0, 0, 2, 2]);
     });
 }

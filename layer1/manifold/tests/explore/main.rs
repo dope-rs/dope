@@ -6,6 +6,7 @@ mod lent;
 mod many;
 mod orders;
 mod reply;
+mod rough;
 mod rows;
 mod search;
 mod table;

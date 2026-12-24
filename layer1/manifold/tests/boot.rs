@@ -267,3 +267,83 @@ fn silent() {
     }
     panic!("a peer that takes nothing stays");
 }
+
+/// a question; the first byte says whether its answer is long
+const ASK: usize = 97;
+const LONG: usize = 60_000;
+
+struct Asks;
+
+impl worker::Host for Asks {
+    type Log = ();
+}
+
+impl dope::Service for Asks {
+    type Io = tcp::Listener;
+
+    fn serve<'a>(&'a mut self, (bytes, reply): (&'a [u8], tcp::Reply<'a>)) -> tcp::Result<'a> {
+        let size = num::NonZeroUsize::new(ASK).filter(|size| size.get() <= bytes.len());
+        let Some(size) = size else {
+            return reply.wait();
+        };
+        let answer = if bytes[0] == 1 { LONG } else { 1 };
+        reply.prefix(size, &[7; LONG][..answer])
+    }
+}
+
+/// each asks on in small pieces while its first answers wait; a kernel that is full of them must still hear its peer
+#[test]
+fn deaf() {
+    const LONGS: usize = 5;
+    const ALL: usize = 2500;
+    let [addr] = dope_test::Server::free().expect("port");
+    thread::spawn(move || tcp::Listener::bind(addr).run(Asks).expect("asks"));
+    let mut asks = vec![0; ALL * ASK];
+    for at in 0..LONGS {
+        asks[at * ASK] = 1;
+    }
+    let want = LONGS * LONG + ALL - LONGS;
+    // pieces of many sizes, for how they lie in the kernel is what matters
+    let mut peers: Vec<_> = (0..48)
+        .map(|at| {
+            let peer = client(addr);
+            peer.set_nodelay(true).expect("small segments");
+            peer.set_nonblocking(true).expect("many at once");
+            (peer, 40 + 7 * at, 0, 0)
+        })
+        .collect();
+    use std::io;
+    let count = |result: io::Result<usize>| match result {
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => 0,
+        result => result.expect("an open connection"),
+    };
+    let mut room = [0; 16384];
+    let mut last = time::Instant::now();
+    while peers.iter().any(|&(.., got)| got < want) {
+        let mut moved = 0;
+        for (peer, size, sent, got) in &mut peers {
+            if *sent < asks.len() {
+                let end = asks.len().min(*sent + *size);
+                let more = count(peer.write(&asks[*sent..end]));
+                *sent += more;
+                moved += more;
+            }
+            // as slow as it asks, so that an answer waits
+            let most = if *sent < asks.len() {
+                *size
+            } else {
+                room.len()
+            };
+            if *got < want {
+                let more = count(peer.read(&mut room[..most]));
+                *got += more;
+                moved += more;
+            }
+        }
+        if moved != 0 {
+            last = time::Instant::now();
+        }
+        let deaf = peers.iter().filter(|&&(.., got)| got < want).count();
+        assert!(last.elapsed().as_secs() < 5, "{deaf} wait for ever");
+    }
+}

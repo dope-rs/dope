@@ -13,4 +13,5 @@ pub enum Land<'d, N, L> {
     ),
     Haul(seat::Landing<'d, conn::Slow<N>, conn::At<N>, L>),
     Shut(Result<(), kernel::Error>),
+    Left(Result<u32, kernel::Error>),
 }

@@ -74,27 +74,12 @@ impl<U: desk::Pool> Order<'_, '_, U> {
     /// fails an answer above the limit, while its order runs on
     #[cold]
     fn long(&mut self) {
-        use crate::desk::{
-            Miss,
-            asks::{State, Up},
-        };
+        use crate::desk::Miss;
         let desk::Desk { asks, lanes, .. } = &mut *self.desk;
-        asks.told(self.at);
-        let place = &mut asks.places[self.at];
-        // marks a place whose order runs on
-        asks.spares.lend(&mut place.rare);
-        if let Some(here) = &place.here {
-            let crew = &mut lanes.crews.rows[here.lane];
-            if here.shut().is_some() {
-                crew.window.shown -= 1;
-            }
-            if let Some(number) = here.number {
-                crew.left.insert(number);
-            }
+        if let Some(lane) = asks.places[self.at].shut() {
+            lanes.crews.rows[lane].window.shown -= 1;
         }
-        place.ends.up = Up::Fin;
-        place.state = State::Done(Err(Miss::Long.into()));
-        place.ring();
+        self.desk.cut(self.at, Miss::Long.into());
     }
 
     pub fn is_left(&self) -> bool {

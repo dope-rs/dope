@@ -16,6 +16,10 @@ pub trait Door<'d, P: io::Protocol<'d>>: Sized {
         rows
     }
     fn reserve(_: &mut P::Host, _: u32) {}
+    /// what the rows may hold; none for those that we dial, which are no strangers
+    fn ranks(&self, _: u32) -> conn::Ranks<'d> {
+        conn::Ranks::NONE
+    }
     fn expire(_: &P::Hold, _: &mut P::Host, _: timer::Tick) {}
     fn back<F: queue::Field>(
         _: &P::Hold,

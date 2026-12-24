@@ -2,13 +2,15 @@ use crate::peer;
 use dope::wake;
 use dope_manifold::io;
 use rustls::{client, crypto};
+use std::{sync, time};
 
 type Version = &'static rustls::SupportedProtocolVersion;
+type Dials = sync::Arc<rustls::ClientConfig>;
+type Serves = sync::Arc<rustls::ServerConfig>;
 
 /// a client that supports only these groups, with a key share for the first
 fn knows<const N: usize>(names: [rustls::NamedGroup; N]) -> crypto::CryptoProvider {
-    use dope_tls::Client;
-    let mut provider = Client::provider();
+    let mut provider = dope_tls::Client::provider();
     let all = crypto::aws_lc_rs::ALL_KX_GROUPS.iter();
     let known = names.map(|name| all.clone().find(|group| group.name() == name));
     provider.kx_groups = known.into_iter().flatten().copied().collect();
@@ -58,17 +60,14 @@ impl<'d> Meet<'d> {
         (provider, is_mute): (crypto::CryptoProvider, bool),
     ) -> Self {
         use crate::{Plan, peer::Pair};
-        use dope_test::{Cert, Dir};
-        use dope_tls::{Certs, Server, Trust};
-        use rustls::{ClientConfig, ClientConnection};
-        let dir = Dir::new(env!("CARGO_TARGET_TMPDIR"), "doors");
-        let Cert { cert, key } = Cert::new(&dir).expect("pair");
-        let roots = Trust::roots(Some(&cert)).expect("roots");
-        let names = Certs::<()>::open([(cert, key)]).expect("names");
-        let door = Server::config(names, &[], None).expect("door");
+        let dir = dope_test::Dir::new(env!("CARGO_TARGET_TMPDIR"), "doors");
+        let dope_test::Cert { cert, key } = dope_test::Cert::new(&dir).expect("pair");
+        let roots = dope_tls::Trust::roots(Some(&cert)).expect("roots");
+        let names = dope_tls::Certs::<()>::open([(cert, key)]).expect("names");
+        let door = dope_tls::Server::config(names, &[], None).expect("door");
         let mut host = Pair::aes().host(None);
-        host.server = Some(Server::new(door, line));
-        let mut client = ClientConfig::builder_with_provider(provider.into())
+        host.server = Some(dope_tls::Server::new(door, line));
+        let mut client = rustls::ClientConfig::builder_with_provider(provider.into())
             .with_protocol_versions(&[version])
             .expect("version")
             .with_root_certificates(roots)
@@ -77,7 +76,7 @@ impl<'d> Meet<'d> {
             client.kx_selector = &Mute;
         }
         let name = "localhost".try_into().expect("name");
-        let conn = ClientConnection::new(client.into(), name).expect("client");
+        let conn = rustls::ClientConnection::new(client.into(), name).expect("client");
         let row = crate::Accept::new(&mut host, bell.wake(0), 65536, Plan::new(0));
         Self {
             host,
@@ -199,5 +198,86 @@ fn nobody() {
             let said = meet.row.wire.output.send(usize::MAX);
             assert_eq!(said, [21, 3, 3, 0, 2, 2, alert], "one alert");
         }
+    }
+}
+
+/// a handshake in memory
+fn shake(server: &Serves, client: &Dials) -> time::Duration {
+    use rustls::ServerConnection;
+    use std::time::Instant;
+    let begin = Instant::now();
+    let name = "localhost".try_into().expect("name");
+    let mut client = rustls::ClientConnection::new(client.clone(), name)
+        .expect("client")
+        .into();
+    let mut server = ServerConnection::new(server.clone())
+        .expect("server")
+        .into();
+    for _ in 0..2 {
+        peer::read(&mut server, &peer::send(&mut client));
+        peer::read(&mut client, &peer::send(&mut server));
+    }
+    assert!(!client.is_handshaking() && !server.is_handshaking());
+    begin.elapsed()
+}
+
+/// the first handshake of this process does not wait for what the second one finds ready
+fn quick(server: &Serves, client: &Dials) {
+    let [first, next] = [(); 2].map(|()| shake(server, client));
+    assert!(
+        first < next + time::Duration::from_millis(15),
+        "{first:?} {next:?}"
+    );
+}
+
+#[test]
+#[ignore = "a child"]
+fn serves() {
+    let dir = dope_test::Dir::new(env!("CARGO_TARGET_TMPDIR"), "early");
+    let dope_test::Cert { cert, key } = dope_test::Cert::new(&dir).expect("pair");
+    let roots = dope_tls::Trust::roots(Some(&cert)).expect("roots");
+    let names = dope_tls::Certs::<()>::open([(cert, key)]).expect("names");
+    let door = dope_tls::Server::config(names, &[], None).expect("door");
+    let client =
+        rustls::ClientConfig::builder_with_provider(crypto::aws_lc_rs::default_provider().into())
+            .with_safe_default_protocol_versions()
+            .expect("versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+    quick(door.as_ref(), &client.into());
+}
+
+#[test]
+#[ignore = "a child"]
+fn dials() {
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject as _};
+    let dir = dope_test::Dir::new(env!("CARGO_TARGET_TMPDIR"), "early");
+    let pair = dope_test::Cert::new(&dir).expect("pair");
+    let trust = dope_tls::Trust::Full(dope_tls::Trust::roots(Some(&pair.cert)).expect("roots"));
+    let client = dope_tls::Client::config(trust, &[], None).expect("client");
+    let server =
+        rustls::ServerConfig::builder_with_provider(crypto::aws_lc_rs::default_provider().into())
+            .with_safe_default_protocol_versions()
+            .expect("versions")
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![
+                    CertificateDer::from_pem_slice(dope_test::Cert::TEXT.as_bytes()).expect("cert"),
+                ],
+                PrivateKeyDer::from_pem_slice(dope_test::Cert::KEY.as_bytes()).expect("key"),
+            )
+            .expect("server");
+    quick(&server.into(), &client.into());
+}
+
+/// the source of random bytes wakes once in a process, for some 30 ms: at the start, and not under a first visitor
+#[test]
+fn awake() {
+    for name in ["doors::serves", "doors::dials"] {
+        // whatever else this machine does only adds to the time
+        use dope_test::Child;
+        use std::iter::repeat_with;
+        let mut runs = repeat_with(|| Child::new(name).output()).take(5);
+        assert!(runs.any(|run| run.status.success()), "{name}");
     }
 }

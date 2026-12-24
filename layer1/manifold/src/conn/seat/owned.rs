@@ -40,18 +40,18 @@ impl<'d, P: io::Protocol<'d>, N: worker::Nat> Owned<'d, P, N> {
         K: conn::Kind<'d, Protocol = P, Intake: sealed::Sealed<Seats<'d, P, N> = Self>>,
     {
         use crate::conn::life::{Door, Event};
-        use dope::queue::{Haul, Recv, Shut};
+        use dope::queue::{Haul, Recv, Shut, Untaken};
         let lane = &conns.seats.lane;
         let (row, land, slots) = match event.once::<crate::conn::At<N>, Recv>() {
             Ok((receipt, slots)) => {
                 let (tail, read, _) = queue::Half::land(&lane.pages, receipt);
-                (tail.owner(), own::Land::Read(tail, read), slots)
+                (tail.owner(), own::Land::Read(tail, read), slots.skip())
             }
             Err(event) => match event.once::<crate::conn::At<N>, queue::Send>() {
                 Ok((receipt, slots)) => {
                     let (front, sent, _) = queue::Half::land(&lane.pages, receipt);
                     let row = front.owner();
-                    match Self::home(conns, row, (front, sent), (now, host, bell), slots) {
+                    match Self::home(conns, row, (front, sent), (now, host, bell), slots.skip()) {
                         Ok(()) => return Ok(()),
                         Err((front, sent, slots)) => (row, own::Land::Sent(front, sent), slots),
                     }
@@ -59,14 +59,29 @@ impl<'d, P: io::Protocol<'d>, N: worker::Nat> Owned<'d, P, N> {
                 Err(event) => match event.once::<crate::conn::At<N>, Shut>() {
                     Ok((receipt, slots)) => {
                         let (row, result, _) = receipt.read();
-                        (row, own::Land::Shut(result), slots)
+                        (row, own::Land::Shut(result), slots.skip())
                     }
                     Err(event) => match event.once::<conn::Slow<N>, Haul>() {
                         Ok((receipt, slots)) => {
                             let (row, landing) = lane.slow.home(receipt);
-                            (row, own::Land::Haul(landing), slots)
+                            (row, own::Land::Haul(landing), slots.skip())
                         }
-                        Err(event) => return K::Door::land(conns, event, now, host, bell),
+                        Err(event) => match event.once::<crate::conn::At<N>, Untaken>() {
+                            Ok((receipt, slots)) => {
+                                let (row, left, _) = receipt.read();
+                                (row, own::Land::Left(left), slots.skip())
+                            }
+                            Err(event) => match event.once::<conn::Slow<N>, Untaken>() {
+                                Ok((receipt, _)) => {
+                                    let (row, left, _) = receipt.read();
+                                    conns.home(row, left, now);
+                                    return Ok(());
+                                }
+                                Err(event) => {
+                                    return K::Door::land(conns, event, now, host, bell);
+                                }
+                            },
+                        },
                     },
                 },
             },
@@ -90,7 +105,7 @@ impl<'d, P: io::Protocol<'d>, N: worker::Nat> Owned<'d, P, N> {
     {
         use crate::{
             conn::{
-                life::{Door, Phase, Stage, Talk},
+                life::{Phase, Stage, Talk},
                 seat::Wires as _,
             },
             io::{Pace, tcp::Fin},
@@ -99,14 +114,11 @@ impl<'d, P: io::Protocol<'d>, N: worker::Nat> Owned<'d, P, N> {
         let lane = &mut conns.seats.lane;
         if let Stage::Open(Talk { phase, .. }) = &mut at.stage
             && let Phase::Live(seat) = &mut *phase
-            && let Ok(count) = sent
+            && sent.is_ok()
             && let Some(step @ (io::Step::Rest | io::Step::Read)) = at.wire.tx.whole(&mut front)
             && at.wire.rx.is_free()
             && matches!(at.fin, Fin::Open)
         {
-            if !K::Door::DIAL {
-                lane.tally.growth += u64::from(count);
-            }
             at.wire.tx.blank(front, &lane.pages);
             let guest = &seat.guest;
             let (until, read) = (guest.until, guest.message.read);
@@ -326,10 +338,12 @@ impl<'d, P: io::Protocol<'d>, N: worker::Nat> seat::Turns<'d, P> for Owned<'d, P
     #[inline(always)]
     fn land<'q, K: conn::Kind<'d, Protocol = P>>(
         seat::Place {
+            row,
             wire,
             lane,
             slot,
             block,
+            pass,
             ..
         }: &mut seat::Place<'_, 'd, P, Self>,
         (): &mut (),
@@ -338,12 +352,6 @@ impl<'d, P: io::Protocol<'d>, N: worker::Nat> seat::Turns<'d, P> for Owned<'d, P
         now: timer::Tick,
         slots: queue::Slots<'q, 'd, queue::Two>,
     ) -> Result<(seat::Landed, (), queue::Slots<'q, 'd, queue::Two>), seat::Stay> {
-        use crate::conn::{life::Door, seat::Landing};
-        if !K::Door::DIAL
-            && let own::Land::Sent(_, Ok(n)) | own::Land::Haul(Landing { sent: Ok(n), .. }) = &land
-        {
-            lane.tally.growth += u64::from(*n);
-        }
         let seen = match land {
             own::Land::Sent(mut front, sent) => {
                 let short = !front.input().get_mut().is_empty();
@@ -367,13 +375,15 @@ impl<'d, P: io::Protocol<'d>, N: worker::Nat> seat::Turns<'d, P> for Owned<'d, P
                     Err(ring::Transfer::Closed(e) | ring::Transfer::Failed(e)) => {
                         seat::Landed::Failed(e)
                     }
-                    Ok(_) => {
+                    Ok(count) => {
                         block.guest.own = Some(now);
+                        pass.owner(*row).came(count);
                         seat::Landed::Read
                     }
                 }
             }
             own::Land::Shut(result) => seat::Landed::Shut(result),
+            own::Land::Left(left) => seat::Landed::Left(left),
         };
         Ok((seen, (), slots))
     }
@@ -384,7 +394,7 @@ impl<'d, P: io::Protocol<'d>, N: worker::Nat> seat::Turns<'d, P> for Owned<'d, P
             wire,
             fin,
             block,
-            lane,
+            pass,
             ..
         }: &mut seat::Place<'_, 'd, P, Self>,
         (): &'w mut (),
@@ -432,11 +442,21 @@ impl<'d, P: io::Protocol<'d>, N: worker::Nat> seat::Turns<'d, P> for Owned<'d, P
         let come = (seen, Input::new(input.get_mut(), at));
         let Lodge { guest, keep } = &mut **block;
         let message = (&mut guest.message, keep);
-        let (said, read, load) = site.turn::<A, _>(message, &mut lane.tally.growth, come, past);
+        let (said, read, load) = site.turn::<A, _>(message, come, past);
         input.take((read - at) as usize);
         let step = said.map(|Said { pause, moved }| {
             guest.until = pause.due;
             guest.message.turned::<A>(now, pause.step, moved);
+            match pause.step {
+                // the kernel holds both ways as wide as they need it
+                io::Step::Read if moved => pass.owner(*row).flows(),
+                io::Step::Room => {
+                    let owner = pass.owner(*row);
+                    owner.room(2 * P::TX);
+                    owner.widen();
+                }
+                _ => {}
+            }
             Some(pause.step)
         });
         (step, load)

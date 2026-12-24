@@ -134,7 +134,6 @@ impl<'d, U: desk::Pool> Sheet<'d, U> {
             return;
         }
         let mut old = mem::replace(self, Self::new());
-        self.pile.growth = old.pile.growth;
         for (_, place) in places.iter_mut() {
             let Some(at) = place.text.leaf else { continue };
             if place.is_fed() {

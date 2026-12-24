@@ -101,6 +101,13 @@ impl Iterator for Plane<ring::raw::Cell, ring::raw::Take> {
     }
 }
 
+impl Plane<ring::raw::Cell, ring::raw::Take> {
+    /// the address of the next entry's value, if that is a command with one
+    pub fn value(&self) -> u64 {
+        self.row().1.get()
+    }
+}
+
 impl Plane<ring::raw::Cell, ring::raw::Give> {
     pub(super) fn undo(&mut self) -> Option<ring::raw::Entry> {
         if self.held() == 0 {
@@ -113,6 +120,10 @@ impl Plane<ring::raw::Cell, ring::raw::Give> {
     pub fn push(&mut self, entry: ring::raw::Entry) {
         self.row().0.set(entry);
         self.step();
+    }
+
+    pub(super) fn value(&mut self, value: u64) {
+        self.row().1.set(value);
     }
 }
 

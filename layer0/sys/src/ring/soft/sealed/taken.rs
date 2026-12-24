@@ -44,10 +44,20 @@ fn unknown(code: u8) -> ! {
 }
 
 impl Taken {
+    /// `value`: where an option's value lies, which never moves
+    pub(super) fn new(mut entry: ring::raw::Entry, value: u64) -> Self {
+        use crate::ring::raw::COMMAND;
+        if entry.code == COMMAND && entry.offset == ring::raw::OPTION {
+            // SAFETY: `Entries::option` took a static integer
+            entry.length = unsafe { *at::<u32>(value) };
+        }
+        Self(entry)
+    }
+
     pub fn call(&mut self) -> Result<soft::Call<'_>, kernel::Error> {
         use crate::ring::raw::{
-            ACCEPT, CLOSE, CONNECT, FOLDER, FSYNC, LINK, OPEN, POLL, READ, RECV, RECVMSG, RENAME,
-            SELECT, SEND, SENDMSG, SHUTDOWN, TABLE, UNLINK, WRITE,
+            ACCEPT, CLOSE, COMMAND, CONNECT, FOLDER, FSYNC, LINK, OPEN, POLL, READ, RECV, RECVMSG,
+            RENAME, SELECT, SEND, SENDMSG, SHUTDOWN, TABLE, UNLINK, UNTAKEN, WRITE,
         };
         use libc::c_short;
         let entry = self.0;
@@ -61,6 +71,12 @@ impl Taken {
             RECV if picks => Some(soft::Flow::Pick(entry.length)),
             RECVMSG if picks => Some(soft::Flow::Listen),
             SHUTDOWN => Some(soft::Flow::Shut(how(entry.length))),
+            COMMAND if entry.offset == ring::raw::OPTION => {
+                let name = [entry.address, entry.address >> u32::BITS];
+                let name = name.map(|word| (word as u32).cast_signed());
+                Some(soft::Flow::Option(name, entry.length.cast_signed()))
+            }
+            COMMAND if entry.offset == UNTAKEN => Some(soft::Flow::Untaken),
             _ => None,
         };
         if let Some(flow) = plain {

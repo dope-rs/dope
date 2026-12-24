@@ -65,7 +65,13 @@ impl<'q, K: ring::raw::Kernel> Batch<'q, K> {
         if !self.is_over() && self.port.behind() != 0 {
             self.port.commit(ring::raw::Until::Taken);
         }
-        self.places()
+        let places = self.places();
+        if places == 0 && self.port.queues.entries.held() == 0 {
+            use crate::kernel::raw::Native;
+            let (room, need) = (self.port.room(), self.need);
+            Native::invalid(format_args!("a ring of {room} entries, and {need} at once"))
+        }
+        places
     }
 
     pub const fn is_over(&self) -> bool {

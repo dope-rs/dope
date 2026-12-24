@@ -76,6 +76,13 @@ pub struct Came<'d, F> {
     pub stays: bool,
 }
 
+impl<F> Came<'_, F> {
+    /// the bytes of this receive
+    pub const fn count(&self) -> u32 {
+        self.window.count
+    }
+}
+
 impl<F: queue::Size> Came<'_, F> {
     /// `None` while the receive stays armed
     pub const fn next(&self) -> Option<Next> {

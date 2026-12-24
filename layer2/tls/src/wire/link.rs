@@ -207,7 +207,7 @@ impl<'d, S: crate::Side<'d>> Link<'d, S> {
                     },
                     units: &mut *wire.units,
                     input,
-                    out: self.layer.go(&mut wire.out, &mut page),
+                    out: self.layer.go(&wire.seen, &mut wire.out, &mut page),
                 };
                 let turn = Turn {
                     hold,
@@ -253,6 +253,7 @@ impl<'d, S: crate::Side<'d>> Link<'d, S> {
                 }
                 io::Step::Read if took == 0 && seen == P::RX => io::Step::Room.into(),
                 io::Step::Room if wrote && wire.out.space().spare() > MARGIN => continue,
+                io::Step::Room if wire.out.widen(&wire.seen).is_ok() => continue,
                 _ => {
                     if let Some(left) = &mut self.flows {
                         *left = wire.input.bytes().len();

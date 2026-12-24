@@ -123,7 +123,7 @@ impl<'d, U: desk::Pool> Asks<'d, U> {
         spot.at = self.row();
     }
 
-    /// frees the row of an order whose asker has left
+    /// frees a row without a question, whose asker has left
     pub(crate) fn rid(&mut self, at: line::Key<Place<'d, U>>) {
         if matches!(self.places[at].state, State::Blank) {
             self.blank.push(&mut self.places, at);
@@ -132,16 +132,9 @@ impl<'d, U: desk::Pool> Asks<'d, U> {
 
     /// drops the buffers that were lent in this turn
     #[inline]
-    pub(crate) fn settled(&mut self, growth: &mut u64) {
-        if self.sheet.pile.growth | self.shown.len() as u64 != 0 {
-            self.paid(growth);
+    pub(crate) fn settled(&mut self) {
+        if !self.shown.is_empty() {
+            self.shown.clear();
         }
-    }
-
-    #[cold]
-    fn paid(&mut self, growth: &mut u64) {
-        use std::mem::take;
-        *growth += take(&mut self.sheet.pile.growth);
-        self.shown.clear();
     }
 }

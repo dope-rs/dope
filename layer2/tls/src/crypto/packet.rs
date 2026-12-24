@@ -51,6 +51,10 @@ const fn own<const N: usize>(
 
 /// replaces the packet keys of the AES suites
 pub(crate) fn provide(provider: &mut rustls::crypto::CryptoProvider) {
+    // the first random bytes of a process take some 30 ms: here, and not under its first peer
+    if provider.secure_random.fill(&mut [0]).is_err() {
+        wrong("random bytes")
+    }
     for suite in &mut provider.cipher_suites {
         use rustls::CipherSuite;
         let own = match suite.suite() {
@@ -65,15 +69,15 @@ pub(crate) fn provide(provider: &mut rustls::crypto::CryptoProvider) {
 }
 
 #[cold]
-fn wrong() -> ! {
+fn wrong(what: &str) -> ! {
     use dope_sys::kernel::raw::Native;
-    Native::invalid(format_args!("QUIC key"))
+    Native::invalid(format_args!("{what}"))
 }
 
 fn secret<const N: usize>(key: &cipher::AeadKey) -> zeroize::Zeroizing<[u8; N]> {
     match key.as_ref().try_into() {
         Ok(secret) => zeroize::Zeroizing::new(secret),
-        Err(_) => wrong(),
+        Err(_) => wrong("QUIC key"),
     }
 }
 
@@ -91,7 +95,7 @@ impl<const N: usize> quic::Algorithm for Aes<N> {
     fn header_protection_key(&self, key: cipher::AeadKey) -> Box<dyn quic::HeaderProtectionKey> {
         match crate::crypto::Block::new::<N>(&secret(&key)) {
             Ok(block) => Box::new(Mask(block)),
-            Err(_) => wrong(),
+            Err(_) => wrong("QUIC key"),
         }
     }
 
@@ -122,7 +126,7 @@ impl<const N: usize> Packet<N> {
             use aws_lc_rs::aead::UnboundKey;
             match UnboundKey::new(self.suite, &*self.secret) {
                 Ok(key) => aead::LessSafeKey::new(key),
-                Err(_) => wrong(),
+                Err(_) => wrong("QUIC key"),
             }
         })
     }

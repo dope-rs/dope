@@ -14,6 +14,8 @@ pub struct Values {
     pub unsent: Option<libc::c_int>,
     /// keepalive: seconds idle, and seconds between the three probes
     pub alive: Option<[libc::c_int; 2]>,
+    /// what the kernel holds of a connection when it begins: received, and sent
+    pub room: Option<[libc::c_int; 2]>,
 }
 
 /// why an option was refused

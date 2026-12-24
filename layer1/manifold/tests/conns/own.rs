@@ -13,7 +13,7 @@ pub(super) struct Host<'d> {
     pub(super) ends: Vec<io::Cause<queue::Full>>,
     wakes: Vec<wake::Wake<'d>>,
     rung: Vec<u32>,
-    push: Option<u8>,
+    push: Vec<u8>,
     seen: Vec<u8>,
 }
 
@@ -62,7 +62,7 @@ impl<'d, const BOTH: bool> io::Protocol<'d> for Key<BOTH> {
         if input.bytes().first() == Some(&b'?') {
             return Ok(io::Step::Read.into());
         }
-        let Some(byte) = host.push.take().or_else(|| input.take(1).map(|b| b[0])) else {
+        let Some(byte) = host.push.pop().or_else(|| input.take(1).map(|b| b[0])) else {
             use dope_manifold::keep::Work;
             if let Work::Kept((_, table)) = work
                 && table.waits() != 0
@@ -301,7 +301,7 @@ fn behind() {
         t.peer(0).bytes(b"i");
         t.lab.pass();
         for i in 1..=2 {
-            t.lab.work.host.push = Some(b'a');
+            t.lab.work.host.push = vec![b'a'];
             t.lab.work.host.wakes[0].wake();
             t.lab.pass();
             assert_eq!(t.lab.work.host.turns, 1 + i);
@@ -357,7 +357,7 @@ fn bells() {
 #[test]
 fn full() {
     use dope_manifold::worker::Kinds;
-    let depth = [ring::Depth::fixed::<2>(), ring::Depth::fixed::<8>()];
+    let depth = [ring::Depth::fixed::<4>(), ring::Depth::fixed::<8>()];
     common::run::<common::Own<Key<false>, true>, _>(8, depth, |t| {
         for row in 0..8 {
             assert_eq!(t.open(), row);
@@ -368,9 +368,10 @@ fn full() {
         for wake in &t.lab.work.host.wakes {
             wake.wake();
         }
-        t.lab.work.host.push = Some(b'a');
+        // three answers leave room for one entry
+        t.lab.work.host.push = vec![b'a'; 3];
         t.lab.pass();
-        assert_eq!(t.lab.work.host.turns, 8 + 1);
+        assert_eq!(t.lab.work.host.turns, 8 + 3);
         assert!(!t.lab.work.bell.is_empty());
         t.lab.pass();
         assert_eq!(t.lab.work.host.turns, 8 + 8);

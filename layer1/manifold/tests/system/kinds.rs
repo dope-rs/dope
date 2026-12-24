@@ -273,7 +273,7 @@ impl Shop {
                 [b'!', id]
             }
             Err(desk::Miss::Lost) => [b'?', id],
-            Err(desk::Miss::Long) => panic!("long"),
+            Err(miss) => panic!("{miss}"),
         }
     }
 }

@@ -43,12 +43,19 @@ impl<W> Work<W> {
     where
         W: keep::Keep<'d, C::Host>,
     {
-        let (mut growth, bells) = (0, base.rows(W::BITS));
+        let bells = base.rows(W::BITS);
         for part in bell.heard(bells, row) {
-            self.0.rung(part, host, &mut growth);
+            self.0.rung(part, host);
         }
         let turn = chore.turn(&mut self.0, host, now, bell.wake(bells.at(row)));
-        self.0.settle(host, &mut growth);
+        use crate::{conn::Ranks, io::Pass};
+        let pass = Pass {
+            now,
+            bell,
+            bells,
+            purse: Ranks::NONE,
+        };
+        self.0.settle(host, &(&pass).into());
         if turn.is_break() {
             self.0.quit(host);
         }

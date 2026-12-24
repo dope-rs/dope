@@ -41,10 +41,10 @@ where
         }
     }
 
-    /// the operations submitted, accepts left out
+    /// the operations submitted, accepts left out and what bounds a connection
     pub(crate) fn asked(&self) -> Vec<play::What> {
         let mut log = self.lab.net.log();
-        log.retain(|what| *what != play::What::Accept);
+        log.retain(|what| !matches!(what, play::What::Accept | play::What::Set));
         log
     }
 

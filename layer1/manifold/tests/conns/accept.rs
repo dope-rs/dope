@@ -1,10 +1,10 @@
 use crate::common;
-use dope::{timer, wake};
+use dope::{limit, timer, wake};
 use dope_manifold::{chore, conn, desk, io, worker};
 use dope_sys::ring;
 use dope_test::{Stock as _, play};
 use o3::proof::region;
-use std::{marker, num, ops, time};
+use std::{marker, ops, time};
 
 pub(super) enum Pool {}
 
@@ -148,13 +148,21 @@ impl<'d, const D: usize> conn::Kind<'d> for Kind<D> {
     const BESIDE: bool = false;
 }
 
-pub(super) struct Bank<K>(pub(super) conn::Rooms, marker::PhantomData<K>);
+/// rows, and how much their strangers may fill
+pub(super) struct Bank<K>(pub(super) conn::Rooms, u64, marker::PhantomData<K>);
 
 impl<K: for<'d> conn::Kind<'d>> dope_test::Stock for Bank<K> {
     type Bed<'d>
         = conn::Bed<'d, K, worker::Zero>
     where
         K: 'd;
+
+    fn purse(&self) -> limit::Purse {
+        limit::Purse {
+            pool: self.1,
+            ..().purse()
+        }
+    }
 }
 
 impl<K: for<'d> conn::Kind<'d>> Bank<K> {
@@ -162,12 +170,14 @@ impl<K: for<'d> conn::Kind<'d>> Bank<K> {
         rows: u32,
         ports: u32,
         [entries, returns]: [ring::Depth; 2],
+        pool: u64,
     ) -> (Self, ring::Plan) {
-        let count = num::NonZeroU32::new(rows).expect("rows");
+        use std::num::NonZeroU32;
+        let count = NonZeroU32::new(rows).expect("rows");
         let files = count.checked_add(ports + 1).expect("files");
         let rooms = conn::Rooms::new::<K>(count).expect("rooms");
         (
-            Self(rooms, marker::PhantomData),
+            Self(rooms, pool, marker::PhantomData),
             ring::Plan {
                 entries,
                 returns,
@@ -183,7 +193,7 @@ pub(super) fn ports<K, const D: usize>(
     rows: u32,
     depth: [ring::Depth; 2],
     limits: [u32; D],
-    share: u32,
+    pool: u64,
     test: impl FnOnce(&mut Lab<'_, '_, K>),
 ) where
     K: for<'d> conn::Kind<
@@ -192,7 +202,7 @@ pub(super) fn ports<K, const D: usize>(
             Door = conn::Listen<'d, common::Gauge, D>,
         >,
 {
-    let (bank, plan) = Bank::<K>::new(rows, D as u32, depth);
+    let (bank, plan) = Bank::<K>::new(rows, D as u32, depth, pool);
     use dope_test::play::{Engine, Net};
     let net = Net::new();
     bank.open::<Engine, _>(&plan, |site| {
@@ -200,11 +210,7 @@ pub(super) fn ports<K, const D: usize>(
         use dope_test::Clock;
         let ports = site.ring.files(D as u32).expect("ports");
         let places = (0..).zip(limits).map(|(i, n)| (ports.at(i), n));
-        let door = conn::Listen::new(
-            places,
-            host.gauge.clone(),
-            num::NonZeroU32::new(share).expect("workers"),
-        );
+        let door = conn::Listen::new(places, host.gauge.clone(), site.purse);
         let kinds = site
             .store
             .0
@@ -225,9 +231,11 @@ pub(super) fn ports<K, const D: usize>(
 }
 
 const DEPTH: [ring::Depth; 2] = [ring::Depth::fixed::<32>(), ring::Depth::fixed::<64>()];
+/// a pool that nobody fills
+pub(super) const PLENTY: u64 = 1 << 40;
 
 pub(super) fn run<const D: usize>(rows: u32, test: impl FnOnce(&mut Lab<'_, '_, Kind<D>>)) {
-    ports(rows, DEPTH, [1; D], 1, test);
+    ports(rows, DEPTH, [1; D], PLENTY, test);
 }
 
 pub(super) fn come<K: for<'d> conn::Kind<'d, Protocol: io::Protocol<'d, Host = Host<'d>>>>(
@@ -292,7 +300,7 @@ fn spin() {
 
 #[test]
 fn depth() {
-    ports::<Kind<2>, _>(66, DEPTH, [4, 2], 1, |t| {
+    ports::<Kind<2>, _>(66, DEPTH, [4, 2], PLENTY, |t| {
         t.pass();
         assert_eq!(t.net.count(), 5);
         for slot in 3..=7 {
@@ -307,7 +315,7 @@ fn depth() {
 #[test]
 fn queue() {
     let depth = [ring::Depth::fixed::<2>(), DEPTH[1]];
-    ports::<Kind<8>, _>(8, depth, [1; 8], 1, |t| {
+    ports::<Kind<8>, _>(8, depth, [1; 8], PLENTY, |t| {
         for pass in 1..=4 {
             assert_eq!(t.pass(), timer::Span::ZERO);
             assert_eq!(t.net.count(), pass * 2);
@@ -363,7 +371,7 @@ fn fixed() {
         }
         for slot in 2..=1001 {
             // grow the played log before the second round
-            for _ in 0..2 {
+            for _ in 0..5 {
                 t.net.at(slot).bytes(b"r");
                 first += bytes(t);
             }
@@ -456,17 +464,19 @@ pub(super) fn until<'d, T: worker::Kinds<'d, worker::Zero, Host: worker::Host>>(
 
 #[test]
 fn real() {
-    let (bank, plan) = Bank::<Kind<1>>::new(4, 1, [ring::Depth::fixed::<16>(), DEPTH[1]]);
+    let depth = [ring::Depth::fixed::<16>(), DEPTH[1]];
+    let (bank, plan) = Bank::<Kind<1>>::new(4, 1, depth, PLENTY);
     use dope::native::Engine;
     bank.open::<Engine, _>(&plan, |site| {
-        use std::{net::TcpListener, os::fd::AsFd};
-        let socket = TcpListener::bind(("127.0.0.1", 0)).expect("listener");
+        use dope_test::Server;
+        use std::os::fd::AsFd;
+        let socket = Server::door();
         let addr = socket.local_addr().expect("address");
         let ring = site.ring;
         let port = ring.files(1).expect("port").at(0);
         ring.install(port, socket.as_fd()).expect("listener");
         let mut host = Host::new(site.seed);
-        let door = conn::Listen::new([(port, 1)], host.gauge.clone(), num::NonZeroU32::MIN);
+        let door = conn::Listen::new([(port, 1)], host.gauge.clone(), site.purse);
         let kinds = site
             .store
             .0

@@ -1,6 +1,7 @@
 use dope_sys::ring::soft;
 
 mod poll;
+pub mod tcp;
 
 pub use poll::Poll;
 

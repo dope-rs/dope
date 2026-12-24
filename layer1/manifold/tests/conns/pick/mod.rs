@@ -14,6 +14,7 @@ mod late;
 mod left;
 mod pool;
 pub(super) mod real;
+mod road;
 mod share;
 mod spill;
 
@@ -353,6 +354,9 @@ fn slow() {
             let made = count(&mut t.lab);
             if n == line.len() {
                 assert_eq!((made.allocs, made.bytes), (0, 0));
+            } else if n == 0 {
+                // the first road of a worker as well
+                assert!(made.allocs <= 1 + 3);
             } else {
                 assert_eq!(
                     made.allocs, 1,
@@ -396,29 +400,34 @@ fn slow() {
 
 #[test]
 fn flood() {
-    common::run::<common::Pick<Line, 1, 4>, _>(1, DEPTH, |t| {
-        t.open();
-        t.peer(0).space(Some(0));
-        let mut line = [b'f'; 80];
-        line[79] = b'\n';
-        t.peer(0).bytes(&line);
-        t.lab.calm();
-        for n in [80, 80, 80, 80, 80, 80, 32] {
-            t.peer(0).bytes(&line[..n]);
+    // with too little to lend it stops when its page is full, else it reads on beside the answer
+    for (pool, is_on) in [(1024, false), (1 << 40, true)] {
+        use crate::common::within;
+        use dope_test::play::Enter;
+        within::<Enter, common::Pick<Line, 1, 4>, _>((1, pool), DEPTH, |t| {
+            t.open();
+            t.peer(0).space(Some(0));
+            let mut line = [b'f'; 80];
+            line[79] = b'\n';
+            t.peer(0).bytes(&line);
             t.lab.calm();
-        }
-        assert!(!t.peer(0).is_flying(play::What::Pick));
-        t.peer(0).space(None);
-        assert_eq!(t.peer(0).sent(80), line);
-        for _ in 0..6 {
+            for n in [80, 80, 80, 80, 80, 80, 32] {
+                t.peer(0).bytes(&line[..n]);
+                t.lab.calm();
+            }
+            assert_eq!(t.peer(0).is_flying(play::What::Pick), is_on);
+            t.peer(0).space(None);
+            assert_eq!(t.peer(0).sent(80), line);
+            for _ in 0..6 {
+                t.lab.pass();
+                assert_eq!(t.peer(0).got(), line);
+            }
+            t.lab.calm();
+            t.peer(0).bytes(&line[32..]);
             t.lab.pass();
             assert_eq!(t.peer(0).got(), line);
-        }
-        t.lab.calm();
-        t.peer(0).bytes(&line[32..]);
-        t.lab.pass();
-        assert_eq!(t.peer(0).got(), line);
-    });
+        });
+    }
 }
 
 #[test]
@@ -469,8 +478,8 @@ fn reset() {
 fn goodbye() {
     let depth = [ring::Depth::fixed::<8>(), ring::Depth::fixed::<16>()];
     for n in [0, 1, 3] {
-        use crate::accept::{Peer, ports};
-        ports::<common::Pick<Peer, 1, 1>, 1>(1, depth, [1], 1, |t| {
+        use crate::accept::{PLENTY, Peer, ports};
+        ports::<common::Pick<Peer, 1, 1>, 1>(1, depth, [1], PLENTY, |t| {
             t.pass();
             use crate::accept::come;
             come(t, 2);

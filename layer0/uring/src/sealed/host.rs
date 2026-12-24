@@ -49,11 +49,11 @@ impl Host {
         };
         // SAFETY: a program and its record, both live through the call
         unsafe {
-            use libc::{SO_ATTACH_REUSEPORT_CBPF, SOL_SOCKET, setsockopt, socklen_t};
+            use libc::{SO_ATTACH_REUSEPORT_CBPF, setsockopt, socklen_t};
             use std::os::fd::AsRawFd as _;
             kernel::raw::Native::zero(setsockopt(
                 file.as_raw_fd(),
-                SOL_SOCKET,
+                libc::SOL_SOCKET,
                 SO_ATTACH_REUSEPORT_CBPF,
                 (&raw const program).cast(),
                 size_of_val(&program) as socklen_t,
@@ -93,9 +93,24 @@ impl dope_sys::fd::Offer for Host {
     }
 }
 
+/// which buffers of a socket keep their size: 1 what it sends, 2 what it receives
+const SO_BUF_LOCK: libc::c_int = 72;
+
 impl option::Source for Host {
     const IDLE: libc::c_int = libc::TCP_KEEPIDLE;
     const UNSENT: libc::c_int = libc::TCP_NOTSENT_LOWAT;
+
+    /// a locked receive buffer would take the window scale away, so that lock goes again
+    fn bound(
+        file: os::fd::BorrowedFd<'_>,
+        [come, gone]: [libc::c_int; 2],
+    ) -> Result<(), kernel::Error> {
+        use libc::{SO_RCVBUF, SO_SNDBUF};
+        for (name, value) in [(SO_RCVBUF, come), (SO_BUF_LOCK, 0), (SO_SNDBUF, gone)] {
+            option::Kind::set(file, libc::SOL_SOCKET, name, &[value])?;
+        }
+        Ok(())
+    }
 
     fn df(file: os::fd::BorrowedFd<'_>, ipv6: bool) -> Result<(), kernel::Error> {
         use libc::{IP_MTU_DISCOVER, IP_PMTUDISC_DO, IPPROTO_IP};

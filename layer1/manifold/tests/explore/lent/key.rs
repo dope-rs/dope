@@ -55,7 +55,7 @@ pub(super) fn key<const W: usize, const D: bool, const B: bool, const F: bool, c
                     use crate::conn::life::Ebb;
                     discriminant(ebb).hash(h);
                     match ebb {
-                        Ebb::Fall(s, _) | Ebb::Shut(s, _) => s,
+                        Ebb::Fall(s, ..) | Ebb::Shut(s, _) | Ebb::Tail(s, ..) => s,
                     }
                 }
                 _ => continue,
@@ -71,7 +71,7 @@ pub(super) fn key<const W: usize, const D: bool, const B: bool, const F: bool, c
                 .hash(h);
             if let Some(left) = &own.left {
                 use crate::conn::seat::pick::Tx;
-                (left.came.rest.as_ref(), &left.behind).hash(h);
+                (left.came.text.as_ref(), left.behind.as_ref()).hash(h);
                 discriminant(&left.tx).hash(h);
                 if let Tx::Bytes(_, step, n) = left.tx {
                     (step, n).hash(h);
@@ -80,6 +80,15 @@ pub(super) fn key<const W: usize, const D: bool, const B: bool, const F: bool, c
             receive(&row.wire).hash(h);
             (own.left.is_some(), own.gone.is_some()).hash(h);
         }
+        if !run.case.cut.is_wide() {
+            use std::cell::Cell;
+            let pot = &work.host.purse.0;
+            for rank in pot.guests.ranks.borrow().iter() {
+                rank.held.hash(h);
+            }
+            let coming = pot.sums.coming.each_ref().map(Cell::get);
+            (coming, pot.guests.goes.get(), pot.guests.drawn.get()).hash(h);
+        }
         for log in &work.host.logs {
             (log.wake.is_some(), log.push, &log.out).hash(h);
         }
@@ -87,18 +96,19 @@ pub(super) fn key<const W: usize, const D: bool, const B: bool, const F: bool, c
             use dope_test::Ear;
             Ear(work.bell).is_rung(bit).hash(h);
         }
-        if run.case.budget.short != 0 {
-            use crate::tale::{due, plain};
-            let until = format!("sleeps {}", due(run.path.until, run.path.now));
-            let dues = [0, 1].map(|at| side.sweep.get(at));
-            (side.door.limit.0, plain(&until), dues[0] < dues[1]).hash(h);
-        }
         run.net.at(1).is_flying(What::Poll).hash(h);
         run.net.at(run.lane).is_flying(What::Recv).hash(h);
         for slot in 2..run.lane {
             let flight = run.net.at(slot).peek(What::Pick);
             flight.map_or(0, |held| held.left).hash(h);
-            for what in [What::Accept, What::Pick, What::Send, What::Shut, What::End] {
+            for what in [
+                What::Accept,
+                What::Pick,
+                What::Send,
+                What::Shut,
+                What::End,
+                What::Untaken,
+            ] {
                 let flight = run.net.at(slot).peek(what);
                 flight.map(|f| (f.told, f.bytes)).hash(h);
             }
@@ -106,7 +116,7 @@ pub(super) fn key<const W: usize, const D: bool, const B: bool, const F: bool, c
         (
             &run.peers,
             run.clients.ids,
-            run.clients.next,
+            (run.clients.next, run.clients.knocks, run.clients.seats),
             &run.orders,
             run.path.budget,
             run.path.held,

@@ -90,6 +90,10 @@ impl<K: ring::raw::Kernel> queue::Start<K> for Run {
             page.push(head).expect("head");
             let (front, tail) = Half::cut(page);
             row.put(Some(front), body);
+            if head == b"two!" {
+                // the second one goes in pieces
+                row.most = 90_000;
+            }
             let (mut tail, mut free) = (Some(tail), None);
             let (mut sent, mut turns) = (0, 0);
             let back = loop {
@@ -104,6 +108,7 @@ impl<K: ring::raw::Kernel> queue::Start<K> for Run {
                 let count;
                 (row, count, _) = lane.settle(End::done(flight, End::wait(ring).once()));
                 let count = count.expect("sent");
+                assert!(count as usize <= row.most);
                 turns += 1;
                 let end = sent + count as usize;
                 assert!(sent < end && end <= bytes.len());

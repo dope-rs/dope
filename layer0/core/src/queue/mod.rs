@@ -10,7 +10,7 @@ pub use sealed::{
         Full, Half, Inbox, Input, Packet, Page, Pages, Pool, Recv, Room, Send, Space, Step, Torn,
     },
     ring::{Batch, Files, Handed, Ring, Slot, Start},
-    rows::{Accept, Connect, Lane, Lease, Loan, Loans, Peer, Poll, Shut},
+    rows::{Accept, Bound, Connect, Lane, Lease, Loan, Loans, Peer, Poll, Set, Shut, Untaken},
     slots::{Event, Flight, Opened, Receipt, Slots},
     wave::{Berth, Hold, Load, Now, Short, Wave},
 };

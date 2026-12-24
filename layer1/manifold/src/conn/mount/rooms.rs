@@ -2,7 +2,7 @@ use crate::{
     conn::{self, seat::sealed::Sealed as _},
     io, worker,
 };
-use dope::queue;
+use dope::{limit, queue};
 use dope_sys::{kernel, ring};
 use std::num;
 
@@ -22,6 +22,18 @@ impl Rooms {
             Native::invalid(format_args!("window of {size}"))
         };
         queue::Room::new(count, size)
+    }
+
+    /// what a connection of this kind takes before its peer has sent a byte; `rest`: of ours, while it rests
+    pub const fn need<'x, K: conn::Kind<'x>>(rest: u32) -> limit::Need {
+        let [come, gone] = [
+            <K::Protocol as io::Protocol>::RX,
+            <K::Protocol as io::Protocol>::TX,
+        ];
+        limit::Need {
+            row: rest,
+            window: 2 * (come + gone) as u32,
+        }
     }
 
     pub fn new<'x, K: conn::Kind<'x>>(rows: num::NonZeroU32) -> Result<Self, kernel::Error> {

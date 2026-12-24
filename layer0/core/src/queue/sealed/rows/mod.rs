@@ -2,6 +2,7 @@ use crate::queue;
 use dope_sys::ring;
 
 mod asks;
+mod bound;
 mod lane;
 mod lease;
 mod loan;
@@ -9,6 +10,7 @@ mod loans;
 mod peer;
 
 pub use asks::{Poll, Shut};
+pub use bound::{Bound, Set, Untaken};
 pub use lane::Lane;
 pub use lease::Lease;
 pub use loan::Loan;

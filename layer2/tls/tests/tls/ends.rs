@@ -141,7 +141,9 @@ fn faults() {
     row.wire.input.land(&peer::send(&mut conn));
     assert_eq!(row.step(&mut host), io::Step::Room);
     assert!(row.wire.output.end > 0);
-    let error = row.run(&mut host).expect_err("trusted");
+    let Err(error) = row.run(&mut host) else {
+        panic!("trusted")
+    };
     row.tls.end(&mut host, io::Cause::Protocol(error));
     let told = "the certificate is signed by nobody we trust";
     assert_eq!(host.broken, [told]);
@@ -163,7 +165,9 @@ fn distrust() {
     conn.read_tls(&mut &bytes[..]).expect("wire");
     assert!(conn.process_new_packets().is_err());
     row.wire.input.land(&peer::send(&mut conn));
-    let error = row.run(&mut host).expect_err("refused");
+    let Err(error) = row.run(&mut host) else {
+        panic!("refused")
+    };
     row.tls.end(&mut host, io::Cause::Protocol(error));
     let told = "the peer does not trust who signed our certificate";
     assert_eq!(host.broken, [told]);

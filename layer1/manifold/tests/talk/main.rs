@@ -120,7 +120,7 @@ where
         use std::os::fd::AsFd as _;
         let slot = site.ring.files(1).expect("port").at(0);
         site.ring.install(slot, port.as_fd()).expect("install");
-        let door = conn::Listen::new([(slot, 4)], (), NonZeroU32::MIN);
+        let door = conn::Listen::new([(slot, 4)], (), site.purse);
         let mut host = Owed::default();
         let kinds = site.store.0.mount(site.bed, site.ring, door, &mut host);
         let mut work = Worker {

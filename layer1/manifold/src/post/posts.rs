@@ -216,7 +216,7 @@ impl<'d, C: post::Courier<'d>, N: worker::Nat, const P: usize> Posts<'d, C, N, P
             post::{Wire, mail::Mail},
         };
         for part in bell.heard(Self::ROW, 0).filter(Option::is_some) {
-            self.work.rung(part, host, &mut 0);
+            self.work.rung(part, host);
         }
         self.state.landed = false;
         self.state.queue.first = self.state.queue.list.len();
@@ -226,6 +226,7 @@ impl<'d, C: post::Courier<'d>, N: worker::Nat, const P: usize> Posts<'d, C, N, P
                 now,
                 bell,
                 bells: Self::ROW,
+                purse: self.courier.ranks(),
             },
             units: Units::new(C::UNITS),
             out: Mail {
@@ -254,11 +255,14 @@ impl<'d, C: post::Courier<'d>, N: worker::Nat, const P: usize> Posts<'d, C, N, P
         wire.out.state.queue.rights -= 1;
         let turn = self.courier.turn(&mut self.work, host, &mut wire);
         let step = turn.err().or(stop);
+        let mut pass = wire.pass;
         self.state.flush(&self.door.pool.lane);
         while let Some(page) = self.state.home.pop() {
             self.door.give(page);
         }
-        self.work.settle(host, &mut 0);
+        // it may have named one of its rows
+        pass.purse = self.courier.ranks();
+        self.work.settle(host, &(&pass).into());
         self.due = self.courier.due(&self.work);
         self.state.queue.blocked = step == Some(Step::Room);
         if step == Some(Step::Spent) {
@@ -319,7 +323,8 @@ where
         ring: &mut queue::Ring<'d, K>,
         bell: &'d wake::Bell,
     ) {
-        if bell.within(Self::ROW, 0..1).is_ok() || self.state.landed {
+        let called = bell.within(Self::ROW, 0..1).is_ok() || self.state.landed;
+        if called || self.courier.ranks().is_short() {
             self.run(now, host, ring, bell);
         }
     }

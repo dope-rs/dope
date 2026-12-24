@@ -45,6 +45,18 @@ pub(super) fn over<T: play::Taker, K, P>(
     K: for<'d> conn::Kind<'d, Protocol = P, Door = conn::Listen<'d, Gauge, 1>>,
     P: for<'d> io::Protocol<'d, Hold = (), Host: Default + worker::Host>,
 {
+    within::<T, K, P>((rows, 1 << 40), depth, test);
+}
+
+/// the same, of a worker that has no more than `pool` bytes to lend
+pub(super) fn within<T: play::Taker, K, P>(
+    (rows, pool): (u32, u64),
+    depth: [ring::Depth; 2],
+    test: impl for<'r, 'd> FnOnce(&mut Game<'r, 'd, K, T>),
+) where
+    K: for<'d> conn::Kind<'d, Protocol = P, Door = conn::Listen<'d, Gauge, 1>>,
+    P: for<'d> io::Protocol<'d, Hold = (), Host: Default + worker::Host>,
+{
     use crate::common::{game::FIRST, rows::Rows};
     use dope_manifold::conn::Rooms;
     use dope_sys::ring::Plan;
@@ -62,14 +74,20 @@ pub(super) fn over<T: play::Taker, K, P>(
     };
     let rooms = Rooms::new::<K>(count).expect("rooms");
     let net = Net::new();
-    Rows::<K>(rooms, PhantomData).open::<Engine<T>, _>(&plan, |site| {
+    let rows = Rows::<K> {
+        rooms,
+        pool,
+        kind: PhantomData,
+    };
+    rows.open::<Engine<T>, _>(&plan, |site| {
         use dope_manifold::worker::Worker;
         use dope_test::Clock;
         let gauge = Gauge::default();
         let port = site.ring.files(1).expect("port").at(0);
-        let door = conn::Listen::new([(port, 256)], gauge.clone(), NonZeroU32::MIN);
+        let door = conn::Listen::new([(port, 256)], gauge.clone(), site.purse);
         let mut host = Default::default();
-        let kinds = site.store.0.mount(site.bed, site.ring, door, &mut host);
+        let rooms = &mut site.store.rooms;
+        let kinds = rooms.mount(site.bed, site.ring, door, &mut host);
         let work = Worker {
             ring: site.ring,
             bell: site.bell,

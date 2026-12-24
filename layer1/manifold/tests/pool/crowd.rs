@@ -367,11 +367,16 @@ impl<'d> io::Protocol<'d> for Client {
 
     fn turn<'w, O: io::Out<'w, Self::Load>>(
         &mut self,
-        io::Turn { host, work, .. }: io::Turn<'_, 'w, 'd, Self, O>,
+        io::Turn {
+            host,
+            work,
+            io: wire,
+            ..
+        }: io::Turn<'_, 'w, 'd, Self, O>,
     ) -> Result<io::Pause, dope_manifold::io::Step> {
         let streams = work.keep();
         for _ in 0..2 {
-            assert!(streams.open(keep::Plain(()), host).is_some());
+            assert!(streams.open(keep::Plain(()), host, &wire.seen).is_some());
         }
         let span = self.0.take().expect("one turn");
         host.all.push(span.finish());
@@ -402,26 +407,11 @@ impl<'d> io::Protocol<'d> for Stream {
     }
 }
 
-/// admits everybody and does not watch the memory
-struct Open;
-
-impl conn::Limit for Open {
-    type Permit = ();
-
-    fn left(&mut self) -> Option<u64> {
-        None
-    }
-
-    fn come(&mut self, _: &io::Origin) -> Option<Self::Permit> {
-        Some(())
-    }
-}
-
 impl<'d> conn::Kind<'d> for Client {
     type Protocol = Self;
     type Intake = conn::Own<500>;
     type Pace = Self;
-    type Door = conn::Listen<'d, Open, 1>;
+    type Door = conn::Listen<'d, (), 1>;
     const BESIDE: bool = false;
 }
 
@@ -437,9 +427,8 @@ fn many() {
             stock: keep::Stock::new(500),
             all: Vec::with_capacity(500),
         };
-        use std::num::NonZeroU32;
         let port = site.ring.files(1).expect("a port").at(0);
-        let door = conn::Listen::new([(port, 8)], Open, NonZeroU32::MIN);
+        let door = conn::Listen::new([(port, 8)], (), site.purse);
         let kinds = site.store.0.mount(site.bed, site.ring, door, &mut host);
         let work = worker::Worker {
             ring: site.ring,
@@ -457,5 +446,49 @@ fn many() {
         let all = &lab.work.host.all;
         assert_eq!((all.len(), all[0].allocs), (500, 3));
         assert!(all.iter().all(|cost| cost == &all[0]));
+    });
+}
+
+/// a stream that finds no place in the stock leaves nothing behind in the desk
+#[test]
+fn leaves() {
+    use dope_manifold::keep::Keep;
+    fn make<'d, H, W: Keep<'d, H>>(host: &mut H) -> W {
+        W::make(host, &mut Default::default())
+    }
+    let _net = play::Net::new();
+    let (rooms, plan) = world::Rooms::<Client>::make(1);
+    rooms.open::<play::Engine, _>(&plan, |site| {
+        let (pool, _dial) = desk::Desk::open(site.seed, 1, world::salt(), ());
+        let mut host = Costs {
+            desk: pool,
+            stock: keep::Stock::new(1),
+            all: Vec::new(),
+        };
+        use dope::wake::At;
+        use dope_manifold::{conn::Ranks, io::Pass};
+        let pass = Pass {
+            now: dope_test::Clock::tick(0),
+            bell: site.bell,
+            bells: At::FIRST.rows(0),
+            purse: Ranks::NONE,
+        };
+        let seen = (&pass).into();
+        let mut work: <Client as io::Protocol<'_>>::Work = make(&mut host);
+        let mut turn = |count| {
+            let span = alloc::Span::begin();
+            for _ in 0..count {
+                for _ in 0..2 {
+                    assert!(work.open(keep::Plain(()), &mut host, &seen).is_some());
+                }
+                for at in 0..2 {
+                    work.close(at, &mut host);
+                }
+            }
+            let cost = span.finish();
+            (cost.allocs, cost.bytes - cost.released)
+        };
+        turn(1);
+        assert_eq!(turn(1000), (1000, 0), "the box of the second, each time");
     });
 }

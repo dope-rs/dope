@@ -83,6 +83,7 @@ pub fn check<K: ring::raw::Kernel>() {
     let plain = Values {
         unsent: None,
         alive: None,
+        room: None,
     };
     let made = rig.port.socket(own, Domain::Inet4, &plain);
     made.expect("a socket of the ring's own making");

@@ -165,8 +165,10 @@ where
     );
     let line = &rows.seats.lane.tally.line;
     let count = line.rows.len() + line.over.len() + line.after.len();
-    assert_eq!(line.count, count);
-    assert!(count == 0 || until.is_past(now), "sleeps over a line");
+    let wide = line.count.checked_sub(count);
+    let wide = wide.expect("a number for each that stands in a queue");
+    assert_eq!(wide != 0, line.wide().is_some());
+    assert!(line.count == 0 || until.is_past(now), "sleeps over a line");
     if matches!(stage, life::Stage::Open(..)) {
         let mut hears = line.rows.iter().map(|row| &row.0).chain(&line.over);
         assert!(
@@ -182,10 +184,11 @@ where
     assert!(until.rest(now) <= due.rest(now));
     let awaiter = matches!(stage, life::Stage::Await);
     let shut = is_shut(stage, net, slot);
-    let active = matches!(
-        stage,
-        life::Stage::Open(..) | life::Stage::Ebb(life::Ebb::Shut(..))
-    );
+    let active = match stage {
+        life::Stage::Open(..) | life::Stage::Ebb(life::Ebb::Shut(..)) => true,
+        life::Stage::Ebb(life::Ebb::Tail(_, tail)) => tail.asked.is_none(),
+        _ => false,
+    };
     assert_eq!(!due.is_none(), active || (dial && awaiter));
     let read = wire.rx.is_out();
     let send = matches!(
@@ -445,6 +448,7 @@ pub(super) const fn phase<'d, K: conn::Kind<'d>, N: worker::Nat>(
         life::Stage::Lent => "lent",
         life::Stage::Ebb(life::Ebb::Shut(..)) => "shut",
         life::Stage::Ebb(life::Ebb::Fall(..)) => "fall",
+        life::Stage::Ebb(life::Ebb::Tail(..)) => "tail",
         life::Stage::Open(life::Talk { phase, .. }) => match phase {
             life::Phase::Idle => "idle",
             life::Phase::Rest(true) => "rest",
@@ -538,7 +542,7 @@ where
             line += &format!(" gone {gone} waits {}", own.wait);
             if let Some(left) = &own.left {
                 let landed = left.came.at.map(|tick| (now.ns() - tick.ns()) / 1_000_000);
-                let (kept, behind) = (left.came.rest.as_ref().len(), left.behind.len());
+                let (kept, behind) = (left.came.text.as_ref().len(), left.behind.len());
                 line += &format!(" kept {kept} {landed:?} behind {behind}");
                 use crate::conn::seat::pick::Tx;
                 if let Tx::Bytes(_, step, count) = &left.tx {

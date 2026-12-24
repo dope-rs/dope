@@ -156,7 +156,7 @@ impl<'d, U: Pool> Desk<'d, U> {
     /// queues a question for its group, or for the lane its asker keeps
     #[inline(always)]
     fn put(&mut self, idle: Idle<'_, 'd, U>, len: u32, wake: wake::Wake<'d>, query: U::Query) {
-        use asks::{Ends, Up};
+        use asks::Ends;
         let Self { asks, lanes, .. } = self;
         let at = idle.wait.at;
         let is_held = matches!(
@@ -200,7 +200,11 @@ impl<'d, U: Pool> Desk<'d, U> {
             credit: credit.into(),
             ends: Ends {
                 down: false,
-                up: if idle.more { Up::Open } else { Up::Fin },
+                up: if idle.more {
+                    asks::Up::Open
+                } else {
+                    asks::Up::Fin
+                },
             },
             text: asks.sheet.keep(len),
             wake: Some(wake),
@@ -249,7 +253,7 @@ impl<'d, U: Pool> Desk<'d, U> {
     /// ends an order; `is_said`: the lane itself answered, so it is up
     #[inline(always)]
     fn end(&mut self, at: line::Key<asks::Place<'d, U>>, answer: Answer<U>, is_said: bool) {
-        use lanes::{Crews, Life};
+        use lanes::Crews;
         let Self { asks, lanes, .. } = self;
         let place = &mut asks.places[at];
         let Some((lane, number)) = place.over() else {
@@ -274,8 +278,8 @@ impl<'d, U: Pool> Desk<'d, U> {
             asks.rid(at);
         }
         match life {
-            Life::Dial if is_said => lanes.proven(lane),
-            Life::Gone if lanes.crews.rows[lane].free.is_full() => {
+            lanes::Life::Dial if is_said => lanes.proven(lane),
+            lanes::Life::Gone if lanes.crews.rows[lane].free.is_full() => {
                 let over = &mut lanes.wants.call().over;
                 over.push_back(&mut lanes.crews.rows, lane);
             }
@@ -285,7 +289,7 @@ impl<'d, U: Pool> Desk<'d, U> {
 
     /// closes a window at the end of a turn and copies its unread bytes
     #[inline(never)]
-    fn stow(&mut self, at: line::Key<asks::Place<'d, U>>, growth: &mut u64) {
+    fn stow(&mut self, at: line::Key<asks::Place<'d, U>>) {
         let Self { asks, lanes, .. } = self;
         let asks::Place {
             here: Some(here),
@@ -303,11 +307,40 @@ impl<'d, U: Pool> Desk<'d, U> {
             let window = &lanes.crews.rows[here.lane].window;
             let heap = &mut asks.spares.lend(rare).heap;
             heap.put(window.bytes(here.at.get(), len));
-            *growth += u64::from(len);
         }
         if let Some(lane) = here.shut() {
             lanes.crews.hide(lane, &mut lanes.wants);
         }
+    }
+
+    /// covers what was copied aside; without room it goes, and the question fails
+    fn owe(&mut self, at: line::Key<asks::Place<'d, U>>, seen: &io::Seen<'_, 'd>) {
+        let place = &mut self.asks.places[at];
+        let Some(rare) = &mut place.rare else { return };
+        if rare.heap.owe(seen).is_err() {
+            use asks::Heap;
+            rare.heap = Heap::default();
+            if !matches!(place.state, asks::State::Done(Err(_))) {
+                self.cut(at, Miss::Full.into());
+            }
+        }
+    }
+
+    /// fails a question whose window is closed, while its order runs on
+    #[cold]
+    fn cut(&mut self, at: line::Key<asks::Place<'d, U>>, fault: U::Fault) {
+        let Self { asks, lanes, .. } = self;
+        asks.told(at);
+        let place = &mut asks.places[at];
+        // marks a place whose order runs on
+        asks.spares.lend(&mut place.rare);
+        if let Some(here) = &place.here
+            && let Some(number) = here.number
+        {
+            lanes.crews.rows[here.lane].left.insert(number);
+        }
+        place.ends.up = asks::Up::Fin;
+        place.finish(Err(fault));
     }
 
     /// frees the place; `is_gone`: the asker wants no more errors
@@ -384,7 +417,12 @@ impl<'d, U: Pool> Desk<'d, U> {
     fn leave(&mut self, at: line::Key<asks::Place<'d, U>>) {
         let rare = self.asks.places[at].rare.as_mut();
         if let Some((lane, why)) = rare.and_then(|rare| rare.kept.take()) {
-            let line = self.lanes.left(lane, why);
+            let crew = &mut self.lanes.crews.rows[lane];
+            crew.pin = lanes::Pin::Left(why);
+            let line = crew.line();
+            if crew.peer.life == lanes::Life::Last {
+                self.lanes.gone(lane);
+            }
             self.drain(line, Miss::Lost.into());
         }
     }
@@ -396,7 +434,11 @@ impl<'d, U: Pool> Desk<'d, U> {
         while let Some((at, _)) = row.asks.pop_front(&mut asks.places) {
             asks.fail(at, fault);
         }
-        lanes.waiting(line);
+        let crowd = row.crowd.filter(|_crowd| !U::WARM);
+        lanes.crews.ready(line, &mut lanes.wants);
+        if let Some(at) = crowd {
+            lanes.short(at);
+        }
     }
 
     pub(crate) fn refuse<L: log::Log>(&mut self, lane: u32, code: kernel::Error, now: timer::Tick) {

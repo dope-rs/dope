@@ -12,6 +12,11 @@ pub trait Source {
         Ok(())
     }
 
+    /// bounds the buffers of all that a listener accepts
+    fn bound(_: fd::BorrowedFd<'_>, _: [libc::c_int; 2]) -> Result<(), kernel::Error> {
+        Ok(())
+    }
+
     fn all(file: fd::BorrowedFd<'_>, values: &option::Values) -> Result<(), kernel::Error> {
         use crate::socket::option::Kind;
         use libc::IPPROTO_TCP;
@@ -26,6 +31,9 @@ pub trait Source {
             tcp(Self::IDLE, idle)?;
             tcp(TCP_KEEPINTVL, again)?;
             tcp(TCP_KEEPCNT, 3)?;
+        }
+        if let Some(room) = values.room {
+            Self::bound(file, room)?;
         }
         match values.unsent {
             Some(bytes) => tcp(Self::UNSENT, bytes),

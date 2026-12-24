@@ -69,19 +69,20 @@ impl Joined {
         self.gap += size - text.len();
     }
 
-    /// drops the first `count` bytes of the text
+    /// takes the first `count` bytes of the text
     #[inline]
-    pub fn leave(&mut self, input: &mut io::Input<'_>, count: usize) {
+    pub fn leave<'w>(&mut self, input: &mut io::Input<'w>, count: usize) -> &'w mut [u8] {
         self.len -= count;
         let over = if self.len == 0 {
             mem::take(&mut self.gap)
         } else {
             0
         };
-        input.take(count + over);
+        let part = input.take(count + over).unwrap_or_default();
         if self.gap > Self::GAP {
             self.close(input);
         }
+        part.get_mut(..count).unwrap_or_default()
     }
 
     /// closes the gap between the text and the unread input

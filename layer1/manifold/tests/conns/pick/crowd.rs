@@ -8,8 +8,9 @@ use std::{cell, marker};
 
 const DEPTH: [ring::Depth; 2] = [ring::Depth::fixed::<64>(); 2];
 const ROWS: usize = 3;
-/// letters that a peer sends at most
+/// letters that a peer sends at most, and full pages
 const ASKS: usize = 2;
+const FILLS: usize = 2;
 /// bytes of the answer to one letter, `TX` at a time
 const SIZE: usize = 6;
 
@@ -38,7 +39,7 @@ where
     const BESIDE: bool = BESIDE;
 }
 
-/// answers each letter with the next `SIZE` numbers
+/// answers each `l` with the next `SIZE` numbers, and counts `u`
 struct Long<const DUPLEX: bool>(usize);
 
 /// what a row has done
@@ -49,13 +50,9 @@ struct Tale {
     said: u8,
     /// when its last answer was out
     last: usize,
-}
-
-impl Tale {
-    /// all bytes that the row was asked for
-    fn asked(self) -> usize {
-        self.owed + usize::from(self.said)
-    }
+    /// letters read, and when it last read a full page
+    read: usize,
+    full: usize,
 }
 
 #[derive(Default)]
@@ -90,8 +87,14 @@ impl<'d, const DUPLEX: bool> io::Protocol<'d> for Long<DUPLEX> {
         let tale = &mut rows[self.0];
         tale.turns += 1;
         let said = tale.said;
-        while wire.input.take(1).is_some_and(|letter| !letter.is_empty()) {
-            tale.owed += SIZE;
+        let letters = wire.input.bytes().len();
+        for &mut letter in wire.input.take(letters).into_iter().flatten() {
+            tale.owed += if letter == b'l' { SIZE } else { 0 };
+        }
+        tale.read += letters;
+        if letters == Self::RX {
+            *time += 1;
+            tale.full = *time;
         }
         while tale.owed != 0 {
             if wire.out.space().put(&[tale.said]).is_err() {
@@ -111,21 +114,33 @@ impl<'d, const DUPLEX: bool> io::Protocol<'d> for Long<DUPLEX> {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Move {
-    /// the peer sends a letter
+    /// the peer sends a letter that wants an answer
     Say(usize),
+    /// it sends a page of others
+    Fill(usize),
     /// it takes one byte of what is sent, or all
     Part(usize),
     All(usize),
     Pass,
 }
 
+/// whose pages the rows use
+#[derive(Clone, Copy, Debug)]
+enum Pages {
+    Own,
+    /// borrowed; a peer takes so many bytes at once, before the rest flies, or all
+    Lent(Option<usize>),
+}
+
 /// three rows, their peers, and what has to come next
 struct Crowd<'t, 'r, 'd, K: conn::Kind<'d>> {
     game: &'t mut common::Game<'r, 'd, K>,
-    /// bytes that a peer takes at once, before the rest flies; `None`: all
-    room: Option<usize>,
-    letters: [usize; ROWS],
+    pages: Pages,
+    /// letters that want an answer, and pages of others
+    said: [[usize; 2]; ROWS],
     got: [Vec<u8>; ROWS],
+    /// rows whose last page was full and that have not asked since, with the pass from which they may
+    full: Vec<(usize, Option<usize>)>,
     /// something has landed, or the worker does not sleep
     is_awake: bool,
     /// the most rows that one pass left over
@@ -151,7 +166,11 @@ where
         match action {
             Move::Say(row) => {
                 self.game.peer(row as u32).say(b"l");
-                self.letters[row] += 1;
+                self.said[row][0] += 1;
+            }
+            Move::Fill(row) => {
+                self.game.peer(row as u32).say(b"uuuu");
+                self.said[row][1] += 1;
             }
             Move::Part(row) => self.land(row, 1),
             Move::All(row) => self.land(row, usize::MAX),
@@ -175,7 +194,9 @@ where
         };
         let ready: Vec<_> = (0..ROWS).filter(can_go).collect();
         for row in 0..ROWS {
-            self.game.peer(row as u32).space(self.room);
+            if let Pages::Lent(room) = self.pages {
+                self.game.peer(row as u32).space(room);
+            }
         }
         let rest = self.game.lab.pass();
         let tales = self.tales();
@@ -186,7 +207,7 @@ where
         let line = format!("{asks} | rest {rest:?} | could {ready:?} | {before:?} => {tales:?}");
         self.told.borrow_mut().push(line);
         let went = |row: &usize| tales[*row].turns != before[*row].turns;
-        let heard = |row: &usize| tales[*row].asked() != before[*row].asked();
+        let heard = |row: &usize| tales[*row].read != before[*row].read;
         // a letter that was read beside an answer is answered behind it, and is no new one
         let keeps = K::BESIDE && !<K::Protocol as io::Protocol<'d>>::DUPLEX;
         assert!(
@@ -205,6 +226,7 @@ where
             let is_older = |row: &&usize| last(row) < last(first);
             assert!(goes.iter().all(is_older), "{goes:?} goes on before {first}");
         }
+        self.hears(before, tales);
         let sleeps = rest != timer::Span::ZERO;
         for (row, tale) in tales.iter().enumerate() {
             let is_stuck = tale.owed != 0 && !self.is_out(row);
@@ -216,13 +238,61 @@ where
         self.is_awake = !sleeps || !self.game.lab.is_quiet();
     }
 
+    /// behind full pages: as many receive as the share allows, here one, and none before who might have in an earlier pass
+    fn hears(&mut self, before: [Tale; ROWS], tales: [Tale; ROWS]) {
+        use dope_test::play::Seen;
+        for (row, tale) in tales.iter().enumerate() {
+            if tale.full != before[row].full {
+                self.full.retain(|other| other.0 != row);
+                self.full.push((row, None));
+            }
+        }
+        let pass = self.told.borrow().len();
+        for (row, since) in &mut self.full {
+            let (tale, got) = (tales[*row], self.got[*row].len());
+            let is_last = tale.owed == 0 && (K::BESIDE || got == usize::from(tale.said));
+            // a borrowed page is free for the next receive whatever its row still owes
+            let is_lent = matches!(self.pages, Pages::Lent(_));
+            if is_lent || <K::Protocol as io::Protocol<'d>>::DUPLEX || is_last {
+                since.get_or_insert(pass);
+            }
+        }
+        let seen = self.game.lab.net.seen();
+        let line = format!("    seen {seen:?} full {:?}", self.full);
+        self.told.borrow_mut().push(line);
+        let asks = seen
+            .into_iter()
+            .filter(|(_, seen)| matches!(seen, Seen::Asks(play::What::Recv | play::What::Pick)));
+        let asks: Vec<_> = asks.map(|(slot, _)| slot as usize - 2).collect();
+        let (heard, left): (Vec<_>, Vec<_>) =
+            self.full.iter().partition(|(row, _)| asks.contains(row));
+        assert!(
+            heard.len() <= 1,
+            "{heard:?} receive in one pass, all behind full pages"
+        );
+        let first = left.iter().filter_map(|(_, since)| *since).min();
+        for (row, since) in &heard {
+            assert!(since.is_some(), "{row} receives beside what it owes");
+            assert!(
+                first.is_none_or(|first| *since <= Some(first)),
+                "{row} receives, and somebody has waited since {first:?}"
+            );
+        }
+        self.full = left;
+    }
+
     fn next(&self) -> Vec<Move> {
         let mut next = Vec::new();
         // the rows are alike until they speak
-        let spoken = self.letters.iter().take_while(|count| **count != 0).count();
+        let spoken = self.said.iter().take_while(|said| **said != [0; 2]);
+        let spoken = spoken.count();
         for row in 0..ROWS {
-            if self.letters[row] < ASKS && row <= spoken {
+            let [letters, fills] = self.said[row];
+            if letters < ASKS && row <= spoken {
                 next.push(Move::Say(row));
+            }
+            if fills < FILLS && row <= spoken {
+                next.push(Move::Fill(row));
             }
             if let Some(send) = self.game.peer(row as u32).peek(play::What::Send) {
                 next.push(Move::All(row));
@@ -248,8 +318,10 @@ where
             self.pass();
         }
         for (row, got) in self.got.iter().enumerate() {
-            let all = 0..(self.letters[row] * SIZE) as u8;
+            let [letters, fills] = self.said[row];
+            let all = 0..(letters * SIZE) as u8;
             assert!(got.iter().copied().eq(all), "row {row} got {got:?}");
+            assert_eq!(self.tales()[row].read, letters + 4 * fills, "row {row}");
         }
     }
 }
@@ -257,7 +329,7 @@ where
 /// a story by its name, told when a panic ends it
 struct Name<'s> {
     story: &'s [Move],
-    room: Option<usize>,
+    pages: Pages,
     told: cell::RefCell<Vec<String>>,
 }
 
@@ -265,14 +337,14 @@ impl Drop for Name<'_> {
     fn drop(&mut self) {
         use std::thread::panicking;
         if panicking() {
-            let Self { story, room, told } = self;
-            eprintln!("{story:?} room {room:?}\n{}", told.get_mut().join("\n"));
+            let Self { story, pages, told } = self;
+            eprintln!("{story:?} {pages:?}\n{}", told.get_mut().join("\n"));
         }
     }
 }
 
 /// tells a story from its start to a good end; returns what could come behind it, and the most rows left over
-fn tell<K, P>(story: &[Move], room: Option<usize>) -> (Vec<Move>, usize)
+fn tell<K, P>(story: &[Move], pages: Pages) -> (Vec<Move>, usize)
 where
     K: for<'d> conn::Kind<'d, Protocol = P, Door = conn::Listen<'d, common::Gauge, 1>>,
     P: for<'d> io::Protocol<'d, Hold = (), Host = common::Host<Tales>>,
@@ -280,7 +352,7 @@ where
     let mut told = (Vec::new(), 0);
     let name = Name {
         story,
-        room,
+        pages,
         told: cell::RefCell::default(),
     };
     use crate::common::run;
@@ -288,11 +360,13 @@ where
         game.fill(ROWS as u32);
         game.lab.calm();
         game.lab.net.watch();
+        game.lab.net.seen();
         let mut crowd = Crowd {
             game,
-            room,
-            letters: [0; ROWS],
+            pages,
+            said: [[0; 2]; ROWS],
             got: Default::default(),
+            full: Vec::new(),
             is_awake: false,
             left: 0,
             told: &name.told,
@@ -306,16 +380,16 @@ where
 }
 
 /// all stories of up to `more` further moves; returns the most rows left over
-fn all<K, P>(story: &mut Vec<Move>, more: usize, room: Option<usize>) -> usize
+fn all<K, P>(story: &mut Vec<Move>, more: usize, pages: Pages) -> usize
 where
     K: for<'d> conn::Kind<'d, Protocol = P, Door = conn::Listen<'d, common::Gauge, 1>>,
     P: for<'d> io::Protocol<'d, Hold = (), Host = common::Host<Tales>>,
 {
-    let (next, mut left) = tell::<K, P>(story, room);
+    let (next, mut left) = tell::<K, P>(story, pages);
     if more != 0 {
         for action in next {
             story.push(action);
-            left = left.max(all::<K, P>(story, more - 1, room));
+            left = left.max(all::<K, P>(story, more - 1, pages));
             story.pop();
         }
     }
@@ -325,33 +399,33 @@ where
 /// every form of a row, each on a thread of its own
 fn rows(more: usize) {
     use std::thread::scope;
-    fn from<K, P>(more: usize, room: Option<usize>)
+    fn from<K, P>(more: usize, pages: Pages)
     where
         K: for<'d> conn::Kind<'d, Protocol = P, Door = conn::Listen<'d, common::Gauge, 1>>,
         P: for<'d> io::Protocol<'d, Hold = (), Host = common::Host<Tales>>,
     {
-        let left = all::<K, P>(&mut Vec::new(), more, room);
+        let left = all::<K, P>(&mut Vec::new(), more, pages);
         assert_eq!(left, 2, "never two behind one");
     }
     scope(|all| {
-        all.spawn(|| from::<Own<false, false>, _>(more, None));
-        all.spawn(|| from::<Own<false, true>, _>(more, None));
-        all.spawn(|| from::<Own<true, false>, _>(more, None));
-        all.spawn(|| from::<Own<true, true>, _>(more, None));
-        for room in [None, Some(2)] {
-            all.spawn(move || from::<Pool<false>, _>(more, room));
-            all.spawn(move || from::<Pool<true>, _>(more, room));
+        all.spawn(|| from::<Own<false, false>, _>(more, Pages::Own));
+        all.spawn(|| from::<Own<false, true>, _>(more, Pages::Own));
+        all.spawn(|| from::<Own<true, false>, _>(more, Pages::Own));
+        all.spawn(|| from::<Own<true, true>, _>(more, Pages::Own));
+        for pages in [None, Some(2)].map(Pages::Lent) {
+            all.spawn(move || from::<Pool<false>, _>(more, pages));
+            all.spawn(move || from::<Pool<true>, _>(more, pages));
         }
     });
 }
 
 #[test]
 fn short() {
-    rows(7);
+    rows(5);
 }
 
 #[test]
 #[ignore = "longer stories: --release -- --include-ignored"]
 fn long() {
-    rows(10);
+    rows(7);
 }

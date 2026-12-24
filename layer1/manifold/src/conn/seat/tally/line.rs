@@ -15,6 +15,8 @@ pub(crate) struct Line {
     pub(crate) after: collections::VecDeque<(u32, life::Spoke)>,
     /// entries made in `after`, wrapping
     entries: u32,
+    /// rows whose width the kernel has to be told of
+    wide: collections::VecDeque<u32>,
 }
 
 impl Line {
@@ -26,6 +28,7 @@ impl Line {
             over: collections::VecDeque::with_capacity(rows),
             after: collections::VecDeque::with_capacity(rows),
             entries: 0,
+            wide: collections::VecDeque::with_capacity(rows),
         }
     }
 
@@ -50,6 +53,23 @@ impl Line {
         let last = self.rows.len() - 1;
         self.rows.swap(last - self.had, last);
         self.count += 1;
+    }
+
+    /// queues a row that the kernel has to hold wider
+    #[cold]
+    pub(crate) fn widen(&mut self, row: u32) {
+        self.wide.push_back(row);
+        self.count += 1;
+    }
+
+    /// the first of these rows
+    pub(crate) fn wide(&self) -> Option<u32> {
+        self.wide.front().copied()
+    }
+
+    /// the kernel knows all of its first
+    pub(crate) fn known(&mut self) {
+        self.count -= usize::from(Self::first(&mut self.wide).is_some());
     }
 
     /// all turns of a pass are over

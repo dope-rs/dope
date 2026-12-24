@@ -144,6 +144,7 @@ impl<'r, 'd> Bench<'r, 'd> {
             bell,
             store: Rows([first, second]),
             bed: (one, two),
+            ..
         }: dope_test::Site<'r, 'd, Rows, play::Engine>,
         net: play::Net,
         targets: &[&str],

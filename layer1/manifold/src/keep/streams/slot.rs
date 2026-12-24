@@ -18,6 +18,11 @@ pub(super) struct Guest<X> {
 /// an occupied slot
 pub(super) type Held<W, X> = Box<slot::Lodge<Guest<X>, W>>;
 
+impl<W, X> Slot<W, X> {
+    /// what one costs: its box, 1 KB of its message and 1 KB of what is read out of that, which nobody counts
+    pub const SIZE: usize = size_of::<slot::Lodge<mem::MaybeUninit<Guest<X>>, W>>() + 2048;
+}
+
 impl<W, X> From<W> for Slot<W, X> {
     fn from(work: W) -> Self {
         Self(slot::Lodge::new(work))

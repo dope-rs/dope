@@ -45,11 +45,11 @@ pub(super) struct Budget {
     pub error: u8,
     pub push: u8,
     pub dead: u8,
-    /// memory runs short
-    pub short: u8,
+    /// strangers at the door while all rows are taken
+    pub knock: u8,
 }
 
-/// one digit for each: late, error, push, dead, and one for `short` if it is set
+/// one digit for each: late, error, push, dead, and one for `knock` if it is set
 impl fmt::Display for Budget {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self {
@@ -57,13 +57,12 @@ impl fmt::Display for Budget {
             error,
             push,
             dead,
-            short,
+            knock,
         } = self;
         write!(f, "{late}{error}{push}{dead}")?;
-        if *short == 0 {
-            Ok(())
-        } else {
-            write!(f, "{short}")
+        match knock {
+            0 => Ok(()),
+            _ => write!(f, "{knock}"),
         }
     }
 }
@@ -73,14 +72,14 @@ pub(super) const CALM: Budget = Budget {
     error: 0,
     push: 0,
     dead: 0,
-    short: 0,
+    knock: 0,
 };
 pub(super) const ROUGH: Budget = Budget {
     late: 1,
     error: 1,
     push: 1,
     dead: 1,
-    short: 0,
+    knock: 0,
 };
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -103,9 +102,9 @@ pub(super) enum Event {
     Hold,
     /// one more event in the landing that is held
     And,
+    /// a stranger stands at the door
+    Knock,
     Empty,
-    /// memory is short from here on, or there is enough again
-    Short(bool),
 }
 
 #[derive(Debug)]
@@ -124,9 +123,9 @@ pub(super) fn expect(id: usize, mut script: &[u8], first: bool) -> Vec<u8> {
             b'a' => output.extend([*number, letter(0)]),
             b'w' => output.extend([b'~', *number, letter(0)]),
             b'j' => output.extend([letter(0), letter(1)]),
-            b'l' => output.extend([*number, *order].repeat(4)),
-            b'g' if script.len() < 3 => break,
-            b'g' => {
+            b'l' | b'm' => output.extend([*number, *order].repeat(4)),
+            b'g' | b'p' if script.len() < 3 => break,
+            b'g' | b'p' => {
                 script = &script[3..];
                 output.extend([*number, *order]);
             }
@@ -185,7 +184,7 @@ struct Run<'a, const D: bool, const B: bool, const F: bool, const S: bool> {
     now: timer::Tick,
 }
 
-pub(super) type Store = ([[queue::Room; 2]; 3], wake::Bell);
+pub(super) type Store = ([[queue::Room; 2]; 3], wake::Bell, conn::Purse);
 pub(super) type Bed<'d, N> = (
     [mem::MaybeUninit<queue::Page<'d>>; 6],
     (
@@ -212,6 +211,12 @@ impl fmt::Display for Game {
                 let stays = if case.stays { "+" } else { "" };
                 let full = if case.is_full { " full" } else { "" };
                 write!(f, "lent {}{stays}{full}", case.windows)?;
+                if case.cut.tails == 0 {
+                    write!(f, " exact")?;
+                }
+                if !case.cut.is_wide() {
+                    write!(f, " pool {}", case.cut.pool)?;
+                }
                 (&case.scripts[..], &case.budget)
             }
             Self::Rows(case) => {
@@ -229,8 +234,11 @@ impl fmt::Display for Game {
 }
 
 pub(super) fn salt() -> random::Salt {
-    use dope::random::{Domain, Seed};
-    random::Salt::from_seed(&Seed::from_bytes([1; 16]), Domain::new(*b"explorer", 0))
+    use dope::random::Domain;
+    random::Salt::from_seed(
+        &random::Seed::from_bytes([1; 16]),
+        Domain::new(*b"explorer", 0),
+    )
 }
 
 /// three sides of one row, with pages of four bytes
@@ -243,14 +251,16 @@ pub(super) fn store(game: &Game) -> Store {
         Game::Many(b) => [[1, 9, b.room], [1, 8, 8], [1, 6, 6]],
     }
     .map(|[n, rx, tx]| [(n, rx), (n, tx)]);
+    let mut cut = WIDE;
     if let Game::Lent(case) = game {
         use dope::queue::Wave;
         sizes[0] = [(case.windows, 8), (2 * case.windows, Wave::size(4) as u32)];
+        cut = case.cut;
     }
-    rooms(sizes)
+    rooms(sizes, cut)
 }
 
-fn rooms(sizes: [[(u32, u32); 2]; 3]) -> Store {
+fn rooms(sizes: [[(u32, u32); 2]; 3], cut: Cut) -> Store {
     let rooms = sizes.map(|pair| {
         pair.map(|(n, size)| {
             queue::Room::new(
@@ -260,11 +270,43 @@ fn rooms(sizes: [[(u32, u32); 2]; 3]) -> Store {
             .expect("room")
         })
     });
-    (rooms, wake::Bell::new().expect("bell"))
+    (rooms, wake::Bell::new().expect("bell"), purse(cut))
+}
+
+/// what strangers may fill beyond their seats, and leave behind a close
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Cut {
+    pub pool: u64,
+    pub tails: u32,
+}
+
+impl Cut {
+    pub(super) const fn is_wide(self) -> bool {
+        self.pool == WIDE.pool
+    }
+}
+
+/// as good as no bound
+pub(super) const WIDE: Cut = Cut {
+    pool: 1 << 40,
+    tails: u32::MAX,
+};
+
+pub(super) fn purse(Cut { pool, tails }: Cut) -> conn::Purse {
+    use dope::limit::Purse;
+    let cut = Purse {
+        seats: u32::MAX,
+        line: num::NonZeroU32::MAX,
+        tails,
+        windows: 256,
+        pool,
+        workers: num::NonZeroU32::MIN,
+    };
+    conn::Purse::new(cut, &random::Seed::from_bytes([7; 16]))
 }
 
 pub(super) fn plain() -> Store {
-    rooms(PLAIN.map(|[n, rx, tx]| [(n, rx), (n, tx)]))
+    rooms(PLAIN.map(|[n, rx, tx]| [(n, rx), (n, tx)]), WIDE)
 }
 
 pub(super) fn build<'d, const R: u32, K: conn::Kind<'d, Intake = conn::Own<R>>, N: worker::Nat>(
@@ -314,7 +356,7 @@ impl<const D: bool, const B: bool, const F: bool, const S: bool>
         mut self,
         ring: &mut queue::Ring<'d, dope_test::play::Engine>,
         seed: region::Sprout<'d, ()>,
-        ([side, lane, _], bell): &'d mut Store,
+        ([side, lane, _], bell, pool): &'d mut Store,
         (a, b): &'d mut Self::Bed<'d>,
     ) -> Self::Out
     where
@@ -334,14 +376,18 @@ impl<const D: bool, const B: bool, const F: bool, const S: bool>
             .group(0)
             .expect("group")
             .aim(&mut users, &[(&server).into()], None);
+        *pool = purse(WIDE);
+        let pool = &*pool;
         let mut host = World {
             users,
+            purse: pool,
+            earned: 0,
             logs: vec![Log::default()],
             opened: 0,
             turns: 0,
             pass: 0,
         };
-        let door = Listen::new([(port, 1)], Space(None), num::NonZeroU32::MIN);
+        let door = Listen::new([(port, 1)], Space, pool);
         let kinds = (
             build(1, side, a, ring, door, &mut host),
             build(1, lane, b, ring, dial, &mut host),
@@ -620,7 +666,7 @@ impl<const D: bool, const B: bool, const F: bool, const S: bool> Run<'_, D, B, F
         let prior = work.kinds.0.sweep.get(0);
         let mut short = false;
         match event {
-            Event::Desk(_) | Event::Many(_) | Event::Lent(..) | Event::And | Event::Short(_) => {
+            Event::Desk(_) | Event::Many(_) | Event::Lent(..) | Event::And | Event::Knock => {
                 std::panic!("wrong world")
             }
             Event::Hold => return self.held = Some(event),

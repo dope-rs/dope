@@ -22,7 +22,7 @@ fn make<'d, H, W: keep::Keep<'d, H>>(host: &mut H) -> W {
 
 /// rings the bell of the row
 fn rung<'d, H, W: keep::Keep<'d, H>>(work: &mut W, host: &mut H) {
-    work.rung(None, host, &mut 0);
+    work.rung(None, host);
 }
 
 impl<'d, const N: usize> io::Protocol<'d> for Head<N> {

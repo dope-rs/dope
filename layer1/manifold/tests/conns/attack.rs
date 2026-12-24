@@ -334,8 +334,9 @@ fn attack<P: for<'d> dope_manifold::io::Protocol<'d, Host = Host, Hold = ()>>(
                     }
                 }
                 Pipe => {
-                    assert_eq!(sent[row as usize] - info.count * 2, 256);
-                    assert!(!slot.is_flying(play::What::Pick));
+                    // it reads on beside its answer
+                    assert!(sent[row as usize] - info.count * 2 > 256);
+                    assert!(slot.is_flying(play::What::Pick));
                     assert!(slot.is_flying(play::What::Send));
                     assert_eq!(info.wrote, 256);
                 }

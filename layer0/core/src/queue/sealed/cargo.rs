@@ -14,11 +14,11 @@ impl rows::Kind for Haul {
     type Reply = Result<u32, ring::Transfer>;
 
     fn entry(head: Self::Args<'_>, slot: queue::Slot<'_>) -> ring::raw::Entry {
-        use libc::MSG_NOSIGNAL;
+        use libc::{MSG_EOR, MSG_NOSIGNAL};
         ring::raw::Entry {
             address: (&raw const *head).expose_provenance() as u64,
             length: 1,
-            options: MSG_NOSIGNAL.cast_unsigned(),
+            options: (MSG_EOR | MSG_NOSIGNAL).cast_unsigned(),
             ..slot.entry(ring::raw::SENDMSG)
         }
     }
@@ -35,6 +35,8 @@ pub struct Cargo<'d, F, B> {
     body: Option<B>,
     done: usize,
     vector: vector::Vector<2>,
+    /// the longest send of it
+    pub most: usize,
 }
 
 impl<'d, F: queue::Field, B: AsRef<[u8]>> Cargo<'d, F, B> {
@@ -43,6 +45,7 @@ impl<'d, F: queue::Field, B: AsRef<[u8]>> Cargo<'d, F, B> {
         body: None,
         done: 0,
         vector: vector::Vector::BLANK,
+        most: usize::MAX,
     };
 
     pub const fn is_blank(&self) -> bool {
@@ -54,13 +57,14 @@ impl<'d, F: queue::Field, B: AsRef<[u8]>> Cargo<'d, F, B> {
             kernel::raw::Native::invalid(format_args!("busy cargo"));
         }
         (self.front, self.body, self.done) = (front, Some(body), 0);
+        self.most = usize::MAX;
     }
 
     pub fn land(&mut self, count: u32) -> (Option<queue::Half<'d, F, queue::Send>>, Option<B>) {
         let mut count = count as usize;
-        let Some(left) = self.vector.bytes.checked_sub(count) else {
+        if count > self.vector.bytes {
             kernel::raw::Native::invalid(format_args!("excess haul"));
-        };
+        }
         let front = self.front.take_if(|front| {
             let mut input = front.input();
             let head = count.min(input.get_mut().len());
@@ -69,7 +73,12 @@ impl<'d, F: queue::Field, B: AsRef<[u8]>> Cargo<'d, F, B> {
             input.get_mut().is_empty()
         });
         self.done += count;
-        let body = if left == 0 { self.body.take() } else { None };
+        let body = match &self.body {
+            Some(body) if self.front.is_none() && body.as_ref().len() == self.done => {
+                self.body.take()
+            }
+            _ => None,
+        };
         (front, body)
     }
 
@@ -90,7 +99,9 @@ impl<F: queue::Own, B: AsRef<[u8]>> rows::Lend<Haul> for Cargo<'_, F, B> {
             .front
             .as_mut()
             .map(|front| -> *const [u8] { front.input().get_mut() });
-        self.vector.bytes = head.map_or(0, <*const [u8]>::len) + rest.len();
+        let front = head.map_or(0, <*const [u8]>::len);
+        let rest = &rest[..rest.len().min(self.most.saturating_sub(front))];
+        self.vector.bytes = front + rest.len();
         self.vector.fill(head.into_iter().chain([&raw const *rest]))
     }
 }

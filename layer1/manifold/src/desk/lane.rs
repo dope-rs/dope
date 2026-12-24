@@ -125,6 +125,11 @@ impl<'d, U: desk::Pool> Lane<'d, U> {
         }
     }
 
+    /// its peer takes no more questions: it ends with those it has, and another may be dialled at once
+    pub fn last(&self, desk: &mut desk::Desk<'d, U>) {
+        desk.lanes.last(self.at);
+    }
+
     /// a slow lane goes behind the others of its line
     pub fn late(&self, desk: &mut desk::Desk<'d, U>) {
         let (lane, all) = (self.at, &mut desk.lanes);

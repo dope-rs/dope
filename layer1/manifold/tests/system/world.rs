@@ -126,6 +126,10 @@ impl World<'_> {
             worker::Worker,
         };
         use std::{mem::take, os::fd::AsFd as _, rc::Rc};
+        // the ring's own; the beds of the kinds stay until the process ends
+        let added = added(before);
+        let size: usize = added.iter().map(ops::Range::len).sum();
+        assert!(size >= 2048 * 64 + 4096 * 16);
         let ring = site.ring;
         let salt = |n| Salt::from_seed(&Seed::from_bytes([7; 16]), Domain::new(*b"nativeio", n));
         let (one, other) = site.seed.split();
@@ -145,7 +149,7 @@ impl World<'_> {
         ring.install(ports.at(1), self.unix.as_fd()).expect("unix");
         ring.install(ports.at(2), self.udp.as_fd()).expect("udp");
         let doors = [(ports.at(0), 8), (ports.at(1), 8)];
-        let door = Listen::new(doors, (), num::NonZeroU32::MIN);
+        let door = Listen::new(doors, (), site.purse);
         let ((tray, front), (back, jobs)) = site.bed;
         let rooms = site.store;
         let shop = rooms.shop.mount(front, ring, door, &mut host);
@@ -167,9 +171,6 @@ impl World<'_> {
             ),
         };
         work.watch(&self.stop).expect("watch");
-        let added = added(before);
-        let size: usize = added.iter().map(ops::Range::len).sum();
-        assert!(size >= 2048 * 64 + 4096 * 16);
         let mut idle = Idle::NEW;
         let now = work.ring.now();
         let rest = work.step(now, &mut idle).expect("initial");

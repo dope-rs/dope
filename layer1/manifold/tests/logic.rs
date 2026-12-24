@@ -121,7 +121,7 @@ fn run(test: impl for<'r, 'd> FnOnce(&mut Lab<'r, 'd>)) {
     Rows(rooms).open::<Engine, _>(&plan, |site| {
         use dope_manifold::worker::Worker;
         let port = site.ring.files(1).expect("port").at(0);
-        let door = conn::Listen::new([(port, 256)], (), NonZeroU32::MIN);
+        let door = conn::Listen::new([(port, 256)], (), site.purse);
         let kinds = site.store.0.mount(site.bed, site.ring, door, &mut ());
         let work = Worker {
             ring: site.ring,
@@ -140,7 +140,10 @@ fn one() {
     run(|lab| {
         assert_eq!(rest(lab), ["accept 2..=65, sleep"]);
         come(lab, 2);
-        assert_eq!(rest(lab), ["accept 66, stand 2:4096, sleep until 60001"]);
+        assert_eq!(
+            rest(lab),
+            ["come 2:8192, accept 66, stand 2:4096, sleep until 60001"]
+        );
         for now in [0, 0, 30_000, 30_000] {
             lab.time(now);
             say(lab, 2, b"line\n");
@@ -150,7 +153,7 @@ fn one() {
         say(lab, 2, b"short\n");
         let short = [
             "now 2:6, back 1, sleep until 60001",
-            "send 2:4, sleep until 50000",
+            "send 2:4, gone 2:8192, sleep until 50000",
         ];
         assert_eq!(rest(lab), short);
         assert_eq!(
@@ -159,7 +162,13 @@ fn one() {
         );
         assert_eq!(rest(lab), ["sleep until 50000"]);
         lab.net.at(2).bytes(b"");
-        assert_eq!(rest(lab), ["close 2, sleep until 50000"]);
+        // the kernel holds more of it than its seat has paid for, since it took so slowly
+        let end = [
+            "shut 2, sleep until 50000",
+            "untaken 2, sleep until 50000",
+            "close 2, sleep until 50000",
+        ];
+        assert_eq!(rest(lab), end);
     });
 }
 
@@ -295,10 +304,12 @@ fn ends() {
             [
                 "accept flags 1 priority 0 options 0",
                 "close flags 40 priority 0 options 0",
+                "come flags 41 priority 0 options 0",
                 "end flags 1 priority 0 options 0",
-                "now flags 41 priority 0 options 4140",
+                "gone flags 41 priority 0 options 0",
+                "now flags 41 priority 0 options 41c0",
                 "reset flags 41 priority 0 options 0",
-                "send flags 1 priority 0 options 4000",
+                "send flags 1 priority 0 options 4080",
                 "stand flags 21 priority 2 options 0",
             ]
         );

@@ -30,7 +30,8 @@ impl Cut {
         short: Result<queue::Short<'_, Tag, Body>, dope_sys::ring::Transfer>,
     ) -> Self {
         let sent = short.as_ref().map(|short| short.sent).map_err(|lost| *lost);
-        let (rest, load) = short.map_or((Vec::new(), None), |short| wave.rest(short));
+        let (rest, load) = short.map_or((&[][..], None), |short| wave.rest(short));
+        let rest = rest.to_vec();
         Self { sent, rest, load }
     }
 }
@@ -96,7 +97,7 @@ impl<'d, K: ring::raw::Kernel> Desk<'_, 'd, K> {
 
     fn haul(
         &mut self,
-        note: u32,
+        (note, most): (u32, Option<usize>),
         head: &[u8],
         load: Rest,
     ) -> Option<queue::Slots<'_, 'd, queue::Zero>> {
@@ -105,7 +106,10 @@ impl<'d, K: ring::raw::Kernel> Desk<'_, 'd, K> {
         let place = berth.space().cut(head.len()).expect("room");
         place.copy_from_slice(head);
         let hold = berth.hold().ok()?;
-        Some(hold.send(note, load, slots, self.slot))
+        Some(match most {
+            None => hold.send(note, load, slots, self.slot),
+            Some(most) => hold.piece(note, load, most, slots, self.slot),
+        })
     }
 
     fn place(&mut self) -> *const u8 {
@@ -277,15 +281,31 @@ impl<'d, K: ring::raw::Kernel> Desk<'_, 'd, K> {
 
     fn load(&mut self) {
         let small = Body::from(&b"..body"[..]);
-        assert!(self.haul(1, b"head", behind(&small, 2)).is_some());
-        assert!(self.haul(2, b"", behind(&small, 5)).is_some());
+        assert!(self.haul((1, None), b"head", behind(&small, 2)).is_some());
+        assert!(self.haul((2, None), b"", behind(&small, 5)).is_some());
         assert_eq!(rc::Rc::strong_count(&small), 3);
         assert!(self.enter().is_empty());
         assert_eq!(rc::Rc::strong_count(&small), 1);
         assert_eq!(self.read(9), b"headbodyy");
+        // a cut one always comes back and says what is left, a whole one is silent
+        for most in 4..=12 {
+            assert!(
+                self.haul((3, Some(most)), b"head", small.clone().into())
+                    .is_some()
+            );
+            let count = most.min(4 + small.len());
+            let mut shorts = self.enter();
+            assert_eq!(shorts.len(), usize::from(most < 4 + small.len()));
+            if let Some((note, short)) = shorts.pop() {
+                assert_eq!((note, short.sent), (3, Ok(most as u32)));
+                let load = short.load.expect("the rest of the body");
+                assert!(short.rest.is_empty() && load.as_ref() == &small[most - 4..]);
+            }
+            assert_eq!(self.read(count), b"head..body"[..count]);
+        }
 
         let large = Body::from(vec![b'x'; 8 << 20]);
-        assert!(self.haul(4, b"head", behind(&large, 10)).is_some());
+        assert!(self.haul((4, None), b"head", behind(&large, 10)).is_some());
         let mut shorts = self.enter();
         let Some((4, short)) = shorts.pop() else {
             panic!("a load of {} bytes went whole", large.len())
@@ -297,7 +317,7 @@ impl<'d, K: ring::raw::Kernel> Desk<'_, 'd, K> {
         assert_eq!(load.as_ref().as_ptr_range(), left);
         loop {
             let left = load.as_ref().as_ptr_range();
-            assert!(self.haul(5, b"xxxx", load).is_some());
+            assert!(self.haul((5, None), b"xxxx", load).is_some());
             let mut shorts = self.enter();
             let Some((5, short)) = shorts.pop() else {
                 panic!("a load of {} bytes went whole", large.len())
@@ -317,11 +337,11 @@ impl<'d, K: ring::raw::Kernel> Desk<'_, 'd, K> {
         let got = self.read(count);
         assert!(got.starts_with(b"headx") && got[4..].iter().all(|byte| *byte == b'x'));
         assert!(self.take().is_empty());
-        while self.haul(1, b"", behind(&small, 6)).is_some() {}
+        while self.haul((1, None), b"", behind(&small, 6)).is_some() {}
         assert!((3..=2 * COUNT + 1).contains(&rc::Rc::strong_count(&small)));
         assert!(self.enter().is_empty());
         assert_eq!(rc::Rc::strong_count(&small), 1);
-        assert!(self.haul(1, b"left behind", small.into()).is_some());
+        assert!(self.haul((1, None), b"left behind", small.into()).is_some());
     }
 
     fn gone(self) {

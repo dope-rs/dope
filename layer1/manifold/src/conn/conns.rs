@@ -2,14 +2,13 @@ use crate::{
     conn::{
         self, Intake as _, blocks,
         life::{self, Door as _},
-        pass, quiet,
+        pass,
         seat::{self, Seats as _, Turns as _, pick, sealed::Sealed as _},
     },
     io, worker,
 };
 use dope::{queue, timer, wake};
-use dope_sys::ring;
-use o3::proof::outcome;
+use dope_sys::{kernel, ring};
 use std::mem;
 
 pub struct Conns<'d, K: conn::Kind<'d>, N: worker::Nat + 'd> {
@@ -18,8 +17,8 @@ pub struct Conns<'d, K: conn::Kind<'d>, N: worker::Nat + 'd> {
     pub(crate) stock: seat::Stock<'d, K::Protocol, life::Seats<'d, K, N>>,
     pub(crate) gates: conn::Gates<'d, N>,
     pub(crate) sweep: blocks::Blocks,
-    pub(crate) quiet: quiet::Quiet,
     pub(crate) round: pass::Round,
+    pub(crate) ranks: conn::Ranks<'d>,
     pub(crate) door: K::Door,
 }
 
@@ -54,7 +53,7 @@ impl<'d, P: io::Protocol<'d>, K: conn::Kind<'d, Protocol = P>, N: worker::Nat> C
         host: &mut P::Host,
     ) -> Self {
         use crate::{
-            conn::{pass::Pass, seat::Spare},
+            conn::{goes::Goes, pass::Pass, seat::Spare},
             io::Pace,
             keep::Kept,
             worker::Wide,
@@ -82,15 +81,16 @@ impl<'d, P: io::Protocol<'d>, K: conn::Kind<'d, Protocol = P>, N: worker::Nat> C
                 most: rows,
                 files,
                 spare: Spare::new(count, host),
+                goes: Goes::new(rows),
             },
             gates: conn::Gates::new(gate),
             sweep: blocks::Blocks::new(count),
-            quiet: quiet::Quiet::new(count),
             round: pass::Round {
                 pass: Pass::FIRST,
                 turn: 0,
                 leaves: false,
             },
+            ranks: door.ranks(rows),
             door,
         }
     }
@@ -135,6 +135,9 @@ impl<'d, P: io::Protocol<'d>, K: conn::Kind<'d, Protocol = P>, N: worker::Nat> C
         if from.peer.is_none() {
             self.seats.once();
         }
+        if !K::Door::DIAL {
+            self.stock.goes.come(row, now);
+        }
         let at = &mut self.rows[row as usize];
         let protocol = P::open(host, &mut at.hold, from);
         at.open(row, (protocol, pass), &mut self.seats);
@@ -153,11 +156,12 @@ impl<'d, P: io::Protocol<'d>, K: conn::Kind<'d, Protocol = P>, N: worker::Nat> C
         self.seats.parts().0.as_mut()
     }
 
-    pub(crate) const fn shared(now: timer::Tick, bell: &'d wake::Bell) -> io::Pass<'d> {
+    pub(crate) const fn shared(&self, now: timer::Tick, bell: &'d wake::Bell) -> io::Pass<'d> {
         io::Pass {
             now,
             bell,
             bells: life::Row::<K, N>::BELLS,
+            purse: self.ranks,
         }
     }
 
@@ -172,7 +176,7 @@ impl<'d, P: io::Protocol<'d>, K: conn::Kind<'d, Protocol = P>, N: worker::Nat> C
         slots: queue::Slots<'_, 'd, queue::Two>,
     ) {
         use crate::conn::life::Cx;
-        let shared = Self::shared(now, bell);
+        let shared = self.shared(now, bell);
         let cx = Cx {
             shared: &shared,
             due: self.sweep.get(row as usize),
@@ -213,9 +217,7 @@ impl<'d, P: io::Protocol<'d>, K: conn::Kind<'d, Protocol = P>, N: worker::Nat> C
             bell.wake(life::Row::<K, N>::BELLS.at(row)).wake();
         }
         self.sweep.set(row as usize, due);
-        if !Self::EAGER && self.tally().line.count != 0 {
-            self.sweep.soon();
-        }
+        self.soon();
     }
 
     /// turns of rows whose own last answer is out, until they have sent one `SHARE`
@@ -248,23 +250,75 @@ impl<'d, P: io::Protocol<'d>, K: conn::Kind<'d, Protocol = P>, N: worker::Nat> C
 
     /// submits receives after all answers, so what a pass reads arrived before its `now`
     #[inline(never)]
-    fn ask<R: ring::raw::Kernel>(&mut self, ring: &mut queue::Ring<'d, R>) {
+    fn ask<R: ring::raw::Kernel>(&mut self, now: timer::Tick, ring: &mut queue::Ring<'d, R>) {
+        if self.tally().line.wide().is_some() {
+            self.widen(now, ring);
+        }
         let most = Self::SHARE.div_ceil(P::RX as u32);
         let tally = self.tally();
         tally.line.pass();
         let left = most.saturating_sub(tally.used[1]);
-        let mut left = [life::Seats::<'d, K, N>::LIMIT, left as usize];
+        let windows = life::Seats::<'d, K, N>::LIMIT.min(self.ranks.choice().windows(P::RX));
+        let mut left = [windows, left as usize];
         while let Ok(slots) = ring.room()
             && let Some(row) = self.tally().line.next(&mut left)
         {
             let at = &mut self.rows[row as usize];
-            let kept = at
-                .seat()
-                .map_or(0, |seat| life::Seats::<'d, K, N>::kept(&seat.guest.own));
+            let mut kept = 0;
+            if let Some(seat) = at.seat() {
+                let own = &seat.guest.own;
+                kept = life::Seats::<'d, K, N>::held(own, &self.ranks);
+                // a peer that has filled a receive while we said nothing sends a long message
+                if self.round.pass.word().wrapping_sub(at.spoke.word) > 1
+                    && at.is_open()
+                    && life::Seats::<'d, K, N>::can_take(own)
+                {
+                    self.ranks.owner(row, now).flows();
+                }
+            }
             self.seats.ask((row, at.slot), &mut at.wire, kept, slots);
         }
         if !Self::EAGER {
             self.tally().used[1] = most - left[1] as u32;
+        }
+    }
+
+    /// rows with pages of their own ask in `due`: a worker does not lie down over their line
+    pub(crate) fn soon(&mut self) {
+        if !Self::EAGER && self.tally().line.count != 0 {
+            self.sweep.soon();
+        }
+    }
+
+    /// tells the kernel how much it may hold of a row
+    #[cold]
+    fn widen<R: ring::raw::Kernel>(&mut self, now: timer::Tick, ring: &mut queue::Ring<'d, R>) {
+        use dope::queue::One;
+        while let Some(row) = self.tally().line.wide()
+            && let Ok(slots) = ring.room::<One>()
+        {
+            let (at, owner) = (&self.rows[row as usize], self.ranks.owner(row, now));
+            if at.is_quiet() && owner.is_asked() {
+                // `home` takes the answer, however the row goes on
+                use crate::conn::Slow;
+                use dope::queue::Untaken;
+                let _asked = slots.ask::<Untaken, Slow<N>>(at.slot, row);
+                continue;
+            }
+            // it may have ended since
+            match owner.set() {
+                Some(set) if at.is_open() => {
+                    slots.set(at.slot, set);
+                }
+                _ => self.tally().line.known(),
+            }
+        }
+    }
+
+    /// a row that rests gives back what it does not need, if its peer has taken all
+    pub(crate) fn home(&self, row: u32, left: Result<u32, kernel::Error>, now: timer::Tick) {
+        if left == Ok(0) && self.rows[row as usize].is_quiet() {
+            self.ranks.owner(row, now).home();
         }
     }
 
@@ -277,9 +331,10 @@ impl<'d, P: io::Protocol<'d>, K: conn::Kind<'d, Protocol = P>, N: worker::Nat> C
         ring: &mut queue::Ring<'d, R>,
         bell: &'d wake::Bell,
     ) {
+        use crate::conn::life::Late;
         use std::mem::take;
         let is_told = self.seats.is_told();
-        let (bells, shared) = (life::Row::<K, N>::BELLS, Self::shared(now, bell));
+        let (bells, shared) = (life::Row::<K, N>::BELLS, self.shared(now, bell));
         let count = self.rows.len() as u32;
         let start = take(&mut self.round.turn);
         for mut rows in [start..count, 0..start] {
@@ -293,7 +348,7 @@ impl<'d, P: io::Protocol<'d>, K: conn::Kind<'d, Protocol = P>, N: worker::Nat> C
                 {
                     continue;
                 }
-                if self.rung(row, now, host, ring, bell).is_err() {
+                if Late::of(self, now, host, bell).rung(row, ring).is_err() {
                     self.round.turn = row;
                     return;
                 }
@@ -310,11 +365,12 @@ impl<'d, P: io::Protocol<'d>, K: conn::Kind<'d, Protocol = P>, N: worker::Nat> C
         ring: &mut queue::Ring<'d, R>,
         bell: &'d wake::Bell,
     ) {
+        use crate::conn::life::Late;
         if !Self::EAGER && self.tally().line.count != 0 {
             self.after(now, host, ring, bell);
-            self.ask(ring);
+            self.ask(now, ring);
         }
-        let (is_told, shared) = (self.seats.is_told(), Self::shared(now, bell));
+        let (is_told, shared) = (self.seats.is_told(), self.shared(now, bell));
         while let Some(row) = self.sweep.late(now) {
             if is_told
                 && let Ok(slots) = ring.room()
@@ -322,73 +378,11 @@ impl<'d, P: io::Protocol<'d>, K: conn::Kind<'d, Protocol = P>, N: worker::Nat> C
             {
                 continue;
             }
-            if self.overdue(row, now, host, ring, bell).is_err() {
+            if Late::of(self, now, host, bell).due(row, ring).is_err() {
                 break;
             }
         }
-        if !Self::EAGER && self.tally().line.count != 0 {
-            self.sweep.soon();
-        }
-    }
-
-    /// the slow path of a bell; fails without room
-    #[inline(never)]
-    fn rung<R: ring::raw::Kernel>(
-        &mut self,
-        row: u32,
-        now: timer::Tick,
-        host: &mut P::Host,
-        ring: &mut queue::Ring<'d, R>,
-        bell: &'d wake::Bell,
-    ) -> Result<(), outcome::Dry> {
-        let (own, bells) = (&self.rows[row as usize], life::Row::<K, N>::BELLS);
-        if !own.is_open() {
-            bell.clear(bells, row);
-        } else if !self.round.pass.is_heard(own.spoke) {
-            bell.again(bells, row);
-        } else if self.seats.ready(ring).is_ok()
-            && let Ok(slots) = ring.room()
-        {
-            let event = if self.round.leaves && self.rows[row as usize].is_quiet() {
-                life::Event::Tell
-            } else {
-                life::Event::Wake
-            };
-            self.step(row, event, now, host, bell, slots);
-        } else {
-            bell.again(bells, row);
-            return Err(outcome::Dry);
-        }
-        Ok(())
-    }
-
-    /// the slow path of a due; fails without room
-    #[inline(never)]
-    fn overdue<R: ring::raw::Kernel>(
-        &mut self,
-        row: usize,
-        now: timer::Tick,
-        host: &mut P::Host,
-        ring: &mut queue::Ring<'d, R>,
-        bell: &'d wake::Bell,
-    ) -> Result<(), outcome::Dry> {
-        self.seats.ready(ring)?;
-        let Ok(slots) = ring.room() else {
-            return Err(outcome::Dry);
-        };
-        self.sweep.take(row);
-        let at = &mut self.rows[row];
-        if K::Door::DIAL && matches!(at.stage, life::Stage::Await) {
-            K::Door::expire(&at.hold, host, now);
-            at.stage = life::Stage::Cut;
-            slots.reset(at.slot);
-        } else if !self.round.pass.is_heard(at.spoke) {
-            use dope::timer::Span;
-            self.sweep.set(row, now.after(Span::ZERO));
-        } else {
-            self.step(row as u32, life::Event::Late, now, host, bell, slots);
-        }
-        Ok(())
+        self.soon();
     }
 }
 
@@ -460,7 +454,7 @@ impl<'d, P: io::Protocol<'d>, K: conn::Kind<'d, Protocol = P>, N: worker::Nat> w
         self.seats.publish();
         let is_empty = if Self::EAGER {
             if self.tally().line.count != 0 {
-                self.ask(ring);
+                self.ask(now, ring);
             }
             Some(ring.is_empty())
         } else {

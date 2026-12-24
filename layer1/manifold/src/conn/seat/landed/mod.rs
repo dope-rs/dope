@@ -11,6 +11,10 @@ pub enum Landed {
     Held,
     End,
     Shut(Result<(), kernel::Error>),
+    /// bytes that the peer has not taken, behind our end
+    Left(Result<u32, kernel::Error>),
+    /// there is no room for what its peer did not take
+    Spare,
     Failed(kernel::Error),
     Lost(kernel::Error),
 }

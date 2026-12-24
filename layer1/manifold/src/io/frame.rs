@@ -5,6 +5,8 @@ use o3::data::bytes;
 /// one frame of a layered protocol, `HEAD` and `TAIL` bytes around what is written to it
 pub struct Frame<'a, O, const HEAD: usize, const TAIL: usize> {
     out: &'a mut O,
+    /// where its body lies
+    lead: u32,
     most: u32,
     end: u32,
     fin: bool,
@@ -15,13 +17,27 @@ impl<'a, O, const HEAD: usize, const TAIL: usize> Frame<'a, O, HEAD, TAIL> {
     where
         O: io::Out<'w, L>,
     {
-        let room = out.space().spare().saturating_sub(HEAD + TAIL);
+        Self::behind(out, most, (HEAD, HEAD))
+    }
+
+    /// one whose head has at most `head` bytes and probably `lead`, for `close`
+    pub fn behind<'w, L>(out: &'a mut O, most: usize, (lead, head): (usize, usize)) -> Self
+    where
+        O: io::Out<'w, L>,
+    {
+        let room = out.space().spare().saturating_sub(head + TAIL);
         Self {
             out,
+            lead: lead.min(head) as u32,
             most: most.min(room) as u32,
             end: 0,
             fin: false,
         }
+    }
+
+    /// how much is written to it
+    pub const fn size(&self) -> usize {
+        self.end as usize
     }
 
     /// whether the inner side called `fin`
@@ -43,6 +59,27 @@ impl<'a, O, const HEAD: usize, const TAIL: usize> Frame<'a, O, HEAD, TAIL> {
         let (body, tail) = rest.split_last_chunk_mut()?;
         Some((head, body, tail))
     }
+
+    /// puts this head and tail around it; the body moves if the head is not as long as was foretold
+    pub fn close<'w, L>(self, head: &[u8], tail: &[u8]) -> Result<(), queue::Full>
+    where
+        O: io::Out<'w, L>,
+    {
+        let (lead, size) = (self.lead as usize, self.size());
+        let mut space = self.out.space();
+        let (end, all) = (head.len() + size, head.len() + size + tail.len());
+        if space.spare() < all {
+            return Err(queue::Full);
+        }
+        if head.len() != lead {
+            let free = space.lend().rest();
+            free.copy_within(lead..lead + size, head.len());
+        }
+        let text = space.cut(all)?;
+        text[..head.len()].copy_from_slice(head);
+        text[end..].copy_from_slice(tail);
+        Ok(())
+    }
 }
 
 impl<'f, 'w, L, O, const HEAD: usize, const TAIL: usize> io::Out<'f, L> for Frame<'_, O, HEAD, TAIL>
@@ -52,7 +89,7 @@ where
 {
     fn space(&mut self) -> queue::Space<'_> {
         let space = self.out.space();
-        space.within(HEAD, self.most, &mut self.end)
+        space.within(self.lead as usize, self.most, &mut self.end)
     }
 
     fn near(&mut self, _: usize) -> queue::Space<'_> {

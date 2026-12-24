@@ -11,6 +11,31 @@ impl Entries<'_> {
         self.0.entries.push(entry);
     }
 
+    /// sets an integer option of a socket
+    ///
+    /// # Safety
+    ///
+    /// a place is free
+    pub unsafe fn option(
+        &mut self,
+        [level, name]: [libc::c_int; 2],
+        value: &'static libc::c_int,
+        entry: ring::raw::Entry,
+    ) {
+        use crate::ring::raw::{COMMAND, OPTION};
+        let [level, name] = [level, name].map(|word| u64::from(word.cast_unsigned()));
+        self.0
+            .entries
+            .value((&raw const *value).expose_provenance() as u64);
+        self.0.entries.push(ring::raw::Entry {
+            code: COMMAND,
+            offset: OPTION,
+            address: level | name << u32::BITS,
+            index: size_of_val(value) as u32,
+            ..entry
+        });
+    }
+
     /// # Safety
     ///
     /// a place is free, and the entry's memory is lent until it completes

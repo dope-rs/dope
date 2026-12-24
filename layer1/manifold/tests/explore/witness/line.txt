@@ -1,5 +1,5 @@
 [Lent(2, Come)]
-  accept 3, pick 2:4, go
+  gone 2:8192, accept 3, pick 2:4, go
   sleeps 1000001
   idle away open due 1000001 heard true
   await ended open due never heard true
@@ -7,7 +7,7 @@
   turns 0
   turns 0
 [Lent(3, Come)]
-  poll 1, pick 3:4, go
+  gone 3:8192, poll 1, pick 3:4, go
   sleeps 1000000
   idle away open due 1000000 heard true
   idle away open due 1000001 heard true

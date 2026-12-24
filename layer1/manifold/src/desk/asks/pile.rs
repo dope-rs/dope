@@ -50,8 +50,6 @@ pub(crate) struct Pile<'d> {
     pub(crate) spare: Vec<Bytes<'d>>,
     /// count of full pages
     pub(crate) held: u32,
-    /// bytes allocated since the last report
-    pub(crate) growth: u64,
 }
 
 impl<'d> Pile<'d> {
@@ -61,16 +59,14 @@ impl<'d> Pile<'d> {
             gaps: line::Stack::BLANK,
             spare: Vec::new(),
             held: 0,
-            growth: 0,
         }
     }
 
     /// a free page, or a new one
     pub(crate) fn blank(&mut self, size: usize) -> Bytes<'d> {
-        self.spare.pop().unwrap_or_else(|| {
-            self.growth += size as u64;
-            Bytes::Own(vec![0; size].into_boxed_slice())
-        })
+        self.spare
+            .pop()
+            .unwrap_or_else(|| Bytes::Own(vec![0; size].into_boxed_slice()))
     }
 
     pub(crate) fn put(&mut self, leaf: Leaf<'d>) -> line::Key<Leaf<'d>> {

@@ -7,7 +7,6 @@ mod load;
 mod own;
 mod pick;
 mod rest;
-mod settle;
 mod short;
 mod streams;
 mod time;

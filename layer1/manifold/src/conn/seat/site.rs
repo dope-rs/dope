@@ -24,21 +24,23 @@ impl<'d, P: io::Protocol<'d>> Site<'_, 'd, P> {
     pub(super) fn turn<A: io::Pace, B: tcp::Past>(
         &mut self,
         (message, work): (&mut keep::Message, &mut P::Work),
-        growth: &mut u64,
-        (seen, input): (io::Seen<'_, 'd>, io::Input<'_>),
+        (seen, mut input): (io::Seen<'_, 'd>, io::Input<'_>),
         past: B,
     ) -> Done<'d, P> {
-        use crate::io::{Io, Units, tcp::Tcp};
+        use crate::io::{
+            Io, Units,
+            tcp::{More, Tcp},
+        };
         let mut visit = Io {
             seen,
             units: &mut Units::new(A::UNITS),
-            input,
+            input: input.lend(),
             out: Tcp::new(past),
         };
         let site = (&mut *self.hold, &mut *self.host);
         let said = message.run(work, self.protocol, site, &mut visit);
-        message.far.settle(work, self.host, growth);
+        message.far.settle(work, self.host, &visit.seen);
         let said = said.map_err(io::Cause::Protocol);
-        (said, visit.input.at(), visit.out.load)
+        (said, visit.input.at(), visit.out.more.and_then(More::load))
     }
 }

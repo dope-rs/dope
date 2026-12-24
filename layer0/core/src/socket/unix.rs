@@ -101,9 +101,21 @@ impl Unix {
         }
     }
 
+    /// a connection to whoever listens here; one that would have to wait is refused
+    pub fn dial(&self) -> io::Result<fd::OwnedFd> {
+        use std::os::unix::net::UnixStream;
+        let file = stream().map_err(io::Error::other)?;
+        dope_sys::Nonblock::set(file.as_fd())?;
+        self.0.as_addr().connect(file.as_fd())?;
+        // a ring waits by itself where a file may block
+        let peer = UnixStream::from(file);
+        peer.set_nonblocking(false)?;
+        Ok(peer.into())
+    }
+
     /// whether the path is free or holds a socket nobody listens on
     fn ask(&self) -> Result<(), install::Error> {
-        use dope_sys::{Nonblock, socket::Connect};
+        use dope_sys::socket::Connect;
         use std::os::unix::fs::FileTypeExt as _;
         match self.as_path().symlink_metadata() {
             Ok(info) if !info.file_type().is_socket() => return Err(install::Error::File),
@@ -112,7 +124,8 @@ impl Unix {
         }
         let peer = stream()?;
         // a full backlog would block the connect
-        Nonblock::set(peer.as_fd()).map_err(|cause| install::Error::Bind(cause.into()))?;
+        dope_sys::Nonblock::set(peer.as_fd())
+            .map_err(|cause| install::Error::Bind(cause.into()))?;
         let answer = self.0.as_addr().connect(peer.as_fd());
         match answer.map_err(Connect::from) {
             Err(Connect::Refused(_) | Connect::Missing(_)) => Ok(()),

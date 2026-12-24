@@ -92,7 +92,7 @@ impl<'d, N: worker::Nat> worker::Kinds<'d, N> for Lane<'d> {
 
     fn land<K: ring::raw::Kernel>(
         &mut self,
-        batch: &mut queue::Batch<'_, 'd, queue::Two, K>,
+        batch: &mut queue::Batch<'_, 'd, queue::Three, K>,
         _: timer::Tick,
         host: &mut Desk,
         _: &'d wake::Bell,
@@ -164,7 +164,7 @@ impl<'d, N: worker::Nat> worker::Kinds<'d, N> for Sink {
 
     fn land<K: ring::raw::Kernel>(
         &mut self,
-        batch: &mut queue::Batch<'_, 'd, queue::Two, K>,
+        batch: &mut queue::Batch<'_, 'd, queue::Three, K>,
         _: timer::Tick,
         _: &mut (),
         _: &'d wake::Bell,

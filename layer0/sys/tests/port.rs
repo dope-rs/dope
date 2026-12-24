@@ -175,6 +175,7 @@ fn order() {
     let plain = option::Values {
         unsent: None,
         alive: None,
+        room: None,
     };
     port.socket(PLACE, socket::Domain::Inet4, &plain)
         .expect("socket");

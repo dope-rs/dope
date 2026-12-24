@@ -135,7 +135,7 @@ where
                 Ok(()) if desk.lanes.come(lane).is_ok() => {
                     let lanes::Lanes { crews, crowds, .. } = &desk.lanes;
                     let from = crowds.origin(&crews.rows[crews.key(lane)].peer);
-                    conns.open(lane, (from, ()), now, host, bell, slots);
+                    conns.open(lane, (from, ()), now, host, bell, slots.skip());
                     return Ok(());
                 }
                 Ok(()) => {}

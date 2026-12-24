@@ -10,12 +10,14 @@ const fn two(action: lent::Move) -> search::Event {
 fn borrows(windows: u32, stays: bool, scripts: &[&'static [u8]]) -> search::Game {
     use crate::{
         lent::Case,
-        search::{CALM, expect},
+        search::{CALM, WIDE, expect},
     };
     let expected = scripts.iter().enumerate();
     search::Game::Lent(Case {
         windows,
+        cut: WIDE,
         is_full: false,
+        is_whole: false,
         stays,
         scripts: scripts.to_vec(),
         expected: expected

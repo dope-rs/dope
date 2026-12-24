@@ -50,10 +50,10 @@ impl Far {
         self,
         work: &mut W,
         host: &mut H,
-        growth: &mut u64,
+        seen: &io::Seen<'_, 'd>,
     ) {
         if self.kept {
-            work.settle(host, growth);
+            work.settle(host, seen);
         }
     }
 

@@ -199,6 +199,7 @@ pub(super) enum Fault {
     Native(i32),
     Long,
     Lost,
+    Full,
     Fail,
     Back,
 }
@@ -216,6 +217,7 @@ impl From<desk::Miss> for Fault {
             desk::Miss::Refused(code) => Self::Native(NonZeroI32::from(code).get()),
             desk::Miss::Long => Self::Long,
             desk::Miss::Lost => Self::Lost,
+            desk::Miss::Full => Self::Full,
         }
     }
 }
@@ -558,14 +560,14 @@ impl queue::Start<play::Engine> for Run<'_> {
         mut self,
         ring: &mut queue::Ring<'d, play::Engine>,
         seed: region::Sprout<'d, ()>,
-        ([side, lane, _], bell): &'d mut search::Store,
+        ([side, lane, _], bell, pool): &'d mut search::Store,
         (a, b): &'d mut Self::Bed<'d>,
     ) -> Self::Out
     where
         Self: 'd,
     {
-        use crate::search::{build, salt};
-        use std::{net::SocketAddr, num::NonZeroU32};
+        use crate::search::{WIDE, build, purse, salt};
+        use std::net::SocketAddr;
         let port = ring.files(1).expect("port").at(0);
         let (mut users, dial) = desk::Desk::open(seed.split().0, 2, salt(), ());
         let peers = [1, 2, 3].map(|p| (&SocketAddr::from(([127, 0, 0, 1], p))).into());
@@ -581,7 +583,8 @@ impl queue::Start<play::Engine> for Run<'_> {
             got: Vec::new(),
             upload: None,
         };
-        let door = conn::Listen::new([(port, 1)], rows::Space(None), NonZeroU32::MIN);
+        *pool = purse(WIDE);
+        let door = conn::Listen::new([(port, 1)], rows::Space, pool);
         let kinds = (
             build(self.peer.left.rows(), side, a, ring, door, &mut host),
             build(self.peer.left.lanes(), lane, b, ring, dial, &mut host),

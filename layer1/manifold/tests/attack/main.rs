@@ -1,6 +1,6 @@
 use dope::native;
 use dope_manifold::{conn, io, worker};
-use dope_sys::{ring, socket::option};
+use dope_sys::ring;
 use std::{convert, marker, ops, os::unix, thread};
 
 const ROWS: u32 = 6;
@@ -68,6 +68,12 @@ impl<'d, const DUPLEX: bool> io::Protocol<'d> for Shop<DUPLEX> {
             owed: None,
             skip: 0,
         }
+    }
+
+    /// nobody is sent away in the middle of what he asks for
+    fn end(self, _: &mut Shelf, cause: io::Cause<Self::Error>) {
+        let is_ours = matches!(cause, io::Cause::Late | io::Cause::Spare | io::Cause::Full);
+        assert!(!is_ours, "{cause:?} owed {}", self.owed.is_some());
     }
 
     /// a due continues the answer that waits for it
@@ -209,7 +215,7 @@ fn serve<K, E, const DUPLEX: bool>(
         use std::os::fd::AsFd as _;
         let slot = site.ring.files(1).expect("port").at(0);
         site.ring.install(slot, port.as_fd()).expect("install");
-        let door = conn::Listen::new([(slot, 4)], (), NonZeroU32::MIN);
+        let door = conn::Listen::new([(slot, 4)], (), site.purse);
         let mut host = Shelf;
         let kinds = site.store.0.mount(site.bed, site.ring, door, &mut host);
         let mut work = Worker {
@@ -250,7 +256,7 @@ fn hear(peer: &mut std::net::TcpStream, room: &mut [u8], who: impl Fn() -> Strin
 const COUNT: usize = 60;
 
 /// pipelines all questions and reads slowly; the answers must match byte by byte
-fn guest(at: std::net::SocketAddr, seed: u64) {
+fn guest(at: std::net::SocketAddr, seed: u64, crumb: usize) {
     use dope_test::Dice;
     use std::{io::Write as _, time::Duration};
     let mut dice = Dice(seed | 1);
@@ -295,7 +301,7 @@ fn guest(at: std::net::SocketAddr, seed: u64) {
         }
         let pause = dice.is_hit(50);
         scope.spawn(move || {
-            for part in words.chunks(if pause { 97 } else { 4096 }) {
+            for part in words.chunks(if pause { crumb } else { 4096 }) {
                 if speaks.write_all(part).is_err() {
                     return;
                 }
@@ -335,7 +341,8 @@ fn guest(at: std::net::SocketAddr, seed: u64) {
         }
         match way {
             Way::Break => {
-                option::Kind::reset(&hears).expect("a break");
+                use dope_sys::socket::option::Kind;
+                Kind::reset(&hears).expect("a break");
                 hears.shutdown(Shutdown::Both).expect("broken off");
             }
             _ => assert_eq!(
@@ -349,15 +356,13 @@ fn guest(at: std::net::SocketAddr, seed: u64) {
     });
 }
 
-fn attack<K, E, const DUPLEX: bool>(depth: [ring::Depth; 2], seed: u64)
+fn attack<K, E, const DUPLEX: bool>(depth: [ring::Depth; 2], seed: u64, crumb: usize)
 where
     K: for<'d> conn::Kind<'d, Protocol = Shop<DUPLEX>, Door = conn::Listen<'d, (), 1>>,
     E: ring::raw::Kernel,
 {
-    use libc::{SO_SNDBUF, SOL_SOCKET};
-    use std::os::fd::AsFd as _;
-    let port = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("a port");
-    option::Kind::set(port.as_fd(), SOL_SOCKET, SO_SNDBUF, &[4096]).expect("a small buffer");
+    use dope_test::Server;
+    let port = Server::door();
     let at = port.local_addr().expect("address");
     let (watch, stop) = unix::net::UnixStream::pair().expect("a pair");
     thread::scope(move |scope| {
@@ -365,7 +370,7 @@ where
         let worker = scope.spawn(move || serve::<K, E, DUPLEX>(port, stop, depth));
         thread::scope(|scope| {
             for id in 0..2 * u64::from(ROWS) {
-                scope.spawn(move || guest(at, seed ^ (id << 32 | 0x5bd1)));
+                scope.spawn(move || guest(at, seed ^ (id << 32 | 0x5bd1), crumb));
             }
         });
         drop(watch);
@@ -376,10 +381,11 @@ where
 fn both<E: ring::raw::Kernel, const DUPLEX: bool>(depth: [ring::Depth; 2]) {
     use dope_manifold::conn::{Own, Pick};
     const ALL: u32 = u32::MAX;
-    attack::<Rows<Pick<ROWS, 2>, DUPLEX, ALL>, E, DUPLEX>(depth, 0x11);
-    attack::<Rows<Pick<ROWS, 8>, DUPLEX, ALL>, E, DUPLEX>(depth, 0x22);
-    attack::<Rows<Own<ROWS>, DUPLEX, ALL>, E, DUPLEX>(depth, 0x33);
-    attack::<Rows<Own<ROWS>, DUPLEX, 2>, E, DUPLEX>(depth, 0x44);
+    attack::<Rows<Pick<ROWS, 2>, DUPLEX, ALL>, E, DUPLEX>(depth, 0x11, 97);
+    attack::<Rows<Pick<ROWS, 8>, DUPLEX, ALL>, E, DUPLEX>(depth, 0x22, 97);
+    // an own page reads nothing while its answer waits, so crumbs would fill the kernel
+    attack::<Rows<Own<ROWS>, DUPLEX, ALL>, E, DUPLEX>(depth, 0x33, 4096);
+    attack::<Rows<Own<ROWS>, DUPLEX, 2>, E, DUPLEX>(depth, 0x44, 4096);
 }
 
 const WIDE: [ring::Depth; 2] = [ring::Depth::fixed::<256>(), ring::Depth::fixed::<512>()];

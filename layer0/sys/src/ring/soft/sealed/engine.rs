@@ -271,6 +271,8 @@ impl<P: soft::Posix> Engine<P> {
                 ready(own, events)?;
                 1
             }
+            // buffers stay as the system has them
+            Flow::Option(..) | Flow::Untaken => 0,
             Flow::Shut(how) => {
                 use crate::socket::How;
                 let done = how.shutdown(own);

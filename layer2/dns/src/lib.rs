@@ -93,7 +93,7 @@ impl From<desk::Miss> for Fault {
     fn from(miss: desk::Miss) -> Self {
         match miss {
             desk::Miss::Refused(code) => Self::Native(code),
-            desk::Miss::Long | desk::Miss::Lost => Self::Closed,
+            desk::Miss::Long | desk::Miss::Lost | desk::Miss::Full => Self::Closed,
         }
     }
 }

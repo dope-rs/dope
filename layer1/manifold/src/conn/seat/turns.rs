@@ -26,6 +26,14 @@ pub trait Turns<'d, P: io::Protocol<'d>>: seat::Wires<'d, P> {
     fn kept(_: &Self::Own) -> usize {
         0
     }
+    /// as many of them as stand in the way of the next receive
+    fn held(_: &Self::Own, _: &conn::Ranks<'d>) -> usize {
+        0
+    }
+    /// whether the message takes its input as it comes
+    fn can_take(_: &Self::Own) -> bool {
+        false
+    }
     /// notes the step that the row takes when its turn in the line comes; `Break`: it stands there already
     fn owe(place: &mut seat::Place<'_, 'd, P, Self>, step: io::Step) -> ops::ControlFlow<()>;
     /// takes that step; `None`: a turn came before

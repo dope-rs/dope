@@ -14,8 +14,10 @@ impl Trace {
         use crate::play::What;
         use dope_sys::ring::raw::FIRST;
         let (entry, slot) = (flight.entry(), flight.slot);
+        let bound = flight.bound().ok();
         let word = match flight.what {
             What::Pick if entry.is_many() => "stand".into(),
+            What::Set => format!("{:?}", bound.expect("a bound").0).to_lowercase(),
             what => format!("{what:?}").to_lowercase(),
         };
         self.ways.insert(format!(
@@ -35,6 +37,7 @@ impl Trace {
             }
             What::Pick | What::Recv => format!(":{}", entry.left()),
             What::Send | What::Now => format!(":{}", flight.read(usize::MAX).expect("bytes").len()),
+            What::Set => format!(":{}", bound.expect("a bound").1),
             _ => String::new(),
         };
         if let Some((other, slots, same)) = self.asks.last_mut()

@@ -10,6 +10,7 @@ pub(super) const AGAIN: u8 = b'?';
 pub(super) const LOSE: u8 = b'~';
 pub(super) const HELLO: u8 = b'h';
 pub(super) const LATE: u8 = b'l';
+pub(super) const LAST: u8 = b'e';
 pub(super) const QUIT: u8 = b'q';
 pub(super) const WANT: u8 = b'w';
 pub(super) const BYE: u8 = b'b';
@@ -53,6 +54,11 @@ pub(super) fn hello() -> Vec<u8> {
 /// the lane is slow from here on
 pub(super) fn late() -> Vec<u8> {
     frame(LATE, 0, 0, b"")
+}
+
+/// the lane takes no more questions
+pub(super) fn last() -> Vec<u8> {
+    frame(LAST, 0, 0, b"")
 }
 
 /// the lane asks to close

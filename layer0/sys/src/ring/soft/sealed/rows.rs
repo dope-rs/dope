@@ -78,8 +78,9 @@ impl Iterator for Rows {
     fn next(&mut self) -> Option<soft::Taken> {
         use crate::ring::soft::sealed::taken::Taken;
         self.entries.look();
+        let value = self.entries.value();
         let entry = self.entries.next()?;
         self.entries.publish();
-        Some(Taken(entry))
+        Some(Taken::new(entry, value))
     }
 }

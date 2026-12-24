@@ -1,5 +1,5 @@
 use crate::{io, keep};
-use dope::{timer, wake};
+use dope::timer;
 
 /// a stream after its first turn; dropped by `over`, stored by `stay`
 #[must_use]
@@ -16,9 +16,13 @@ where
         self.far.work(&mut self.place.slot.0.keep)
     }
 
-    pub fn bell(&self, wake: wake::Wake<'d>) -> wake::Wake<'d> {
+    /// what its connection is told, with the bell of this stream
+    pub fn seen<'w>(&self, seen: &io::Seen<'w, 'd>) -> io::Seen<'w, 'd> {
         let keep::Vacant { seat, streams, .. } = &self.place;
-        wake.part(seat.part(streams.base))
+        io::Seen {
+            part: seen.part + seat.part(streams.book.base),
+            ..*seen
+        }
     }
 
     /// ends the stream and returns its place
@@ -29,7 +33,7 @@ where
 
     /// stores the stream
     pub fn stay(self, own: X) -> keep::Stream<'a, 'd, P, X> {
-        use crate::keep::streams::slot::Guest;
+        use crate::keep::{Opens, streams::slot::Guest};
         let message = self.far.into();
         let guest = Guest { message, own };
         let keep::Vacant {
@@ -37,7 +41,8 @@ where
             slot,
             streams,
         } = self.place;
-        streams.opens().put(seat, slot, guest)
+        let Opens { slots, book } = streams.opens();
+        book.put(slots, seat, (slot, guest))
     }
 
     /// stores the stream with the answer of its first turn

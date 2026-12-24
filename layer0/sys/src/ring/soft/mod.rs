@@ -60,12 +60,16 @@ pub enum Flow<'a> {
     Connect(socket::Addr<'a>),
     Listen,
     Mail(&'a msg::Message),
+    /// an option of the socket: level and name, and its value
+    Option([libc::c_int; 2], libc::c_int),
     Pick(u32),
     Poll(libc::c_short),
     Recv(&'a mut [u8]),
     Reset,
     Send(&'a [u8]),
     Shut(socket::How),
+    /// how much the peer has not taken
+    Untaken,
     Write(&'a [u8]),
 }
 

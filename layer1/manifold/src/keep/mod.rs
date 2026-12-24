@@ -73,18 +73,26 @@ impl<H, T: Default> Kept<'_, H> for Plain<T> {
     }
 }
 
-/// works for reuse, and how many streams may open beyond the first of each connection
+/// works for reuse
 pub struct Stock<S> {
     free: Vec<S>,
-    more: u32,
 }
 
 impl<S> Stock<S> {
-    pub fn new(more: u32) -> Self {
+    /// keeps at most `most` works, which whoever makes it has paid for
+    pub fn new(most: usize) -> Self {
         Self {
-            free: Vec::new(),
-            more,
+            free: Vec::with_capacity(most),
         }
+    }
+
+    /// keeps a work, or returns it
+    fn give(&mut self, own: S) -> Option<S> {
+        if self.free.len() == self.free.capacity() {
+            return Some(own);
+        }
+        self.free.push(own);
+        None
     }
 }
 

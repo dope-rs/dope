@@ -82,7 +82,15 @@ impl<'d, K: ring::raw::Kernel> Test<'_, 'd, K> {
     }
 
     pub(crate) fn settle(&mut self, wait: &mut impl keep::Keep<'d, common::Host<'d>>) {
-        wait.settle(&mut self.host, &mut 0);
+        use dope::wake::At;
+        use dope_manifold::{conn::Ranks, io::Pass};
+        let pass = Pass {
+            now: common::NOW,
+            bell: self.bell,
+            bells: At::FIRST.rows(0),
+            purse: Ranks::NONE,
+        };
+        wait.settle(&mut self.host, &(&pass).into());
     }
 
     pub(crate) fn quit(&mut self, wait: &mut impl keep::Keep<'d, common::Host<'d>>) {

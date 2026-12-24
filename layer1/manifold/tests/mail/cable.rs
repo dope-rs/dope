@@ -65,7 +65,7 @@ impl<'d> rows::Check<'d> for Parts {
                 let member = work.open(host).expect("peer");
                 for at in 0..2 {
                     let flow = common::Flow::default();
-                    let stream = member.own.1.open(flow, host).expect("stream");
+                    let stream = member.own.1.open(flow, host, seen).expect("stream");
                     if (row, at) == (1, 1) {
                         let _ = stream
                             .live
@@ -139,7 +139,8 @@ impl<'d> post::Courier<'d> for Cable {
                 id,
                 sent: Vec::new(),
             };
-            let stream = streams.open(flow, host).expect("stream");
+            let seen = (&wire.pass).into();
+            let stream = streams.open(flow, host, &seen).expect("stream");
             let mut pipe = play::Wire::new(wire.wake(), 32);
             pipe.land(&[byte]);
             let said = stream

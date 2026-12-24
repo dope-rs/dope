@@ -1,5 +1,5 @@
-use dope::{queue, timer};
-use dope_manifold::{io, keep};
+use dope::{queue, timer, wake};
+use dope_manifold::{conn, io, keep};
 use std::ops;
 
 type Byte = keep::Plain<u8>;
@@ -16,10 +16,15 @@ impl<'d> Host<'d> {
         work.quit(self);
     }
 
-    pub(crate) fn new(more: u32) -> Self {
+    /// the bell of one stream, or of its row
+    pub(crate) fn ring(&mut self, work: &mut impl keep::Keep<'d, Self>, bell: Option<u32>) {
+        work.rung(bell, self);
+    }
+
+    pub(crate) fn new(most: usize) -> Self {
         Self {
-            slots: keep::Stock::new(more),
-            rows: keep::Stock::new(0),
+            slots: keep::Stock::new(most),
+            rows: keep::Stock::new(most),
         }
     }
 }
@@ -33,6 +38,28 @@ impl keep::Lent<Slot> for Host<'_> {
 impl<'d> keep::Lent<Box<Many<'d, 100>>> for Host<'d> {
     fn stock(&mut self) -> &mut keep::Stock<Box<Many<'d, 100>>> {
         &mut self.rows
+    }
+}
+
+/// what gifts of `count` places leave nothing of
+pub(crate) fn purse(count: u64) -> conn::Purse {
+    use dope::{limit::Purse, random::Seed};
+    use dope_test::Stock as _;
+    let cut = Purse {
+        pool: 2 * count * Slot::SIZE as u64,
+        ..().purse()
+    };
+    conn::Purse::new(cut, &Seed::from_bytes([5; 16]))
+}
+
+pub(crate) fn pass<'d>(bell: &'d wake::Bell, purse: conn::Ranks<'d>) -> io::Pass<'d> {
+    use dope::wake::At;
+    use dope_test::Clock;
+    io::Pass {
+        now: Clock::tick(0),
+        bell,
+        bells: At::FIRST.rows(0),
+        purse,
     }
 }
 

@@ -96,6 +96,11 @@ pub trait Courier<'d>: Sized {
         timer::Due::NONE
     }
 
+    /// where its peers stand in the worker's purse; while that is short it gets a turn in each pass
+    fn ranks(&self) -> conn::Ranks<'d> {
+        conn::Ranks::NONE
+    }
+
     fn refused(&mut self, _: &mut Self::Work, _: &mut Self::Host, _: Refused<'_>) {}
 }
 

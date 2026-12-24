@@ -1,4 +1,4 @@
-use crate::io;
+use crate::{conn, io};
 use dope::{timer, wake};
 
 /// what a turn is told; a layer changes what it knows better
@@ -18,6 +18,25 @@ pub struct Seen<'w, 'd> {
 impl<'d> Seen<'_, 'd> {
     pub fn wake(&self) -> wake::Wake<'d> {
         self.pass.wake(self.row).part(self.part)
+    }
+
+    pub(crate) const fn owner(&self) -> conn::Owner<'d> {
+        self.pass.owner(self.row)
+    }
+
+    /// room for `size` bytes that the peer has not paid for; `None` says so at once
+    pub fn lend(&self, size: u32) -> Option<conn::Loan> {
+        self.pass.purse.lend(self.row, size, self.now)
+    }
+
+    /// so many bytes are still to come, as the peer has said
+    #[inline]
+    pub fn tell(&self, left: u64) {
+        use dope::queue::Bound;
+        // the first window holds them, else
+        if left > Bound::FIRST.get().into() {
+            self.owner().tell(left);
+        }
     }
 }
 

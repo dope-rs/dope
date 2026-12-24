@@ -31,6 +31,12 @@ impl From<io::Error> for Error {
     }
 }
 
+impl From<Error> for io::Error {
+    fn from(cause: Error) -> Self {
+        Self::from_raw_os_error(num::NonZeroI32::from(cause).get())
+    }
+}
+
 impl From<Error> for num::NonZeroI32 {
     fn from(cause: Error) -> Self {
         let code = match cause {
@@ -43,7 +49,7 @@ impl From<Error> for num::NonZeroI32 {
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        io::Error::from_raw_os_error(num::NonZeroI32::from(*self).get()).fmt(f)
+        io::Error::from(*self).fmt(f)
     }
 }
 

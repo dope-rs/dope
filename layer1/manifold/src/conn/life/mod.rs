@@ -7,14 +7,16 @@ use crate::{
     keep, worker,
 };
 use dope::{queue, timer, wake};
-use dope_sys::kernel;
-use std::mem;
 
 mod door;
+mod ebb;
+mod late;
 mod open;
 mod spoke;
 
 pub(crate) use door::Door;
+pub(crate) use ebb::Ebb;
+pub(crate) use late::Late;
 pub(crate) use open::{Cx, End, Event, Goal, Open};
 pub(crate) use spoke::Spoke;
 
@@ -27,6 +29,8 @@ pub(crate) type Seats<'d, K, N> = <<K as conn::Kind<'d>>::Intake as sealed::Seal
 pub(crate) type Seat<'d, K, N> = seat::Taken<'d, <K as conn::Kind<'d>>::Protocol, Seats<'d, K, N>>;
 
 type Wire<'d, K, N> = <Seats<'d, K, N> as seat::Seats<'d, <K as conn::Kind<'d>>::Protocol>>::Wire;
+
+type Lane<'d, K, N> = <Seats<'d, K, N> as seat::Seats<'d, <K as conn::Kind<'d>>::Protocol>>::Lane;
 
 /// a row number and its seat
 type Mine<'d, P, S> = (u32, seat::Taken<'d, P, S>);
@@ -82,19 +86,22 @@ pub(crate) enum Phase<T> {
     Bye(T),
 }
 
-/// what an open row waits for
+/// what a row waits for while no move of ours is left
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum Wait {
+    /// for a question
+    Rest,
+    /// for a question or for a due of its own
+    Due,
+    /// for the end of its peer, behind ours
+    End,
+    /// until its peer takes what we have sent
     Send,
     Read,
-    Quiet,
     /// for something other than its peer
     Work,
-}
-
-pub(crate) enum Ebb<T> {
-    Shut(T, Option<queue::Flight<queue::Shut>>),
-    Fall(T, queue::Flight<queue::Shut>),
+    /// the same, and its peer has gone
+    Alone,
 }
 
 impl<'d, K: conn::Kind<'d>, N: worker::Nat> Row<'d, K, N> {
@@ -128,6 +135,25 @@ impl<'d, K: conn::Kind<'d>, N: worker::Nat> Row<'d, K, N> {
         matches!(self.stage, Stage::Open(..))
     }
 
+    /// whether a connection stands on the row, and does not fall already
+    pub(crate) const fn has_seat(&self) -> bool {
+        matches!(
+            self.stage,
+            Stage::Open(_) | Stage::Ebb(Ebb::Shut(..) | Ebb::Tail(..))
+        )
+    }
+
+    /// whether it goes already: behind our end or its last answer, or with a page whose peer has left
+    pub(crate) fn is_going(&self) -> bool {
+        matches!(
+            self.stage,
+            Stage::Open(Talk {
+                phase: Phase::Bye(_),
+                ..
+            })
+        ) || matches!(self.waits(), Some(Wait::End | Wait::Alone))
+    }
+
     pub(crate) const fn is_quiet(&self) -> bool {
         matches!(
             self.stage,
@@ -155,14 +181,34 @@ impl<'d, K: conn::Kind<'d>, N: worker::Nat> Row<'d, K, N> {
                 phase: Phase::Held(seat) | Phase::Live(seat) | Phase::Bye(seat),
                 ..
             })
-            | Stage::Ebb(Ebb::Shut(seat, _) | Ebb::Fall(seat, _)) => Some(seat),
+            | Stage::Ebb(Ebb::Shut(seat, _) | Ebb::Fall(seat, ..) | Ebb::Tail(seat, _)) => {
+                Some(seat)
+            }
             _ => None,
         }
     }
 
+    /// whether the protocol has set the row's due
+    pub(crate) fn has_due(&self) -> bool {
+        if let Stage::Open(Talk { phase, .. }) = &self.stage
+            && matches!(phase, Phase::Rest(false))
+        {
+            return true;
+        }
+        let until = self.seat().map(|seat| seat.guest.until);
+        until.is_some_and(|until| !until.is_none())
+    }
+
     pub(crate) fn waits(&self) -> Option<Wait> {
-        if !self.is_open() {
-            return None;
+        match &self.stage {
+            Stage::Ebb(Ebb::Shut(..)) => return Some(Wait::End),
+            Stage::Ebb(Ebb::Tail(_, tail)) if tail.asked.is_none() => return Some(Wait::Send),
+            Stage::Open(Talk { phase, .. }) => match phase {
+                Phase::Idle | Phase::Rest(true) => return Some(Wait::Rest),
+                Phase::Rest(false) => return Some(Wait::Due),
+                Phase::Held(_) | Phase::Live(_) | Phase::Bye(_) => {}
+            },
+            _ => return None,
         }
         let seat = self.seat()?;
         let own = &seat.guest.own;
@@ -170,8 +216,10 @@ impl<'d, K: conn::Kind<'d>, N: worker::Nat> Row<'d, K, N> {
             Some(Wait::Send)
         } else if !seat.guest.message.read.is_none() || Seats::<'d, K, N>::kept(own) != 0 {
             Some(Wait::Read)
+        } else if Seats::<'d, K, N>::is_lost(own) {
+            Some(Wait::Alone)
         } else {
-            (!Seats::<'d, K, N>::is_lost(own)).then_some(Wait::Work)
+            Some(Wait::Work)
         }
     }
 }
@@ -213,9 +261,18 @@ where
             protocol, phase, ..
         }) = &mut self.stage
         else {
-            return self.ebb(row, event, cx, seats, spare, slots);
+            let (lane, wave) = seats.parts();
+            let falls = ebb::Falls {
+                own: self,
+                row,
+                cx,
+                lane,
+                spare,
+            };
+            return falls.step(event, wave, slots);
         };
-        let (rest, last, mut taken) = match mem::replace(phase, Phase::Idle) {
+        use std::mem::replace;
+        let (rest, last, mut taken) = match replace(phase, Phase::Idle) {
             Phase::Idle => (Some(true), false, spare.begin(cx.host)),
             Phase::Rest(quiet) => (Some(quiet), false, spare.begin(cx.host)),
             Phase::Held(taken) | Phase::Live(taken) => (None, false, taken),
@@ -231,6 +288,7 @@ where
                 wire: &mut self.wire,
                 block: &mut taken,
                 lane: &mut *lane,
+                pass: cx.shared,
             },
             hold: &mut self.hold,
             spoke: &mut self.spoke,
@@ -255,7 +313,8 @@ where
         slots: queue::Slots<'_, 'd, queue::Two>,
     ) -> timer::Due {
         let Stage::Open(Talk { protocol, .. }) = &mut self.stage else {
-            kernel::raw::Native::invalid(format_args!("turned row"))
+            use dope_sys::kernel::raw::Native;
+            Native::invalid(format_args!("turned row"))
         };
         let mut open = Open {
             protocol,
@@ -266,6 +325,7 @@ where
                 wire: &mut self.wire,
                 block: &mut taken,
                 lane: &mut *lane,
+                pass: cx.shared,
             },
             hold: &mut self.hold,
             spoke: &mut self.spoke,
@@ -303,155 +363,20 @@ where
                     Phase::Rest(quiet)
                 }
             }
-            Goal::End(end) => return self.end((row, seat), end, cx, (lane, spare)),
+            Goal::End(end) => {
+                let falls = ebb::Falls {
+                    own: self,
+                    row,
+                    cx,
+                    lane,
+                    spare,
+                };
+                return falls.end(seat, end);
+            }
         };
         if let Stage::Open(Talk { phase, .. }) = &mut self.stage {
             *phase = next;
         }
         due
-    }
-
-    #[inline(never)]
-    fn end(
-        &mut self,
-        (row, mut taken): Mine<'d, P, S>,
-        end: End<'_, 'd, P::Error>,
-        cx: Cx<'_, 'd, K>,
-        (lane, spare): Both<'_, 'd, P, S>,
-    ) -> timer::Due {
-        use crate::io::{Cause, Pace};
-        if !matches!(end, End::Close(_)) {
-            use std::mem::take;
-            take(&mut taken.guest.message)
-                .far
-                .over(&mut taken.keep, cx.host);
-        }
-        let (cause, slots) = match end {
-            End::Over(cause, slots) => (cause, Ok(slots)),
-            End::Close(slots) => (Cause::Done, Err(slots)),
-            End::Reset(cause, slots) => (cause, Ok(slots.reset(self.slot))),
-        };
-        if let Stage::Open(Talk { protocol, pass, .. }) = mem::replace(&mut self.stage, Stage::Free)
-        {
-            cx.door
-                .end(pass, &mut self.hold, cx.host, &cause, cx.shared.now);
-            protocol.end(cx.host, cause);
-        }
-        let slots = match slots {
-            Ok(slots) => slots,
-            Err(slots) => {
-                if let Some(span) = K::Pace::SHUT
-                    && !S::is_ended::<K::Door>(&self.wire)
-                {
-                    let mut place = seat::Place::<P, S> {
-                        row,
-                        slot: self.slot,
-                        fin: &mut self.fin,
-                        wire: &mut self.wire,
-                        block: &mut taken,
-                        lane,
-                    };
-                    let slots = place.arm::<true, K, _>(slots);
-                    if matches!(place.fin, tcp::Fin::Open) {
-                        *place.fin = tcp::Fin::Asked;
-                    }
-                    place.fin.send::<S::Field>(place.slot, row, slots);
-                    let fin = place.fin.take();
-                    self.stage = Stage::Ebb(Ebb::Shut(taken, fin));
-                    return cx.shared.now.after(span);
-                }
-                slots.skip()
-            }
-        };
-        let fin = self.fin.take();
-        self.fall((row, taken), fin, (spare, cx.host), slots)
-    }
-
-    fn fall(
-        &mut self,
-        (row, seat): Mine<'d, P, S>,
-        fin: Option<queue::Flight<queue::Shut>>,
-        (spare, host): (&mut seat::Spare<'d, P, S>, &mut P::Host),
-        slots: queue::Slots<'_, 'd, queue::One>,
-    ) -> timer::Due {
-        S::stop(&mut self.wire);
-        let out = match fin {
-            Some(fin) => fin,
-            None if S::is_away(&self.wire, &seat.guest.own) => {
-                slots.end::<S::Field>(self.slot, row)
-            }
-            None => {
-                slots.close(self.slot);
-                if S::close::<K::Door>(&mut self.wire).is_err() {
-                    self.stage = Stage::Lent;
-                }
-                spare.rise(seat, host);
-                return timer::Due::NONE;
-            }
-        };
-        self.stage = Stage::Ebb(Ebb::Fall(seat, out));
-        timer::Due::NONE
-    }
-
-    #[inline(never)]
-    fn ebb(
-        &mut self,
-        row: u32,
-        event: Event<S::Land<'_>>,
-        cx: Cx<'_, 'd, K>,
-        seats: &mut S,
-        spare: &mut seat::Spare<'d, P, S>,
-        slots: queue::Slots<'_, 'd, queue::Two>,
-    ) -> timer::Due {
-        use crate::conn::seat::Landed;
-        let (mut taken, mut fin, shut) = match mem::replace(&mut self.stage, Stage::Free) {
-            Stage::Ebb(Ebb::Shut(taken, fin)) => (taken, fin, true),
-            Stage::Ebb(Ebb::Fall(taken, fin)) => (taken, Some(fin), false),
-            _ => kernel::raw::Native::invalid(format_args!("inactive row")),
-        };
-        let (lane, wave) = seats.parts();
-        let _ = S::back::<K::Door>(&mut self.wire, lane, &self.hold, cx.host);
-        let mut place = seat::Place::<P, S> {
-            row,
-            slot: self.slot,
-            fin: &mut self.fin,
-            wire: &mut self.wire,
-            block: &mut taken,
-            lane,
-        };
-        let (landed, slots) = match event {
-            Event::Late if shut => {
-                S::lend::<K::Door>(&mut self.wire, &self.hold, cx.host);
-                return self.fall((row, taken), fin, (spare, cx.host), slots.skip());
-            }
-            Event::Land(land) => {
-                let now = cx.shared.now;
-                match S::land::<K>(&mut place, wave, land, true, now, slots) {
-                    Ok((landed, _, slots)) => (landed, slots),
-                    Err(_) => kernel::raw::Native::invalid(format_args!("continued ending")),
-                }
-            }
-            _ => kernel::raw::Native::invalid(format_args!("unexpected ending")),
-        };
-        let drain = match landed {
-            Landed::Shut(_) if fin.take().is_some() => false,
-            Landed::Sent(..) if !shut => false,
-            Landed::Read => shut,
-            Landed::End | Landed::Failed(_) | Landed::Lost(_) => false,
-            _ => kernel::raw::Native::invalid(format_args!("unexpected ending")),
-        };
-        S::lend::<K::Door>(place.wire, &self.hold, cx.host);
-        let slots = if drain {
-            place.arm::<true, K, _>(slots)
-        } else {
-            slots.skip()
-        };
-        let is_away = S::is_away(&self.wire, &taken.guest.own);
-        let left = is_away || S::can_hear::<K::Door>(&self.wire);
-        if shut && (fin.is_some() || left) {
-            self.stage = Stage::Ebb(Ebb::Shut(taken, fin));
-            return cx.due;
-        }
-        self.fall((row, taken), fin, (spare, cx.host), slots)
     }
 }

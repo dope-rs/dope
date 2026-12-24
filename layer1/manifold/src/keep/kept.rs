@@ -1,4 +1,4 @@
-use crate::keep;
+use crate::{io, keep};
 
 pub trait Kept<'d, H>: Sized {
     const BITS: u32 = 0;
@@ -7,8 +7,11 @@ pub trait Kept<'d, H>: Sized {
     fn make(host: &mut H, setup: &mut keep::Setup) -> Self;
     fn number(&mut self, _: &mut keep::Setup) {}
     fn quit(&mut self, host: &mut H);
-    fn settle(&mut self, _: &mut H, _: &mut u64) {}
-    fn rung(&mut self, _: Option<u32>, _: &mut H, _: &mut u64) {}
+    /// the end of a turn: what the work holds beyond its row is owed now
+    fn settle(&mut self, _: &mut H, _: &io::Seen<'_, 'd>) {}
+    fn rung(&mut self, _: Option<u32>, _: &mut H) {}
+    /// after `quit`: gives back what it has from the host
+    fn free(self, _: &mut H) {}
 }
 
 impl<H> Kept<'_, H> for () {
@@ -54,20 +57,25 @@ impl<'d, H, A: keep::Keep<'d, H>, B: keep::Keep<'d, H>> Kept<'d, H> for (A, B) {
     }
 
     #[inline(always)]
-    fn settle(&mut self, host: &mut H, growth: &mut u64) {
-        self.0.settle(host, growth);
-        self.1.settle(host, growth);
+    fn settle(&mut self, host: &mut H, seen: &io::Seen<'_, 'd>) {
+        self.0.settle(host, seen);
+        self.1.settle(host, seen);
     }
 
-    fn rung(&mut self, bit: Option<u32>, host: &mut H, growth: &mut u64) {
+    fn rung(&mut self, bit: Option<u32>, host: &mut H) {
         match bit {
-            Some(n) if n < A::BITS => self.0.rung(bit, host, growth),
-            Some(n) => self.1.rung(Some(n - A::BITS), host, growth),
+            Some(n) if n < A::BITS => self.0.rung(bit, host),
+            Some(n) => self.1.rung(Some(n - A::BITS), host),
             None => {
-                self.0.rung(None, host, growth);
-                self.1.rung(None, host, growth);
+                self.0.rung(None, host);
+                self.1.rung(None, host);
             }
         }
+    }
+
+    fn free(self, host: &mut H) {
+        self.0.free(host);
+        self.1.free(host);
     }
 }
 
@@ -97,19 +105,25 @@ impl<'d, H, A: keep::Keep<'d, H>, const N: usize> Kept<'d, H> for [A; N] {
     }
 
     #[inline(always)]
-    fn settle(&mut self, host: &mut H, growth: &mut u64) {
+    fn settle(&mut self, host: &mut H, seen: &io::Seen<'_, 'd>) {
         for part in self {
-            part.settle(host, growth);
+            part.settle(host, seen);
         }
     }
 
-    fn rung(&mut self, bit: Option<u32>, host: &mut H, growth: &mut u64) {
+    fn rung(&mut self, bit: Option<u32>, host: &mut H) {
         if let Some(n) = bit {
-            self[(n / A::BITS) as usize].rung(Some(n % A::BITS), host, growth);
+            self[(n / A::BITS) as usize].rung(Some(n % A::BITS), host);
         } else {
             for part in self {
-                part.rung(None, host, growth);
+                part.rung(None, host);
             }
+        }
+    }
+
+    fn free(self, host: &mut H) {
+        for part in self {
+            part.free(host);
         }
     }
 }

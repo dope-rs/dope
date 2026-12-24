@@ -91,7 +91,7 @@ impl<const SIZE: usize> Lab<'_, '_, SIZE> {
     }
 }
 
-struct Stock<const SIZE: usize>(conn::Rooms);
+struct Stock<const SIZE: usize>(conn::Rooms, conn::Purse);
 
 impl<const SIZE: usize> dope_test::Stock for Stock<SIZE> {
     type Bed<'d> = conn::Bed<'d, Kind<SIZE>, worker::Zero>;
@@ -109,12 +109,14 @@ fn run<const SIZE: usize>(test: impl FnOnce(&mut Lab<'_, '_, SIZE>)) {
     };
     let net = play::Net::new();
     let rooms = conn::Rooms::new::<Kind<SIZE>>(one).expect("rooms");
-    Stock::<SIZE>(rooms).open::<play::Engine, _>(&plan, |site| {
+    use crate::search::{WIDE, purse};
+    Stock::<SIZE>(rooms, purse(WIDE)).open::<play::Engine, _>(&plan, |site| {
         let port = site.ring.files(1).expect("port").at(0);
         use crate::conn::Listen;
-        let door = Listen::new([(port, 1)], (), one);
+        let Stock(rooms, purse) = site.store;
+        let door = Listen::new([(port, 1)], (), purse);
         let mut host = Lines(Vec::new());
-        let kinds = site.store.0.mount(site.bed, site.ring, door, &mut host);
+        let kinds = rooms.mount(site.bed, site.ring, door, &mut host);
         let work = worker::Worker {
             ring: site.ring,
             bell: site.bell,

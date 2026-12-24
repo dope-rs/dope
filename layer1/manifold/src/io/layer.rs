@@ -65,8 +65,10 @@ pub trait Records: Sized {
     fn close<'w, O, L>(&mut self, wire: &mut io::Io<'w, '_, O>) -> Result<(), io::Step>
     where
         O: io::Out<'w, L>;
+    /// `seen` belongs to `out`, which is asked for more room with it
     fn go<'t, 'w, 's, O, L>(
         &'t mut self,
+        seen: &'t io::Seen<'t, 't>,
         out: &'t mut O,
         page: &'t mut Self::Page,
     ) -> Self::Out<'t, 'w, 's, O, L>

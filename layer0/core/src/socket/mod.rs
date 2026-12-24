@@ -86,6 +86,11 @@ impl Backlog {
         Self(Positive::fixed::<VALUE>())
     }
 
+    /// at most `count`, as far as the kernel counts
+    pub fn of(count: num::NonZeroU32) -> Self {
+        Self(Positive::try_new(count.get()).unwrap_or(Self::MAX.0))
+    }
+
     fn listen(self, fd: fd::BorrowedFd<'_>, options: &option::Set) -> Result<(), install::Error> {
         use dope_sys::socket::addr::Bind;
         options.apply(fd).map_err(install::Error::Option)?;

@@ -9,10 +9,20 @@ pub struct Server {
 }
 
 impl Server {
+    /// a listener as `Listen` wants it: its first promise is no more than the kernel will hold
+    pub fn door() -> net::TcpListener {
+        use dope::socket::{Backlog, Door, option::Set};
+        let door = Door {
+            depth: Backlog::fixed::<128>(),
+            options: &Set::serve(None),
+        };
+        let (file, _) = door.open(([127, 0, 0, 1], 0).into()).expect("a door");
+        net::TcpListener::from(file)
+    }
+
     /// unused addresses; TIME_WAIT keeps their ports from other programs for a minute
     pub fn free<const N: usize>() -> io::Result<[net::SocketAddr; N]> {
-        use std::net::TcpListener;
-        let doors = [(); N].map(|()| TcpListener::bind(("127.0.0.1", 0)));
+        let doors = [(); N].map(|()| net::TcpListener::bind(("127.0.0.1", 0)));
         let mut addrs = [net::SocketAddr::from(([127, 0, 0, 1], 0)); N];
         for (addr, door) in addrs.iter_mut().zip(doors) {
             use std::{net::Shutdown, os::fd::OwnedFd};

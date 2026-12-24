@@ -206,13 +206,28 @@ fn beside() {
     }
 }
 
+fn six(depth: [ring::Depth; 2]) {
+    walk::<play::Enter>(depth, 6);
+    walk::<play::Beside>(depth, 5);
+}
+
+// three programs, for what a worker lies on stays until its process ends: some 7 GB each
 #[test]
-#[ignore = "six moves: --release -- --include-ignored"]
-fn many() {
-    for depth in SMALL {
-        walk::<play::Enter>(depth, 6);
-        walk::<play::Beside>(depth, 5);
-    }
+#[ignore = "six moves: --release -- --exact pick::spill::first --include-ignored"]
+fn first() {
+    six(SMALL[0]);
+}
+
+#[test]
+#[ignore = "six moves: --release -- --exact pick::spill::second --include-ignored"]
+fn second() {
+    six(SMALL[1]);
+}
+
+#[test]
+#[ignore = "six moves: --release -- --exact pick::spill::third --include-ignored"]
+fn third() {
+    six(SMALL[2]);
 }
 
 const NARROW: [ring::Depth; 2] = [ring::Depth::fixed::<8>(), ring::Depth::fixed::<16>()];

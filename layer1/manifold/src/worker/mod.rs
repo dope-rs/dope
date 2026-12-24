@@ -53,9 +53,9 @@ impl<N: Nat, A: Wide> Nat for Plus<N, A> {
     const BELL: wake::At = N::BELL.after(A::BELLS);
 }
 
-pub(crate) type Batch<'q, 'd, K> = queue::Batch<'q, 'd, queue::Two, K>;
+pub(crate) type Batch<'q, 'd, K> = queue::Batch<'q, 'd, queue::Three, K>;
 
-pub(crate) type Other<'q, 'd> = queue::Event<'q, 'd, queue::Two>;
+pub(crate) type Other<'q, 'd> = queue::Event<'q, 'd, queue::Three>;
 
 /// why a kind stopped landing completions
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -145,6 +145,7 @@ impl<K: Wide> Wide for Option<K> {
 impl<'d, N: Nat, A: Kinds<'d, N>> Kinds<'d, N> for Option<A> {
     type Host = A::Host;
 
+    #[inline(always)]
     fn land<K: ring::raw::Kernel>(
         &mut self,
         batch: &mut Batch<'_, 'd, K>,
@@ -252,6 +253,7 @@ where
 {
     type Host = A::Host;
 
+    #[inline(always)]
     fn land<K: ring::raw::Kernel>(
         &mut self,
         batch: &mut Batch<'_, 'd, K>,
@@ -392,7 +394,6 @@ impl<'d, T: Kinds<'d, Zero, Host: Host>, K: ring::raw::Kernel> Worker<'_, 'd, T,
         front: &mut F,
     ) -> Result<ops::ControlFlow<F::Out, timer::Due>, Stopped> {
         use crate::log::Log;
-        use dope::queue::Three;
         const { assert!(Self::BASE.after(F::BELLS).fits()) }
         let Self {
             ring,
@@ -436,7 +437,7 @@ impl<'d, T: Kinds<'d, Zero, Host: Host>, K: ring::raw::Kernel> Worker<'_, 'd, T,
         kinds.call(now, host, ring, bell);
         kinds.admit(now, host, ring, bell);
         let is_told = <T::Host as Host>::Log::flush().is_break();
-        let rest = if is_over || ring.is_full::<Three>() || !bell.is_empty() {
+        let rest = if is_over || ring.is_full::<queue::Three>() || !bell.is_empty() {
             timer::Due::PAST
         } else {
             kinds.rest(now, host).min(front.rest())

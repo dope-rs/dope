@@ -1,5 +1,5 @@
 use dope_sys::kernel;
-use std::{error, fmt, num, path};
+use std::{error, fmt, fs, num, path};
 
 /// how many files this process may have, asked for once at its start
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -62,6 +62,102 @@ impl Table {
     }
 }
 
+/// what one worker may let strangers fill, cut once from the memory that this process has
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Purse {
+    /// connections that have a seat
+    pub seats: u32,
+    /// connections that may stand before all doors together
+    pub line: num::NonZeroU32,
+    /// connections that have ended before their peers took all
+    pub tails: u32,
+    /// receive windows that the kernel is given
+    pub windows: u32,
+    /// bytes to lend beyond all that
+    pub pool: u64,
+    /// workers that share the memory of this process
+    pub workers: num::NonZeroU32,
+}
+
+/// what a kind of connection takes of ours before its peer has sent a byte
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Need {
+    /// one connection at rest
+    pub row: u32,
+    /// one receive window, and what stands for it in the answers of a pass
+    pub window: u32,
+}
+
+impl Purse {
+    /// the program's own part of the memory: one of so many
+    const OWN: u64 = 8;
+    /// the two queues of a worker
+    const RING: u64 = 512 << 10;
+    /// a socket, its file and its requests
+    const SOCKET: u64 = 4 << 10;
+    /// received and not read, sent and not taken: a socket with the buffers of `option::Set::serve`
+    pub const COME: u64 = 20 << 10;
+    pub const GONE: u64 = 24 << 10;
+    /// one more stands before the doors for so many seats
+    const LINE: u64 = 8;
+    /// at least so many, if a 64th of the memory holds them: who finds no place there asks again a second later
+    const LEAST: u64 = 64;
+    const WINDOWS: u64 = 256;
+
+    /// cuts what this process has of memory, or what is left of that if it is less
+    pub fn claim(workers: num::NonZeroU32, wanted: num::NonZeroU32, need: Need) -> Self {
+        let size = Memory::current().into_iter().chain(Memory::left()).min();
+        // a system that does not say what it has
+        let size = size.unwrap_or(1 << 40);
+        Self::cut(size, workers, wanted, need)
+    }
+
+    /// `wanted`: connections of a worker, if there is memory for so many
+    pub const fn cut(
+        size: u64,
+        workers: num::NonZeroU32,
+        wanted: num::NonZeroU32,
+        need: Need,
+    ) -> Self {
+        let own = (size - size / Self::OWN) / workers.get() as u64;
+        let own = own.saturating_sub(Self::RING);
+        // the rooms of a pass come first, half of the rest are seats
+        let windows = match (own / 8 / need.window as u64).checked_ilog2() {
+            Some(bits) if 1 << bits < Self::WINDOWS => 1 << bits,
+            Some(_) => Self::WINDOWS,
+            None => 1,
+        };
+        let own = own.saturating_sub(windows * need.window as u64);
+        let place = Self::SOCKET + Self::COME;
+        let tail = (Self::SOCKET + Self::GONE) / Self::LINE;
+        let seat = place + Self::GONE + need.row as u64 + place / Self::LINE + tail;
+        let seats = own / 2 / seat;
+        let wanted = wanted.get() as u64;
+        let seats = if seats < wanted { seats } else { wanted };
+        let part = seats.div_ceil(Self::LINE);
+        let least = own / 64 / place;
+        let least = if least < Self::LEAST {
+            least
+        } else {
+            Self::LEAST
+        };
+        // what the seats have not paid for
+        let more = least.saturating_sub(part);
+        let line = match num::NonZeroU32::new((part + more) as u32) {
+            Some(line) => line,
+            None => num::NonZeroU32::MIN,
+        };
+        Self {
+            seats: seats as u32,
+            line,
+            tails: part as u32,
+            windows: windows as u32,
+            pool: own - seats * seat - more * place,
+            workers,
+        }
+    }
+}
+
 /// what this machine, or the group that this process is in, has of memory
 pub enum Memory {}
 
@@ -74,9 +170,18 @@ impl Memory {
         Self::probe::<true>("MemAvailable:")
     }
 
+    /// closed connections of this machine that still hold what their peers have not taken
+    pub fn orphans() -> Option<u32> {
+        let info = fs::read_to_string("/proc/net/sockstat").ok()?;
+        let line = info.lines().find_map(|line| line.strip_prefix("TCP:"))?;
+        let mut words = line.split_ascii_whitespace();
+        words.find(|word| *word == "orphan")?;
+        words.next()?.parse().ok()
+    }
+
     fn probe<const LEFT: bool>(key: &str) -> Option<u64> {
-        use std::fs::{read, read_to_string};
-        let total = read_to_string("/proc/meminfo").ok().and_then(|info| {
+        use std::fs::read;
+        let total = fs::read_to_string("/proc/meminfo").ok().and_then(|info| {
             let value = info.lines().find_map(|line| line.strip_prefix(key))?;
             value
                 .strip_suffix("kB")?

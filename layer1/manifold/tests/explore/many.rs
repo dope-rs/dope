@@ -285,7 +285,9 @@ impl<'d, const N: usize> io::Protocol<'d> for Mux<N> {
             let at = id as usize;
             if kind == b'Q' {
                 assert_eq!(
-                    work.open(keep::Plain::default(), host).expect("stock").at,
+                    work.open(keep::Plain::default(), host, &io.seen)
+                        .expect("stock")
+                        .at,
                     at
                 );
                 io.input.take(2);
@@ -500,14 +502,14 @@ impl<const N: usize> queue::Start<play::Engine> for Peer<'_, N> {
         mut self,
         ring: &mut queue::Ring<'d, play::Engine>,
         seed: region::Sprout<'d, ()>,
-        ([mux, single, line], bell): &'d mut search::Store,
+        ([mux, single, line], bell, pool): &'d mut search::Store,
         (a, (b, c)): &'d mut Self::Bed<'d>,
     ) -> Self::Out
     where
         Self: 'd,
     {
-        use crate::search::{build, salt};
-        use std::{net::SocketAddr, num::NonZeroU32};
+        use crate::search::{WIDE, build, purse, salt};
+        use std::net::SocketAddr;
         let (mut data, dial) = desk::Desk::open(seed.split().0, 1, salt(), ());
         let server = SocketAddr::from(([127, 0, 0, 1], 1));
         data.group(0)
@@ -518,14 +520,15 @@ impl<const N: usize> queue::Start<play::Engine> for Peer<'_, N> {
             data,
             stock: keep::Stock::new(2),
         };
+        *pool = purse(WIDE);
+        let pool = &*pool;
         let port = ring.files(1).expect("port").at(0);
-        let share = NonZeroU32::new(2).expect("kinds");
         let first = build(
             1,
             mux,
             a,
             ring,
-            conn::Listen::new([(port, 1)], rows::Space(None), share),
+            conn::Listen::new([(port, 1)], rows::Space, pool),
             &mut host,
         );
         let port = ring.files(1).expect("port").at(0);
@@ -534,7 +537,7 @@ impl<const N: usize> queue::Start<play::Engine> for Peer<'_, N> {
             single,
             b,
             ring,
-            conn::Listen::new([(port, 1)], rows::Space(None), share),
+            conn::Listen::new([(port, 1)], rows::Space, pool),
             &mut host,
         );
         let lane = build(1, line, c, ring, dial, &mut host);
@@ -786,7 +789,8 @@ impl<const N: usize> Peer<'_, N> {
             let seat = side.rows.first().and_then(Row::seat);
             let spare = &side.stock.spare.next.keep;
             let streams = seat.map_or(spare, |seat| &seat.keep);
-            (streams.marks.walk.last, streams.marks.ready).hash(h);
+            let marks = &streams.book.marks;
+            (marks.walk.last, marks.ready).hash(h);
             for (at, gate) in streams.each() {
                 (at, &gate.0).hash(h);
             }

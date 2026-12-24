@@ -1,6 +1,6 @@
 use crate::{server::line, wire::record};
 use dope::timer;
-use dope_manifold::io;
+use dope_manifold::{conn, io};
 
 pub(crate) struct Hello<'d, S: crate::Side<'d>> {
     /// taken on the first error
@@ -8,7 +8,7 @@ pub(crate) struct Hello<'d, S: crate::Side<'d>> {
     pub(crate) conn: S::Conn,
     place: Option<line::Place<'d>>,
     front: Front,
-    input: Vec<u8>,
+    input: conn::Kept,
     output: Vec<u8>,
     pub(crate) due: timer::Due,
     end: Option<Result<(), rustls::Error>>,
@@ -29,7 +29,7 @@ impl<'d, S: crate::Side<'d>> Hello<'d, S> {
                 bytes: [0; 4],
                 got: 0,
             },
-            input: Vec::new(),
+            input: Default::default(),
             output: Vec::new(),
             due: now.after(side.limit()),
             end: None,
@@ -103,14 +103,14 @@ impl<'d, S: crate::Side<'d>> Hello<'d, S> {
                     return Ok(Some(io::Step::Wait));
                 }
             }
-            self.input.extend_from_slice(record.bytes);
             let size = record.bytes.len();
+            let bytes = wire.input.take(size).unwrap_or_default();
+            self.input.push(&wire.seen, &wire.input, bytes);
             if !part {
                 self.front.got = 0;
                 self.step();
                 self.skip();
             }
-            wire.input.take(size);
             if self.conn.protocol_version() == Some(ProtocolVersion::TLSv1_2)
                 || self.conn.negotiated_key_exchange_group().is_some()
             {
@@ -125,24 +125,25 @@ impl<'d, S: crate::Side<'d>> Hello<'d, S> {
     /// drops a record of refused early data, which rustls leaves behind zeroed
     fn skip(&mut self) {
         use crate::wire::record::{DATA, TAG};
-        let Some((&[kind, ..], body)) = self.input.split_first_chunk::<{ record::HEAD }>() else {
+        let front = self.input.as_ref().split_first_chunk();
+        let Some((&[kind, ..], body)): Option<(&[u8; record::HEAD], _)> = front else {
             return;
         };
         let size = body.len().saturating_sub(TAG);
         if kind == DATA && body[..size].iter().all(|&byte| byte == 0) {
-            self.input.clear();
+            self.input = Default::default();
         }
     }
 
     /// rustls has joined a fragmented hello behind the first record header, which gets the full length
     fn join(&mut self) {
-        let Some(&[_, _, _, a, b, _, _, c, d]) = self.input.first_chunk() else {
+        let Some(&[_, _, _, a, b, _, _, c, d]) = self.input.as_ref().first_chunk() else {
             return;
         };
         let size = u16::from_be_bytes([c, d]).saturating_add(4);
         if u16::from_be_bytes([a, b]) < size {
-            self.input.truncate(record::HEAD + usize::from(size));
-            self.input[3..record::HEAD].copy_from_slice(&size.to_be_bytes());
+            self.input.cut(record::HEAD + usize::from(size));
+            self.input.as_mut()[3..record::HEAD].copy_from_slice(&size.to_be_bytes());
         }
     }
 
@@ -150,7 +151,7 @@ impl<'d, S: crate::Side<'d>> Hello<'d, S> {
         loop {
             use crate::Conn as _;
             use rustls::unbuffered::{ConnectionState, UnbufferedStatus};
-            let UnbufferedStatus { discard, state } = self.conn.step(&mut self.input);
+            let UnbufferedStatus { discard, state } = self.conn.step(self.input.as_mut());
             let more = match state {
                 Ok(ConnectionState::EncodeTlsData(mut data)) => {
                     use crate::wire::record::encode;
@@ -175,7 +176,7 @@ impl<'d, S: crate::Side<'d>> Hello<'d, S> {
                         continue;
                     }
                     self.end = Some(Err(error));
-                    self.input.clear();
+                    self.input = Default::default();
                     if self.conn.wants_write() {
                         continue;
                     }
@@ -186,7 +187,7 @@ impl<'d, S: crate::Side<'d>> Hello<'d, S> {
                     return;
                 }
             };
-            self.input.drain(..discard);
+            self.input.leave(discard);
             if !more {
                 return;
             }

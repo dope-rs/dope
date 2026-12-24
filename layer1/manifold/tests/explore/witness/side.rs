@@ -188,7 +188,7 @@ impl queue::Start<play::Engine> for Run<'_> {
         mut self,
         ring: &mut queue::Ring<'d, play::Engine>,
         seed: region::Sprout<'d, ()>,
-        ([side, ..], bell): &'d mut search::Store,
+        ([side, ..], bell, _): &'d mut search::Store,
         bed: &'d mut Self::Bed<'d>,
     ) -> Self::Out
     where

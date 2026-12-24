@@ -19,7 +19,8 @@ pub struct Slots<'q, 'd, C> {
 
 /// the words of requests nobody waits for; they return only on failure
 const OURS: u64 = !ring::raw::LENT;
-const RESET: u64 = OURS - 1;
+/// of those that may fail, on a socket that its peer has ended
+const LOOSE: u64 = OURS - 1;
 
 pub(super) struct Ask<'d, K>(ring::raw::Entry, marker::PhantomData<(&'d mut (), K)>);
 
@@ -35,6 +36,12 @@ impl<'d> Ask<'d, queue::Now> {
         use rows::Kind;
         let entry = whole(Haul::entry(head, slot));
         Self(entry, marker::PhantomData)
+    }
+
+    /// comes back however it ends
+    pub(super) const fn told(mut self) -> Self {
+        self.0.flags &= !ring::raw::SILENT;
+        self
     }
 }
 
@@ -70,7 +77,7 @@ impl<'q, 'd, C: queue::More> Slots<'q, 'd, C> {
         use crate::queue::Connect;
         use libc::AF_UNSPEC;
         const ADDRESS: &[u8; 16] = &[AF_UNSPEC as u8; 16];
-        self.silent(Ask::<Connect>::new(ADDRESS, slot), RESET)
+        self.silent(Ask::<Connect>::new(ADDRESS, slot), LOOSE)
     }
 
     pub fn close(self, slot: queue::Slot<'d>) -> Slots<'q, 'd, C::Less> {
@@ -82,9 +89,22 @@ impl<'q, 'd, C: queue::More> Slots<'q, 'd, C> {
         self.silent(Ask::<()>(entry, marker::PhantomData), OURS)
     }
 
+    /// bounds what the kernel holds of a connection
+    pub fn set(mut self, slot: queue::Slot<'d>, set: queue::Set) -> Slots<'q, 'd, C::Less> {
+        use dope_sys::ring::raw::{COMMAND, TABLE};
+        let entry = ring::raw::Entry {
+            flags: ring::raw::SILENT | TABLE,
+            word: LOOSE,
+            ..slot.entry(COMMAND)
+        };
+        let (option, value) = set.option();
+        // SAFETY: `More` keeps this place free
+        unsafe { self.entries.option(option, value, entry) };
+        self.skip()
+    }
+
     fn silent<K>(self, mut ask: Ask<'d, K>, word: u64) -> Slots<'q, 'd, C::Less> {
-        use dope_sys::ring::raw::SILENT;
-        ask.0.flags |= SILENT;
+        ask.0.flags |= ring::raw::SILENT;
         self.push::<_, false>(ask, word).1
     }
 
@@ -186,7 +206,7 @@ impl<'q, 'd, C> Event<'q, 'd, C> {
     #[cold]
     pub fn stray(self) -> Opened<'q> {
         let (row, _) = self.head.take();
-        if row.word != RESET {
+        if row.word != LOOSE {
             use crate::queue::sealed::rows::stray;
             stray(&row)
         }

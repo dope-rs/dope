@@ -9,7 +9,7 @@ use dope::{queue, timer, wake};
 use dope_sys::ring;
 use std::{mem, num};
 
-/// each row owns a buffer of `RX` and one of `TX`; 1 to 1048575 rows
+/// a buffer of `RX` and one of `TX` for each of 1 to 1048575 rows, which we dial; for accepted ones take `Pick`
 ///
 /// ```compile_fail,E0080
 /// use dope_manifold::conn::{Intake, Own};

@@ -15,6 +15,8 @@ pub(crate) enum Event<L> {
     Spare,
     /// reset by this side, handled as a reset by the peer
     Lost,
+    /// a row at rest says its end, and hears its peer to its own
+    Close,
     Tell,
     Late,
 }
@@ -97,6 +99,10 @@ where
                 return ((Goal::End(end), timer::Due::NONE), self.lend());
             }
             Event::Spare => Err(io::Cause::Spare),
+            Event::Close => {
+                let end = Goal::End(End::Close(slots));
+                return ((end, timer::Due::NONE), self.lend());
+            }
             Event::Lost => {
                 use dope_sys::kernel::Error;
                 Err(io::Cause::Native(Error::ECONNRESET))
@@ -120,12 +126,11 @@ where
             }
             Event::Wake => {
                 use crate::keep::Kept;
-                let growth = &mut self.place.lane.as_mut().growth;
                 let io::Pass { bell, bells, .. } = self.cx.shared;
                 let slot::Lodge { guest, keep } = &mut *self.place.block;
                 for part in bell.heard(*bells, self.place.row) {
                     let work = guest.message.far.work(keep);
-                    work.rung(part, self.cx.host, growth);
+                    work.rung(part, self.cx.host);
                 }
                 Ok(None)
             }
@@ -182,6 +187,14 @@ where
                             return ((self.stays(), self.cx.due), self.lend());
                         }
                         Ok(None)
+                    }
+                    Landed::Spare => {
+                        let end = End::Reset(io::Cause::Spare, slots);
+                        return ((Goal::End(end), timer::Due::NONE), self.lend());
+                    }
+                    Landed::Left(_) => {
+                        use dope_sys::kernel::raw::Native;
+                        Native::invalid(format_args!("asked before the end"))
                     }
                     Landed::Shut(result) => {
                         self.place.fin.land();

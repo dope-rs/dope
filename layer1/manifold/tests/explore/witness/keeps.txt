@@ -1,5 +1,5 @@
 [Lent(2, Come)]
-  poll 1, stand 2:4, go
+  come 2:8192, poll 1, stand 2:4, go
   sleeps 1000001
   idle away open due 1000001 heard true
   turns 0

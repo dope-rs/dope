@@ -196,7 +196,7 @@ fn run(test: impl for<'d> FnOnce(&mut play::Lab<'_, 'd, (Shops<'d>, Lane<'d>)>))
             .aim(&mut shop, &[(&addr).into()], None);
         let mut host = common::Host(shop);
         let slot = site.ring.files(1).expect("port").at(0);
-        let door = Listen::new([(slot, 1)], Gauge::default(), one);
+        let door = Listen::new([(slot, 1)], Gauge::default(), site.purse);
         let shop = site
             .store
             .0

@@ -86,6 +86,7 @@ pub enum Error {
     Table(limit::Refuse),
     Room(kernel::Error),
     Bell(layout::Starved),
+    Seed(kernel::Error),
     Ring(ring::Refuse),
     Files,
     Lease,
@@ -101,6 +102,7 @@ impl fmt::Display for Error {
             Self::Table(cause) => write!(f, "too few file descriptors: {cause}"),
             Self::Room(cause) => write!(f, "no memory for the connections: {cause}"),
             Self::Bell(_) => f.write_str("no memory for a worker"),
+            Self::Seed(cause) => write!(f, "the kernel gives no random bytes: {cause}"),
             Self::Ring(cause) => write!(f, "cannot open an io_uring: {cause}"),
             Self::Files => conn::Miss::Files.fmt(f),
             Self::Lease => conn::Miss::Field.fmt(f),
@@ -143,6 +145,8 @@ pub enum Capacity {
 pub struct Reply<'a> {
     pub(super) input: &'a [u8],
     pub(super) space: &'a mut [u8],
+    /// an answer longer than `space`
+    pub(super) more: &'a mut Vec<u8>,
 }
 
 pub struct Sent<'a>(pub(super) Reply<'a>);
@@ -150,15 +154,20 @@ pub struct Sent<'a>(pub(super) Reply<'a>);
 impl<'a> Reply<'a> {
     /// answers all bytes that have come
     pub fn send(mut self, bytes: &[u8]) -> Result<'a> {
-        let short = outcome::Dearth {
-            need: bytes.len(),
-            spare: self.space.len(),
-        };
-        self.space = self
-            .space
-            .get_mut(..short.need)
-            .ok_or(Capacity::Output(short))?;
-        self.space.copy_from_slice(bytes);
+        use crate::worker::tcp::serve::SIZE;
+        use std::mem::take;
+        let need = bytes.len();
+        if need > SIZE {
+            let spare = SIZE;
+            return Err(Capacity::Output(outcome::Dearth { need, spare }));
+        }
+        match take(&mut self.space).get_mut(..need) {
+            Some(space) => {
+                space.copy_from_slice(bytes);
+                self.space = space;
+            }
+            None => self.more.extend_from_slice(bytes),
+        }
         Ok(Sent(self))
     }
 
@@ -173,6 +182,7 @@ impl<'a> Reply<'a> {
         Ok(Sent(Reply {
             input: &[],
             space: &mut [],
+            ..self
         }))
     }
 }
@@ -204,29 +214,42 @@ impl<P: io::Pace> Listener<P> {
         use dope::{
             limit::Table,
             queue::Ring,
+            random::Seed,
             socket::{Backlog, Door, option::Set},
             wake::Bell,
         };
         use dope_sys::ring::{Depth, Plan};
         use std::num::NonZeroU32;
-        let door = Door {
-            depth: Backlog::fixed::<256>(),
-            options: &Set::serve(P::ALIVE),
-        };
-        let (file, _) = door.open(self.address).map_err(Error::Socket)?;
-        let all = self.peers.checked_sub(1).ok_or(Error::Peers)?;
+        let wanted = NonZeroU32::new(self.peers).ok_or(Error::Peers)?;
+        let need = Rooms::need::<Serve<S, P>>(1 << 10);
+        let purse = limit::Purse::claim(NonZeroU32::MIN, wanted, need);
+        let all = purse.seats.saturating_sub(1);
         let table = Table::claim(2, all).map_err(Error::Table)?;
+        let rows = NonZeroU32::MIN.saturating_add(table.more);
+        if rows < wanted {
+            use crate::log::Log as _;
+            let why = if table.more < all {
+                "no more descriptors"
+            } else {
+                "no more memory"
+            };
+            S::Log::warn(format_args!("{rows} connections, not {wanted}: {why}"));
+        }
         let plan = Plan {
             entries: Depth::fixed::<4096>(),
             returns: Depth::fixed::<{ 1 << 16 }>(),
             files: table.places,
         };
-        let rows = NonZeroU32::MIN
-            .checked_add(table.more)
-            .ok_or(Error::Peers)?;
+        let door = Door {
+            depth: Backlog::of(purse.line),
+            options: &Set::serve(P::ALIVE),
+        };
+        let (file, _) = door.open(self.address).map_err(Error::Socket)?;
+        let seed = Seed::new().map_err(Error::Seed)?;
         let mut store = (
             Rooms::new::<Serve<S, P>>(rows).map_err(Error::Room)?,
             Bell::new().map_err(Error::Bell)?,
+            conn::Purse::new(purse, &seed),
         );
         let start = Start {
             host,

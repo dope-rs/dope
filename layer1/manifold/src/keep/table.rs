@@ -1,7 +1,10 @@
-use crate::keep::{self, lines};
+use crate::{
+    io,
+    keep::{self, lines},
+};
 use dope::timer;
 
-/// up to `ROWS` works, each with its own due and bells
+/// up to `ROWS` works, each with its own due and bells, and owing in a row of its own
 pub struct Table<T, const ROWS: u32> {
     works: Vec<T>,
     lines: lines::Lines,
@@ -82,20 +85,24 @@ impl<'d, H, T: keep::Keep<'d, H>, const ROWS: u32> keep::Kept<'d, H> for Table<T
         }
     }
 
-    fn rung(&mut self, bit: Option<u32>, host: &mut H, growth: &mut u64) {
+    fn rung(&mut self, bit: Option<u32>, host: &mut H) {
         let Some(bit) = bit else { return };
         let width = 1 + T::BITS;
         if let Some(mut member) = self.at(bit / width) {
             let bit = (bit % width).checked_sub(1);
-            member.own.rung(bit, host, growth);
+            member.own.rung(bit, host);
             member.call();
         }
     }
 
-    fn settle(&mut self, host: &mut H, growth: &mut u64) {
+    fn settle(&mut self, host: &mut H, seen: &io::Seen<'_, 'd>) {
         while let Some(row) = self.lines.back() {
             if let Some(own) = self.works.get_mut(row as usize) {
-                own.settle(host, growth);
+                let seen = io::Seen {
+                    row: seen.row + row,
+                    ..*seen
+                };
+                own.settle(host, &seen);
             }
         }
     }
@@ -105,5 +112,11 @@ impl<'d, H, T: keep::Keep<'d, H>, const ROWS: u32> keep::Kept<'d, H> for Table<T
             member.close(host);
         }
         self.lines.rest();
+    }
+
+    fn free(self, host: &mut H) {
+        for work in self.works {
+            work.free(host);
+        }
     }
 }

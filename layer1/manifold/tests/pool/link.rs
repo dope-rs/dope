@@ -95,7 +95,7 @@ impl<U: pools::Bytes> Link<U> {
         row: usize,
         input: &mut io::Input<'_>,
     ) -> Result<Heard, dope_manifold::io::Step> {
-        use crate::far::{AGAIN, BYE, DONE, FAIL, HELLO, LATE, LOSE, PART, QUIT, WANT};
+        use crate::far::{AGAIN, BYE, DONE, FAIL, HELLO, LAST, LATE, LOSE, PART, QUIT, WANT};
         let line = &mut host.lines[row];
         loop {
             let head = match &mut self.head {
@@ -146,6 +146,7 @@ impl<U: pools::Bytes> Link<U> {
                     hold.late(&mut host.desk);
                     self.is_mute = true;
                 }
+                LAST => hold.last(&mut host.desk),
                 QUIT => {
                     let is_free = hold.quit(&mut host.desk).is_ok();
                     line.book.quits.push(is_free);

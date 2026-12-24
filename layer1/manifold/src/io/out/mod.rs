@@ -25,6 +25,10 @@ pub trait Out<'w, L> {
     fn space(&mut self) -> queue::Space<'_>;
     /// a place for at most `most` bytes, directly in the packet if it fits
     fn near(&mut self, most: usize) -> queue::Space<'_>;
+    /// asks for the whole page where the free bytes of its first piece are too few; `Full`: there are no more
+    fn widen(&mut self, _: &io::Seen<'_, '_>) -> Result<(), queue::Full> {
+        Err(queue::Full)
+    }
     /// what does not go stays in `text`
     fn send(&mut self, text: io::Text<'_, 'w, L>) -> Result<(), io::Step>;
     /// `HEAD` bytes, and behind them as much of `rest` as fits, at most `most`

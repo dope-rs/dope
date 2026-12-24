@@ -1,5 +1,5 @@
 use crate::{
-    conn::{life, seat},
+    conn::{goes, life, seat},
     io, keep,
 };
 use dope::queue;
@@ -54,6 +54,8 @@ pub trait Seats<'d, P: io::Protocol<'d>>: Sized {
 pub(crate) struct Spare<'d, P: io::Protocol<'d>, S: seat::Seats<'d, P>> {
     pub(crate) next: seat::Bare<'d, P, S>,
     pub(crate) free: Vec<seat::Bare<'d, P, S>>,
+    /// rows that end as soon as what is under way has come back
+    pub(crate) leaves: u32,
 }
 
 impl<'d, P: io::Protocol<'d>, S: seat::Seats<'d, P>> Spare<'d, P, S> {
@@ -61,6 +63,7 @@ impl<'d, P: io::Protocol<'d>, S: seat::Seats<'d, P>> Spare<'d, P, S> {
         Self {
             next: Self::make(host),
             free: Vec::with_capacity(rows),
+            leaves: 0,
         }
     }
 
@@ -111,10 +114,5 @@ pub(crate) struct Stock<'d, P: io::Protocol<'d>, S: seat::Seats<'d, P>> {
     pub(crate) most: u32,
     pub(crate) files: queue::Files<'d>,
     pub(crate) spare: seat::Spare<'d, P, S>,
-}
-
-impl<'d, P: io::Protocol<'d>, S: seat::Seats<'d, P>> Stock<'d, P, S> {
-    pub(crate) const fn is_full(&self, rows: usize) -> bool {
-        self.free.is_empty() && rows as u32 == self.most
-    }
+    pub(crate) goes: goes::Goes,
 }

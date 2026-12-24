@@ -238,7 +238,6 @@ fn first<'d, K: conn::Kind<'d, Protocol = Send>>(
     limit: usize,
 ) -> (Vec<u8>, rc::Rc<Log>) {
     t.peer(0).space(Some(limit));
-    t.gauge.said.reads.borrow_mut().reserve(1);
     t.peer(0).come(None);
     t.lab.enter();
     // land only the accept before the first short send can come home
@@ -249,13 +248,15 @@ fn first<'d, K: conn::Kind<'d, Protocol = Send>>(
     let span = Span::begin();
     w.kinds
         .land(&mut w.ring.batch().most(1), now, &mut w.host, w.bell);
-    assert_eq!(span.finish().allocs, 1, "the next seat");
+    let made = span.finish().allocs;
     w.kinds.admit(now, &mut w.host, w.ring, w.bell);
     t.lab.enter();
     let log = t.lab.work.host.0.load.0.clone();
     assert_eq!(log.addr.get(), log.data.as_ptr().addr());
     assert_eq!(log.clones.get(), 1);
     let pick = t.peer(0).is_flying(play::What::Pick);
+    // the next seat; for a long answer the first road of a worker as well
+    assert_eq!(made, 1 + 3 * usize::from(pick));
     let got = read(t.peer(0), limit);
     let head = HEAD.len().min(limit);
     assert_eq!(&got[..head], &HEAD[..head]);

@@ -42,7 +42,7 @@ where
         host: &mut P::Host,
         io: &mut io::Io<'w, 'd, O>,
     ) -> Result<First<'a, 'd, P, X, N>, P::Error> {
-        let (start, part) = (io.input.at(), self.seat.part(self.streams.base));
+        let (start, part) = (io.input.at(), self.seat.part(self.streams.book.base));
         let work = &mut self.slot.0.keep;
         io.seen.part += part;
         let (went, far) = keep::Far::begin(work, inner, (hold, host), io);
@@ -59,8 +59,8 @@ where
 
     /// frees the place
     pub fn leave(self, host: &mut P::Host) {
-        use crate::keep::Lent;
-        self.streams.rise(self.seat, host);
-        host.stock().free.push(self.slot);
+        use crate::keep::streams::back;
+        self.streams.rise(self.seat);
+        back(self.slot, host);
     }
 }

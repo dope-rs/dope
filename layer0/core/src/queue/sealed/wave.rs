@@ -89,9 +89,10 @@ impl rows::Kind for Now {
 
 pub(super) const fn whole(mut entry: ring::raw::Entry) -> ring::raw::Entry {
     use dope_sys::ring::raw::SILENT;
-    use libc::{MSG_DONTWAIT, MSG_WAITALL};
+    use libc::{MSG_DONTWAIT, MSG_EOR, MSG_WAITALL};
     entry.flags |= SILENT;
-    entry.options |= (MSG_DONTWAIT | MSG_WAITALL).cast_unsigned();
+    // without EOR a waiting segment is filled up beyond the bound of the socket
+    entry.options |= (MSG_DONTWAIT | MSG_EOR | MSG_WAITALL).cast_unsigned();
     entry
 }
 
@@ -250,10 +251,11 @@ impl<'d, F: queue::Size, L: AsRef<[u8]>> Wave<'d, F, L> {
         (note, short, receipt.opened)
     }
 
-    pub fn rest(&mut self, short: Short<'_, F, L>) -> (Vec<u8>, Option<bytes::Rest<L>>) {
+    /// what a send left over
+    pub fn rest(&mut self, short: Short<'_, F, L>) -> (&[u8], Option<bytes::Rest<L>>) {
         let (side, at) = self.at(short.place);
         let (count, len) = (short.sent as usize, short.len as usize);
-        let rest = side.bytes[at + HEAD..][..len][count.min(len)..].to_vec();
+        let rest = &side.bytes[at + HEAD..][..len][count.min(len)..];
         let mut load = match short.load.checked_sub(1) {
             Some(index) => side.loads[index as usize].body.take(),
             None => None,
@@ -301,6 +303,16 @@ impl<F: queue::Size, L> Berth<'_, '_, F, L> {
             size: F::SIZE as u32,
             end: &mut self.end,
         }
+    }
+
+    /// the same, no longer than `MOST`
+    #[inline]
+    pub const fn front<const MOST: usize>(&mut self) -> queue::Space<'_> {
+        let mut space = self.space();
+        if MOST < F::SIZE {
+            space.size = MOST as u32;
+        }
+        space
     }
 
     #[inline]
@@ -353,17 +365,50 @@ impl<'d, F: queue::Size, L: AsRef<[u8]>> Hold<'_, 'd, F, L> {
         slots: queue::Slots<'q, 'd, C>,
         slot: queue::Slot<'d>,
     ) -> queue::Slots<'q, 'd, C::Less> {
+        let (ask, word, _) = self.lay::<false>(note, load, 0, slot);
+        slots.push::<Now, false>(ask, word).1
+    }
+
+    /// no more than the first `most` bytes go; a cut one comes back as a short one, whose rest is still to be sent
+    pub fn piece<'q, C: queue::More>(
+        self,
+        note: u32,
+        load: bytes::Rest<L>,
+        most: usize,
+        slots: queue::Slots<'q, 'd, C>,
+        slot: queue::Slot<'d>,
+    ) -> queue::Slots<'q, 'd, C::Less> {
+        let (ask, word, is_cut) = self.lay::<true>(note, load, most, slot);
+        let ask = if is_cut { ask.told() } else { ask };
+        slots.push::<Now, false>(ask, word).1
+    }
+
+    #[inline(always)]
+    fn lay<const CUT: bool>(
+        self,
+        note: u32,
+        load: bytes::Rest<L>,
+        most: usize,
+        slot: queue::Slot<'d>,
+    ) -> (sealed::slots::Ask<'d, Now>, u64, bool) {
         let Self(mut berth) = self;
         let index = berth.wave.side.used;
         let (answer, word) = berth.leave(note, index as u32 + 1);
         let side = &mut berth.wave.side;
         side.used += 1;
         let Load { vector, body } = &mut *side.loads[index];
-        let parts: [*const [u8]; 2] = [answer, body.insert(load).as_ref()];
+        let body = body.insert(load);
+        let mut rest = body.as_ref();
+        let room = most.saturating_sub(answer.len());
+        let is_cut = CUT && room < rest.len();
+        if is_cut {
+            rest = &rest[..room];
+        }
+        let parts: [*const [u8]; 2] = [answer, rest];
         let head = &raw const *vector.fill(parts.into_iter());
         // SAFETY: this side keeps the header, its vectors and the load fixed until the kernel has taken them
         let ask = sealed::slots::Ask::haul(unsafe { &*head }, slot);
-        slots.push::<Now, false>(ask, word).1
+        (ask, word, is_cut)
     }
 }
 

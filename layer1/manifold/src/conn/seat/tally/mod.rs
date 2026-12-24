@@ -8,8 +8,6 @@ const LEAST: u32 = 512;
 
 /// what the turns of all rows add up to
 pub struct Tally {
-    /// bytes taken since memory was last checked
-    pub(crate) growth: u64,
     /// bytes that turns have sent, copied or lent, wrapping
     pub(crate) said: usize,
     /// what rows that only continue took of this pass: bytes sent, and receives
@@ -20,7 +18,6 @@ pub struct Tally {
 impl Tally {
     pub(crate) fn new(rows: usize) -> Self {
         Self {
-            growth: 0,
             said: 0,
             used: [0; 2],
             line: seat::Line::new(rows),

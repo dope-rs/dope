@@ -1,3 +1,4 @@
+use dope::limit;
 use dope_sys::ring;
 use o3::proof;
 
@@ -7,6 +8,19 @@ pub trait Stock: Sized {
     where
         Self: 'd;
 
+    /// what strangers may fill; as good as no bound
+    fn purse(&self) -> limit::Purse {
+        use std::num::NonZeroU32;
+        limit::Purse {
+            seats: u32::MAX,
+            line: NonZeroU32::MAX,
+            tails: u32::MAX,
+            windows: 256,
+            pool: 1 << 40,
+            workers: NonZeroU32::MIN,
+        }
+    }
+
     /// runs `test` on a ring over this storage; `play::Engine` needs its `play::Net` first
     #[track_caller]
     fn open<K: ring::raw::Kernel, T>(
@@ -15,8 +29,10 @@ pub trait Stock: Sized {
         test: impl FnOnce(crate::Site<'_, '_, Self, K>) -> T,
     ) -> T {
         use crate::site::Run;
-        use dope::{queue::Ring, wake::Bell};
-        let mut store = (self, Bell::new().expect("bell"));
+        use dope::{queue::Ring, random::Seed, wake::Bell};
+        use dope_manifold::conn::Purse;
+        let purse = Purse::new(self.purse(), &Seed::from_bytes([7; 16]));
+        let mut store = (self, Bell::new().expect("bell"), purse);
         let run = Run::new(test);
         Ring::<K>::mount(plan, &mut store, run).expect("mount")
     }

@@ -262,7 +262,7 @@ fn open<const N: usize, S: conn::Intake, K: ring::raw::Kernel>(
             .expect("group")
             .aim(&mut pool, &[(&peer).into()], None);
         let mut host = common::Host(pool);
-        let door = conn::Listen::new([(port, 1)], (), one);
+        let door = conn::Listen::new([(port, 1)], (), site.purse);
         let Rooms(front, back, _) = site.store;
         let (a, b) = site.bed;
         let kinds = (
@@ -477,11 +477,12 @@ impl<'d> chore::Chore<'d> for Peers {
 #[test]
 fn real() {
     use dope::native::Engine;
-    let bind = || net::TcpListener::bind(("127.0.0.1", 0)).expect("listen");
-    let server = bind();
+    use dope_test::Server;
+    let any = net::SocketAddr::from(([127, 0, 0, 1], 0));
+    let server = net::TcpListener::bind(any).expect("listen");
     server.set_nonblocking(true).expect("nonblocking");
-    let local = bind();
     let addr = server.local_addr().expect("peer");
+    let local = Server::door();
     open::<BLOCK, conn::Own<1>, Engine>(addr, Some(&local), |mut work| {
         let client = net::TcpStream::connect(local.local_addr().expect("port")).expect("client");
         let peers = Peers {

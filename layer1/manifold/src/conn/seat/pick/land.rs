@@ -23,6 +23,7 @@ pub enum Land<'q, 'd, N, P: io::Protocol<'d>> {
     Short(Result<queue::Short<'q, pick::Fast<N, P>, P::Load>, ring::Transfer>),
     Haul(seat::Landing<'d, conn::Slow<N>, queue::Tag<0>, P::Load>),
     Shut(Result<(), kernel::Error>),
+    Left(Result<u32, kernel::Error>),
 }
 
 impl<'d, N: worker::Nat, P: io::Protocol<'d>> Land<'_, 'd, N, P> {
@@ -34,11 +35,13 @@ impl<'d, N: worker::Nat, P: io::Protocol<'d>> Land<'_, 'd, N, P> {
     ) -> Seen<'q, 'd, N, P> {
         place.wire.armed();
         place.wire.idle(&came);
+        let count = came.count();
         let window = came.window;
         if ending {
             place.lane.basin.give(window);
             return Ok((seat::Landed::Read, None, slots));
         }
+        place.owner().came(count);
         let seen = if place.block.guest.own.wait {
             seat::Landed::Held
         } else {
@@ -82,6 +85,8 @@ impl<'d, N: worker::Nat, P: io::Protocol<'d>> Land<'_, 'd, N, P> {
         ending: bool,
         slots: queue::Slots<'q, 'd, queue::Two>,
     ) -> Seen<'q, 'd, N, P> {
+        use crate::conn::{Owner, seat::Windows};
+        let owner = place.owner();
         let own = &mut place.block.guest.own;
         let step = own.gone.take().unwrap_or(own.step);
         let short = match short {
@@ -89,11 +94,22 @@ impl<'d, N: worker::Nat, P: io::Protocol<'d>> Land<'_, 'd, N, P> {
             Ok(short) => short,
             Err(error) => return Ok((seat::failed(error), None, slots)),
         };
-        let count = short.sent;
-        let left = wave.rest(short);
-        place.lane.tally.growth += u64::from(count) + left.0.len() as u64;
-        let at = (place.row, place.slot);
-        place.lane.trail(own, at, left, step, slots);
+        let (rest, load) = wave.rest(short);
+        let left = load.as_ref().map_or(0, |load| load.as_ref().len());
+        owner.short(rest.len() + left);
+        let text = if rest.is_empty() {
+            conn::Kept::new()
+        } else if let Owner { purse, row, now } = owner
+            && let Some(loan) = purse.lend(row, rest.len() as u32, now)
+        {
+            conn::Kept::made(loan, rest)
+        } else {
+            return Ok((seat::Landed::Spare, None, slots));
+        };
+        let at = (place.slot, owner);
+        place.lane.trail(own, at, (text, load), step, slots);
+        let held = <Windows<'d, P, N, W> as seat::Turns<'d, P>>::held(own, &owner.purse);
+        place.lane.wants(place.wire, owner.row, held);
         Err(seat::Stay::New)
     }
 
@@ -107,15 +123,13 @@ impl<'d, N: worker::Nat, P: io::Protocol<'d>> Land<'_, 'd, N, P> {
         use crate::conn::seat::pick::Tx;
         use dope_sys::kernel::raw::Native;
         use std::mem::replace;
-        let at = (place.row, place.slot);
+        let owner = place.owner();
+        let at = (place.slot, owner);
         let own = &mut place.block.guest.own;
         let Some(left) = &mut own.left else {
             Native::invalid(format_args!("unarmed haul"))
         };
         let mut tx = replace(&mut left.tx, Tx::None);
-        if let Ok(n) = sent {
-            place.lane.tally.growth += u64::from(n);
-        }
         let Some(&mut step) = tx.answer() else {
             Native::invalid(format_args!("unarmed haul"))
         };
@@ -123,8 +137,10 @@ impl<'d, N: worker::Nat, P: io::Protocol<'d>> Land<'_, 'd, N, P> {
             && !ending
         {
             use std::mem::take;
+            owner.taken(count);
             if cargo.land(count).1.is_none() {
                 use dope::queue::Haul;
+                cargo.most = owner.most();
                 let (next, _) = cargo.submit::<Haul, _>(slots, place.slot);
                 let age = match &mut tx {
                     Tx::Bytes(flight, _, n) | Tx::Head(flight, _, n, ..) => {
@@ -144,14 +160,14 @@ impl<'d, N: worker::Nat, P: io::Protocol<'d>> Land<'_, 'd, N, P> {
             }
             place.lane.slow.give(cargo);
             if let Tx::Head(_, _, _, rest) = tx {
-                let rest = (Vec::new(), Some(rest));
+                let rest = (conn::Kept::new(), Some(rest));
                 place.lane.trail(own, at, rest, step, slots);
                 return Err(seat::Stay::Old);
             }
-            let bytes = take(&mut left.behind);
+            let behind = take(&mut left.behind);
             place.lane.clear(own);
-            if !bytes.is_empty() {
-                place.lane.trail(own, at, (bytes, None), step, slots);
+            if !behind.is_empty() {
+                place.lane.trail(own, at, (behind, None), step, slots);
                 return Err(seat::Stay::New);
             }
             return Ok((seat::Landed::sent(step), None, slots));
