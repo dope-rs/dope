@@ -1,0 +1,22 @@
+[package]
+name = "dope-dns"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "DNS resolver that keeps service addresses up to date"
+repository.workspace = true
+license.workspace = true
+authors.workspace = true
+keywords = ["dns", "resolver", "service-discovery", "async"]
+categories = ["network-programming"]
+exclude.workspace = true
+
+[dependencies]
+dope.workspace = true
+dope-manifold.workspace = true
+dope-sys.workspace = true
+o3.workspace = true
+
+[dev-dependencies]
+dope-test.workspace = true
+libc.workspace = true

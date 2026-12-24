@@ -1,0 +1,20 @@
+[package]
+name = "dope-gen"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Macros for fibers"
+repository.workspace = true
+license.workspace = true
+authors.workspace = true
+keywords = ["macros", "async", "fiber"]
+categories = ["development-tools::procedural-macro-helpers", "asynchronous"]
+exclude.workspace = true
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2.workspace = true
+quote.workspace = true
+syn.workspace = true

@@ -1,0 +1,21 @@
+[package]
+name = "dope-manifold"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "TCP servers, connection pools, UDP and file I/O"
+repository.workspace = true
+license.workspace = true
+authors.workspace = true
+keywords = ["networking", "server", "tcp", "udp", "protocol"]
+categories = ["network-programming"]
+exclude.workspace = true
+
+[dependencies]
+dope.workspace = true
+dope-sys.workspace = true
+libc.workspace = true
+o3.workspace = true
+
+[dev-dependencies]
+dope-test = { path = "../../layer2/test" }

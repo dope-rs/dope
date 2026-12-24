@@ -1,0 +1,16 @@
+[package]
+name = "dope-sys"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Typed system calls and io_uring queues"
+repository.workspace = true
+license.workspace = true
+authors.workspace = true
+keywords = ["syscall", "io-uring", "socket", "linux", "macos"]
+categories = ["os::unix-apis"]
+exclude.workspace = true
+
+[dependencies]
+libc.workspace = true
+o3.workspace = true

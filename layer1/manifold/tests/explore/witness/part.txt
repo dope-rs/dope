@@ -1,0 +1,11 @@
+turn [Put(2), Carry(6), Read]
+recv 1:4, send 1:8, go
+sleeps 1000
+live rx here 0 tx flying 2 Read open due 1300000
+Later
+sleeps 999
+live rx here 0 tx flying 2 Read open due 1299999
+Sent(6)
+send 1:2, go
+sleeps 999
+live rx here 0 tx alone 4 Read open due 1300000

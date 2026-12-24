@@ -1,0 +1,38 @@
+[Lent(2, Come)]
+  poll 1, pick 2:4, go
+  sleeps 1000001
+  idle away open due 1000001 heard true
+  turns 0
+  turns 0
+[Lent(2, Bytes(3)), Lent(2, Take(2)), Lent(2, Here(0))]
+  now 2:2, pick 2:3 first, back 1, go
+  sleeps 1000000
+  live away open due 1100000 heard true gone None waits false kept 1 Some(0) behind 0
+  turns 2
+  turns 0
+  sleeps 1000000
+  live away open due 1100000 heard true gone None waits false kept 1 Some(0) behind 0
+  turns 2
+  turns 0
+[Lent(2, Bytes(3))]
+  reset 2, close 2, accept 2, back 1, go
+  sleeps 999999
+  await idle open due never heard true
+  turns 3
+  turns 0
+[Lent(2, Come)]
+  pick 2:4, go
+  sleeps 999998
+  idle away open due 1000001 heard true
+  turns 3
+  turns 0
+[Lent(2, Bytes(2)), Lent(2, Take(2)), Lent(2, Here(0))]
+  now 2:2, pick 2:4 first, back 1, go
+  sleeps 999997
+  idle away open due 1000001 heard true
+  turns 3
+  turns 1
+  sleeps 999997
+  idle away open due 1000001 heard true
+  turns 3
+  turns 1

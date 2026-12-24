@@ -1,0 +1,12 @@
+turn [Put(3), Read]
+recv 1:4, send 1:3, go
+sleeps 1000
+live rx here 0 tx page Read open due 1300000
+Bytes(1, [Take(1), Spend])
+turn [Take(1), Spend]
+recv 1:4, go
+sleeps 0
+live rx here 0 tx page Again(Spent) open due 1300000
+turn []
+sleeps 1000
+live rx here 0 tx page Read open due 1300000

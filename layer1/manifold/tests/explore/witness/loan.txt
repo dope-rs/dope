@@ -1,0 +1,11 @@
+turn [Put(3), Read]
+recv 1:4, send 1:3, go
+sleeps 1000
+live rx here 0 tx page Read open due 1300000
+Bytes(1, [Show, Wait])
+turn [Show, Wait]
+the asker is rung
+sleeps 0
+live rx lent false false tx page Wait open due 1300000
+sleeps 1000
+live rx lent false false tx page Wait open due 1300000

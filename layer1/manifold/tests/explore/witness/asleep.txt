@@ -1,0 +1,44 @@
+[Lent(2, Come)]
+  poll 1, pick 2:4, go
+  sleeps 1000001
+  idle away open due 1000001 heard true
+  turns 0
+  turns 0
+[Lent(2, Bytes(4)), Lent(2, Take(2))]
+  now 2:2, pick 2:4, back 1, go
+  connect 3, go
+  sleeps 1000
+  held away open due 1200001 heard true gone None waits true
+  await rx home 0 tx home 0 open due 1000
+  turns 2
+  turns 0
+  recv 3:4, send 3:1, go
+  sleeps 1000
+  held away open due 1200001 heard true gone None waits true
+  live rx here 0 tx page Rest open due 1300000
+  turns 2
+  turns 0
+  sleeps 1000
+  held away open due 1200001 heard true gone None waits true
+  rest rx here 0 tx home 0 open due 1000001
+  turns 2
+  turns 0
+[Lent(2, Bytes(1))]
+  pick 2:3 first, back 1, go
+  sleeps 999
+  live away open due 1200000 heard true gone None waits true kept 1 Some(0) behind 0
+  rest rx here 0 tx home 0 open due 1000000
+  turns 2
+  turns 0
+[Answer, Lent(2, Take(2))]
+  now 2:2, recv 3:4, go
+  sleeps 998
+  live away open due 1100000 heard true gone None waits false kept 1 Some(1) behind 0
+  rest rx here 0 tx home 0 open due 1000001
+  turns 4
+  turns 0
+  sleeps 998
+  live away open due 1100000 heard true gone None waits false kept 1 Some(1) behind 0
+  rest rx here 0 tx home 0 open due 1000001
+  turns 4
+  turns 0

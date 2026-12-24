@@ -1,0 +1,64 @@
+use crate::kernel;
+use o3::proof::range;
+use std::{cell, marker};
+
+mod timespec;
+
+pub use timespec::Timespec;
+
+/// nanoseconds, as a unit
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum Nanos {}
+
+/// milliseconds, as a unit
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum Millis {}
+
+/// seconds, as a unit
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum Seconds {}
+
+/// unit-branded ticks elapsed since the Unix epoch
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(transparent)]
+pub struct Unix<U>(u64, marker::PhantomData<cell::Cell<U>>);
+
+impl<U> Unix<U> {
+    pub const fn new(ticks: u64) -> Self {
+        Self(ticks, marker::PhantomData)
+    }
+
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+impl Unix<Nanos> {
+    pub const fn to_millis(&self) -> Unix<Millis> {
+        use std::time::Duration;
+        const MILLI: u64 = Duration::from_millis(1).as_nanos() as u64;
+        Unix::new(self.0 / MILLI)
+    }
+
+    pub const fn to_secs(&self) -> Unix<Seconds> {
+        Unix::new(self.0 / Timespec::SECOND)
+    }
+}
+
+/// why the watchdog could not start
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Watchdog {
+    Range { deadline: range::Tenure },
+    Platform { deadline: range::Tenure },
+    Create(kernel::Error),
+    Arm(kernel::Error),
+}
+
+const _: () = {
+    use std::mem::needs_drop;
+    assert!(size_of::<Watchdog>() == 24);
+    assert!(align_of::<Watchdog>() == align_of::<range::Tenure>());
+    assert!(size_of::<Unix<Nanos>>() == size_of::<u64>());
+    assert!(align_of::<Unix<Nanos>>() == align_of::<u64>());
+    assert!(!needs_drop::<Unix<Nanos>>());
+};

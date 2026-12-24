@@ -1,0 +1,9 @@
+turn [Put(3), Read]
+recv 1:4, send 1:3, go
+sleeps 1000
+live rx here 0 tx page Read open due 1300000
+Bytes(1, [Read])
+turn [Read]
+recv 1:3, go
+sleeps 1000
+live rx here 1 tx page Read open due 1300000

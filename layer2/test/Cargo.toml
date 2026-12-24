@@ -1,0 +1,19 @@
+[package]
+name = "dope-test"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Simulated kernel, test servers and clients"
+repository.workspace = true
+license.workspace = true
+authors.workspace = true
+keywords = ["testing", "io-uring", "http", "mock"]
+categories = ["development-tools::testing"]
+exclude.workspace = true
+
+[dependencies]
+dope.workspace = true
+dope-manifold.workspace = true
+dope-sys.workspace = true
+libc.workspace = true
+o3.workspace = true

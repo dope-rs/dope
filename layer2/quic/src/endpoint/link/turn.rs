@@ -1,0 +1,316 @@
+use crate::{
+    app, codec,
+    endpoint::{
+        self, link,
+        link::{fault, lane},
+        net,
+    },
+    stream,
+};
+use dope_manifold::{io, post};
+
+pub(super) enum Left {
+    All,
+    Theirs,
+    None,
+}
+
+pub(super) struct Said {
+    pub(super) block: Option<net::Block>,
+    pub(super) is_spent: bool,
+    left: Left,
+}
+
+/// handles consecutive whole streams; those answered at once never take a slot
+#[inline(never)]
+pub(super) fn wholes<'b, 'd, A: app::App<'d>, I: post::Post<'d>, const N: usize>(
+    seat: &mut link::Seat<'_, 'd, A, I, N>,
+    mut rest: &'b mut [u8],
+) -> Result<(link::Took, &'b mut [u8]), fault::Fault<A::Error>> {
+    use crate::endpoint::link::frames::take;
+    const { assert!(A::MTU as u32 <= A::DATA[0]) }
+    let link::Seat {
+        core,
+        table,
+        streams,
+        window,
+        ..
+    } = seat;
+    let mut vacant = None;
+    if core.own.stuck == 0 {
+        vacant = streams.vacant(core.host);
+    }
+    let Some(mut vacant) = vacant else {
+        use crate::codec::Part;
+        let kind = rest.first().copied().unwrap_or_default();
+        let short = |_short| fault::Fault::Wire(codec::Code::Frame, kind);
+        let (part, rest) = Part::read(rest).map_err(short)?;
+        return Ok((take(seat, part)?, rest));
+    };
+    let (room, now) = (core.room.0, core.io.now());
+    let (top, mut way) = link::lane::Top::split(core, window);
+    let end = loop {
+        use crate::stream::{Come, Go};
+        let Some(&kind @ (9 | 11)) = rest.first() else {
+            break Ok(None);
+        };
+        let whole = codec::Whole::read(rest);
+        let Ok((codec::Whole { id, bytes }, next)) = whole else {
+            vacant.leave(top.host);
+            return Err(fault::Fault::Wire(codec::Code::Frame, kind));
+        };
+        rest = next;
+        let mut first = None;
+        if bytes.len() <= room {
+            first = table.first(id);
+        }
+        let Some(first) = first else {
+            break Ok(Some(codec::Whole { id, bytes }));
+        };
+        let size = bytes.len() as u64;
+        let limits = &mut way.out.net.limits;
+        if let Err(code) = limits.credit.hear(size) {
+            break Err(code);
+        }
+        let mut go = Go::new(limits.go(id.dir()));
+        top.hold.id = id;
+        let came = link::lane::Whole(&mut *bytes);
+        let mut lane = link::lane::Lane::<A, _, _>::new(&mut way, (id, &mut go, came));
+        if top.is_short {
+            lane.spout.narrow();
+        }
+        let (said, turned) = vacant
+            .turn((&mut *top.app, &mut *top.hold), top.host, &mut lane)
+            .map_err(fault::Fault::App)?;
+        let is_ended = matches!(said.step(), io::Step::Close | io::Step::Rest);
+        let is_usual = is_ended && top.hold.say.is_none();
+        let told = if !is_usual {
+            lane.end(said.step(), top.hold.say.take())
+        } else if let link::Took::Short = lane.spout.last() {
+            lane.told((said.step(), true), None)
+        } else {
+            vacant = turned.over(top.host);
+            first.over();
+            if let Err(code) = way.out.net.take(size) {
+                break Err(code);
+            }
+            continue;
+        };
+        let told = match told {
+            Ok(told) if !told.is_ended || go.end() != stream::End::Over => told,
+            told => {
+                vacant = turned.over(top.host);
+                first.over();
+                break told.and(way.out.net.take(size)).and(Ok(None));
+            }
+        };
+        let come = Come::whole(bytes, told.count, A::DATA[0], now);
+        let own = stream::Flow { come, go };
+        let place = turned.goes::<A::Pace, _>(own, (said, now));
+        let at = place.at;
+        first.stay(at);
+        let said = settle(core, place.own, (at, id, 0), told)?;
+        done(seat, at, &said);
+        return Ok((link::Took::Whole, rest));
+    };
+    vacant.leave(top.host);
+    let took = match end? {
+        Some(whole) => take(seat, whole.into())?,
+        None => link::Took::Whole,
+    };
+    Ok((took, rest))
+}
+
+pub(super) fn turn<'d, A: app::App<'d>, I: post::Post<'d>>(
+    core: &mut link::Core<'_, 'd, A, I>,
+    window: &mut [u8],
+    (place, id): (endpoint::Stream<'_, 'd, A>, stream::Id),
+    from: lane::Source<'_>,
+) -> Result<Said, fault::Fault<A::Error>> {
+    use crate::endpoint::link::lane::Piece;
+    let flow = place.own;
+    let held = flow.held();
+    let stream::Flow { come, go } = flow;
+    let (top, mut way) = link::lane::Top::split(core, window);
+    top.hold.id = id;
+    top.hold.window = A::DATA[0];
+    let mut lane = link::lane::Lane::<A, _, _>::new(&mut way, (id, go, Piece { come, from }));
+    if top.is_short {
+        lane.spout.narrow();
+    }
+    let step = match place
+        .live
+        .turn::<A::Pace, _>(top.app, top.hold, top.host, &mut lane)
+    {
+        Ok(said) => said.step(),
+        Err(io::Cause::Protocol(error)) => return Err(fault::Fault::App(error)),
+        Err(cause) => {
+            let code = A::code(cause.as_ref());
+            top.hold.reset(code);
+            top.hold.stop(code);
+            io::Step::Close
+        }
+    };
+    let told = lane.end(step, top.hold.say.take())?;
+    settle(core, flow, (place.at, id, held), told)
+}
+
+fn settle<'d, A: app::App<'d>, I: post::Post<'d>>(
+    core: &mut link::Core<'_, 'd, A, I>,
+    flow: &mut stream::Flow,
+    (at, id, held): (usize, stream::Id, usize),
+    told: lane::Told,
+) -> Result<Said, fault::Fault<A::Error>> {
+    use crate::app::Say;
+    use dope_manifold::io::Why;
+    let bit = 1u128 << at;
+    let own = &mut *core.own;
+    let Say {
+        reset: cut,
+        stop: code,
+    } = told.say.unwrap_or_default();
+    let mut said = Said {
+        block: told.block,
+        is_spent: matches!(told.step, io::Step::Again(Why::Spent)),
+        left: Left::None,
+    };
+    if told.count != 0 {
+        own.net.take(told.count as u64)?;
+    }
+    if cut.is_none() && flow.is_over() {
+        own.stuck &= !bit;
+        core.settle(held, flow.held());
+        return Ok(said);
+    }
+    let waits = matches!(told.step, io::Step::Again(Why::Room)) && !told.is_ended;
+    if waits && told.block.is_none() && core.room.is_short(A::TX) {
+        let all = &mut *core.all;
+        all.store.wait(&mut all.links, own.net.row);
+    }
+    let holds = flow.go.is_behind() || flow.go.end() == stream::End::Last;
+    if (waits || holds) && cut.is_none() {
+        own.stuck |= bit;
+    } else {
+        own.stuck &= !bit;
+    }
+    if let Some(limit) = flow.come.grant(own.hold.window) {
+        use crate::codec::Limit;
+        let limit = Limit::Stream(id, codec::Varint::most(limit));
+        own.net.draft.owe(codec::Frame::Max(limit))?;
+    }
+    core.settle(held, flow.held());
+    if let Some(code) = cut {
+        reset(core, flow, (at, id), code)?;
+    }
+    if told.is_ended || code.is_some() {
+        let code = code.unwrap_or_else(|| A::code(io::Cause::Done));
+        stop(core, flow, id, code)?;
+    }
+    if !flow.is_over() {
+        said.left = if told.is_ended {
+            Left::Theirs
+        } else {
+            Left::All
+        };
+    }
+    Ok(said)
+}
+
+pub(super) fn done<'d, A: app::App<'d>, I: post::Post<'d>, const N: usize>(
+    seat: &mut link::Seat<'_, 'd, A, I, N>,
+    at: usize,
+    said: &Said,
+) {
+    match said.left {
+        Left::None => close(seat, at),
+        Left::Theirs => seat.streams.end(at, seat.core.host),
+        Left::All => {}
+    }
+}
+
+pub(super) fn close<'d, A: app::App<'d>, I: post::Post<'d>, const N: usize>(
+    seat: &mut link::Seat<'_, 'd, A, I, N>,
+    at: usize,
+) {
+    seat.streams.close(at, seat.core.host);
+    seat.table.free(at);
+}
+
+pub(super) fn reset<'d, A: app::App<'d>, I>(
+    core: &mut link::Core<'_, 'd, A, I>,
+    flow: &mut stream::Flow,
+    (at, id): (usize, stream::Id),
+    code: codec::Varint,
+) -> Result<(), codec::Code> {
+    let go = &mut flow.go;
+    if matches!(go.end(), stream::End::Over | stream::End::Cut(_)) {
+        return Ok(());
+    }
+    core.settle(go.held(), 0);
+    core.own.stuck &= !(1 << at);
+    let net = &mut core.own.net;
+    let size = codec::Varint::most(go.cut(net.packets.next));
+    net.packets.gone.push(id);
+    net.draft.owe(codec::Frame::Reset { id, code, size })
+}
+
+pub(super) fn stop<'d, A: app::App<'d>, I>(
+    core: &mut link::Core<'_, 'd, A, I>,
+    flow: &mut stream::Flow,
+    id: stream::Id,
+    code: codec::Varint,
+) -> Result<(), codec::Code> {
+    let come = &mut flow.come;
+    if come.is_over() || come.is_deaf() || come.is_mute() {
+        return Ok(());
+    }
+    let is_whole = come.is_ended(0);
+    core.settle(come.held(), 0);
+    let net = &mut core.own.net;
+    net.take(come.quit())?;
+    if !is_whole {
+        net.draft.owe(codec::Frame::Stop { id, code })?;
+    }
+    Ok(())
+}
+
+pub(super) fn again<'d, A: app::App<'d>, I: post::Post<'d>, const N: usize>(
+    seat: &mut link::Seat<'_, 'd, A, I, N>,
+    at: usize,
+) -> Result<Option<net::Block>, fault::Fault<A::Error>> {
+    let core = &mut seat.core;
+    let (Some(place), Some(id)) = (seat.streams.at(at), seat.table.id(at)) else {
+        return Ok(None);
+    };
+    let flow = &mut *place.own;
+    let ended = flow.go.end() == stream::End::Last;
+    if flow.go.is_behind() || ended {
+        let held = flow.held();
+        let kept = flow.go.pull();
+        let mut rest = kept.as_ref();
+        let sent = core.out().stream(&mut flow.go, id, &mut rest, ended);
+        let count = kept.as_ref().len() - rest.len();
+        flow.go.back(kept, count);
+        core.settle(held, flow.held());
+        use crate::endpoint::net::Stop;
+        if let Err(block) = Stop::block(sent)? {
+            return Ok(Some(block));
+        }
+    }
+    core.own.stuck &= !(1 << at);
+    let said = if ended {
+        Said {
+            block: None,
+            is_spent: false,
+            left: if flow.is_over() {
+                Left::None
+            } else {
+                Left::All
+            },
+        }
+    } else {
+        turn(core, seat.window, (place, id), lane::Source::Kept)?
+    };
+    done(seat, at, &said);
+    Ok(said.block)
+}

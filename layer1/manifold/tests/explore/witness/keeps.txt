@@ -1,0 +1,19 @@
+[Lent(2, Come)]
+  poll 1, stand 2:4, go
+  sleeps 1000001
+  idle away open due 1000001 heard true
+  turns 0
+  turns 0
+[Hold]
+[Lent(2, Bytes(2))]
+[Lent(2, Bytes(1)), Lent(2, Take(2))]
+  now 2:2, back 2, go
+  sleeps 0
+  live away open due 1300000 heard true gone Some(Again(Room)) waits false kept 1 Some(0) behind 0
+  after [0] line []
+  turns 1
+  turns 0
+  sleeps 1000000
+  live away open due 1100000 heard true gone None waits false kept 1 Some(0) behind 0
+  turns 2
+  turns 0

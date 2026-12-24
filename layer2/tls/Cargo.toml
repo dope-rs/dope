@@ -1,0 +1,29 @@
+[package]
+name = "dope-tls"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "TLS over rustls with in-place record encryption"
+repository.workspace = true
+license.workspace = true
+authors.workspace = true
+keywords = ["tls", "rustls", "networking", "security"]
+categories = ["cryptography", "network-programming"]
+readme = false
+exclude.workspace = true
+
+[dependencies]
+aws-lc-rs.workspace = true
+aws-lc-sys.workspace = true
+dope.workspace = true
+dope-manifold.workspace = true
+dope-sys.workspace = true
+o3.workspace = true
+rustls.workspace = true
+webpki.workspace = true
+webpki-roots.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+dope-test.workspace = true
+rcgen.workspace = true

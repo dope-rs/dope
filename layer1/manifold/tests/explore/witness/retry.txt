@@ -1,0 +1,15 @@
+turn [Put(2), Carry(6), Read]
+recv 1:4, send 1:8, go
+sleeps 1000
+live rx here 0 tx flying 2 Read open due 1300000
+Bytes(1, [Show, Wait])
+turn [Show, Wait]
+the asker is rung
+sleeps 0
+live rx lent false false tx flying 2 Wait open due 1300000
+sleeps 1000
+live rx lent false false tx flying 2 Wait open due 1300000
+Sent(1)
+send 1:7, go
+sleeps 1000
+live rx lent false false tx flying 1 Wait open due 1300000

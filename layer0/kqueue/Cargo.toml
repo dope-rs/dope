@@ -1,0 +1,26 @@
+[package]
+name = "dope-kqueue"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "kqueue backend for macOS"
+repository.workspace = true
+license.workspace = true
+authors.workspace = true
+keywords = ["kqueue", "macos", "io-uring"]
+categories = ["os::macos-apis"]
+exclude.workspace = true
+
+[package.metadata.xan]
+platform-owner = "../core"
+
+[package.metadata.docs.rs]
+targets = ["aarch64-apple-darwin"]
+
+[lib]
+name = "native"
+
+[dependencies]
+dope-sys.workspace = true
+libc.workspace = true
+o3.workspace = true

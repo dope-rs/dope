@@ -1,0 +1,215 @@
+use crate::peer;
+use dope::wake;
+use dope_manifold::io::{self, Protocol as _};
+use std::io::Write as _;
+
+#[test]
+fn notify() {
+    let bell = wake::Bell::new().expect("bell");
+    let line = dope_tls::Line::new();
+    let (mut host, mut row, mut conn) = crate::open(&bell, &line, &peer::Pair::aes());
+    row.step(&mut host);
+    assert!(!row.plan.seen.ended);
+    conn.send_close_notify();
+    row.wire.input.land(&peer::send(&mut conn));
+    assert_eq!(row.step(&mut host), io::Step::Close);
+    assert!(row.plan.seen.ended);
+}
+
+#[test]
+fn cut() {
+    let bell = wake::Bell::new().expect("bell");
+    let line = dope_tls::Line::new();
+    let (mut host, mut row, _) = crate::open(&bell, &line, &peer::Pair::aes());
+    row.wire.input.ended = true;
+    row.step(&mut host);
+    assert!(!row.plan.seen.ended);
+}
+
+#[test]
+fn closes() {
+    let bell = wake::Bell::new().expect("bell");
+    let line = dope_tls::Line::new();
+    let pair = peer::Pair::aes();
+    for fin in [true, false] {
+        for full in [true, false] {
+            let (mut host, mut row, mut conn) = crate::open(&bell, &line, &pair);
+            row.plan.fin = fin;
+            row.plan.close = !fin;
+            if full {
+                row.wire.output.end = 65536;
+                assert_eq!(row.step(&mut host), io::Step::Again(io::Why::Room));
+                row.wire.output.send(65536);
+            }
+            row.step(&mut host);
+            if fin {
+                assert!(row.wire.output.fin);
+                row.plan.close = true;
+                assert_eq!(row.step(&mut host), io::Step::Close);
+            }
+            let bytes = row.wire.output.send(65536);
+            assert_eq!(peer::sizes(&bytes), [19]);
+            conn.read_tls(&mut &bytes[..]).expect("notify");
+            assert!(conn.process_new_packets().expect("alert").peer_has_closed());
+        }
+    }
+}
+
+#[test]
+fn inbound() {
+    let bell = wake::Bell::new().expect("bell");
+    let line = dope_tls::Line::new();
+    let (mut host, mut row, mut conn) = crate::open(&bell, &line, &peer::Pair::aes());
+    row.plan.fin = true;
+    row.step(&mut host);
+    assert!(row.wire.output.fin);
+    peer::read(&mut conn, &row.wire.output.send(65536));
+    row.plan.size = 6;
+    for n in 0..3 {
+        conn.refresh_traffic_keys().expect("update");
+        conn.writer().write_all(&[n]).expect("data");
+        row.wire.input.land(&peer::send(&mut conn));
+        assert_eq!(row.step(&mut host), io::Step::Read);
+        assert_eq!(row.plan.seen.data.len(), n as usize + 1);
+    }
+}
+
+#[test]
+fn plain() {
+    let bell = wake::Bell::new().expect("bell");
+    let line = dope_tls::Line::new();
+    let pair = peer::Pair::aes();
+    let mut host = pair.host(Some(&line));
+    let mut row = crate::Accept::new(&mut host, bell.wake(0), 65536, crate::Plan::new(0));
+    row.wire.input.land(b"GET / HTTP/1.1");
+    assert_eq!(row.step(&mut host), io::Step::Close);
+    row.tls.end(&mut host, io::Cause::Done);
+    assert!(host.ends.is_empty());
+    assert_eq!(host.broken, ["the peer does not speak TLS here"]);
+}
+
+#[test]
+fn limit() {
+    use dope::timer::{Due, Span};
+    let bell = wake::Bell::new().expect("bell");
+    let mut line = dope_tls::Line::new();
+    assert_eq!(line.limit, Span::ms(10_000));
+    line.limit = Span::ms(3_000);
+    let pair = peer::Pair::aes();
+    let mut host = pair.host(Some(&line));
+    let mut row = crate::Accept::new(&mut host, bell.wake(0), 65536, crate::Plan::new(0));
+    let said = row.run(&mut host).expect("turn");
+    assert_eq!((said.step(), said.due()), (io::Step::Rest, Due::NONE));
+    let mut conn = pair.peer(false);
+    let hello = peer::send(&mut conn);
+    let end = row.wire.now.after(Span::ms(3_000));
+    for part in [&hello[..3], &hello[3..90], &hello[90..]] {
+        row.wire.input.land(part);
+        let said = row.run(&mut host).expect("turn");
+        assert_eq!((said.step(), said.due()), (io::Step::Read, end));
+    }
+    peer::read(&mut conn, &row.wire.output.send(65536));
+    row.wire.input.land(&peer::send(&mut conn));
+    let said = row.run(&mut host).expect("turn");
+    assert_eq!((said.step(), said.due()), (io::Step::Rest, Due::NONE));
+    assert!(row.tls.late(None).is_continue());
+    assert_eq!(row.step(&mut host), io::Step::Close);
+    assert_eq!(peer::sizes(&row.wire.output.send(65536)).last(), Some(&19));
+    row.tls.end(&mut host, io::Cause::Done);
+    assert_eq!(host.ends, [io::Cause::Late]);
+    assert!(host.broken.is_empty());
+}
+
+#[test]
+fn faults() {
+    use crate::Dial;
+    let bell = wake::Bell::new().expect("bell");
+    let mut pair = peer::Pair::aes();
+    pair.client = dope_tls::Client::config(dope_tls::Trust::roots(None).expect("roots"), &[], None)
+        .expect("client");
+    let mut host = pair.host(None);
+    let mut row = Dial::new(&mut host, bell.wake(0), 65536, crate::Plan::new(0));
+    let mut conn = pair.peer(true);
+    row.step(&mut host);
+    peer::read(&mut conn, &row.wire.output.send(65536));
+    row.wire.input.land(&peer::send(&mut conn));
+    assert_eq!(row.step(&mut host), io::Step::Again(io::Why::Room));
+    assert!(row.wire.output.end > 0);
+    let error = row.run(&mut host).err().expect("trusted");
+    row.tls.end(&mut host, io::Cause::Protocol(error));
+    let told = "the certificate is signed by nobody we trust";
+    assert_eq!(host.broken, [told]);
+}
+
+#[test]
+fn distrust() {
+    let bell = wake::Bell::new().expect("bell");
+    let line = dope_tls::Line::new();
+    let mut pair = peer::Pair::aes();
+    pair.client = dope_tls::Client::config(dope_tls::Trust::roots(None).expect("roots"), &[], None)
+        .expect("client");
+    let mut host = pair.host(Some(&line));
+    let mut row = crate::Accept::new(&mut host, bell.wake(0), 65536, crate::Plan::new(0));
+    let mut conn = pair.peer(false);
+    row.wire.input.land(&peer::send(&mut conn));
+    assert_eq!(row.step(&mut host), io::Step::Read);
+    let bytes = row.wire.output.send(65536);
+    conn.read_tls(&mut &bytes[..]).expect("wire");
+    assert!(conn.process_new_packets().is_err());
+    row.wire.input.land(&peer::send(&mut conn));
+    let error = row.run(&mut host).err().expect("refused");
+    row.tls.end(&mut host, io::Cause::Protocol(error));
+    let told = "the peer does not trust who signed our certificate";
+    assert_eq!(host.broken, [told]);
+    for cause in [io::Cause::Late, io::Cause::Peer] {
+        host.broken.clear();
+        let mut row = crate::Accept::new(&mut host, bell.wake(0), 65536, crate::Plan::new(0));
+        row.wire
+            .input
+            .land(&peer::send(&mut pair.peer(false))[..90]);
+        row.step(&mut host);
+        row.tls.end(&mut host, cause);
+        assert!(host.broken.is_empty());
+    }
+}
+
+#[test]
+fn last() {
+    let bell = wake::Bell::new().expect("bell");
+    let line = dope_tls::Line::new();
+    let (mut host, mut row, _) = crate::open(&bell, &line, &peer::Pair::aes());
+    row.plan.fin = true;
+    row.plan.close = true;
+    row.wire.output.end = 65536 - 5;
+    assert_eq!(row.step(&mut host), io::Step::Again(io::Why::Room));
+    row.wire.output.send(65536);
+    assert_eq!(row.step(&mut host), io::Step::Close);
+    assert_eq!(peer::sizes(&row.wire.output.send(65536)), [19]);
+    assert_eq!(row.plan.seen.closed, 1);
+}
+
+#[test]
+fn partial() {
+    let bell = wake::Bell::new().expect("bell");
+    let line = dope_tls::Line::new();
+    let (mut host, mut row, mut conn) = crate::open(&bell, &line, &peer::Pair::aes());
+    row.plan.need = 10;
+    conn.writer().write_all(b"half").expect("half");
+    conn.send_close_notify();
+    row.wire.input.land(&peer::send(&mut conn));
+    assert_eq!(row.step(&mut host), io::Step::Close);
+    assert_eq!(peer::sizes(&row.wire.output.send(65536)), [19]);
+    row.tls.end(&mut host, io::Cause::Done);
+    assert_eq!(host.ends, [io::Cause::Peer]);
+}
+
+#[test]
+fn told() {
+    let bell = wake::Bell::new().expect("bell");
+    let line = dope_tls::Line::new();
+    let (mut host, mut row, _) = crate::open(&bell, &line, &peer::Pair::aes());
+    assert!(row.tls.late(None).is_continue());
+    assert_eq!(row.step(&mut host), io::Step::Close);
+    row.tls.end(&mut host, io::Cause::Spare);
+    assert_eq!(host.ends, [io::Cause::Spare]);
+}

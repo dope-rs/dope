@@ -1,0 +1,27 @@
+[package]
+name = "dope"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "The manifold runtime"
+repository.workspace = true
+license.workspace = true
+authors.workspace = true
+keywords = ["io-uring", "runtime", "async", "networking", "thread-per-core"]
+categories = ["asynchronous", "network-programming"]
+readme.workspace = true
+exclude.workspace = true
+
+[dependencies]
+dope-sys.workspace = true
+libc.workspace = true
+o3.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+dope-uring.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+dope-kqueue.workspace = true
+
+[dev-dependencies]
+dope-test = { path = "../../layer2/test" }
