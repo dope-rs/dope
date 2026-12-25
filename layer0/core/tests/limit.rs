@@ -176,19 +176,18 @@ fn memory() {
 /// what is promised to strangers never passes seven eighths of the memory, by whichever door they come
 #[test]
 fn purse() {
-    use dope::limit::{House, Need, Purse};
     const SOCKET: u64 = 4 << 10;
-    let need = Need {
+    let need = limit::Need {
         rest: [4_660, 8_756],
         work: 6 << 10,
         window: 2 * (33_100 + 65_700),
     };
-    let doors = need.rest.map(House::row);
+    let doors = need.rest.map(limit::House::row);
     for size in [64 << 20, 512 << 20, 4 << 30, 64 << 30] {
         for workers in [1, 2, 16, 128] {
             for wanted in [1, 1_000, 16_384, 65_536] {
-                let cut = Purse::cut(size, count(workers), count(wanted), need);
-                let House { rows, seats, .. } = cut.house;
+                let cut = limit::Purse::cut(size, count(workers), count(wanted), need);
+                let limit::House { rows, seats, .. } = cut.house;
                 let seat = u64::from(cut.house.seat);
                 for row in doors.map(u64::from) {
                     // so many come in by this door
@@ -197,14 +196,14 @@ fn purse() {
                     assert!(all <= cut.house.size, "{size} {workers} {wanted} {cut:?}");
                 }
                 assert!(seats == rows || rows <= wanted && rows > 2 * seats.min(8));
-                let place = SOCKET + House::COME;
-                let tail = SOCKET + House::GONE;
-                let least = u64::from(cut.line.get()).saturating_sub(u64::from(cut.tails));
-                assert!(least <= 64 && u64::from(cut.tails) == u64::from(seats).div_ceil(8));
-                // the last seat of eight takes a whole place in the line and among the tails
+                let place = SOCKET + limit::House::COME;
+                let tail = SOCKET + limit::House::GONE;
+                assert_eq!(cut.tails, seats.div_ceil(8));
+                // the last seat of eight takes a whole place among the tails, and somebody may always stand
                 let part = place + tail;
                 let rooms = (512 << 10) + u64::from(cut.windows) * u64::from(need.window);
-                let all = cut.house.size + cut.pool + least * place + rooms + part;
+                let line = u64::from(cut.line.get()) * place;
+                let all = cut.house.size + cut.pool + line + rooms;
                 let some = part + (512 << 10) + place + u64::from(need.window);
                 assert!(
                     u64::from(workers) * all
@@ -216,7 +215,7 @@ fn purse() {
             }
         }
     }
-    let cut = |size, workers, wanted| Purse::cut(size, count(workers), count(wanted), need);
+    let cut = |size, workers, wanted| limit::Purse::cut(size, count(workers), count(wanted), need);
     // a small house has a seat for each, a full one for some, and never for less than two
     assert_eq!(
         [2, 9_000].map(|wanted| cut(4 << 30, 2, wanted).house.seats),
@@ -224,7 +223,7 @@ fn purse() {
     );
     let four = cut(4 << 30, 2, 65_536);
     assert!((23_500..24_500).contains(&four.house.rows), "{four:?}");
-    assert!((3_000..3_200).contains(&four.house.seats), "{four:?}");
+    assert!((3_300..3_400).contains(&four.house.seats), "{four:?}");
     assert_eq!(four.windows, 256);
     let tiny = cut(4 << 20, 2, 65_536).house;
     assert!(tiny.rows > 2 && tiny.seats == 2, "{tiny:?}");
@@ -232,4 +231,54 @@ fn purse() {
     let line = |wanted| cut(4 << 30, 1, wanted).line.get();
     assert_eq!([64, 512, 4_096].map(line), [64, 64, 512]);
     assert!((1..64).contains(&cut(64 << 20, 1, 8).line.get()));
+}
+
+/// a connection before a door
+const PLACE: u64 = (4 << 10) + limit::House::COME;
+
+/// what a server of HTTP takes, with and without TLS
+const NEED: limit::Need = limit::Need {
+    rest: [3_968, 8_064],
+    work: 6 << 10,
+    window: 202_416,
+};
+
+/// one stands at the door for each eight who may come in, and never fewer than when each of those had a seat
+#[test]
+fn door() {
+    // the smallest connection of 0.82.0, with its seat
+    let whole = PLACE + limit::House::GONE + 1_368 + (PLACE + (4 << 10) + limit::House::GONE) / 8;
+    for size in [64 << 20, 512 << 20, 4 << 30, 64 << 30] {
+        for workers in [1, 2, 16, 128] {
+            for wanted in [1, 100, 1_000, 16_384, 131_072] {
+                let cut = limit::Purse::cut(size, count(workers), count(wanted), NEED);
+                let own = (size - size / 8) / u64::from(workers);
+                let rooms = (512 << 10) + u64::from(cut.windows) * u64::from(NEED.window);
+                let own = own.saturating_sub(rooms);
+                let were = (own / 2 / whole).min(u64::from(wanted)).div_ceil(8);
+                let least = were.max((own / 64 / PLACE).min(64));
+                let line = u64::from(cut.line.get());
+                assert!(line >= least, "{size} {workers} {wanted}: {least} {cut:?}");
+                assert!(line >= u64::from(cut.house.rows).div_ceil(8), "{cut:?}");
+            }
+        }
+    }
+}
+
+/// what the kernel does not give is not paid: an old container lets 128 stand before each of four doors
+#[test]
+fn doors() {
+    for size in [512 << 20, 4 << 30, 64 << 30] {
+        let whole = limit::Purse::cut(size, count(1), count(131_072), NEED);
+        let line = whole.line.get();
+        assert!(line > 4 * 128);
+        let given = whole.doors(count(4), 128);
+        assert_eq!(given.line, count(4 * 128));
+        assert_eq!(given.pool, whole.pool + u64::from(line - 4 * 128) * PLACE);
+        assert_eq!((given.house, given.tails), (whole.house, whole.tails));
+        // one that gives enough changes nothing, nor does one that says no number
+        assert_eq!(whole.doors(count(4), line.div_ceil(4)), whole);
+        assert_eq!(whole.doors(count(4), u32::MAX), whole);
+        assert_eq!(whole.doors(count(4), 0), whole);
+    }
 }

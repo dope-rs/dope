@@ -113,7 +113,7 @@ impl House {
     pub const COME: u64 = 24 << 10;
     /// sent and not taken: one whole send of 16 KiB out of the smallest buffer
     pub const GONE: u64 = 24 << 10;
-    /// one more stands before the doors, and one among the tails, for so many seats
+    /// one stands before the doors for so many who may come in, and one among the tails for so many who sit
     const LINE: u64 = 8;
     /// one that is accepted, or stands before a door
     const PLACE: u64 = Self::SOCKET + Self::COME;
@@ -128,7 +128,7 @@ impl House {
     /// what it takes beyond that while it works, `work` of it ours
     pub const fn seat(work: u32) -> u32 {
         let tail = Self::SOCKET + Self::GONE;
-        (Self::GONE + (Self::PLACE + tail) / Self::LINE) as u32 + work
+        (Self::GONE + tail / Self::LINE) as u32 + work
     }
 
     const fn cut(size: u64, wanted: u32, need: Need) -> Self {
@@ -175,12 +175,36 @@ impl Purse {
     /// at least so many stand in the line, if a 64th of the memory holds them: who finds no place asks a second later
     const LEAST: u64 = 64;
 
-    /// cuts what this process has of memory, or what is left of that if it is less
-    pub fn claim(workers: num::NonZeroU32, wanted: num::NonZeroU32, need: Need) -> Self {
+    /// cuts what this process has of memory, or what is left of that if it is less, for a server with so many `doors`
+    pub fn claim(
+        workers: num::NonZeroU32,
+        wanted: num::NonZeroU32,
+        doors: num::NonZeroU32,
+        need: Need,
+    ) -> Self {
         let size = Memory::current().into_iter().chain(Memory::left()).min();
         // a system that does not say what it has
         let size = size.unwrap_or(1 << 40);
-        Self::cut(size, workers, wanted, need)
+        let cut = Self::cut(size, workers, wanted, need);
+        let most = fs::read_to_string("/proc/sys/net/core/somaxconn").ok();
+        // one that does not say how many it lets stand gives what it is asked for
+        let most = most.and_then(|text| text.trim().parse().ok());
+        most.map_or(cut, |most| cut.doors(doors, most))
+    }
+
+    /// the kernel lets `most` stand before each door, and nobody pays for more
+    #[must_use]
+    pub const fn doors(self, doors: num::NonZeroU32, most: u32) -> Self {
+        let line = match num::NonZeroU32::new(doors.get().saturating_mul(most)) {
+            Some(line) if line.get() < self.line.get() => line,
+            _ => return self,
+        };
+        let less = (self.line.get() - line.get()) as u64;
+        Self {
+            line,
+            pool: self.pool + less * House::PLACE,
+            ..self
+        }
     }
 
     /// `wanted`: connections of a worker, if there is memory for so many
@@ -200,25 +224,24 @@ impl Purse {
         };
         let own = own.saturating_sub(windows * need.window as u64);
         let house = House::cut(own / 2, wanted.get(), need);
-        let part = (house.seats as u64).div_ceil(House::LINE);
         let least = own / 64 / House::PLACE;
         let least = if least < Self::LEAST {
             least
         } else {
             Self::LEAST
         };
-        // what the seats have not paid for
-        let more = least.saturating_sub(part);
-        let line = match num::NonZeroU32::new((part + more) as u32) {
-            Some(line) => line,
-            None => num::NonZeroU32::MIN,
-        };
+        let part = (house.rows as u64).div_ceil(House::LINE);
+        let line = if part < least { least } else { part };
         Self {
             house,
-            line,
-            tails: part as u32,
+            line: match num::NonZeroU32::new(line as u32) {
+                Some(line) => line,
+                None => num::NonZeroU32::MIN,
+            },
+            tails: house.seats.div_ceil(House::LINE as u32),
             windows: windows as u32,
-            pool: own - house.size - more * House::PLACE,
+            // who stands before a door has no row yet that pays for him
+            pool: (own - house.size).saturating_sub(line * House::PLACE),
             workers,
         }
     }

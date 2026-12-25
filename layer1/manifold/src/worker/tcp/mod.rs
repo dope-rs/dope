@@ -222,7 +222,7 @@ impl<P: io::Pace> Listener<P> {
         use std::num::NonZeroU32;
         let wanted = NonZeroU32::new(self.peers).ok_or(Error::Peers)?;
         let need = Rooms::need::<Serve<S, P>>([1 << 10; 2], 0);
-        let purse = limit::Purse::claim(NonZeroU32::MIN, wanted, need);
+        let purse = limit::Purse::claim(NonZeroU32::MIN, wanted, NonZeroU32::MIN, need);
         let all = purse.house.rows.saturating_sub(1);
         let table = Table::claim(2, all).map_err(Error::Table)?;
         let rows = NonZeroU32::MIN.saturating_add(table.more);
