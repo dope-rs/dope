@@ -29,31 +29,6 @@ fn echo() {
     wire::run(Echo, Some(stream::Side::Client));
 }
 
-struct Version;
-impl wire::Play for Version {
-    fn play(self, net: &mut wire::Wire<'_, '_, '_>) {
-        let mut hello = vec![0xc0, 0xa, 0xb, 0xc, 0xd, 3, 1, 2, 3, 2, 8, 9];
-        for size in [1199, 1200] {
-            hello.resize(size, 0);
-            net.come(stream::Side::Server, rig::address(9), &hello);
-            net.pass();
-            let sent = net.sent();
-            assert_eq!(sent.len(), usize::from(size == 1200));
-            if let [sent] = &sent[..] {
-                assert_eq!(sent.to, rig::address(9));
-                assert_eq!(sent.bytes[0] & 0x80, 0x80);
-                let want = [0, 0, 0, 0, 2, 8, 9, 3, 1, 2, 3, 0, 0, 0, 1];
-                assert_eq!(sent.bytes[1..], want);
-            }
-        }
-    }
-}
-
-#[test]
-fn version() {
-    wire::run(Version, Some(stream::Side::Client));
-}
-
 struct Reset;
 impl wire::Play for Reset {
     fn play(self, net: &mut wire::Wire<'_, '_, '_>) {
@@ -219,30 +194,38 @@ fn token() {
     wire::run(Token, Some(stream::Side::Client));
 }
 
+/// who says nothing behind his hello gets three times its bytes, and holds no page while he waits
 struct Budget;
 impl wire::Play for Budget {
+    const MEMORY: usize = 4 << 20;
+
     fn play(self, net: &mut wire::Wire<'_, '_, '_>) {
+        use crate::common::{far::serves, rig::PAGES};
         use dope::timer::Span;
         let late = net.now.after(Span::ms(600_000));
-        let mut left = 3 * 2 * 1200usize;
-        far::guest(far::params(), 0).shake(net);
-        for _ in 0..64 {
+        let mut left = [3 * 2 * 1200usize; PAGES];
+        let mut spend = |net: &mut wire::Wire<'_, '_, '_>| {
             net.pass();
-            assert!(net.drive.work.host.closed.is_empty());
             for sent in net.sent() {
-                left = left.checked_sub(sent.bytes.len()).expect("budget");
+                let left = &mut left[usize::from(sent.to.into_std().port() - 1000)];
+                *left = left.checked_sub(sent.bytes.len()).expect("budget");
             }
-            if left < 1200 && net.rest.get() > 0 {
-                assert_eq!(net.rest, late.rest(net.now));
-                net.after(net.rest.get());
-                net.pass();
-                assert_eq!(net.drive.work.host.closed, ["Server Late"]);
-                assert!(net.sent().is_empty());
-                return;
-            }
+            left.iter().all(|&left| left < 1200)
+        };
+        for number in 0..PAGES as u64 {
+            far::guest(far::params(), number).shake(net);
+            spend(net);
+        }
+        while !spend(net) {
+            assert!(net.drive.work.host.closed.is_empty());
             net.after(net.rest.get());
         }
-        panic!("no rest")
+        assert_eq!(net.rest, late.rest(net.now));
+        net.after(net.rest.get());
+        net.pass();
+        assert_eq!(net.drive.work.host.closed, ["Server Late"; PAGES]);
+        assert!(net.sent().is_empty());
+        serves(net, 100);
     }
 }
 

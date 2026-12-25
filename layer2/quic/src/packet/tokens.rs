@@ -30,9 +30,6 @@ impl Tokens {
     ) -> Result<(), codec::Code> {
         let mut bytes = [0; 5 + packet::Cid::MOST];
         let body = &mut bytes[..5 + first.as_ref().len()];
-        if out.room() < body.len() + packet::TAG {
-            return Err(codec::Code::Internal);
-        }
         let Ok(time) = u32::try_from(now.ns() / 1_000_000_000) else {
             return Err(codec::Code::Internal);
         };

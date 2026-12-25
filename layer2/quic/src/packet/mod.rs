@@ -183,21 +183,15 @@ impl Head {
     }
 
     pub(crate) fn versions(
-        packet: &[u8],
-        to: ops::Range<usize>,
-        from: ops::Range<usize>,
+        to: &[u8],
+        from: &[u8],
         unused: u8,
         out: &mut codec::Writer<'_>,
     ) -> Result<(), ring::Full> {
-        let to = packet.get(to).ok_or(ring::Full)?;
-        let from = packet.get(from).ok_or(ring::Full)?;
-        if out.room() < 11 + to.len() + from.len() {
-            return Err(ring::Full);
-        }
-        out.put(&[0x80 | unused, 0, 0, 0, 0, from.len() as u8])?;
-        out.put(from)?;
-        out.byte(to.len() as u8)?;
+        out.put(&[0x80 | unused, 0, 0, 0, 0, to.len() as u8])?;
         out.put(to)?;
+        out.byte(from.len() as u8)?;
+        out.put(from)?;
         out.put(&1u32.to_be_bytes())
     }
 }

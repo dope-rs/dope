@@ -19,14 +19,17 @@ const DOOR: socket::Door<'_> = socket::Door {
     options: &option::Set::EMPTY,
 };
 
+/// the listeners of one address, and the address with its port
+type Open = (socket::Doors, net::SocketAddr);
+
 /// all listeners of a server with several addresses
-fn house(workers: usize, list: &[net::SocketAddr]) -> Result<Vec<socket::Doors>, install::Error> {
+fn house(workers: usize, list: &[net::SocketAddr]) -> Result<Vec<Open>, install::Error> {
     let workers = num::NonZeroUsize::new(workers).expect("workers");
     DOOR.all(list, workers).map_err(|refused| refused.1)
 }
 
 /// all listeners of a server with one address
-fn each(at: net::SocketAddr, workers: usize) -> Result<socket::Doors, install::Error> {
+fn each(at: net::SocketAddr, workers: usize) -> Result<Open, install::Error> {
     DOOR.each(at, num::NonZeroUsize::new(workers).expect("workers"))
 }
 
@@ -48,10 +51,9 @@ fn second() {
     thread::scope(|scope| {
         for (first, next) in [(1, 1), (1, 4), (4, 1), (4, 4)] {
             scope.spawn(move || {
-                use std::time::Instant;
-                let doors = each(HERE, first).expect("the first");
-                let begin = Instant::now();
-                assert!(is_taken(&each(doors.local, next)), "{first} {next}");
+                let (_doors, local) = each(HERE, first).expect("the first");
+                let begin = time::Instant::now();
+                assert!(is_taken(&each(local, next)), "{first} {next}");
                 assert!(begin.elapsed() >= PATIENCE);
             });
         }
@@ -62,33 +64,47 @@ fn second() {
 #[test]
 fn late() {
     use std::thread::{sleep, spawn};
-    let port = Port::new();
-    let at = port.at(FOUR[1]);
+    let at = (FOUR[1], port()).into();
     let doors = each(at, 2).expect("the first");
     let next = spawn(move || each(at, 2));
     sleep(time::Duration::from_millis(300));
     drop(doors);
     let next = next.join().expect("thread").expect("the second");
-    assert_eq!(next.local, at);
+    assert_eq!(next.1, at);
 }
 
-/// how many connections a listener has received
-fn heard(door: fd::OwnedFd) -> usize {
-    let door = net::TcpListener::from(door);
-    door.set_nonblocking(true).expect("mode");
-    door.incoming().map_while(Result::ok).count()
+/// how many of `all` guests stand in each line
+fn heard(doors: socket::Doors, all: usize) -> Vec<usize> {
+    let files = match doors {
+        socket::Doors::Each(files) => files,
+        socket::Doors::One(file) => vec![file],
+    };
+    let doors: Vec<_> = files.into_iter().map(net::TcpListener::from).collect();
+    let mut lines = vec![0; doors.len()];
+    let begin = time::Instant::now();
+    // a guest may be connected a moment before an accept finds him
+    while lines.iter().sum::<usize>() < all && begin.elapsed() < PATIENCE {
+        for (door, line) in doors.iter().zip(&mut lines) {
+            door.set_nonblocking(true).expect("mode");
+            *line += door.incoming().map_while(Result::ok).count();
+        }
+    }
+    lines
 }
 
 fn dial(at: net::SocketAddr) -> net::TcpStream {
     net::TcpStream::connect(at).expect("connect")
 }
 
-/// every worker of a server gets connections
+/// a line for each worker, and each gets its share; one for all where the kernel spreads nobody
 #[test]
 fn part() {
-    let doors = each(HERE, 4).expect("doors");
-    let _peers: Vec<_> = (0..100).map(|_| dial(doors.local)).collect();
-    let parts: Vec<_> = doors.files.into_iter().map(heard).collect();
+    use dope::native::Host;
+    use dope_sys::socket::Prepare as _;
+    let (doors, local) = each(HERE, 4).expect("doors");
+    let _peers: Vec<_> = (0..100).map(|_| dial(local)).collect();
+    let parts = heard(doors, 100);
+    assert_eq!(parts.len(), if Host::SPREADS { 4 } else { 1 });
     assert_eq!(parts.iter().sum::<usize>(), 100, "{parts:?}");
     assert!(parts.iter().all(|part| *part > 5), "{parts:?}");
 }
@@ -101,25 +117,15 @@ const FOUR: [net::Ipv4Addr; 3] = [
 ];
 const SIX: [net::Ipv6Addr; 2] = [net::Ipv6Addr::UNSPECIFIED, net::Ipv6Addr::LOCALHOST];
 
-/// reserves a port: bound with SO_REUSEADDR and never listening
-struct Port(net::TcpListener);
+/// a port that no other program gets for a while
+fn port() -> u16 {
+    let [free] = dope_test::Server::free().expect("a free port");
+    free.port()
+}
 
-impl Port {
-    fn new() -> Self {
-        use dope::native::Host;
-        use dope_sys::socket::{Domain, Prepare as _, addr::Internet, option::Kind};
-        use std::os::fd::AsFd as _;
-        let file = Host::dial(Domain::Inet6).expect("a socket");
-        Kind::reuse::<false>(file.as_fd()).expect("SO_REUSEADDR");
-        let any = Internet::from(&(SIX[0], 0).into());
-        any.as_addr().bind(file.as_fd()).expect("a free port");
-        Self(file.into())
-    }
-
-    fn at(&self, ip: impl Into<net::IpAddr>) -> net::SocketAddr {
-        let port = self.0.local_addr().expect("an address").port();
-        (ip, port).into()
-    }
+/// some hosts have one address alone in 127.0.0.0/8
+fn is_ours(ip: &net::IpAddr) -> bool {
+    net::UdpSocket::bind((*ip, 0)).is_ok()
 }
 
 /// two nested listeners of one server, in either order: each connection reaches the closest
@@ -136,13 +142,13 @@ fn nested() {
     ];
     for (doors, guests) in &cases {
         for (order, workers) in [([0, 1], 1), ([0, 1], 2), ([1, 0], 1), ([1, 0], 2)] {
-            let port = Port::new();
-            let list = order.map(|which| port.at(doors[which]));
+            let port = port();
+            let list = order.map(|which| (doors[which], port).into());
             let open = house(workers, &list).expect("both");
             for (which, open) in order.into_iter().zip(open) {
-                let peers = guests[which].iter();
-                let peers: Vec<_> = peers.map(|ip| dial(port.at(*ip))).collect();
-                let came: usize = open.files.into_iter().map(heard).sum();
+                let peers = guests[which].iter().filter(|ip| is_ours(ip));
+                let peers: Vec<_> = peers.map(|ip| dial((*ip, port).into())).collect();
+                let came = heard(open.0, peers.len()).iter().sum::<usize>();
                 assert_eq!(came, peers.len(), "{doors:?} {which} {workers}");
             }
         }
@@ -153,25 +159,25 @@ fn nested() {
 #[test]
 fn alone() {
     let [all, near] = SIX.map(net::IpAddr::from);
-    let guests = [FOUR[1].into(), FOUR[2].into(), near];
+    let mut guests = vec![FOUR[1].into(), FOUR[2].into(), near];
+    guests.retain(is_ours);
     for workers in [1, 4] {
-        use std::net::UdpSocket;
-        let doors = each((all, 0).into(), workers).expect("TCP");
-        let _peers = guests.map(|ip| dial((ip, doors.local.port()).into()));
-        let came: usize = doors.files.into_iter().map(heard).sum();
+        let (doors, local) = each((all, 0).into(), workers).expect("TCP");
+        let peers = guests.iter().map(|ip| dial((*ip, local.port()).into()));
+        let _peers: Vec<_> = peers.collect();
+        let came = heard(doors, guests.len()).iter().sum::<usize>();
         assert_eq!(came, guests.len(), "{workers}");
         let (sockets, at) = packets((all, 0).into(), workers as u16).expect("UDP");
-        for (ip, here) in guests
-            .into_iter()
-            .zip([FOUR[0].into(), FOUR[0].into(), all])
-        {
-            let guest = UdpSocket::bind((here, 0)).expect("bind");
-            let sent = guest.send_to(&[0x40; 40], (ip, at.port()));
+        for ip in &guests {
+            let here = if ip.is_ipv4() { FOUR[0].into() } else { all };
+            let guest = net::UdpSocket::bind((here, 0)).expect("bind");
+            let sent = guest.send_to(&[0x40; 40], (*ip, at.port()));
             assert_eq!(sent.expect("send"), 40, "{ip}");
         }
         let came = sockets.into_iter().map(|socket| {
-            let socket = UdpSocket::from(socket);
-            socket.set_nonblocking(true).expect("mode");
+            let socket = net::UdpSocket::from(socket);
+            let wait = Some(time::Duration::from_millis(20));
+            socket.set_read_timeout(wait).expect("timeout");
             (0..guests.len())
                 .filter(|_| socket.recv(&mut [0; 64]).is_ok())
                 .count()
@@ -180,28 +186,39 @@ fn alone() {
     }
 }
 
-/// a server is refused if any of its addresses overlaps a running one
+/// whether this kernel lets a stranger listen beside a wider listener
+fn is_lax() -> bool {
+    let wide = net::TcpListener::bind((FOUR[0], 0)).expect("any");
+    let port = wide.local_addr().expect("an address").port();
+    net::TcpListener::bind((FOUR[1], port)).is_ok()
+}
+
+/// a server is refused if any of its addresses is taken, or overlaps a running one
 #[test]
 fn kept() {
     let [any, own, _] = FOUR.map(net::IpAddr::from);
     let [all, near] = SIX.map(net::IpAddr::from);
     // the running server, and the later one
-    let cases = [
+    let mut cases = vec![
         (vec![any, all], vec![any]),
         (vec![any, all], vec![all]),
-        (vec![any, all], vec![own]),
         (vec![any, all], vec![all, any]),
         (vec![any], vec![any, all]),
-        (vec![own], vec![near, all]),
-        (vec![own], vec![all, near]),
-        (vec![near], vec![own, any, all]),
     ];
+    if !is_lax() {
+        cases.extend([
+            (vec![any, all], vec![own]),
+            (vec![own], vec![near, all]),
+            (vec![own], vec![all, near]),
+            (vec![near], vec![own, any, all]),
+        ]);
+    }
     thread::scope(|scope| {
         for (first, next) in cases {
             scope.spawn(move || {
-                let port = Port::new();
+                let port = port();
                 let [here, there] = [&first, &next].map(|list| {
-                    let list: Vec<_> = list.iter().map(|ip| port.at(*ip)).collect();
+                    let list: Vec<_> = list.iter().map(|ip| (*ip, port).into()).collect();
                     list
                 });
                 let _runs = house(2, &here).expect("the first");
@@ -232,8 +249,7 @@ fn pairs() {
     thread::scope(|scope| {
         for _ in 0..PAIRS {
             scope.spawn(|| {
-                let port = Port::new();
-                let at = port.at(FOUR[1]);
+                let at = (FOUR[1], port()).into();
                 let [one, other] = both(|| each(at, 2));
                 assert_eq!(is_taken(&one), other.is_ok(), "{one:?} {other:?}");
                 assert_eq!(is_taken(&other), one.is_ok(), "{one:?} {other:?}");
@@ -392,7 +408,10 @@ fn server() {
     let tcp = each(next().parse().expect("address"), 1).expect("TCP");
     let (udp, _) = packets(next().parse().expect("address"), 1).expect("UDP");
     let path = open(std::path::Path::new(&next())).expect("path");
-    let doors: Vec<_> = tcp.files.into_iter().chain(udp).chain([path]).collect();
+    let socket::Doors::Each(tcp) = tcp.0 else {
+        panic!("one worker has a line of its own")
+    };
+    let doors: Vec<_> = tcp.into_iter().chain(udp).chain([path]).collect();
     let server = Server(doors.try_into().expect("three doors"));
     <queue::Ring>::mount(&common::Setup::plan::<8, 16, 8>(), &mut (), server).expect("ring");
 }
@@ -400,14 +419,9 @@ fn server() {
 /// a server killed with its listeners in a ring can be replaced at once
 #[test]
 fn killed() {
-    use std::env::consts::OS;
-    if OS != "linux" {
-        return;
-    }
     let dir = common::Setup::dir("killed");
     let path = dir.join("s");
-    let port = Port::new();
-    let tcp = port.at(FOUR[1]);
+    let tcp = (FOUR[1], port()).into();
     let udp = packets(HERE, 1).expect("a free port").1;
     for _ in 0..10 {
         use std::{

@@ -76,7 +76,7 @@ impl Dir {
         }
     }
 
-    /// the old file is there or the new one, whenever the system stops; on macOS the worker waits 8 ms for it
+    /// the old file is there or the new one, whenever the system stops; a worker without a ring waits for the disk
     #[dope_gen::fiber(crate = crate)]
     pub async fn write(
         &self,

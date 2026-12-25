@@ -140,17 +140,21 @@ where
         last
     }
 
-    pub(super) fn accept(&mut self, guest: &door::Guest, path: A::Path) -> Option<u32> {
-        let why = match self.enter(guest, path) {
-            Ok(at) => return Some(at),
+    /// a row for a guest, or the word to him that there is none
+    pub(super) fn accept<'w>(
+        &mut self,
+        guest: door::Guest,
+        path: A::Path,
+    ) -> Result<u32, Option<door::Word<'w>>> {
+        let why = match self.enter(&guest, path) {
+            Ok(at) => return Ok(at),
             Err(why) => why,
         };
-        let now = self.wire.pass.now;
         let endpoint::Endpoint { door, all, .. } = &mut *self.own;
-        let at = (&all.names, now);
-        door.as_mut()?
-            .away::<<A::Host as worker::Host>::Log>(guest, &path, why, at);
-        None
+        let door = door.as_mut().ok_or(None)?;
+        let at = (&all.names, self.wire.pass.now);
+        let word = door.away::<<A::Host as worker::Host>::Log>(guest, &path, why, at);
+        Err(Some(word))
     }
 
     fn enter(&mut self, guest: &door::Guest, path: A::Path) -> Result<u32, layer::Why> {
@@ -251,9 +255,12 @@ where
             && side == stream::Side::Server
             && let Some(door) = &mut self.own.door
         {
-            use crate::app::Path as _;
-            let from = peer.own.net.road.path.address();
-            door.lost::<<A::Host as worker::Host>::Log, _>(&why, from, now);
+            let net = &mut peer.own.net;
+            let place = net.road.place();
+            let word = door.lost::<<A::Host as worker::Host>::Log, _>(&why, net, now);
+            if let Some(word) = word {
+                let _ = door.say(word, place, now, &mut self.own.all, &mut self.wire.out);
+            }
         }
         let hands = link::Hands {
             link: peer,

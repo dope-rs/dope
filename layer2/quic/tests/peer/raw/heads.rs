@@ -87,7 +87,10 @@ impl wire::Play for Forged {
                 let bytes = &sent.bytes[if is_bare { 0 } else { 31 }..];
                 let is_retry = bytes[0] & 0xf0 == 0xf0;
                 let is_reset = bytes[0] & 0x80 == 0;
-                assert!(is_list || is_retry || is_reset, "bit {at}: {bytes:02x?}");
+                // who goes for the next one hears that, and nothing of a handshake
+                let is_over = bytes[0] & 0xf0 == 0xc0 && bytes.len() < 100;
+                let is_word = is_list || is_retry || is_reset || is_over;
+                assert!(is_word, "bit {at}: {bytes:02x?}");
             }
         }
         net.pass();
@@ -109,7 +112,7 @@ fn forged() {
     }
 }
 
-/// a header of each type, and the number of zeros after it
+/// a header of each type, and the number of zeros after it; the last is of another version, with an ID longer than ours
 const CASES: [(&str, usize); 7] = [
     ("40000000000102030405060708", 20),
     ("c00000000101aa01bb02ccdd14", 20),
@@ -117,10 +120,13 @@ const CASES: [(&str, usize); 7] = [
     ("e00000000101aa01bb4014", 20),
     ("ff0000000101aa01bbcc", 16),
     ("c00000000001aa01bb00000001", 0),
-    ("c00000000201aa01bb", 0),
+    (
+        "c0000000021eabababababababababababababababababababababababababababababab00",
+        0,
+    ),
 ];
 
-/// headers without a connection: only an unknown version is answered, and only from 1200 bytes on
+/// headers without a connection: a list for another version from 1200 bytes on, a reset for an ID of ours, else nothing
 struct Kinds;
 impl wire::Play for Kinds {
     fn play(self, net: &mut wire::Wire<'_, '_, '_>) {
@@ -128,7 +134,7 @@ impl wire::Play for Kinds {
         net.sent();
         let mut junk = net.drive.work.host.notes.tally.junk;
         for (at, (raw, tail)) in CASES.into_iter().enumerate() {
-            for size in [0, 1200] {
+            for size in [0, 1199, 1200] {
                 let mut page = hex(raw);
                 page.resize((page.len() + tail).max(size), 0);
                 for (end, home) in [
@@ -139,10 +145,13 @@ impl wire::Play for Kinds {
                     net.pass();
                     let sent = net.sent();
                     let serves = end == stream::Side::Server;
-                    let is_told = serves && size != 0 && matches!(at, 0 | 6);
+                    let is_told = serves && (at == 0 && size != 0 || at == 6 && size == 1200);
                     assert_eq!(sent.len(), usize::from(is_told), "{raw} {size}");
                     if is_told && at == 6 {
-                        let want = hex("0000000001bb01aa00000001");
+                        let want = hex(
+                            "00000000001eabababababababababababababababababababababababababababababab00000001",
+                        );
+                        assert_eq!((sent[0].to, sent[0].bytes[0] & 0x80), (home, 0x80));
                         assert_eq!(sent[0].bytes[1..], want);
                     }
                     junk += u64::from(!is_told);
@@ -151,7 +160,7 @@ impl wire::Play for Kinds {
             }
         }
         let host = &net.drive.work.host;
-        assert_eq!((host.notes.tally.resets, host.notes.tally.stray), (1, 0));
+        assert_eq!((host.notes.tally.resets, host.notes.tally.stray), (2, 0));
         assert_eq!(host.closed, [""; 0]);
     }
 }
@@ -330,26 +339,4 @@ fn numbers() {
         };
         wire::run(case, Some(stream::Side::Client));
     }
-}
-
-struct Versions;
-impl wire::Play for Versions {
-    fn play(self, net: &mut wire::Wire<'_, '_, '_>) {
-        let mut hello = vec![0xc0, 10, 10, 10, 10, 30];
-        hello.extend([0xab; 30]);
-        hello.resize(1200, 0);
-        net.come(stream::Side::Server, rig::address(9), &hello);
-        net.pass();
-        let [sent]: [_; 1] = net.sent().try_into().expect("a list");
-        assert_eq!(sent.to, rig::address(9));
-        assert_eq!(sent.bytes[0] & 0x80, 0x80);
-        assert_eq!(sent.bytes[1..7], [0, 0, 0, 0, 0, 30]);
-        assert_eq!(sent.bytes[7..37], [0xab; 30]);
-        assert_eq!(sent.bytes[37..], [0, 0, 0, 1]);
-    }
-}
-
-#[test]
-fn versions() {
-    wire::run(Versions, Some(stream::Side::Client));
 }

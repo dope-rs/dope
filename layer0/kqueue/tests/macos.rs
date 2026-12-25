@@ -1,9 +1,13 @@
 use dope_sys::{
     kernel,
     ring::soft::{self, Posix as _},
-    socket::option,
+    socket::{self, option},
 };
-use std::{net, os::fd::AsFd as _, path, thread, time};
+use std::{
+    net,
+    os::fd::{self, AsFd as _},
+    path, thread, time,
+};
 
 fn code<T>(done: Result<T, kernel::Error>) -> i32 {
     use std::num::NonZeroI32;
@@ -69,40 +73,57 @@ fn far() {
     assert_eq!(again, Ok(&[][..]), "asked once, told once");
 }
 
-#[test]
-fn steady() {
-    use dope_sys::socket::Prepare as _;
-    use std::net::{SocketAddr, UdpSocket};
-    let count = const {
-        use std::num::NonZeroU16;
-        NonZeroU16::new(4).expect("count")
-    };
-    let mut to: SocketAddr = ([127, 0, 0, 1], 0).into();
-    let doors = [(); 4].map(|()| {
-        use dope_sys::socket::{Domain, Kind, addr::Internet};
-        let file = native::Host::open(Domain::Inet4, Kind::Dgram).expect("socket");
+/// four sockets at one port
+fn many(kind: socket::Kind) -> ([fd::OwnedFd; 4], net::SocketAddr) {
+    let mut to: net::SocketAddr = ([127, 0, 0, 1], 0).into();
+    let files = [(); 4].map(|()| {
+        use dope_sys::socket::{Domain, Prepare as _, addr::Internet};
+        let file = native::Host::open(Domain::Inet4, kind).expect("socket");
         option::Kind::reuse::<true>(file.as_fd()).expect("shared port");
-        native::Host::steer(file.as_fd(), count, 0).expect("nothing to steer");
         let bound = Internet::from(&to).as_addr().bind(file.as_fd());
         assert!(bound.is_ok(), "bind");
-        let door = UdpSocket::from(file);
-        to = door.local_addr().expect("address");
-        door.set_nonblocking(true).expect("no wait");
-        door
+        let named = net::UdpSocket::from(file);
+        to = named.local_addr().expect("address");
+        named.set_nonblocking(true).expect("no wait");
+        named.into()
     });
+    (files, to)
+}
+
+/// one of them gets all guests: `SPREADS` is false
+#[test]
+fn spread() {
+    use dope_sys::socket::Prepare as _;
+    let (files, to) = many(socket::Kind::Stream);
+    let doors = files.map(|file| {
+        native::Host::listen(file.as_fd(), 128).expect("listen");
+        net::TcpListener::from(file)
+    });
+    let _peers = [(); 60].map(|()| net::TcpStream::connect(to).expect("peer"));
+    let mut got = doors.map(|door| door.incoming().map_while(Result::ok).count());
+    got.sort_unstable();
+    assert_eq!((got, native::Host::SPREADS), ([0, 0, 0, 60], false));
+}
+
+/// one of them gets all packets, whatever stands in them: `STEERS` is false
+#[test]
+fn steer() {
+    use dope_sys::socket::Prepare as _;
+    let (files, to) = many(socket::Kind::Dgram);
     for _ in 0..20 {
-        let peer = UdpSocket::bind("127.0.0.1:0").expect("peer");
+        let peer = net::UdpSocket::bind("127.0.0.1:0").expect("peer");
         for _ in 0..3 {
             peer.send_to(b"packet", to).expect("sent");
         }
     }
     thread::sleep(time::Duration::from_millis(20));
-    let mut got = doors.map(|door| {
+    let mut got = files.map(|file| {
+        let door = net::UdpSocket::from(file);
         let packets = [(); 100].map(|()| door.recv(&mut [0; 8]).is_ok());
         packets.into_iter().filter(|came| *came).count()
     });
     got.sort_unstable();
-    assert_eq!(got, [0, 0, 0, 60]);
+    assert_eq!((got, native::Host::STEERS), ([0, 0, 0, 60], false));
 }
 
 #[test]

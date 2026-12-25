@@ -22,6 +22,7 @@ pub(super) use crypto::Crypto;
 pub(crate) use out::Out;
 pub(super) use road::{Arrival, Move, Place};
 pub(crate) use road::{Budget, Road};
+pub(super) use sheet::Sheet;
 
 /// the page of a packet
 pub(super) type Page<'d> = queue::Loan<'d, (), queue::Page<'d>>;
@@ -397,12 +398,13 @@ impl<'d, P: app::Path> Net<'d, P> {
             if !asks && !spaces.is_owed() {
                 return stop;
             }
-            let mut page = sheet::Sheet::new(&self.road, &mut wire.out)?;
+            let road = &mut self.road;
+            let mut page = Sheet::new(&road.path, &mut road.budget, &mut wire.out)?;
             let own = self.ids.own.first().into();
             let ids = (self.ids.peer.now(), &own);
-            let size = spaces.write(ids, page.bytes(), asks, &mut self.road.pace, now);
+            let size = spaces.write(ids, page.bytes(), asks, &mut road.pace, now);
             let count = size.as_ref().ok().copied().flatten().unwrap_or(0);
-            page.send(count, (&mut self.road.budget, way), &mut wire.out);
+            page.send(count, way, &mut wire.out);
             if size?.is_none() {
                 return Err(Block::Budget.into());
             }
@@ -423,11 +425,11 @@ impl<'d, P: app::Path> Net<'d, P> {
         } else {
             code.get()
         };
-        let mut page = sheet::Sheet::new(&self.road, mail)?;
+        let mut page = Sheet::new(&self.road.path, &mut self.road.budget, mail)?;
         let own = self.ids.own.first().into();
         let ids = (self.ids.peer.now(), &own);
         let size = hand.spaces.close(ids, code as u16, page.bytes());
-        page.send(size, (&mut self.road.budget, way), mail);
+        page.send(size, way, mail);
         Ok(())
     }
 }

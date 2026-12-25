@@ -4,6 +4,9 @@ use std::{
     os::fd::{self, AsFd as _},
 };
 
+/// the listeners of one address, and the address with its port
+type Open = (socket::Doors, net::SocketAddr);
+
 /// how a listener is opened
 #[derive(Clone, Copy)]
 pub struct Door<'a> {
@@ -20,12 +23,12 @@ impl Door<'_> {
         self.wait::<false>(address)
     }
 
-    /// one listener per worker; the kernel spreads connections among them
+    /// a line of guests for each of `count` workers, or one for all where the kernel does not spread them
     pub fn each(
         self,
         address: net::SocketAddr,
         count: num::NonZeroUsize,
-    ) -> Result<socket::Doors, install::Error> {
+    ) -> Result<Open, install::Error> {
         self.crowd::<false>(address, count)
     }
 
@@ -34,13 +37,22 @@ impl Door<'_> {
         self,
         list: &[net::SocketAddr],
         count: num::NonZeroUsize,
-    ) -> Result<Vec<socket::Doors>, (net::SocketAddr, install::Error)> {
+    ) -> Result<Vec<Open>, (net::SocketAddr, install::Error)> {
+        use dope_sys::socket::Prepare as _;
         let mut order: Vec<_> = list.iter().copied().enumerate().collect();
         // widest first: it keeps other servers out of the addresses it covers
         order.sort_by_key(|entry| width(entry.1.ip()));
+        if native::Host::NESTS {
+            // closest first: the wider ones join it
+            order.reverse();
+        }
         let mut open = Vec::with_capacity(list.len());
         for (at, address) in order {
-            let doors = self.beside(&open, address, count);
+            let doors = if native::Host::NESTS {
+                self.crowd::<false>(address, count)
+            } else {
+                self.beside(&open, address, count)
+            };
             open.push((at, doors.map_err(|cause| (address, cause))?));
         }
         open.sort_by_key(|entry| entry.0);
@@ -49,14 +61,14 @@ impl Door<'_> {
 
     fn beside(
         self,
-        open: &[(usize, socket::Doors)],
+        open: &[(usize, Open)],
         address: net::SocketAddr,
         count: num::NonZeroUsize,
-    ) -> Result<socket::Doors, install::Error> {
+    ) -> Result<Open, install::Error> {
         let mut joins = false;
-        for (_, wide) in open {
-            if wide.is_near(address) {
-                for file in &wide.files {
+        for (_, (wide, local)) in open {
+            if wide.is_near(*local, address) {
+                for file in wide.files() {
                     socket::enable::<true>(file.as_fd())?;
                 }
                 joins = true;
@@ -74,18 +86,24 @@ impl Door<'_> {
         self,
         address: net::SocketAddr,
         count: num::NonZeroUsize,
-    ) -> Result<socket::Doors, install::Error> {
+    ) -> Result<Open, install::Error> {
+        use dope_sys::socket::Prepare as _;
         let (first, local) = self.wait::<MORE>(address)?;
-        if count.get() > 1 {
-            // only once it listens: sockets that are just bound do not see each other
-            socket::enable::<true>(first.as_fd())?;
-        }
-        let mut files = Vec::with_capacity(count.get());
-        files.push(first);
-        for _ in 1..count.get() {
-            files.push(self.stand::<true>(local)?.0);
-        }
-        Ok(socket::Doors { files, local })
+        let doors = match count.get() {
+            1 => socket::Doors::Each(vec![first]),
+            _ if !native::Host::SPREADS => socket::Doors::One(first),
+            count => {
+                // only once it listens: sockets that are just bound do not see each other
+                socket::enable::<true>(first.as_fd())?;
+                let mut files = Vec::with_capacity(count);
+                files.push(first);
+                for _ in 1..count {
+                    files.push(self.stand::<true>(local)?.0);
+                }
+                socket::Doors::Each(files)
+            }
+        };
+        Ok((doors, local))
     }
 
     fn wait<const MORE: bool>(

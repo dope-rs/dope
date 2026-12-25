@@ -18,11 +18,12 @@ impl<const FULL: bool> wire::Play for Guests<FULL> {
                     net.pass();
                 }
             } else {
+                use crate::common::far::initial;
                 let gap = rfc::Frame::Crypto {
                     offset: 60_000u16.into(),
                     bytes: &[0],
                 };
-                peer.give(net, &far::initial(peer, 0, &[gap]));
+                peer.give(net, &initial(peer, 0, &[gap]));
                 net.pass();
             }
             drop(net.sent());
@@ -381,26 +382,4 @@ impl wire::Play for Behind {
 #[test]
 fn behind() {
     wire::run(Behind, Some(stream::Side::Client));
-}
-
-struct Crowd;
-impl wire::Play for Crowd {
-    fn play(self, net: &mut wire::Wire<'_, '_, '_>) {
-        for n in 0..40u16 {
-            use std::net::SocketAddr;
-            let mut peer = far::Far::client(far::params(), n.into());
-            peer.from = (&SocketAddr::from(([127, 0, 0, 9], n + 1))).into();
-            let one = far::initial(&peer, 0, &[]);
-            peer.give(net, &one);
-            net.pass();
-            net.sent();
-        }
-        comes(net, 100);
-        assert_eq!(net.drive.work.host.opened, [0, 1]);
-    }
-}
-
-#[test]
-fn crowd() {
-    wire::run(Crowd, Some(stream::Side::Client));
 }

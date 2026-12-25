@@ -311,7 +311,11 @@ impl Only {
         let (conn, guest) = (near.dial(&to), far.accept()).join().await;
         let conn = conn.expect("a connection");
         let end = near.dial(&to).timeout(SHORT).await;
-        assert!(matches!(end, Err(fiber::Over::Late)), "it hears nothing");
+        assert!(
+            matches!(end, Err(fiber::Over::Refused(2))),
+            "its only place is taken"
+        );
+        // a guest of the far door, and none of our own, though we serve as well
         assert_eq!(
             dope_test::Told::said(),
             ["warn QUIC: a guest did not get in, from 127.0.0.1: the only connection is taken"]

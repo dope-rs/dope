@@ -21,15 +21,6 @@ impl Host {
         }
     }
 
-    /// a no-op: macOS gives all packets of a port to one socket
-    pub const fn steer(
-        _: os::fd::BorrowedFd<'_>,
-        _: num::NonZeroU16,
-        _: u8,
-    ) -> Result<(), kernel::Error> {
-        Ok(())
-    }
-
     pub(crate) fn sigpipe(file: os::fd::BorrowedFd<'_>) -> Result<(), kernel::Error> {
         use libc::SO_NOSIGPIPE;
         option::Kind::set(file, libc::SOL_SOCKET, SO_NOSIGPIPE, &[1])
@@ -65,7 +56,12 @@ impl addr::Source for Host {
     const NUL: bool = true;
 }
 
+/// macOS gives all guests and packets of an address to one of its sockets
 impl socket::Prepare for Host {
+    const SPREADS: bool = false;
+    const NESTS: bool = true;
+    const STEERS: bool = false;
+
     fn open(domain: socket::Domain, kind: socket::Kind) -> Result<os::fd::OwnedFd, socket::Create> {
         use dope_sys::Cloexec;
         use std::os::fd::AsFd as _;

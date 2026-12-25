@@ -12,55 +12,6 @@ pub enum Host {}
 impl Host {
     pub const fn abandon(_: os::fd::BorrowedFd<'_>) {}
 
-    pub fn steer(
-        file: os::fd::BorrowedFd<'_>,
-        count: num::NonZeroU16,
-        ahead: u8,
-    ) -> Result<(), kernel::Error> {
-        use libc::{
-            BPF_A, BPF_ABS, BPF_ALU, BPF_B, BPF_IMM, BPF_IND, BPF_JA, BPF_JMP, BPF_JSET, BPF_LD,
-            BPF_LDX, BPF_MOD, BPF_RET, BPF_W, sock_filter, sock_fprog,
-        };
-        let step = |code: u32, k: u32| sock_filter {
-            code: code as u16,
-            jt: 0,
-            jf: 0,
-            k,
-        };
-        let test = |bit, jt| sock_filter {
-            jt,
-            ..step(BPF_JMP | BPF_JSET, bit)
-        };
-        let mut code = [
-            step(BPF_LD | BPF_B | BPF_ABS, 0),
-            test(0x40, 1),
-            step(BPF_LDX | BPF_IMM, ahead.into()),
-            step(BPF_LD | BPF_B | BPF_IND, 0),
-            test(0x80, 2),
-            step(BPF_LD | BPF_W | BPF_IND, 1),
-            step(BPF_JMP | BPF_JA, 1),
-            step(BPF_LD | BPF_W | BPF_IND, 6),
-            step(BPF_ALU | BPF_MOD, count.get().into()),
-            step(BPF_RET | BPF_A, 0),
-        ];
-        let program = sock_fprog {
-            len: code.len() as u16,
-            filter: code.as_mut_ptr(),
-        };
-        // SAFETY: a program and its record, both live through the call
-        unsafe {
-            use libc::{SO_ATTACH_REUSEPORT_CBPF, setsockopt, socklen_t};
-            use std::os::fd::AsRawFd as _;
-            kernel::raw::Native::zero(setsockopt(
-                file.as_raw_fd(),
-                libc::SOL_SOCKET,
-                SO_ATTACH_REUSEPORT_CBPF,
-                (&raw const program).cast(),
-                size_of_val(&program) as socklen_t,
-            ))
-        }
-    }
-
     /// a CPU by its number; ask before binding this thread
     #[inline]
     pub fn cpu(number: u16) -> Result<affinity::Cpu, sealed::absent::Absent> {
@@ -129,6 +80,10 @@ impl addr::Source for Host {
 }
 
 impl socket::Prepare for Host {
+    const SPREADS: bool = true;
+    const NESTS: bool = false;
+    const STEERS: bool = true;
+
     fn open(domain: socket::Domain, kind: socket::Kind) -> Result<os::fd::OwnedFd, socket::Create> {
         use libc::SOCK_CLOEXEC;
         let file = domain
@@ -139,6 +94,55 @@ impl socket::Prepare for Host {
             option::Kind::inline(file.as_fd()).map_err(socket::Create::Inline)?;
         }
         Ok(file)
+    }
+
+    fn steer(
+        file: os::fd::BorrowedFd<'_>,
+        count: num::NonZeroU16,
+        ahead: u8,
+    ) -> Result<(), kernel::Error> {
+        use libc::{
+            BPF_A, BPF_ABS, BPF_ALU, BPF_B, BPF_IMM, BPF_IND, BPF_JA, BPF_JMP, BPF_JSET, BPF_LD,
+            BPF_LDX, BPF_MOD, BPF_RET, BPF_W, sock_filter, sock_fprog,
+        };
+        let step = |code: u32, k: u32| sock_filter {
+            code: code as u16,
+            jt: 0,
+            jf: 0,
+            k,
+        };
+        let test = |bit, jt| sock_filter {
+            jt,
+            ..step(BPF_JMP | BPF_JSET, bit)
+        };
+        let mut code = [
+            step(BPF_LD | BPF_B | BPF_ABS, 0),
+            test(0x40, 1),
+            step(BPF_LDX | BPF_IMM, ahead.into()),
+            step(BPF_LD | BPF_B | BPF_IND, 0),
+            test(0x80, 2),
+            step(BPF_LD | BPF_W | BPF_IND, 1),
+            step(BPF_JMP | BPF_JA, 1),
+            step(BPF_LD | BPF_W | BPF_IND, 6),
+            step(BPF_ALU | BPF_MOD, count.get().into()),
+            step(BPF_RET | BPF_A, 0),
+        ];
+        let program = sock_fprog {
+            len: code.len() as u16,
+            filter: code.as_mut_ptr(),
+        };
+        // SAFETY: a program and its record, both live through the call
+        unsafe {
+            use libc::{SO_ATTACH_REUSEPORT_CBPF, setsockopt, socklen_t};
+            use std::os::fd::AsRawFd as _;
+            kernel::raw::Native::zero(setsockopt(
+                file.as_raw_fd(),
+                libc::SOL_SOCKET,
+                SO_ATTACH_REUSEPORT_CBPF,
+                (&raw const program).cast(),
+                size_of_val(&program) as socklen_t,
+            ))
+        }
     }
 }
 

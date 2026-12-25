@@ -1,17 +1,19 @@
 use crate::{app, endpoint::net};
 use dope_manifold::post;
 
-/// a handshake datagram being written
-pub(super) struct Sheet<'d, B> {
+/// a datagram outside of an open connection, no longer than its budget
+pub(in crate::endpoint) struct Sheet<'a, 'd, B> {
     right: post::Right<B>,
     page: net::Page<'d>,
+    budget: &'a mut net::Budget,
     base: usize,
     end: usize,
 }
 
-impl<'d, B> Sheet<'d, B> {
-    pub(super) fn new<P: app::Path, I: post::Post<'d, Turn = B>>(
-        road: &net::Road<'_, P>,
+impl<'a, 'd, B> Sheet<'a, 'd, B> {
+    pub(in crate::endpoint) fn new<I: post::Post<'d, Turn = B>>(
+        path: &impl app::Path,
+        budget: &'a mut net::Budget,
         mail: &mut I,
     ) -> Result<Self, net::Block> {
         use crate::path::Width;
@@ -20,24 +22,26 @@ impl<'d, B> Sheet<'d, B> {
             mail.back(right);
             return Err(net::Block::Page);
         };
-        let head = road.path.head();
+        let head = path.head();
         page.get_mut()[..head.len()].copy_from_slice(head);
+        let base = head.len();
         Ok(Self {
             right,
             page,
-            base: head.len(),
-            end: head.len() + road.budget.left().min(Width::LEAST.into()) as usize,
+            base,
+            end: base + budget.left().min(Width::LEAST.into()) as usize,
+            budget,
         })
     }
 
-    pub(super) fn bytes(&mut self) -> &mut [u8] {
+    pub(in crate::endpoint) fn bytes(&mut self) -> &mut [u8] {
         &mut self.page.get_mut()[self.base..self.end]
     }
 
-    pub(super) fn send<I: post::Post<'d, Turn = B>>(
+    pub(in crate::endpoint) fn send<I: post::Post<'d, Turn = B>>(
         self,
         size: usize,
-        (budget, way): (&mut net::Budget, post::Way),
+        way: post::Way,
         mail: &mut I,
     ) {
         let mut page = self.page;
@@ -45,7 +49,7 @@ impl<'d, B> Sheet<'d, B> {
             mail.back(self.right);
             return mail.free(page);
         }
-        budget.spend(size);
+        self.budget.spend(size);
         page.mark(0..self.base + size);
         let held = mail.send(self.right, page, way);
         mail.drop(held);

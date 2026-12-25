@@ -78,11 +78,11 @@ pub(crate) fn open(
 
 /// integrity tag of a Retry (RFC 9001, 5.8)
 pub(crate) fn tag(first: &rfc::Cid, retry: &[u8]) -> [u8; TAG] {
-    use aws_lc_rs::aead::{self, AES_128_GCM, LessSafeKey};
+    use aws_lc_rs::aead::{self, AES_128_GCM, LessSafeKey, Nonce};
     const KEY: [u8; 16] = 0xbe0c690b9f66575a1d766b54e368c84e_u128.to_be_bytes();
     const NONCE: [u8; 12] = *b"\x46\x15\x99\xd3\x5d\x63\x2b\xf2\x23\x98\x25\xbb";
     let key = aead::UnboundKey::new(&AES_128_GCM, &KEY).expect("key");
-    let nonce = aead::Nonce::assume_unique_for_key(NONCE);
+    let nonce = Nonce::assume_unique_for_key(NONCE);
     let id = first.as_ref();
     let bytes = [&[id.len() as u8], id, retry].concat();
     let tag = LessSafeKey::new(key)

@@ -115,7 +115,7 @@ impl<const N: usize> Wires<N> {
         Place(self.home.clone())
     }
 
-    /// waits for a place, then for who listens, until a `timeout`; on macOS a full line sends us away at once
+    /// waits for a place, then for who listens, until a `timeout`; some kernels send guests away when his line is full
     #[dope_gen::fiber(crate = crate)]
     pub async fn dial<'p>(&self, to: impl Into<Peer<'p>>) -> Result<pipe::Pipe, Fault> {
         use crate::file::Goes;
@@ -137,7 +137,7 @@ impl<const N: usize> Wires<N> {
         })
     }
 
-    /// what another program says into the pipe that was given to it; on macOS that is nonblocking from then on
+    /// what another program says into the pipe that was given to it; a kernel without a ring makes that nonblocking
     #[dope_gen::fiber(crate = crate)]
     pub async fn come(&self, own: impl Into<fd::OwnedFd>) -> pipe::Come {
         let link = rc::Rc::new(Link::new(self.place().await, own.into()));
@@ -146,7 +146,7 @@ impl<const N: usize> Wires<N> {
         (comes, Half { link, how }).into()
     }
 
-    /// the packets of a tun; on macOS that is nonblocking from then on
+    /// the packets of a tun; a kernel without a ring makes that nonblocking
     #[dope_gen::fiber(crate = crate)]
     pub async fn tun(&self, own: impl Into<fd::OwnedFd>) -> Packets {
         Packets::new(self.disk, Link::new(self.place().await, own.into()))

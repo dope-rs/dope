@@ -1,5 +1,5 @@
 use crate::kernel;
-use std::{mem, os::fd};
+use std::{mem, num, os::fd};
 
 pub mod accept;
 pub mod addr;
@@ -76,6 +76,13 @@ impl Kind {
 
 /// how each system opens and prepares a socket
 pub trait Prepare {
+    /// of many listeners at one address each gets its share of the guests
+    const SPREADS: bool;
+    /// a listener may join one at a closer address of its port; else both must ask for SO_REUSEPORT
+    const NESTS: bool;
+    /// of many sockets at one address each gets the packets that `steer` leads to it
+    const STEERS: bool;
+
     fn open(domain: Domain, kind: Kind) -> Result<fd::OwnedFd, Create>;
 
     fn dial(domain: Domain) -> Result<fd::OwnedFd, kernel::Error> {
@@ -96,6 +103,11 @@ pub trait Prepare {
         let file = Self::dial(domain)?;
         Self::all(file.as_fd(), options)?;
         Ok(file)
+    }
+
+    /// leads each packet of an address to one of its `count` sockets, by the connection ID `ahead` bytes behind its start
+    fn steer(_: fd::BorrowedFd<'_>, _: num::NonZeroU16, _: u8) -> Result<(), kernel::Error> {
+        Err(kernel::Error::EOPNOTSUPP)
     }
 
     /// makes a bound socket listen, with a backlog of `depth`

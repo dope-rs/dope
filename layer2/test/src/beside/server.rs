@@ -1,3 +1,4 @@
+use dope_sys::socket;
 use std::{io, net, process, time};
 
 const WAIT: time::Duration = time::Duration::from_secs(10);
@@ -20,20 +21,37 @@ impl Server {
         net::TcpListener::from(file)
     }
 
-    /// unused addresses; TIME_WAIT keeps their ports from other programs for a minute
+    /// unused addresses where nobody has ever listened; TIME_WAIT keeps their ports from other programs for a while
     pub fn free<const N: usize>() -> io::Result<[net::SocketAddr; N]> {
-        let doors = [(); N].map(|()| net::TcpListener::bind(("127.0.0.1", 0)));
-        let mut addrs = [net::SocketAddr::from(([127, 0, 0, 1], 0)); N];
-        for (addr, door) in addrs.iter_mut().zip(doors) {
-            use std::{net::Shutdown, os::fd::OwnedFd};
-            let door = door?;
-            *addr = door.local_addr()?;
-            let peer = net::TcpStream::connect(*addr)?;
-            drop(door.accept()?);
-            drop(peer);
-            net::TcpStream::from(OwnedFd::from(door)).shutdown(Shutdown::Both)?;
+        let any = net::SocketAddr::from(([127, 0, 0, 1], 0));
+        let door = net::TcpListener::bind(any)?;
+        let guests = [(); N].map(|()| Self::guest(any));
+        let mut addrs = [any; N];
+        for (addr, guest) in addrs.iter_mut().zip(guests) {
+            use std::{net::Shutdown, os::fd::AsFd as _};
+            let guest = guest?;
+            *addr = guest.local_addr()?;
+            let to = socket::addr::Internet::from(&door.local_addr()?);
+            to.as_addr().connect(guest.as_fd())?;
+            let (host, _) = door.accept()?;
+            // he ends first, so it is his port that waits
+            guest.shutdown(Shutdown::Both)?;
+            drop(host);
         }
         Ok(addrs)
+    }
+
+    /// a socket with a port of its own
+    fn guest(any: net::SocketAddr) -> io::Result<net::TcpStream> {
+        use dope::native::Host;
+        use dope_sys::socket::{Domain, Prepare as _, option::Kind};
+        use std::os::fd::AsFd as _;
+        let own = Host::dial(Domain::Inet4)?;
+        Kind::reuse::<false>(own.as_fd())?;
+        let any = socket::addr::Internet::from(&any);
+        let bound = any.as_addr().bind(own.as_fd());
+        bound.map_err(io::Error::other)?;
+        Ok(own.into())
     }
 
     /// runs this test binary with `--door`, the address and `args`

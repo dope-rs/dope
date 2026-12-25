@@ -11,12 +11,34 @@ fn exits() {}
 
 #[test]
 fn ends() {
-    use dope_test::Server;
-    let Err(cause) = Server::heard(&["--exact", "none"]) else {
+    let Err(cause) = dope_test::Server::heard(&["--exact", "none"]) else {
         panic!("somebody listens")
     };
     let text = cause.to_string();
     assert!(text.ends_with("ended, exit status: 101"), "{text}");
+}
+
+/// nobody listens at a free address, though children that are just started hold all that is open
+#[test]
+fn free() {
+    use std::thread::scope;
+    let starts = || {
+        for _ in 0..10 {
+            use std::process::Command;
+            assert!(Command::new("true").status().expect("a child").success());
+        }
+    };
+    scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(starts);
+        }
+        for _ in 0..20 {
+            for at in dope_test::Server::free::<3>().expect("addresses") {
+                use std::net::TcpStream;
+                assert!(TcpStream::connect(at).is_err(), "{at}");
+            }
+        }
+    });
 }
 
 #[test]

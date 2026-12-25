@@ -18,11 +18,16 @@ pub struct Quic {
 }
 
 impl Quic {
+    /// a socket for each worker, or one for the first alone where the kernel steers no packet
     pub fn bind(
         self,
         address: net::SocketAddr,
     ) -> Result<(Vec<fd::OwnedFd>, net::SocketAddr), install::Error> {
-        let Self { count, ahead } = self;
+        use dope_sys::socket::Prepare as _;
+        let Self { mut count, ahead } = self;
+        if !native::Host::STEERS {
+            count = num::NonZeroU16::MIN;
+        }
         let mut files = Vec::with_capacity(count.get().into());
         let mut local = address;
         for number in 0..count.get() {

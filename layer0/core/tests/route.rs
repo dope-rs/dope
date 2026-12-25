@@ -31,8 +31,10 @@ fn quiet(sockets: &[net::UdpSocket]) {
     }
 }
 
+/// each packet reaches the worker that its ID names; one socket hears all where the kernel steers none
 #[test]
 fn quic() {
+    use dope_sys::socket::Prepare as _;
     for (here, count, ahead) in [
         (V4, 4, 0),
         (V4, 4, 31),
@@ -42,6 +44,9 @@ fn quic() {
     ] {
         let (sockets, client) = port(here, count, ahead);
         let count = u32::from(count);
+        use dope::native::Host;
+        let lines = if Host::STEERS { count } else { 1 };
+        assert_eq!(sockets.len(), lines as usize);
         for word in (0..count).chain(u32::MAX - count..=u32::MAX) {
             let mut fronts = vec![0];
             fronts.extend((ahead != 0).then_some(ahead));
@@ -53,7 +58,7 @@ fn quic() {
                     bytes.extend_from_slice(b"rest of it");
                     client.send(&bytes).expect("send");
                     let mut got = [0; 64];
-                    let socket = &sockets[(word % count) as usize];
+                    let socket = &sockets[(word % lines) as usize];
                     let len = socket.recv(&mut got).expect("the worker in the ID");
                     assert_eq!(got[..len], bytes);
                 }
@@ -98,25 +103,28 @@ fn taken() {
     }
 }
 
+/// above what a kernel sends at first, below its smallest loopback
 #[test]
 fn single() {
+    const LONG: usize = 16_000;
     let (sockets, client) = port(V4, 1, 0);
     let at = client.local_addr().expect("address");
-    let long = sockets[0].send_to(&[0; 65_500], at);
-    assert_eq!(long.expect("loopback takes it"), 65_500);
+    let long = sockets[0].send_to(&[0; LONG], at);
+    assert_eq!(long.expect("loopback takes it"), LONG);
 }
 
+/// four megabytes, or the most that the host allows
 #[test]
 fn room() {
     use dope_sys::socket::option::Kind;
     use libc::{SO_RCVBUF, SOL_SOCKET, c_int};
-    use std::{env::consts::OS, fs::read_to_string, os::fd::AsFd as _};
-    if OS != "linux" {
-        return;
-    }
+    use std::{fs::read_to_string, os::fd::AsFd as _};
     let (sockets, _) = port(V4, 1, 0);
     let size = Kind::read(sockets[0].as_fd(), SOL_SOCKET, SO_RCVBUF).expect("receive buffer size");
-    let most = read_to_string("/proc/sys/net/core/rmem_max").expect("limit");
-    let most: c_int = most.trim().parse().expect("number");
-    assert_eq!(size, 2 * most.min(4 << 20));
+    let most = read_to_string("/proc/sys/net/core/rmem_max").ok();
+    let most = most.map(|most| most.trim().parse().expect("number"));
+    assert!(
+        size >= most.map_or(4 << 20, |most: c_int| most.min(4 << 20)),
+        "{size}"
+    );
 }

@@ -10,7 +10,7 @@ const SHORT: std::time::Duration = std::time::Duration::from_millis(5);
 struct Full {
     door: std::net::TcpListener,
     at: std::net::SocketAddr,
-    /// whether it is waited for; macOS sends everybody away
+    /// whether guests wait before it; some kernels let them in or send them away
     waits: bool,
     _line: Vec<std::net::TcpStream>,
 }
@@ -53,7 +53,8 @@ impl Leaves {
             use dope_fiber::file;
             if !self.0.waits {
                 let end = wires.dial(self.0.at).await.err();
-                assert!(matches!(end, Some(file::wires::Fault::Dial(_))), "{end:?}");
+                let is_away = matches!(end, None | Some(file::wires::Fault::Dial(_)));
+                assert!(is_away, "{end:?}");
                 continue;
             }
             let end = if at % 2 == 0 {

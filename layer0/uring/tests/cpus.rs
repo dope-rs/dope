@@ -2,10 +2,9 @@
 fn cpus() {
     use dope_sys::thread::{Thread as _, affinity::Lookup};
     use libc::{CPU_SETSIZE, c_ulong};
-    use native::Host;
     use o3::proof::outcome::{Dearth, Diverge};
 
-    let mut cpus = Host::current().expect("available CPUs");
+    let mut cpus = native::Host::current().expect("available CPUs");
     let limit = u16::try_from(CPU_SETSIZE).expect("native CPU count");
     let mut ids = (0..limit).rev();
     let (id, highest) = loop {
@@ -46,4 +45,18 @@ fn cpus() {
     assert_eq!(cpus.next(), None);
     assert_eq!(cpus.next_back(), None);
     assert_eq!(cpus.next(), None);
+}
+
+/// a thread bound to a CPU has that one alone
+#[test]
+fn bound() {
+    use std::thread::spawn;
+    let bound = || {
+        use dope_sys::thread::Thread as _;
+        let mut cpus = native::Host::current().expect("CPUs");
+        let cpu = cpus.next_back().expect("a CPU");
+        native::Host::bind(cpu).expect("bound");
+        native::Host::current().expect("its CPU").eq([cpu])
+    };
+    assert!(spawn(bound).join().expect("a thread"));
 }

@@ -22,6 +22,8 @@ fn advance<K: ring::raw::Kernel>(drive: &mut rig::Drive<'_, '_, K, false, 16>, m
 
 struct Share {
     number: usize,
+    /// sockets of the port, one where the kernel steers no packet
+    many: u32,
     done: sync::Arc<atomic::AtomicU32>,
     opened: sync::Arc<[atomic::AtomicU32; COUNT as usize]>,
 }
@@ -30,7 +32,7 @@ impl<K: ring::raw::Kernel> rig::Case<K, false, 16> for Share {
     fn play(self, drive: &mut rig::Drive<'_, '_, K, false, 16>) {
         let begun = time::Instant::now();
         let mut rounds = 0;
-        while self.done.load(atomic::Ordering::SeqCst) < u32::from(COUNT) {
+        while self.done.load(atomic::Ordering::SeqCst) < self.many {
             assert!(
                 begun.elapsed().as_secs() < 20,
                 "{:?}",
@@ -71,6 +73,7 @@ fn share() {
     let quic = Quic { count, ahead: 31 };
     let here = SocketAddr::from(([127, 0, 0, 1], 0));
     let (files, address) = quic.bind(here).expect("bind");
+    let many = files.len() as u32;
     let done = sync::Arc::new(atomic::AtomicU32::new(0));
     let opened = sync::Arc::new(from_fn(|_| atomic::AtomicU32::new(0)));
     let threads: Vec<_> = files
@@ -82,11 +85,12 @@ fn share() {
             use std::thread::spawn;
             let case = Share {
                 number,
+                many,
                 done: sync::Arc::clone(&done),
                 opened: sync::Arc::clone(&opened),
             };
             let run = rig::Rig {
-                worker: Worker::new(number as u16, COUNT).expect("worker"),
+                worker: Worker::new(number as u16, many as u16).expect("worker"),
                 to: Some(Internet::from(&address)),
                 port: Some((file, 10 + number as u8)),
                 ..rig::Rig::new(case)
@@ -103,11 +107,9 @@ fn share() {
         .iter()
         .map(|count| count.load(atomic::Ordering::SeqCst))
         .collect();
-    assert_eq!(opened.iter().sum::<u32>(), u32::from(COUNT), "{opened:?}");
-    assert!(
-        opened.iter().filter(|&&count| count > 0).count() > 1,
-        "{opened:?}"
-    );
+    assert_eq!(opened.iter().sum::<u32>(), many, "{opened:?}");
+    let open = opened.iter().filter(|&&count| count > 0).count();
+    assert!(open > 1 || many == 1, "{opened:?}");
 }
 
 struct Hello;

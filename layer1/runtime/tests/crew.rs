@@ -86,7 +86,7 @@ impl dope_runtime::Job for Work {
             (Case::Panic, 1) => panic!("worker broke"),
             (Case::Panic, _) | (Case::Mute, 0) => return rest(seat.stop),
             (Case::Late, 0) => {
-                let gate = self.gate.expect("gate");
+                let gate = self.gate.as_ref().expect("gate");
                 while !gate.exists() {
                     thread::sleep(time::Duration::from_millis(5));
                 }
@@ -102,6 +102,11 @@ impl dope_runtime::Job for Work {
             (Case::Stuck, 0) => loop {
                 thread::sleep(time::Duration::from_secs(1));
             },
+            (Case::Stuck, _) => {
+                rest(seat.stop)?;
+                let gone = self.gate.expect("gate").with_extension(index.to_string());
+                fs::write(gone, "").map_err(Cause::Ready)
+            }
             _ => rest(seat.stop),
         }
     }
@@ -246,16 +251,14 @@ fn stop() {
 
 fn second<const DEAF: bool>() {
     for (first, next) in [(TERM, TERM), (TERM, INT), (INT, TERM), (INT, INT)] {
-        use std::fs::read_dir;
-        let (_dir, mark) = place("second");
-        let mut child = Live::start::<DEAF>("stuck", &["--marker", text(&mark)]);
+        let (dir, mark) = place("second");
+        let gate = dir.join("gate");
+        let args = ["--marker", text(&mark), "--gate", text(&gate)];
+        let mut child = Live::start::<DEAF>("stuck", &args);
         appear(&mark);
         child.signal(first);
-        let threads = format!("/proc/{}/task", child.0.id());
-        let begin = time::Instant::now();
-        while read_dir(&threads).expect("threads").count() > 2 {
-            assert!(begin.elapsed() < LIMIT, "the stop was not passed on");
-            thread::sleep(time::Duration::from_millis(2));
+        for worker in ["1", "2", "3"] {
+            appear(&gate.with_extension(worker));
         }
         thread::sleep(time::Duration::from_millis(50));
         assert!(
@@ -301,11 +304,24 @@ fn finish() {
     );
 }
 
-/// each worker has one CPU, a loose one has all of them
+/// how many CPUs a thread has that is bound to one: some systems bind none
+fn left() -> usize {
+    let bound = || {
+        use dope::native::Host;
+        use dope_sys::thread::Thread as _;
+        let mut cpus = Host::current().expect("CPUs");
+        Host::bind(cpus.next().expect("a CPU")).expect("bound");
+        crate::cpus()
+    };
+    use std::thread::spawn;
+    spawn(bound).join().expect("a thread")
+}
+
+/// each worker is bound to its CPU, a loose one has all of them
 fn bound() {
     let (status, out, _) = run("where", &[]);
     assert!(status.success());
-    assert_eq!(out, "1 CPUs\n".repeat(4));
+    assert_eq!(out, format!("{} CPUs\n", left()).repeat(4));
     let (status, out, _) = run("where", &["--loose"]);
     assert!(status.success());
     assert_eq!(out, format!("{} CPUs\n", cpus()));

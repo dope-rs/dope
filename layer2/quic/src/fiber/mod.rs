@@ -88,7 +88,7 @@ pub enum Over {
     Local,
     /// the peer closed it with this code
     Peer(u64),
-    /// the peer's transport gave it up, with this code (RFC 9000, 20.1)
+    /// the peer's transport gave it up, with this code (RFC 9000, 20.1); with 2 it has no place for us
     Refused(u64),
     /// nothing was heard for too long
     Late,

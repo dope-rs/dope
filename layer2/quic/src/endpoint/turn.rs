@@ -68,10 +68,9 @@ where
             net::Arrival::Home => None,
             net::Arrival::Refuse => return,
             net::Arrival::Away => {
-                use crate::endpoint::net::{Budget, Place};
-                let mut budget = Budget::Owed(0);
+                let mut budget = net::Budget::Owed(0);
                 budget.earn(came);
-                Some(Place { path, budget })
+                Some(net::Place { path, budget })
             }
         };
         let got = match &mut peer.stage {
@@ -177,9 +176,9 @@ where
         }
     }
 
+    /// a packet that no connection takes: it makes one, or its sender hears why not
     #[cold]
     fn stranger(&mut self, head: &packet::Head, bytes: &[u8], path: A::Path) -> Option<u32> {
-        use crate::endpoint::door::Answer;
         let id = match head {
             packet::Head::Short { id } => Some(*id),
             _ => None,
@@ -190,18 +189,31 @@ where
             self.rows.over(row, app::Closed::Reset);
             return None;
         }
+        let now = self.rows.wire.pass.now;
+        let own = &mut *self.rows.own;
+        let knock = match &own.door {
+            Some(door) => door.knock(head, bytes, (&path, now), &mut own.all),
+            None => Err(None),
+        };
+        let word = match knock.and_then(|guest| self.rows.accept(guest, path)) {
+            Ok(at) => return Some(at),
+            Err(word) => word,
+        };
         let rows::Rows {
             own, host, wire, ..
         } = &mut self.rows;
-        let door = own.door.as_mut();
-        let answer = door.and_then(|door| door.knock(head, bytes, &path, &mut own.all, wire));
-        if let Some(Answer::Guest(guest)) = &answer {
-            return self.rows.accept(guest, path);
+        let mut is_told = false;
+        if let (Some(door), Some(word)) = (&mut own.door, word) {
+            // never more than he has sent
+            let budget = net::Budget::Owed(bytes.len() as u32);
+            let place = net::Place { path, budget };
+            let said = door.say(word, place, now, &mut own.all, &mut wire.out);
+            is_told = said.is_ok();
         }
         if let Some(tally) = A::tally(host) {
             let is_stray = id.is_some_and(|id| !own.all.names.worker.is_mine(id));
-            tally.resets += u64::from(id.is_some() && answer.is_some());
-            tally.junk += u64::from(answer.is_none());
+            tally.resets += u64::from(id.is_some() && is_told);
+            tally.junk += u64::from(!is_told);
             tally.stray += u64::from(is_stray);
         }
         None

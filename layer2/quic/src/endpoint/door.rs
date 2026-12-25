@@ -1,14 +1,12 @@
 use crate::{
     app, codec, endpoint,
-    endpoint::{names, shared},
+    endpoint::{names, net, shared},
     packet, tls,
 };
 use dope::timer;
 use dope_manifold::{conn, io::layer, log, post};
-use dope_sys::socket::addr;
-use std::ops;
 
-/// admission of new connections
+/// admission of new connections, and what is said to whoever has none
 pub(super) struct Door {
     pub(super) tls: tls::Fit<dope_tls::Door>,
     tokens: packet::Tokens,
@@ -16,30 +14,36 @@ pub(super) struct Door {
     missed: layer::Missed,
     /// the tags of those who were turned away last
     away: [u64; Self::HANDS],
+    /// up to when the time for refusals is used up, in nanoseconds
+    spent: u64,
 }
 
+/// who knocks with a first packet
 pub(super) struct Guest {
     to: packet::Cid,
-    first: Option<packet::Cid>,
     from: packet::Cid,
+    /// where he knocked at first, if he comes back with a token
+    first: Option<packet::Cid>,
 }
 
-/// response to a packet without a connection
-pub(super) enum Answer {
-    Guest(Guest),
-    Told,
-}
-
-/// a packet sent without a connection
-enum Say<'a> {
+/// one datagram to somebody of whom nothing is kept
+pub(super) enum Word<'a> {
     Reset([u8; Door::RESET]),
-    Versions(&'a ops::Range<usize>, &'a ops::Range<usize>),
-    Retry(&'a packet::Cid, &'a packet::Cid),
+    /// the ID at which he has knocked, and his own
+    Versions(&'a [u8], &'a [u8]),
+    Retry(Guest),
+    /// there is no place for him (RFC 9000, 5.2.2)
+    Refused(Guest),
+    /// he has lost his place, and reads it with whichever keys he has (10.2.3); his ID, and ours for him
+    Ousted(&'a mut tls::Spaces, [packet::Cid; 2]),
 }
 
 impl Door {
+    /// handshakes at once, and refusals at once: chosen
     const HANDS: usize = 64;
     const RESETS: u32 = 8;
+    /// ns for one refusal more, chosen: without a bound a flood leaves a connection 23,000 of 135,000 exchanges
+    const GAP: u64 = 100_000;
     const RESET: usize = packet::SMALL - 1;
 
     pub(super) fn new(tls: tls::Fit<dope_tls::Door>, names: &mut names::Names) -> Self {
@@ -53,54 +57,65 @@ impl Door {
             guests: Vec::new(),
             missed: layer::Missed::new("QUIC"),
             away: [0; Self::HANDS],
+            spent: 0,
         }
     }
 
-    /// a guest whose handshake has failed; who goes of its own will has not
+    /// a guest whose handshake has failed; who goes of his own will has not, and who made room for others hears it
     #[cold]
-    pub(super) fn lost<L: log::Log, E>(
+    pub(super) fn lost<'a, L: log::Log, E>(
         &mut self,
         how: &app::Closed<E>,
-        from: addr::Internet,
+        net: &'a mut endpoint::net::Net<'_, impl app::Path>,
         now: timer::Tick,
-    ) {
+    ) -> Option<Word<'a>> {
         use dope_tls::Server;
         const NO: u64 = codec::Code::No as u64;
         const APP: u64 = codec::Code::App as u64;
+        let from = Some(net.road.path.address());
+        let mut word = None;
         let why = match how {
-            app::Closed::Broken(crate::Error::Tls(cause, _)) => Server::fault(cause),
+            app::Closed::Broken(crate::Error::Tls(cause, _)) => Some(Server::fault(cause)),
             app::Closed::Broken(crate::Error::Wire(..)) => {
-                "the peer has broken the rules of QUIC".into()
+                Some("the peer has broken the rules of QUIC".into())
             }
             app::Closed::Peer { code, .. } => match code.get() {
-                NO | APP => return,
+                NO | APP => return None,
                 alert @ 0x100..=0x1ff => {
                     use dope_tls::rustls::{self, AlertDescription};
                     let alert = AlertDescription::from(alert as u8);
-                    Server::fault(&rustls::Error::AlertReceived(alert))
+                    Some(Server::fault(&rustls::Error::AlertReceived(alert)))
                 }
-                _ => "the peer says that we have broken the rules of QUIC".into(),
+                _ => Some("the peer says that we have broken the rules of QUIC".into()),
             },
-            _ => return self.missed.add::<L>(Some(from), layer::Why::Late, now),
+            app::Closed::Spare => {
+                let ids = [*net.ids.peer.now(), net.ids.own.first().into()];
+                let hand = net.crypto.hand.as_mut();
+                word = hand.map(|hand| Word::Ousted(&mut hand.spaces, ids));
+                Some("it had to make room for others".into())
+            }
+            _ => None,
         };
-        self.missed
-            .add::<L>(Some(from), layer::Why::Fault(why), now);
+        let why = why.map_or(layer::Why::Late, layer::Why::Fault);
+        self.missed.add::<L>(from, why, now);
+        word
     }
 
-    /// a guest for whom there is no place: it hears nothing, knocks again and again, and is one guest
+    /// a guest without a place: he is one in the log, however long his hello
     #[cold]
-    pub(super) fn away<L: log::Log>(
+    pub(super) fn away<'a, L: log::Log>(
         &mut self,
-        guest: &Guest,
+        guest: Guest,
         path: &impl app::Path,
         why: layer::Why,
         (names, now): (&names::Names, timer::Tick),
-    ) {
+    ) -> Word<'a> {
         use std::mem::replace;
         let tag = names.tag(path, &guest.to);
         if replace(&mut self.away[tag as usize % Self::HANDS], tag) != tag {
             self.missed.add::<L>(Some(path.address()), why, now);
         }
+        Word::Refused(guest)
     }
 
     pub(super) fn welcome<'d, A: app::App<'d>, const N: usize>(
@@ -114,7 +129,7 @@ impl Door {
         use crate::{
             app::{Hold, params},
             codec::{Ids, Params},
-            endpoint::net::{Budget, Net},
+            endpoint::net::Budget,
             stream::Side,
         };
         let id = names.issue(at)?;
@@ -132,7 +147,7 @@ impl Door {
             Budget::Owed(0)
         };
         let first = names.meet(&path, &guest.to, at).ok();
-        let mut net = Net::new(
+        let mut net = endpoint::net::Net::new(
             at,
             path,
             budget,
@@ -148,23 +163,23 @@ impl Door {
         Ok(link)
     }
 
-    pub(super) fn knock<'d, P: app::Path, I: post::Post<'d>>(
-        &mut self,
+    /// whom a packet without a connection lets in, or what its sender hears instead
+    pub(super) fn knock<'a>(
+        &self,
         head: &packet::Head,
-        bytes: &[u8],
-        path: &P,
-        all: &mut shared::Shared<'d>,
-        wire: &mut post::Wire<'d, I>,
-    ) -> Option<Answer> {
+        bytes: &'a [u8],
+        (path, now): (&impl app::Path, timer::Tick),
+        all: &mut shared::Shared<'_>,
+    ) -> Result<Guest, Option<Word<'a>>> {
         use crate::{packet::Level, path::Width};
-        use dope_manifold::post::Way;
         let is_wide = bytes.len() >= usize::from(Width::LEAST);
-        let (now, mail) = (wire.pass.now, &mut wire.out);
-        let say = match head {
+        Err(match head {
             packet::Head::Short { id } if bytes.len() > Self::RESET => {
-                Say::Reset(Self::reset(*id, all)?)
+                Self::reset(*id, all).map(Word::Reset)
             }
-            packet::Head::Other { to, from } if is_wide => Say::Versions(to, from),
+            packet::Head::Other { to, from } if is_wide => {
+                Some(Word::Versions(&bytes[to.clone()], &bytes[from.clone()]))
+            }
             packet::Head::Long {
                 level: Level::Initial,
                 to,
@@ -172,66 +187,95 @@ impl Door {
                 token,
                 ..
             } if is_wide && to.as_ref().len() >= 8 => {
-                let first = self.tokens.read(path, &bytes[token.clone()], now);
+                let guest = Guest {
+                    to: *to,
+                    from: *from,
+                    first: self.tokens.read(path, &bytes[token.clone()], now),
+                };
                 let has_room =
                     || self.guests.len() < Self::HANDS && all.purse.is_free(tls::Hand::COST);
-                if first.is_some() || has_room() {
-                    return Some(Answer::Guest(Guest {
-                        to: *to,
-                        first,
-                        from: *from,
-                    }));
+                if guest.first.is_some() || has_room() {
+                    return Ok(guest);
                 }
-                Say::Retry(to, from)
+                Some(Word::Retry(guest))
             }
-            _ => return None,
-        };
-        let right = mail.right().ok()?;
-        let Ok(mut page) = mail.blank() else {
-            mail.back(right);
-            return None;
-        };
-        let front = path.head();
-        let mut out = codec::Writer::new(page.get_mut());
-        if out.put(front).is_err() || self.say(say, (bytes, path, now), all, &mut out).is_err() {
-            mail.back(right);
-            mail.free(page);
-            return None;
-        }
-        let end = out.at();
-        page.mark(0..end);
-        let way = Way {
-            to: path.address(),
-            flow: packet::Head::flow(&page.rest()[front.len()..]),
-        };
-        let held = mail.send(right, page, way);
-        mail.drop(held);
-        Some(Answer::Told)
+            _ => None,
+        })
     }
 
-    fn say(
-        &self,
-        say: Say<'_>,
-        (bytes, path, now): (&[u8], &impl app::Path, timer::Tick),
+    /// takes the time for one refusal more
+    fn spend(&mut self, now: timer::Tick) -> Result<(), net::Block> {
+        let now = now.ns();
+        let least = now.saturating_sub(Self::HANDS as u64 * Self::GAP);
+        let next = self.spent.max(least) + Self::GAP;
+        if next > now {
+            return Err(net::Block::Enough);
+        }
+        self.spent = next;
+        Ok(())
+    }
+
+    /// says it to `place`, no longer than its budget; a refusal only if there is time for it
+    pub(super) fn say<'d, P: app::Path>(
+        &mut self,
+        word: Word<'_>,
+        mut place: net::Place<P>,
+        now: timer::Tick,
         all: &mut shared::Shared<'_>,
-        out: &mut codec::Writer<'_>,
-    ) -> Result<(), codec::Code> {
-        match say {
-            Say::Reset(reset) => out.put(&reset).or(Err(codec::Code::Internal)),
-            Say::Versions(to, from) => {
+        mail: &mut impl post::Post<'d>,
+    ) -> Result<(), net::Stop> {
+        use crate::endpoint::net::Sheet;
+        use dope_manifold::post::Way;
+        match word {
+            Word::Reset(_) | Word::Versions(..) | Word::Retry(_) => {}
+            Word::Refused(_) | Word::Ousted(..) => self.spend(now)?,
+        }
+        let mut sheet = Sheet::new(&place.path, &mut place.budget, mail)?;
+        let size = self.write(word, (&place.path, now), all, sheet.bytes());
+        let count = size.unwrap_or(0);
+        let way = Way {
+            to: place.path.address(),
+            flow: packet::Head::flow(&sheet.bytes()[..count]),
+        };
+        sheet.send(count, way, mail);
+        size?;
+        Ok(())
+    }
+
+    fn write(
+        &self,
+        word: Word<'_>,
+        (path, now): (&impl app::Path, timer::Tick),
+        all: &mut shared::Shared<'_>,
+        page: &mut [u8],
+    ) -> Result<usize, codec::Code> {
+        use crate::codec::Writer;
+        let mut out = Writer::new(page);
+        match word {
+            Word::Reset(reset) => out.put(&reset).or(Err(codec::Code::Internal))?,
+            Word::Versions(to, from) => {
                 let unused = all.names.random() as u8;
-                let (to, from) = (to.clone(), from.clone());
-                packet::Head::versions(bytes, to, from, unused, out).or(Err(codec::Code::Internal))
+                let list = packet::Head::versions(from, to, unused, &mut out);
+                list.or(Err(codec::Code::Internal))?;
             }
-            Say::Retry(to, from) => {
+            Word::Retry(guest) => {
                 let own = packet::Cid::from(all.names.fresh());
                 let mut token = [0; 64];
-                let mut proof = codec::Writer::new(&mut token);
-                self.tokens.write(path, to, now, &mut proof)?;
+                let mut proof = Writer::new(&mut token);
+                self.tokens.write(path, &guest.to, now, &mut proof)?;
                 let count = proof.at();
-                all.seal.write(to, from, &own, &token[..count], out)
+                all.seal
+                    .write(&guest.to, &guest.from, &own, &token[..count], &mut out)?;
+            }
+            Word::Refused(guest) => {
+                let size = all.seal.refuse(&guest.to, &guest.from, page);
+                return size.ok_or(codec::Code::Internal);
+            }
+            Word::Ousted(spaces, [to, from]) => {
+                return Ok(spaces.close((&to, &from), codec::Code::Refused as u16, page));
             }
         }
+        Ok(out.at())
     }
 
     fn reset(id: packet::Id, all: &mut shared::Shared<'_>) -> Option<[u8; Self::RESET]> {
