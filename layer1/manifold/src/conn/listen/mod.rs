@@ -367,7 +367,10 @@ where
                     Self::arm(conns, at as u8, row, slots);
                 }
             }
-            conns.door.calm = conns.door.told.ends.is_empty();
+            if conns.door.told.ends.is_empty() {
+                // nobody waits for a guest to go: a clock that is left would wake the worker for ever
+                (conns.door.calm, conns.door.due) = (true, timer::Due::NONE);
+            }
         }
     }
 

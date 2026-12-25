@@ -26,7 +26,6 @@ fn doors() {
     let house = common::house(40, 4);
     let most = (house.size - 4 * u64::from(SEAT)) / u64::from(ROW + SEAT);
     common::among::<play::Enter, Kind<40>, _>((40, 0, house), pick::DEPTH, |t| {
-        use dope_test::play::What;
         for row in 0..40 {
             t.peer(row).come(None);
             t.lab.calm();
@@ -35,10 +34,10 @@ fn doors() {
             t.lab.calm();
             play::Queue(t.peer(row)).takes(0);
             assert_eq!(t.peer(row).got(), b"hello\n", "{row}");
-            let is_asked = t.lab.net.log().contains(&What::Untaken);
+            let is_asked = t.lab.net.log().contains(&play::What::Untaken);
             assert!(!is_asked || u64::from(row) + 1 >= most, "{row} of {most}");
         }
-        assert!(t.lab.net.log().contains(&What::Untaken));
+        assert!(t.lab.net.log().contains(&play::What::Untaken));
         for row in 0..40 {
             t.peer(row).say(b"again\n");
             t.lab.calm();
@@ -47,6 +46,37 @@ fn doors() {
         }
         assert!(t.gauge.said.gone.borrow().is_empty());
     });
+}
+
+/// the next one stands at the door as soon as it asks, and nobody inside speaks again: who gives his seat back calls him in
+#[test]
+fn given() {
+    for seats in 2..16 {
+        let house = common::house(16, seats);
+        common::among::<play::Enter, Kind<16>, _>((16, 0, house), pick::DEPTH, |t| {
+            let (mut came, mut ms) = (0, 0);
+            loop {
+                let rest = t.lab.pass();
+                let port = t.lab.net.at(1);
+                let row = (0..16).find(|&row| t.peer(row).is_flying(play::What::Accept));
+                if port.is_flying(play::What::Poll) {
+                    port.done(play::What::Poll);
+                } else if let Some(row) = row {
+                    t.peer(row).come(None);
+                    play::Queue(t.peer(row)).begin();
+                    came += 1;
+                } else if t.lab.is_quiet() {
+                    use dope::timer::Span;
+                    if rest > Span::ms(1000) {
+                        break;
+                    }
+                    ms += rest.get();
+                    t.lab.time(ms);
+                }
+            }
+            assert_eq!(came, 16, "the door sleeps, {seats} seats");
+        });
+    }
 }
 
 /// all ask at once, again and again: each is answered, a few in a pass, and nobody has to go

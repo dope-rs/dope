@@ -119,7 +119,9 @@ impl House {
 
     /// a row for a guest at the door, beside `out` windows; `Dry`: he has to wait
     pub(crate) fn comes(&mut self, row: u32, price: u32, out: u32) -> Result<(), outcome::Dry> {
-        self.bank.comes(row, price, self.out(out))
+        let came = self.bank.comes(row, price, self.out(out));
+        self.calm &= self.bank.wish == 0;
+        came
     }
 
     /// a guest has come, and has a seat if there is one beside `out` windows
@@ -211,9 +213,9 @@ impl House {
         is_still && self.bare == 0 && self.bank.gifts == 0 && out >= self.cap
     }
 
-    /// how many seats are wanted beside those that are free, or asked for
-    fn lacks(&self) -> usize {
-        let wants = self.line.len() + (self.cap + self.bank.wish) as usize;
+    /// how many seats are wanted beside those that are free, or asked for, and beside `out` windows
+    fn lacks(&self, out: u32) -> usize {
+        let wants = self.line.len() + (self.cap.max(out) + self.bank.wants()) as usize;
         wants.saturating_sub(self.bank.free() as usize + self.chairs.asked.len())
     }
 

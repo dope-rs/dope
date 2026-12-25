@@ -75,18 +75,22 @@ impl<'a, 'd, K: conn::Kind<'d>, N: worker::Nat> Crowd<'a, 'd, K, N> {
         if house.line.is_empty() {
             house.bank.takes(ranks, out);
         }
-        house.due = match done {
-            Err(outcome::Dry) => Due::PAST,
-            Ok(()) if house.lacks() == 0 => Due::NONE,
-            Ok(()) => house.chairs.due(now),
-        };
         let most = if house.line.is_empty() {
             house.cap.min(house.bank.free())
         } else {
             0
         };
         let out = most.max(out);
-        house.calm = house.is_calm(out);
+        // the door has asked in front of the seats that came back in this pass
+        let is_met = house.bank.grants(out).is_ok();
+        house.due = match done {
+            Ok(()) if is_met => Due::PAST,
+            Ok(()) if house.lacks(out) == 0 => Due::NONE,
+            Ok(()) => house.chairs.due(now),
+            Err(outcome::Dry) => Due::PAST,
+        };
+        // no pass looks at the clock of a calm house
+        house.calm = house.due.is_none() && house.is_calm(out);
         self.conns.seats.lays(out);
     }
 
@@ -214,11 +218,12 @@ impl<'a, 'd, K: conn::Kind<'d>, N: worker::Nat> Crowd<'a, 'd, K, N> {
         ring: &mut queue::Ring<'d, R>,
     ) -> Result<(), outcome::Dry> {
         let (now, pass) = (self.now, self.conns.round.pass);
+        let out = self.conns.seats.laid();
         let Some(house) = &mut self.conns.stock.house else {
             return Ok(());
         };
         let mut left = house.chairs.sat.len().min(SHARE);
-        while house.lacks() != 0
+        while house.lacks(out) != 0
             && let Some(mut sat) = house.chairs.next(now, &mut left)
         {
             let at = &mut self.conns.rows[sat.row as usize];

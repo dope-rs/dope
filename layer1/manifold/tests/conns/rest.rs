@@ -346,6 +346,28 @@ fn wards() {
     });
 }
 
+/// who is told to go has a page to end, another leaves first and the stranger has his row: then nobody waits any more
+#[test]
+fn idle() {
+    accept::run::<1>(2, |t| {
+        accept::fill(t, 2);
+        t.net.at(2).bytes(b"b");
+        t.pass();
+        t.time(10_100);
+        assert_eq!(poll(t, 1), timer::Span::ms(5_001));
+        t.net.at(3).bytes(b"");
+        t.pass();
+        t.pass();
+        assert!(t.net.at(3).is_flying(play::What::Accept));
+        // the page has its own ten seconds
+        t.time(15_101);
+        assert_eq!(t.pass(), timer::Span::ms(4_999));
+        t.time(20_100);
+        t.pass();
+        assert_eq!(t.pass(), timer::Span::NEVER);
+    });
+}
+
 #[test]
 fn unsaid() {
     accept::run::<1>(3, |t| {

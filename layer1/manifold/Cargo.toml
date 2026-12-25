@@ -1,6 +1,6 @@
 [package]
 name = "dope-manifold"
-version.workspace = true
+version = "0.86.1"
 edition.workspace = true
 rust-version.workspace = true
 description = "TCP servers, connection pools, UDP and file I/O"
