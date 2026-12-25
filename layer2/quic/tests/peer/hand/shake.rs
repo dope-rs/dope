@@ -229,9 +229,10 @@ fn wrong() {
     wire::chain(Issuer, 1, false, Some(stream::Side::Server));
 }
 
-/// this datagram changes no timer and gets at most an ACK
+/// this datagram gets at most an ACK and changes no timer; the first of a guest starts the limit of its handshake
 fn quiet(net: &mut wire::Wire<'_, '_, '_>, peer: &mut far::Far, page: &[u8]) {
-    let rest = net.rest;
+    use dope::timer::Span;
+    let rest = net.rest.min(Span::ms(600_001));
     peer.give(net, page);
     let count = peer.end.heard.len();
     for sent in sent(net) {

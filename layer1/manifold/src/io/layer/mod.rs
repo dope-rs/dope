@@ -3,17 +3,21 @@ use crate::io;
 mod client;
 mod fault;
 mod lend;
+mod missed;
 pub mod peer;
 mod refused;
 mod secure;
 mod server;
+mod why;
 
 pub use client::Client;
 pub use fault::Fault;
 pub use lend::Lend;
+pub use missed::Missed;
 pub use refused::Refused;
 pub use secure::Secure;
 pub use server::Server;
+pub use why::Why;
 
 /// what the next record of the window held
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

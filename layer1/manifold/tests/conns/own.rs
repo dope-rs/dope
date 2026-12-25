@@ -99,7 +99,8 @@ impl<'d, const BOTH: bool> io::Protocol<'d> for Key<BOTH> {
                 host.wakes.push(wire.seen.wake());
                 let table = &mut work.keep().1;
                 for _ in 0..3 {
-                    let member = table.open(host).expect("work");
+                    use dope::timer::Due;
+                    let member = table.open(host, Due::NONE).expect("work");
                     host.wakes.push(member.wake(wire.seen.wake()));
                 }
                 Ok(io::Step::Wait.into())

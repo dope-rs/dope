@@ -4,7 +4,8 @@ use crate::{
     packet, tls,
 };
 use dope::timer;
-use dope_manifold::{conn, post};
+use dope_manifold::{conn, io::layer, log, post};
+use dope_sys::socket::addr;
 use std::ops;
 
 /// admission of new connections
@@ -12,6 +13,9 @@ pub(super) struct Door {
     pub(super) tls: tls::Fit<dope_tls::Door>,
     tokens: packet::Tokens,
     pub(super) guests: Vec<u32>,
+    missed: layer::Missed,
+    /// the tags of those who were turned away last
+    away: [u64; Self::HANDS],
 }
 
 pub(super) struct Guest {
@@ -47,6 +51,55 @@ impl Door {
             tls,
             tokens: packet::Tokens::new(&secret),
             guests: Vec::new(),
+            missed: layer::Missed::new("QUIC"),
+            away: [0; Self::HANDS],
+        }
+    }
+
+    /// a guest whose handshake has failed; who goes of its own will has not
+    #[cold]
+    pub(super) fn lost<L: log::Log, E>(
+        &mut self,
+        how: &app::Closed<E>,
+        from: addr::Internet,
+        now: timer::Tick,
+    ) {
+        use dope_tls::Server;
+        const NO: u64 = codec::Code::No as u64;
+        const APP: u64 = codec::Code::App as u64;
+        let why = match how {
+            app::Closed::Broken(crate::Error::Tls(cause, _)) => Server::fault(cause),
+            app::Closed::Broken(crate::Error::Wire(..)) => {
+                "the peer has broken the rules of QUIC".into()
+            }
+            app::Closed::Peer { code, .. } => match code.get() {
+                NO | APP => return,
+                alert @ 0x100..=0x1ff => {
+                    use dope_tls::rustls::{self, AlertDescription};
+                    let alert = AlertDescription::from(alert as u8);
+                    Server::fault(&rustls::Error::AlertReceived(alert))
+                }
+                _ => "the peer says that we have broken the rules of QUIC".into(),
+            },
+            _ => return self.missed.add::<L>(Some(from), layer::Why::Late, now),
+        };
+        self.missed
+            .add::<L>(Some(from), layer::Why::Fault(why), now);
+    }
+
+    /// a guest for whom there is no place: it hears nothing, knocks again and again, and is one guest
+    #[cold]
+    pub(super) fn away<L: log::Log>(
+        &mut self,
+        guest: &Guest,
+        path: &impl app::Path,
+        why: layer::Why,
+        (names, now): (&names::Names, timer::Tick),
+    ) {
+        use std::mem::replace;
+        let tag = names.tag(path, &guest.to);
+        if replace(&mut self.away[tag as usize % Self::HANDS], tag) != tag {
+            self.missed.add::<L>(Some(path.address()), why, now);
         }
     }
 
@@ -56,7 +109,7 @@ impl Door {
         path: A::Path,
         (at, purse, loan): (u32, conn::Ranks<'d>, conn::Loan),
         names: &mut names::Names,
-        now: timer::Tick,
+        (now, due): (timer::Tick, timer::Due),
     ) -> Result<endpoint::Link<'d, A, N>, names::Taken> {
         use crate::{
             app::{Hold, params},
@@ -64,7 +117,6 @@ impl Door {
             endpoint::net::{Budget, Net},
             stream::Side,
         };
-        use dope_manifold::io::Pace;
         let id = names.issue(at)?;
         let ids = Ids {
             first: Some(guest.first.unwrap_or(guest.to)),
@@ -89,8 +141,7 @@ impl Door {
             now,
         );
         net.crypto.hand = Some(tls::Hand::serve(&self.tls, &guest.to, said, loan));
-        let limit = now.after(<A::Pace as Pace>::READ);
-        let mut link = endpoint::Link::new(Hold::new(Side::Server, 0), net, limit, purse);
+        let mut link = endpoint::Link::new(Hold::new(Side::Server, 0), net, due, purse);
         link.own.entry.first = first;
         link.own.entry.guest = Some(self.guests.len() as u32);
         self.guests.push(at);

@@ -169,7 +169,7 @@ impl Act {
             Self::Quit => {
                 talk.notes[who.row as usize] = Default::default();
                 rows.at(who.row).expect("open").close(host);
-                let next = rows.open(host).expect("the same row");
+                let next = rows.open(host, timer::Due::NONE).expect("the same row");
                 assert_eq!(next.row(), who.row);
             }
         }
@@ -282,7 +282,7 @@ impl<'d, U: pools::Bytes> chore::Chore<'d> for Askers<U> {
         _: timer::Tick,
         wake: wake::Wake<'d>,
     ) -> ops::ControlFlow<Self::Out, timer::Due> {
-        while rows.open(host).is_some() {}
+        while rows.open(host, timer::Due::NONE).is_some() {}
         host.talk.wake = Some(wake);
         while let Some(row) = rows.ready() {
             host.talk.rung.push(row.row());

@@ -314,3 +314,18 @@ fn issuer() {
         ["the certificate is one of an authority, not of a host"]
     );
 }
+
+/// a file of one's own takes the place of the roots that browsers know
+#[test]
+fn alone() {
+    use dope_manifold::io::layer::peer::Trust;
+    let dir = dope_test::Dir::new(env!("CARGO_TARGET_TMPDIR"), "alone");
+    issue(&dir, "own", ["own.test"], &rcgen::PKCS_ECDSA_P256_SHA256);
+    let count = |ca| match dope_tls::Trust::try_from(&Trust::Full(ca)) {
+        Ok(dope_tls::Trust::Full(roots)) => roots.len(),
+        _ => 0,
+    };
+    let (own, _) = pair(&dir, "own");
+    assert_eq!(count(Some(&own)), 1);
+    assert!(count(None) > 100);
+}

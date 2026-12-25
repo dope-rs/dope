@@ -84,14 +84,15 @@ fn back(lines: Box<Lines>) {
 
 impl Lines {
     fn new() -> Box<Self> {
-        use dope_sys::fd::Kind;
-        let output = fd::Output::Stderr.status();
+        use dope_sys::file::{Facts, Kind};
+        use std::os::fd::AsFd as _;
+        let output = Facts::read(fd::Output::Stderr.as_fd());
         Box::new(Self {
             bytes: Vec::new(),
             lost: 0,
             second: 0,
             date: EPOCH,
-            is_file: output.is_ok_and(|output| output.kind == Kind::FILE),
+            is_file: output.is_ok_and(|output| output.kind == Kind::File),
         })
     }
 

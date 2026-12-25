@@ -383,6 +383,7 @@ impl<'d, U: Pool> Desk<'d, U> {
             }
             asks::State::Lane => {
                 if let Some(here) = &place.here {
+                    lanes.crews.is_left = true;
                     lanes.crews.rows[here.lane].went(here.number);
                 }
                 asks.leaves(spot);

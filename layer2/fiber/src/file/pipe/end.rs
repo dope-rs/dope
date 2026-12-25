@@ -77,8 +77,8 @@ impl End {
     }
 
     /// the stream is lost: both halves hear it
-    pub fn cut(self, code: Option<u64>) {
-        self.0.stage.set(pipe::line::Stage::Cut(pipe::Cut(code)));
+    pub fn cut(self, why: pipe::Cut) {
+        self.0.stage.set(pipe::line::Stage::Cut(why));
     }
 }
 
@@ -90,7 +90,7 @@ impl Drop for End {
             let stage = if is_whole {
                 pipe::line::Stage::Over
             } else {
-                pipe::line::Stage::Cut(pipe::Cut(None))
+                pipe::line::Stage::Cut(pipe::Cut::Lost)
             };
             line.stage.set(stage);
         }

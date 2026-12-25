@@ -60,16 +60,33 @@ impl<'d, K: ring::raw::Kernel> Test<'_, 'd, K> {
         loop {
             use dope::timer::Span;
             tries.next().expect("completion");
-            use dope_manifold::worker::Run;
             let now = self.ring.now();
             self.ring.enter(now, now.until(Span::ms(1000)));
             let mut batch = self.ring.batch().most(1);
             let run = self
                 .disk
                 .land(&mut batch, common::NOW, &mut self.host, self.bell);
-            if run == Run::Some {
+            if run == worker::Run::Some {
                 return;
             }
+        }
+    }
+
+    /// one turn that waits for nothing
+    pub(crate) fn turn(&mut self) -> worker::Run {
+        self.call();
+        self.ring.enter(common::NOW, timer::Due::PAST);
+        let mut batch = self.ring.batch().most(1);
+        self.disk
+            .land(&mut batch, common::NOW, &mut self.host, self.bell)
+    }
+
+    /// asks for what the kernel does in `steps`
+    pub(crate) fn steps(&mut self, user: &mut common::User<'d>, work: disk::Work, steps: u8) {
+        self.ask(user, work, &[]);
+        self.call();
+        for _ in 0..steps {
+            self.land();
         }
     }
 

@@ -2,11 +2,11 @@ use crate::{
     ask::{self, table::slots},
     mutex,
 };
-use dope_manifold::{desk, keep};
+use dope_manifold::{desk, keep, worker};
 use std::{mem, ptr};
 
 /// the places where a fiber keeps its questions
-pub trait Asks<'d, H>: ask::Places {
+pub trait Asks<'d, H: worker::Host>: ask::Places {
     fn slots(host: &H, from: usize) -> Self::Slots;
     fn clear(&mut self, host: &mut H);
 
@@ -31,7 +31,7 @@ pub trait Asks<'d, H>: ask::Places {
     }
 }
 
-impl<H> Asks<'_, H> for () {
+impl<H: worker::Host> Asks<'_, H> for () {
     fn slots(_: &H, _: usize) {}
 
     fn clear(&mut self, _: &mut H) {}
@@ -78,7 +78,7 @@ where
 
 impl<'d, H, T: 'd, I> Asks<'d, H> for keep::Plain<mutex::Place<'d, T, I>>
 where
-    H: ask::Ports<'d, mutex::Port<'d, T>, I>,
+    H: ask::Ports<'d, mutex::Port<'d, T>, I> + worker::Host,
 {
     fn slots(host: &H, _: usize) -> slots::Slot {
         let port = host.port();
@@ -93,7 +93,7 @@ where
     fn clear(&mut self, _: &mut H) {}
 }
 
-impl<'d, H, A: Asks<'d, H>, B: Asks<'d, H>> Asks<'d, H> for (A, B) {
+impl<'d, H: worker::Host, A: Asks<'d, H>, B: Asks<'d, H>> Asks<'d, H> for (A, B) {
     fn slots(host: &H, from: usize) -> Self::Slots {
         use crate::ask::table::slots::Pair;
         Pair(

@@ -20,7 +20,7 @@ pub use pick::any::Any;
 pub(crate) use pick::{At, Live, Pick};
 pub use port::{Port, handle::Handle, ports::Ports};
 pub(crate) use sealed::reach::Reach;
-pub(crate) use seat::here::Here;
+pub(crate) use seat::{Left, here::Here};
 pub use seat::{Seat, owner::Owner};
 pub(crate) use shape::up::Up;
 pub use shape::{

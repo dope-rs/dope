@@ -1,4 +1,5 @@
 use dope::{timer, wake};
+use dope_manifold::io::layer;
 use std::{cell, collections};
 
 /// the eighth newest goes first: those who waited longer have probably given up
@@ -9,6 +10,7 @@ pub struct Line<'d> {
     /// time limit for a handshake
     pub limit: timer::Span,
     queue: cell::RefCell<Queue<'d>>,
+    pub(crate) missed: cell::RefCell<layer::Missed>,
 }
 
 struct Queue<'d> {
@@ -39,6 +41,7 @@ impl Line<'_> {
                 next: 0,
                 pass: None,
             }),
+            missed: cell::RefCell::new(layer::Missed::new("TLS")),
         }
     }
 }

@@ -52,6 +52,12 @@ impl Server<'_> {
         provider
     }
 
+    /// why TLS has ended a connection, for logs
+    pub fn fault(cause: &rustls::Error) -> layer::Fault {
+        use crate::wire::fault::words;
+        words(cause).into()
+    }
+
     /// with a `ca`, clients must present a certificate issued by it
     pub fn config<L: log::Log>(
         certs: crate::Certs<L>,

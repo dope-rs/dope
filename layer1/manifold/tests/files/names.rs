@@ -55,34 +55,179 @@ fn files() {
 #[test]
 fn rename() {
     common::run::<native::Engine>(1, |t| {
-        use dope_sys::file::Rename;
-        use std::fs::remove_file;
         let home = common::home();
         let dir = common::open(&home);
         let [one, two] = ["one", "two"].map(|name| home.join(name));
         let work = |kind| disk::Work::Rename {
-            dir: dir.clone(),
+            dirs: [dir.clone(), dir.clone()],
             names: ["one", "two"].map(name),
             kind,
         };
         let mut user = t.user(0);
         fs::write(&one, b"new").expect("one");
         fs::write(&two, b"kept").expect("two");
-        t.send(&mut user, work(Rename::New), &[]);
+        t.send(&mut user, work(dope_sys::file::Rename::New), &[]);
         assert!(matches!(
             t.fault(&mut user),
             dope_sys::file::Open::Exists(_)
         ));
         assert_eq!(fs::read(&two).expect("kept"), b"kept");
-        remove_file(&two).expect("free");
-        t.send(&mut user, work(Rename::New), &[]);
+        fs::remove_file(&two).expect("free");
+        t.send(&mut user, work(dope_sys::file::Rename::New), &[]);
         t.done(&mut user);
         assert_eq!(fs::read(&two).expect("renamed"), b"new");
         fs::write(&one, b"newer").expect("another");
-        t.send(&mut user, work(Rename::Replace), &[]);
+        t.send(&mut user, work(dope_sys::file::Rename::Replace), &[]);
         t.done(&mut user);
         assert_eq!(fs::read(&two).expect("replaced"), b"newer");
         assert!(!one.exists());
+    });
+}
+
+/// a file takes the place of another, by a name for a moment of which nothing is left
+#[test]
+fn place() {
+    common::run::<native::Engine>(1, |t| {
+        use dope_sys::file::Kind;
+        let home = common::home();
+        let dir = common::open(&home);
+        let new = home.join("..").join("place-new");
+        fs::write(&new, b"new").expect("a file elsewhere");
+        fs::write(home.join("old"), b"old").expect("old");
+        fs::create_dir(home.join("room")).expect("a folder");
+        let work = |to, kind| disk::Work::Link {
+            file: common::open(&new),
+            dir: dir.clone(),
+            name: name(to),
+            kind,
+        };
+        let names = || fs::read_dir(&home).expect("names").count();
+        let mut user = t.user(0);
+        t.send(&mut user, work("old", dope_sys::file::Rename::New), &[]);
+        assert!(matches!(
+            t.fault(&mut user),
+            dope_sys::file::Open::Exists(_)
+        ));
+        assert_eq!(fs::read(home.join("old")).expect("old"), b"old");
+        t.steps(&mut user, work("old", dope_sys::file::Rename::Replace), 2);
+        t.done(&mut user);
+        assert_eq!(fs::read(home.join("old")).expect("new"), b"new");
+        assert_eq!(names(), 2);
+        t.steps(&mut user, work("room", dope_sys::file::Rename::Replace), 3);
+        t.fault(&mut user);
+        assert_eq!(names(), 2, "what could not take the place is gone");
+        t.steps(&mut user, work("free", dope_sys::file::Rename::Replace), 2);
+        t.done(&mut user);
+        assert_eq!(names(), 3);
+        // whoever asked may leave between the two steps
+        t.ask(
+            &mut user,
+            work("last", dope_sys::file::Rename::Replace),
+            &[],
+        );
+        t.call();
+        t.quit(&mut user.wait);
+        t.land();
+        t.land();
+        assert_eq!((names(), home.join("last").exists()), (4, true));
+
+        for (at, want) in [
+            ("old", Some(Kind::File)),
+            ("room", Some(Kind::Folder)),
+            ("no", None),
+        ] {
+            let (dir, name) = (dir.clone(), name(at));
+            t.send(&mut user, disk::Work::Facts { dir, name }, &[]);
+            let answer = user.done(&t.host.desk).0;
+            let found = match answer {
+                Ok(disk::Reply::Facts(facts)) => Some(facts.kind),
+                _ => None,
+            };
+            assert_eq!(found, want, "{at}");
+            t.quit(&mut user.wait);
+        }
+        fs::remove_file(new).expect("clean");
+    });
+}
+
+/// a call whose asker leaves is ended, and its job is for the next one
+#[test]
+fn leaves() {
+    common::run::<native::Engine>(1, |t| {
+        use std::{
+            net::SocketAddr,
+            os::{fd::OwnedFd, unix::net::UnixDatagram},
+            time::Duration,
+        };
+        let [door, full] = [(); 2].map(|()| {
+            use std::net::{Ipv4Addr, TcpListener};
+            let door = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a door");
+            let at = door.local_addr().expect("an address");
+            (door, at)
+        });
+        let short = Duration::from_millis(200);
+        let mut line = Vec::new();
+        let cause = loop {
+            use std::net::TcpStream;
+            match TcpStream::connect_timeout(&full.1, short) {
+                Ok(peer) => line.push(peer),
+                Err(cause) => break cause,
+            }
+        };
+        let file = |own: OwnedFd| {
+            use dope::file::File;
+            use dope_sys::ring::raw::Kernel as _;
+            use std::os::fd::AsFd as _;
+            native::Engine::unblock(own.as_fd());
+            rc::Rc::new(File::from(own))
+        };
+        let dial = |to: SocketAddr| {
+            use dope::socket::Peer;
+            let peer = Peer::Inet((&to).into());
+            let file = file(peer.socket().expect("a socket"));
+            (
+                disk::Work::Dial {
+                    file: file.clone(),
+                    peer,
+                },
+                file,
+            )
+        };
+        let (ours, _peer) = UnixDatagram::pair().expect("two ends");
+        let ours = file(ours.into());
+        let mut user = t.user(0);
+        for at in 0..3 {
+            use dope_manifold::worker::Run;
+            use dope_sys::ring::raw::NOWHERE;
+            use std::{io::ErrorKind, thread::sleep};
+            let (work, file) = match at {
+                // macOS sends everybody away whom the line has no place for
+                0 | 1 if cause.kind() != ErrorKind::TimedOut => continue,
+                0 | 1 => dial(full.1),
+                _ => (common::read(&ours, NOWHERE, 9), ours.clone()),
+            };
+            let held = rc::Rc::strong_count(&file);
+            t.ask(&mut user, work, &[]);
+            for _ in 0..5 {
+                assert_eq!(t.turn(), Run::None, "{at}: it waits");
+                sleep(Duration::from_millis(1));
+            }
+            t.quit(&mut user.wait);
+            let mut tries = 0..1000;
+            while t.turn() != Run::Some {
+                tries.next().expect("an end");
+                sleep(Duration::from_millis(1));
+            }
+            assert_eq!(
+                rc::Rc::strong_count(&file),
+                held - 1,
+                "{at}: its job is free"
+            );
+        }
+        let (work, _file) = dial(door.1);
+        t.send(&mut user, work, &[]);
+        t.done(&mut user);
+        door.0.accept().expect("the call");
     });
 }
 
@@ -120,10 +265,9 @@ fn unlink() {
 #[test]
 fn program() {
     common::run::<native::Engine>(1, |t| {
-        use std::fs::create_dir;
         let home = common::home();
         let below = home.join("below");
-        create_dir(&below).expect("below");
+        fs::create_dir(&below).expect("below");
         let far = home.canonicalize().expect("home").join("file");
         fs::write(&far, b"there").expect("file");
         let mut user = t.user(0);
@@ -180,8 +324,7 @@ fn gone() {
         fs::write(&path, b"page").expect("create");
         let target = path.canonicalize().expect("path");
         let count = || {
-            use std::fs::read_dir;
-            let open = read_dir("/proc/self/fd").expect("fds").flatten();
+            let open = fs::read_dir("/proc/self/fd").expect("fds").flatten();
             let paths = open.filter_map(|entry| entry.path().read_link().ok());
             paths.filter(|path| *path == target).count()
         };

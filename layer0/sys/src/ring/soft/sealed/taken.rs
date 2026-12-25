@@ -1,5 +1,5 @@
 use crate::{
-    kernel,
+    fd, kernel,
     ring::{self, soft},
     socket,
 };
@@ -30,6 +30,17 @@ fn place(index: u32) -> u32 {
     slot
 }
 
+fn offset(actual: u64) -> Result<Option<fd::Offset>, kernel::Error> {
+    use crate::ring::raw::NOWHERE;
+    if actual == NOWHERE {
+        return Ok(None);
+    }
+    match fd::Offset::new(actual) {
+        Ok(offset) => Ok(Some(offset)),
+        Err(_beyond) => Err(kernel::Error::EINVAL),
+    }
+}
+
 fn how(way: u32) -> socket::How {
     let ways = [socket::How::Read, socket::How::Write, socket::How::Both];
     let Some(how) = ways.into_iter().find(|how| *how as u32 == way) else {
@@ -56,8 +67,8 @@ impl Taken {
 
     pub fn call(&mut self) -> Result<soft::Call<'_>, kernel::Error> {
         use crate::ring::raw::{
-            ACCEPT, CLOSE, COMMAND, CONNECT, FOLDER, FSYNC, LINK, OPEN, POLL, READ, RECV, RECVMSG,
-            RENAME, SELECT, SEND, SENDMSG, SHUTDOWN, TABLE, UNLINK, UNTAKEN, WRITE,
+            ACCEPT, CANCEL, CLOSE, COMMAND, CONNECT, FACTS, FOLDER, FSYNC, LINK, OPEN, POLL, READ,
+            RECV, RECVMSG, RENAME, SELECT, SEND, SENDMSG, SHUTDOWN, TABLE, UNLINK, UNTAKEN, WRITE,
         };
         use libc::c_short;
         let entry = self.0;
@@ -65,6 +76,7 @@ impl Taken {
         let is_own = entry.flags & TABLE != 0;
         let picks = entry.flags & SELECT != 0;
         let plain = match entry.code {
+            CANCEL => return Ok(soft::Call::Cancel(entry.address)),
             CLOSE => return Ok(soft::Call::Close(place(entry.index))),
             _ if !is_own => None,
             POLL => Some(soft::Flow::Poll(entry.options as c_short)),
@@ -85,6 +97,7 @@ impl Taken {
         let bytes = span(entry.address, entry.length as usize);
         // SAFETY: an entry lends all that it points to until it completes
         Ok(unsafe {
+            use crate::socket::Addr;
             if is_own {
                 let flow = match entry.code {
                     ACCEPT => {
@@ -105,7 +118,6 @@ impl Taken {
                         if name.iter().all(|&byte| byte == 0) {
                             soft::Flow::Reset
                         } else {
-                            use crate::socket::Addr;
                             soft::Flow::Connect(Addr::lent(name)?)
                         }
                     }
@@ -121,6 +133,11 @@ impl Taken {
                 use std::{ffi::CStr, os::fd::BorrowedFd};
                 let second = entry.length.cast_signed();
                 let disk = match entry.code {
+                    CONNECT => {
+                        let name = span(entry.address, entry.offset as usize).as_ref();
+                        Disk::Connect(Addr::lent(name.unwrap_or_default())?)
+                    }
+                    FACTS => Disk::Facts(CStr::from_ptr(at(entry.address)), &mut *at(entry.offset)),
                     FOLDER => Disk::Folder(CStr::from_ptr(at(entry.address)), entry.length),
                     FSYNC => Disk::Sync,
                     LINK => {
@@ -128,7 +145,7 @@ impl Taken {
                         Disk::Link(dir, CStr::from_ptr(at(entry.offset)))
                     }
                     OPEN => Disk::Open(CStr::from_ptr(at(entry.address)), *at(entry.offset)),
-                    READ => Disk::Read(bytes.as_mut().unwrap_or_default(), entry.offset),
+                    READ => Disk::Read(bytes.as_mut().unwrap_or_default(), offset(entry.offset)?),
                     RENAME => {
                         use crate::{file::Rename, ring::raw::NEW};
                         let kind = if entry.options & NEW == 0 {
@@ -141,7 +158,7 @@ impl Taken {
                         Disk::Rename(CStr::from_ptr(old), dir, CStr::from_ptr(new), kind)
                     }
                     UNLINK => Disk::Unlink(CStr::from_ptr(at(entry.address))),
-                    WRITE => Disk::Write(bytes.as_ref().unwrap_or_default(), entry.offset),
+                    WRITE => Disk::Write(bytes.as_ref().unwrap_or_default(), offset(entry.offset)?),
                     code => unknown(code),
                 };
                 soft::Call::Disk(BorrowedFd::borrow_raw(entry.file), disk)

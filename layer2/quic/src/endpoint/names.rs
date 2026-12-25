@@ -107,7 +107,8 @@ impl Names {
         }
     }
 
-    fn tag(&self, path: &impl app::Path, id: &packet::Cid) -> u64 {
+    /// by which a guest is known before it has an ID of ours
+    pub(super) fn tag(&self, path: &impl app::Path, id: &packet::Cid) -> u64 {
         let address = path.address().into_std();
         self.salt.hash(&(address, path.head(), id.as_ref()))
     }

@@ -251,7 +251,7 @@ impl<'d, U: pools::Bytes> chore::Chore<'d> for Writers<'d, U> {
         use dope_manifold::desk::Look;
         use dope_test::alloc::Span;
         use std::mem::take;
-        while rows.open(host).is_some() {}
+        while rows.open(host, timer::Due::NONE).is_some() {}
         while let Some(row) = rows.ready() {
             if let Look::Done(_, busy) = row.own.look(&host.desk) {
                 busy.end();

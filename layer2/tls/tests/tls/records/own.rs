@@ -1,6 +1,9 @@
 use aws_lc_rs::aead;
 use dope::queue;
-use dope_manifold::io::{self, layer};
+use dope_manifold::{
+    io::{self, layer},
+    worker,
+};
 use o3::data::bytes;
 use rustls::server;
 use std::{convert, io::Write as _};
@@ -197,14 +200,20 @@ impl<'w, 's, L: AsRef<[u8]> + Clone, O: io::Out<'w, L>> layer::Way<'s, L> for Go
     }
 }
 
+struct Host<'d>(Tls<'d>);
+
+impl worker::Host for Host<'_> {
+    type Log = ();
+}
+
 impl<'d> layer::Secure<'d, Tls<'d>> for Back {
-    fn tls(host: &mut Tls<'d>, (): &mut (), _: u8) -> Option<Tls<'d>> {
-        Some(host.clone())
+    fn tls(host: &mut Host<'d>, (): &mut (), _: u8) -> Option<Tls<'d>> {
+        Some(host.0.clone())
     }
 }
 
 impl<'d> io::Protocol<'d> for Back {
-    type Host = Tls<'d>;
+    type Host = Host<'d>;
     type Hold = ();
     type Work = ();
     type Load = Vec<u8>;
@@ -214,7 +223,7 @@ impl<'d> io::Protocol<'d> for Back {
     const DUPLEX: bool = true;
     const FIRST: bool = false;
 
-    fn open(_: &mut Tls<'d>, (): &mut (), _: io::Origin<'_>) -> Self {
+    fn open(_: &mut Host<'d>, (): &mut (), _: io::Origin<'_>) -> Self {
         Self
     }
 
@@ -250,7 +259,7 @@ fn outside() {
     let pair = Pair::aes();
     let mut config = pair.server.clone();
     config.enable_secret_extraction = false;
-    let mut host = Tls::new(config, &line);
+    let mut host = Host(Tls::new(config, &line));
     type Wire<'d> = dope_tls::Wire<'d, Tls<'d>, Back>;
     let mut row = Row::<Wire<'_>>::new(&mut host, bell.wake(0), 65536, ());
     let mut conn = pair.peer(false);

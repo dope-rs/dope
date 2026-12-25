@@ -24,7 +24,7 @@ impl Flight {
             }
             soft::Call::Disk(_, Disk::Read(..)) => play::What::Read,
             soft::Call::Disk(_, Disk::Write(..)) => play::What::Write,
-            soft::Call::Disk(..) => return Err(entry.code),
+            soft::Call::Cancel(_) | soft::Call::Disk(..) => return Err(entry.code),
             soft::Call::Flow(_, flow) => match flow {
                 soft::Flow::Accept(guest) => {
                     slot = guest.into;

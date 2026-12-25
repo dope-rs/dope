@@ -4,10 +4,13 @@ use std::{
     os::fd::{self, AsFd as _},
 };
 
-/// a registered file and the entries waiting on it, by direction
+/// the entries that wait on a descriptor, by direction
+pub(super) type Waits = [collections::VecDeque<task::Task>; 2];
+
+/// a registered file
 pub(super) struct File {
     pub(super) own: Option<fd::OwnedFd>,
-    pub(super) waits: [collections::VecDeque<task::Task>; 2],
+    pub(super) waits: Waits,
 }
 
 impl From<fd::OwnedFd> for File {
@@ -20,6 +23,12 @@ impl From<fd::OwnedFd> for File {
 }
 
 impl File {
+    /// the file and who waits on it, until it is reset
+    pub(super) fn line(&mut self) -> Option<(fd::BorrowedFd<'_>, &mut Waits)> {
+        let own = self.own.as_ref()?;
+        Some((own.as_fd(), &mut self.waits))
+    }
+
     pub(super) fn find(
         files: &[Option<Self>],
         slot: u32,

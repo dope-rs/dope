@@ -22,7 +22,8 @@ impl<T, const ROWS: u32> Table<T, ROWS> {
         self.lines.count()
     }
 
-    pub fn open<'d, H>(&mut self, host: &mut H) -> Option<keep::Member<'_, T>>
+    /// a new row, which is [`late`](Self::late) behind `due` if nobody sets another
+    pub fn open<'d, H>(&mut self, host: &mut H, due: timer::Due) -> Option<keep::Member<'_, T>>
     where
         T: keep::Keep<'d, H>,
     {
@@ -38,7 +39,9 @@ impl<T, const ROWS: u32> Table<T, ROWS> {
             setup.bits(part);
             self.works.push(T::make(host, &mut setup));
         }
-        self.member(spot?)
+        let mut member = self.member(spot?)?;
+        member.set(due);
+        Some(member)
     }
 
     pub fn at(&mut self, row: u32) -> Option<keep::Member<'_, T>> {

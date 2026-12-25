@@ -3,23 +3,32 @@ use crate::{
     fiber::{self, detour, talk},
 };
 use dope::timer;
-use dope_manifold::{conn, io, post};
+use dope_manifold::{conn, io, log, post};
 
-pub(super) type Point<'d, I, O, const S: usize, const ROWS: u32> =
-    endpoint::Endpoint<'d, talk::Talk<I, O>, S, ROWS>;
+pub(super) type Point<'d, I, O, L, const S: usize, const ROWS: u32> =
+    endpoint::Endpoint<'d, talk::Talk<I, O, L>, S, ROWS>;
 
 /// the endpoint, and what lies beside QUIC on its socket
-pub(super) struct Mux<'d, I: fiber::Terms, O: fiber::Terms, const S: usize, const ROWS: u32> {
-    pub(super) point: Point<'d, I, O, S, ROWS>,
+pub(super) struct Mux<
+    'd,
+    I: fiber::Terms,
+    O: fiber::Terms,
+    L: log::Log,
+    const S: usize,
+    const ROWS: u32,
+> {
+    pub(super) point: Point<'d, I, O, L, S, ROWS>,
     /// its fibers can ring it
     pub(super) is_heard: bool,
 }
 
-impl<'d, I: fiber::Terms, O: fiber::Terms, const S: usize, const ROWS: u32> Mux<'d, I, O, S, ROWS> {
+impl<'d, I: fiber::Terms, O: fiber::Terms, L: log::Log, const S: usize, const ROWS: u32>
+    Mux<'d, I, O, L, S, ROWS>
+{
     /// calls that have begun, and those that nobody waits for any more
     fn calls<M: post::Post<'d>>(
         &mut self,
-        (work, host): (&mut <Self as post::Courier<'d>>::Work, &mut talk::Host),
+        (work, host): (&mut <Self as post::Courier<'d>>::Work, &mut talk::Host<L>),
         wire: &mut post::Wire<'d, M>,
     ) {
         let board = host.board.clone();
@@ -39,7 +48,7 @@ impl<'d, I: fiber::Terms, O: fiber::Terms, const S: usize, const ROWS: u32> Mux<
 
     fn walk<M: post::Post<'d>>(
         &mut self,
-        (work, host): (&mut <Self as post::Courier<'d>>::Work, &mut talk::Host),
+        (work, host): (&mut <Self as post::Courier<'d>>::Work, &mut talk::Host<L>),
         wire: &mut post::Wire<'d, M>,
     ) -> Result<(), io::Step> {
         let board = host.board.clone();
@@ -52,19 +61,19 @@ impl<'d, I: fiber::Terms, O: fiber::Terms, const S: usize, const ROWS: u32> Mux<
     }
 }
 
-impl<'d, I: fiber::Terms, O: fiber::Terms, const S: usize, const ROWS: u32> post::Courier<'d>
-    for Mux<'d, I, O, S, ROWS>
+impl<'d, I: fiber::Terms, O: fiber::Terms, L: log::Log, const S: usize, const ROWS: u32>
+    post::Courier<'d> for Mux<'d, I, O, L, S, ROWS>
 {
-    type Host = talk::Host;
-    type Work = <Point<'d, I, O, S, ROWS> as post::Courier<'d>>::Work;
-    const RX: usize = <Point<'d, I, O, S, ROWS> as post::Courier<'d>>::RX;
-    const TX: usize = <Point<'d, I, O, S, ROWS> as post::Courier<'d>>::TX;
-    const UNITS: u32 = <Point<'d, I, O, S, ROWS> as post::Courier<'d>>::UNITS;
+    type Host = talk::Host<L>;
+    type Work = <Point<'d, I, O, L, S, ROWS> as post::Courier<'d>>::Work;
+    const RX: usize = <Point<'d, I, O, L, S, ROWS> as post::Courier<'d>>::RX;
+    const TX: usize = <Point<'d, I, O, L, S, ROWS> as post::Courier<'d>>::TX;
+    const UNITS: u32 = <Point<'d, I, O, L, S, ROWS> as post::Courier<'d>>::UNITS;
 
     fn packet<M: post::Post<'d>>(
         &mut self,
         work: &mut Self::Work,
-        host: &mut talk::Host,
+        host: &mut talk::Host<L>,
         packet: &mut post::Packet<'_, 'd>,
         wire: &mut post::Wire<'d, M>,
     ) -> Option<post::Way> {
@@ -88,7 +97,7 @@ impl<'d, I: fiber::Terms, O: fiber::Terms, const S: usize, const ROWS: u32> post
     fn turn<M: post::Post<'d>>(
         &mut self,
         work: &mut Self::Work,
-        host: &mut talk::Host,
+        host: &mut talk::Host<L>,
         wire: &mut post::Wire<'d, M>,
     ) -> Result<(), io::Step> {
         let board = host.board.clone();
@@ -119,7 +128,7 @@ impl<'d, I: fiber::Terms, O: fiber::Terms, const S: usize, const ROWS: u32> post
         self.point.ranks()
     }
 
-    fn refused(&mut self, work: &mut Self::Work, host: &mut talk::Host, why: post::Refused<'_>) {
+    fn refused(&mut self, work: &mut Self::Work, host: &mut talk::Host<L>, why: post::Refused<'_>) {
         self.point.refused(work, host, why);
     }
 }

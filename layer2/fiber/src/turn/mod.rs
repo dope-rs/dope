@@ -1,6 +1,7 @@
 use crate::{ask, sealed::gate};
 use dope::{queue, timer, wake};
 use dope_manifold::{io, keep};
+use std::fmt;
 
 pub(crate) mod lent;
 
@@ -40,6 +41,23 @@ impl<'t> Turn<'t> {
         let value = write(&mut turn.io.space, turn.seen);
         held.back();
         Some(value)
+    }
+
+    /// a line for the log of the program, said at the end of this poll
+    ///
+    /// ```
+    /// use dope_fiber::Turn;
+    ///
+    /// #[dope_fiber::fiber]
+    /// async fn check(free: u64) {
+    ///     if free < 1 << 30 {
+    ///         Turn::warn(format_args!("{free} bytes are left on the disk"));
+    ///     }
+    /// }
+    /// ```
+    pub fn warn(line: fmt::Arguments<'_>) {
+        use crate::ask::Left;
+        Left::Line(line.to_string()).push();
     }
 
     pub(crate) fn keep(&mut self) {

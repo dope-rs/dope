@@ -1,18 +1,24 @@
+//! a file on its way into the connection that has asked for it
+
 use dope::native;
-use dope_fiber::{Service as _, file, place, resource};
+use dope_fiber::{
+    Service as _,
+    file::{self, pipe},
+    place, resource,
+};
 use dope_manifold::{conn, io, keep, worker};
 use dope_sys::socket::option;
 use dope_test::alloc;
-use std::{fs, net, ops, rc};
-
-const PAGE: usize = 65536;
-
-type Files = file::Files<2, PAGE>;
+use std::{cell, fs, net, ops};
 
 #[global_allocator]
 static TRACK: alloc::Tracker = alloc::Tracker;
 
 const SIZE: usize = 3 << 20;
+
+thread_local! {
+    static DISK: cell::Cell<Option<file::Disk>> = const { cell::Cell::new(None) };
+}
 
 fn path() -> String {
     use std::process::id;
@@ -71,28 +77,26 @@ impl Part {
 
 struct Alone;
 
-impl dope_fiber::Service for Alone {
-    type Input = Files;
-    type Output = Result<u64, dope_fiber::file::Fault>;
-
-    async fn serve(&mut self, disk: Self::Input, fiber: &mut dope_fiber::Frame) -> Self::Output {
-        use dope_fiber::Await;
-        let file = rc::Rc::new(fs::File::open(".").expect("open").into());
-        disk.copy(&file, 0..1).wait(fiber).await
+#[dope_fiber::service]
+impl Alone {
+    async fn serve(&mut self, _none: ()) -> Result<(), pipe::Cut> {
+        let mut out = pipe::Out::here();
+        out.send(b"").await?;
+        out.send(b"to nobody").await
     }
 }
 
+/// a program without a connection has no output
 #[test]
 fn alone() {
-    use dope_manifold::desk::Miss;
     let sent = Alone.run::<native::Engine, (), 1>(()).expect("worker");
-    assert_eq!(sent, Err(dope_fiber::file::Fault::Miss(Miss::Long)));
+    assert_eq!(sent, Err(pipe::Cut::Lost));
 }
 
 struct Stock<const N: usize> {
     rooms: conn::Rooms,
     lease: dope_fiber::Lease,
-    pages: <Files as resource::Resource>::Store,
+    pages: <file::Disk as resource::Resource>::Store,
 }
 
 type Clients<'d, const N: usize> = conn::Conns<'d, Talk<N>, worker::Zero>;
@@ -102,8 +106,12 @@ impl<const N: usize> dope_test::Stock for Stock<N> {
     type Bed<'d> = (
         conn::Bed<'d, Talk<N>, worker::Zero>,
         (
-            <Files as resource::Resource>::Bed<'d>,
-            <Files as resource::Mount<'d, Behind<'d, N>, resource::Host<'d, Files, ()>>>::Place,
+            <file::Disk as resource::Resource>::Bed<'d>,
+            <file::Disk as resource::Mount<
+                'd,
+                Behind<'d, N>,
+                resource::Host<'d, file::Disk, ()>,
+            >>::Place,
         ),
     );
 }
@@ -143,10 +151,11 @@ fn serve<const N: usize>(data: &[u8]) {
         let listen = conn::Listen::new([(slot, 1)], (), site.purse);
         let gate = Gate::open(&mut site.store.lease);
         let seed = Seed::from_bytes([1; 16]);
-        let from = Site::new::<Files>((Share::SINGLE, None), &gate, &seed, site.seed);
-        let own = <Files as Resource>::open::<_, ()>((), from, &mut site.store.pages, bed);
+        let from = Site::new::<file::Disk>((Share::SINGLE, None), &gate, &seed, site.seed);
+        let own = <file::Disk as Resource>::open::<_, ()>((), from, &mut site.store.pages, bed);
         let own = own.expect("files");
-        let mut host = resource::Host::<Files, ()>::new(gate, own.part);
+        DISK.set(Some(own.handle));
+        let mut host = resource::Host::<file::Disk, ()>::new(gate, own.part);
         let clients = site.store.rooms.mount(rows, ring, listen, &mut host);
         let disk = host.mount(own.door, place, ring).expect("disk");
         let mut work = Worker {
@@ -238,11 +247,11 @@ impl<'d, const N: usize> conn::Kind<'d> for Talk<N> {
 }
 
 impl<'d, const N: usize> io::Protocol<'d> for Talk<N> {
-    type Host = resource::Host<'d, Files, ()>;
+    type Host = resource::Host<'d, file::Disk, ()>;
     type Hold = ();
     type Work = (
         keep::Still<place::Cell<'d, Body, { <Body as place::Make>::SIZE }>>,
-        <Files as resource::Resource>::Asks<'d, (), 1>,
+        <file::Disk as resource::Resource>::Asks<'d, (), 1>,
     );
     type Load = &'d [u8];
     type Error = ();
@@ -259,10 +268,7 @@ impl<'d, const N: usize> io::Protocol<'d> for Talk<N> {
         &mut self,
         io::Turn { host, work, io, .. }: io::Turn<'_, 'w, 'd, Self, O>,
     ) -> Result<io::Pause, ()> {
-        use dope_fiber::{
-            Gated, Lent, Turn,
-            ask::{Asks, Ports},
-        };
+        use dope_fiber::{Gated, Lent, Turn, ask::Asks};
         use dope_manifold::{io::Step, keep::Use};
         let (job, asks) = work.keep();
         let mut job = job.pin();
@@ -270,10 +276,9 @@ impl<'d, const N: usize> io::Protocol<'d> for Talk<N> {
             let Some(&mut [code]) = io.input.take(1) else {
                 return Ok(Step::Read.into());
             };
-            use dope_fiber::ask::Port;
-            let port: &Port<'_, _> = host.port();
             let part = Part::ALL[usize::from(code)];
-            job.as_mut().begin((port.handle(0).into(), part));
+            let disk = DISK.get().expect("the worker has begun");
+            job.as_mut().begin((disk, part));
             self.0 = true;
         }
         let table = Asks::table(host);
@@ -296,42 +301,52 @@ impl<'d, const N: usize> io::Protocol<'d> for Talk<N> {
 struct Body;
 
 impl place::Make for Body {
-    type Input = (Files, Part);
+    type Input = (file::Disk, Part);
     type Output<'l> = ();
 
     async fn make<'l>((disk, part): Self::Input, fiber: &'l mut dope_fiber::Frame)
     where
         Self: 'l,
     {
-        use dope_fiber::Await;
+        use dope_fiber::{Await, file::File};
         use dope_test::alloc::Span;
+        use std::rc::Rc;
         let range = part.range();
         let file = fs::File::options()
             .read(part != Part::Shut)
             .write(part == Part::Shut)
             .open(path())
             .expect("open");
-        let file = rc::Rc::new(file.into());
+        let own = Rc::new(file.into());
         let span = Span::begin();
-        let sent = disk
-            .copy(&file, range.start as u64..range.end as u64)
-            .wait(fiber)
-            .await;
+        let mut come = File { disk, own }.come(range.start as u64..range.end as u64);
+        let (mut out, mut sent) = (pipe::Out::here(), Ok(0));
+        while let Ok(count) = sent {
+            sent = match come.read().wait(fiber).await {
+                Ok(None) => break,
+                Ok(Some(bytes)) => {
+                    let count = count + bytes.len();
+                    out.send(bytes).wait(fiber).await.map(|()| count)
+                }
+                Err(cut) => Err(cut),
+            };
+        }
         if part == Part::Whole {
-            // one place for what finds no room, and the first road of a worker if it is made meanwhile
+            // 48 pages, and no memory for each of them
             let made = span.finish().allocs;
-            assert!(matches!(made, 1 | 4), "{made}");
+            assert!(made < 10, "{made}");
         }
         if part == Part::Shut {
+            use dope_fiber::file::Fault;
             use dope_sys::kernel::Error;
             use std::num::NonZeroI32;
-            let Err(dope_fiber::file::Fault::File(fault)) = sent else {
+            let Err(pipe::Cut::File(Fault::File(fault))) = sent else {
                 panic!("{sent:?}");
             };
             let fault = Error::from(fault);
             assert_eq!(NonZeroI32::from(fault).get(), 9);
         } else {
-            assert_eq!(sent, Ok((range.end.min(SIZE) - range.start) as u64));
+            assert_eq!(sent, Ok(range.end.min(SIZE) - range.start));
         }
     }
 }

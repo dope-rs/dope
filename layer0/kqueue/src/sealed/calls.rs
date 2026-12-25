@@ -59,3 +59,22 @@ pub(crate) fn sync(file: fd::BorrowedFd<'_>) -> Result<(), kernel::Error> {
         }
     }
 }
+
+/// how many threads the kernel counts in this process
+pub(crate) fn threads() -> Option<i32> {
+    use libc::{c_int, proc_taskinfo};
+    use std::mem::MaybeUninit;
+    let mut info = MaybeUninit::<proc_taskinfo>::uninit();
+    let size = size_of::<proc_taskinfo>() as c_int;
+    // SAFETY: the record has `size` bytes, and it is read only where the kernel has written them all
+    unsafe {
+        use libc::{PROC_PIDTASKINFO, getpid, proc_pidinfo};
+        let place = info.as_mut_ptr().cast();
+        let done = proc_pidinfo(getpid(), PROC_PIDTASKINFO, 0, place, size);
+        if done == size {
+            Some(info.assume_init().pti_threadnum)
+        } else {
+            None
+        }
+    }
+}

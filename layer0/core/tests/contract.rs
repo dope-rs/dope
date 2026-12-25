@@ -38,6 +38,12 @@ fn buffers() {
 }
 
 #[test]
+fn devices() {
+    use crate::suite::device::check;
+    check::<native::Engine>();
+}
+
+#[test]
 fn files() {
     use crate::suite::files::check;
     check::<native::Engine>();

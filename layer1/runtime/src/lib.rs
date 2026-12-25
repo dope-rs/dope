@@ -203,7 +203,7 @@ impl Process {
         drop(jobs);
         let stop = Stop::listen().map_err(Start::Stop)?;
         let main = Main {
-            stop: &stop,
+            stop: &stop.end,
             life,
             left: count.get(),
             notify: Some(notify),

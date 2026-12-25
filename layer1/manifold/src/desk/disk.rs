@@ -3,7 +3,7 @@ use crate::{
     desk::{self, lanes},
     worker,
 };
-use dope::{queue, timer, wake};
+use dope::{queue, socket, timer, wake};
 use dope_sys::{kernel, ring};
 use std::{convert, marker, mem, num, rc};
 
@@ -28,10 +28,12 @@ pub enum Work {
         name: Option<std::ffi::CString>,
         how: dope::file::How,
     },
+    /// gives the open file a name, if nobody has it or in the place of another
     Link {
         file: rc::Rc<dope::file::File>,
         dir: rc::Rc<dope::file::File>,
         name: std::ffi::CString,
+        kind: dope_sys::file::Rename,
     },
     Unlink {
         dir: rc::Rc<dope::file::File>,
@@ -42,14 +44,22 @@ pub enum Work {
         name: std::ffi::CString,
         mode: u64,
     },
-    /// from the first name to the second
+    /// from the first name in its folder to the second in its own
     Rename {
-        dir: rc::Rc<dope::file::File>,
+        dirs: [rc::Rc<dope::file::File>; 2],
         names: [std::ffi::CString; 2],
         kind: dope_sys::file::Rename,
     },
-    /// a line for the worker's log
-    Warn(String),
+    /// what lies under the name, a link not followed
+    Facts {
+        dir: rc::Rc<dope::file::File>,
+        name: std::ffi::CString,
+    },
+    /// until the peer has a place for it
+    Dial {
+        file: rc::Rc<dope::file::File>,
+        peer: socket::Peer,
+    },
 }
 
 impl Work {
@@ -65,6 +75,7 @@ pub enum Reply {
     Count(u32),
     Done,
     File(dope::file::File),
+    Facts(Box<dope_sys::file::Facts>),
 }
 
 pub trait Files:
@@ -94,9 +105,32 @@ impl<U> Files for U where
 
 type Job<'d> = dope::file::Job<queue::Loan<'d, (), queue::Page<'d>>>;
 
+/// a request that waits for others, and might never end by itself
+#[derive(Clone, Copy)]
+enum Waits {
+    Dial,
+    Read,
+}
+
+/// how a file takes the place of another
+#[derive(Clone, Copy)]
+enum Swap {
+    /// it lies there under a name for a moment
+    Near,
+    /// that name goes, for the other could not be replaced
+    Goes(dope_sys::file::Open),
+}
+
+struct Lane<'d, U: Files> {
+    own: desk::Lane<'d, U>,
+    tag: Option<desk::Tag<'d, U>>,
+    waits: Option<Waits>,
+    swap: Option<Swap>,
+}
+
 pub struct Disk<'d, U: Files, H, N, I = ()> {
     jobs: queue::Lane<'d, conn::At<N>, Job<'d>>,
-    lanes: Vec<(desk::Lane<'d, U>, Option<desk::Tag<'d, U>>)>,
+    lanes: Vec<Lane<'d, U>>,
     free: Vec<queue::Loan<'d, conn::At<N>, Job<'d>>>,
     host: marker::PhantomData<(H, I)>,
 }
@@ -145,7 +179,12 @@ impl<'d, U: Files, H: desk::Lend<'d, U, I>, N: worker::Nat, I> Disk<'d, U, H, N,
         Ok(Self {
             jobs,
             lanes: (0..depth)
-                .map(|_row| (desk.lanes.crews.hire(group), None))
+                .map(|_row| Lane {
+                    own: desk.lanes.crews.hire(group),
+                    tag: None,
+                    waits: None,
+                    swap: None,
+                })
                 .collect(),
             free,
             host: marker::PhantomData,
@@ -161,7 +200,13 @@ impl<'d, U: Files, H: desk::Lend<'d, U, I>, N: worker::Nat, I> Disk<'d, U, H, N,
         let lane = self.jobs.index(&job);
         job.file = None;
         job.dir = None;
-        let (own, tag) = &mut self.lanes[lane as usize];
+        let Lane {
+            own,
+            tag,
+            waits,
+            swap,
+        } = &mut self.lanes[lane as usize];
+        (*waits, *swap) = (None, None);
         let (at, Some(tag)) = (own.at, tag.take()) else {
             kernel::raw::Native::invalid(format_args!("disk order {lane}"))
         };
@@ -188,6 +233,29 @@ impl<'d, U: Files, H: desk::Lend<'d, U, I>, N: worker::Nat, I> Disk<'d, U, H, N,
         }
         self.free.push(job);
     }
+
+    /// ends what waits for others and has nobody any more who waits for it
+    #[cold]
+    fn quit<K: ring::raw::Kernel>(
+        &mut self,
+        desk: &mut desk::Desk<'d, U>,
+        ring: &mut queue::Ring<'d, K>,
+    ) {
+        for (index, lane) in (0..).zip(&mut self.lanes) {
+            let Some(waits) = lane.waits else { continue };
+            let Ok(slots) = ring.room::<queue::One>() else {
+                desk.lanes.crews.is_left = true;
+                return;
+            };
+            if lane.own.gone(desk).is_none() {
+                continue;
+            }
+            let _ = match waits {
+                Waits::Dial => self.jobs.cancel::<dope::file::Dial, _>(index, slots),
+                Waits::Read => self.jobs.cancel::<dope::file::Read, _>(index, slots),
+            };
+        }
+    }
 }
 
 impl<'d, U: Files, H: desk::Lend<'d, U, I>, N: worker::Nat, I> worker::Kinds<'d, N>
@@ -202,8 +270,11 @@ impl<'d, U: Files, H: desk::Lend<'d, U, I>, N: worker::Nat, I> worker::Kinds<'d,
         ring: &mut queue::Ring<'d, K>,
         _: &'d wake::Bell,
     ) {
-        use dope::queue::One;
+        use std::mem::take;
         let desk = host.desk();
+        if take(&mut desk.lanes.crews.is_left) {
+            self.quit(desk, ring);
+        }
         let all = &mut desk.lanes;
         while let Some((lane, _)) = all.crews.returned(&mut all.wants) {
             let lane = all.crews.key(lane);
@@ -212,18 +283,20 @@ impl<'d, U: Files, H: desk::Lend<'d, U, I>, N: worker::Nat, I> worker::Kinds<'d,
             }
         }
         while desk.lanes.crews.is_waiting()
-            && let Ok(slots) = ring.room::<One>()
+            && let Ok(slots) = ring.room::<queue::One>()
             && let Some(mut job) = self.free.pop()
         {
-            let lane = self.jobs.index(&job);
-            let (at, tag) = &mut self.lanes[lane as usize];
-            let Some(pull) = at.first(desk) else {
-                kernel::raw::Native::invalid(format_args!("disk question {lane}"))
+            let index = self.jobs.index(&job);
+            let lane = &mut self.lanes[index as usize];
+            let Some(pull) = lane.own.first(desk) else {
+                kernel::raw::Native::invalid(format_args!("disk question {index}"))
             };
             let (own, work) = pull.land(&mut job.memory);
-            *tag = Some(own);
+            lane.tag = Some(own);
             match work {
                 Work::Read { file, offset, most } => {
+                    use dope_sys::ring::raw::NOWHERE;
+                    lane.waits = (offset == NOWHERE).then_some(Waits::Read);
                     job.file = Some(file);
                     job.offset = offset;
                     job.memory.restart(0);
@@ -239,26 +312,52 @@ impl<'d, U: Files, H: desk::Lend<'d, U, I>, N: worker::Nat, I> worker::Kinds<'d,
                     job.done = 0;
                     let _ = job.submit::<dope::file::Write, _>(slots, ());
                 }
-                Work::Warn(line) => {
-                    use crate::log::Log as _;
-                    H::Log::warn(format_args!("{line}"));
-                    self.finish(desk, job, Ok(Reply::Done));
-                }
-                Work::Rename { dir, names, kind } => {
+                Work::Facts { dir, name } => {
+                    use dope_sys::ring::raw::Stat;
+                    job.with = dope::file::With::Facts(Stat::BLANK);
                     job.dir = Some(dir);
+                    job.names[0] = Some(name);
+                    let _ = job.submit::<dope::file::Look, _>(slots, ());
+                }
+                Work::Dial { file, peer } => {
+                    lane.waits = Some(Waits::Dial);
+                    job.file = Some(file);
+                    job.with = dope::file::With::Peer(peer);
+                    let _ = job.submit::<dope::file::Dial, _>(slots, ());
+                }
+                Work::Rename { dirs, names, kind } => {
+                    let [from, to] = dirs;
+                    job.file = Some(from);
+                    job.dir = Some(to);
                     job.names = names.map(Some);
                     let _ = job.submit::<dope::file::Rename, _>(slots, kind);
                 }
                 Work::Open { dir, name, how } => {
                     job.dir = Some(dir);
                     job.names[0] = name;
-                    job.how = how;
+                    job.with = dope::file::With::How(how);
                     let _ = job.submit::<dope::file::Open, _>(slots, ());
                 }
-                Work::Link { file, dir, name } => {
+                Work::Link {
+                    file,
+                    dir,
+                    name,
+                    kind,
+                } => {
+                    use dope_sys::file::Near;
                     job.file = Some(file);
                     job.dir = Some(dir);
-                    job.names[0] = Some(name);
+                    job.names = match kind {
+                        dope_sys::file::Rename::New => [Some(name), None],
+                        dope_sys::file::Rename::Replace => match Near::new() {
+                            Ok(near) => [Some(near.into()), Some(name)],
+                            Err(cause) => {
+                                let fault = dope_sys::file::Open::from(cause);
+                                self.finish(desk, job, Err(fault.into()));
+                                continue;
+                            }
+                        },
+                    };
                     let _ = job.submit::<dope::file::Link, _>(slots, ());
                 }
                 Work::Unlink { dir, name } => {
@@ -300,7 +399,7 @@ impl<'d, U: Files, H: desk::Lend<'d, U, I>, N: worker::Nat, I> worker::Kinds<'d,
                 if let Ok(n) = result {
                     job.done += n as usize;
                     if job.done < job.memory.rest().len() {
-                        if n == 0 || job.offset.checked_add(job.done as u64).is_none() {
+                        if n == 0 {
                             self.finish(host.desk(), job, Err(crate::desk::Miss::Lost.into()));
                         } else {
                             let _ = job.submit::<dope::file::Write, _>(slots, ());
@@ -325,16 +424,55 @@ impl<'d, U: Files, H: desk::Lend<'d, U, I>, N: worker::Nat, I> worker::Kinds<'d,
             } else if let Some((receipt, _)) = batch.once::<conn::At<N>, dope::file::Open>() {
                 let (job, result, _) = self.jobs.settle(receipt);
                 (job, result.map(Reply::File))
-            } else if let Some((receipt, _)) = batch.once::<conn::At<N>, dope::file::Rename>() {
+            } else if let Some((receipt, _)) = batch.once::<conn::At<N>, dope::file::Dial>() {
                 let (job, result, _) = self.jobs.settle(receipt);
+                (
+                    job,
+                    result
+                        .map(|()| Reply::Done)
+                        .map_err(dope_sys::file::Open::Failed),
+                )
+            } else if let Some((receipt, _)) = batch.once::<conn::At<N>, dope::file::Look>() {
+                let (job, result, _) = self.jobs.settle(receipt);
+                let result = match (result, &job.with) {
+                    (Ok(()), dope::file::With::Facts(facts)) => {
+                        Ok(Reply::Facts(Box::new(facts.into())))
+                    }
+                    (Ok(()), _) => kernel::raw::Native::invalid(format_args!("no facts")),
+                    (Err(cause), _) => Err(cause.into()),
+                };
+                (job, result)
+            } else if let Some((receipt, slots)) = batch.once::<conn::At<N>, dope::file::Rename>() {
+                run = worker::Run::Some;
+                let (job, result, _) = self.jobs.settle(receipt);
+                let swap = &mut self.lanes[self.jobs.index(&job) as usize].swap;
+                if let (Err(cause), Some(Swap::Near)) = (&result, &swap) {
+                    *swap = Some(Swap::Goes(*cause));
+                    let _ = job.submit::<dope::file::Unlink, _>(slots, ());
+                    continue;
+                }
                 (job, result.map(|()| Reply::Done))
-            } else if let Some((receipt, _)) = batch.once::<conn::At<N>, dope::file::Link>() {
-                let (job, result, _) = self.jobs.settle(receipt);
+            } else if let Some((receipt, slots)) = batch.once::<conn::At<N>, dope::file::Link>() {
+                run = worker::Run::Some;
+                let (mut job, result, _) = self.jobs.settle(receipt);
+                if result.is_ok() && job.names[1].is_some() {
+                    self.lanes[self.jobs.index(&job) as usize].swap = Some(Swap::Near);
+                    job.file = job.dir.clone();
+                    let _ =
+                        job.submit::<dope::file::Rename, _>(slots, dope_sys::file::Rename::Replace);
+                    continue;
+                }
                 (job, result.map(|()| Reply::Done))
             } else if let Some((receipt, _)) = batch.once::<conn::At<N>, dope::file::Unlink>() {
                 let (job, result, _) = self.jobs.settle(receipt);
-                let result = result.map(|()| Reply::Done);
-                (job, result.map_err(dope_sys::file::Open::from))
+                let swap = self.lanes[self.jobs.index(&job) as usize].swap;
+                let result = match swap {
+                    Some(Swap::Goes(cause)) => Err(cause),
+                    _ => result
+                        .map(|()| Reply::Done)
+                        .map_err(dope_sys::file::Open::from),
+                };
+                (job, result)
             } else if let Some((receipt, _)) = batch.once::<conn::At<N>, dope::file::Folder>() {
                 let (job, result, _) = self.jobs.settle(receipt);
                 (job, result.map(|()| Reply::Done))

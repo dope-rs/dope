@@ -18,7 +18,7 @@ mod server;
 use dope::wake;
 use dope_manifold::{
     io::{self, layer},
-    keep,
+    keep, worker,
 };
 use dope_test::play;
 use std::{convert, fmt, sync};
@@ -29,6 +29,10 @@ struct Host<'d> {
     plain: bool,
     ends: Vec<io::Cause<convert::Infallible>>,
     broken: Vec<String>,
+}
+
+impl worker::Host for Host<'_> {
+    type Log = dope_test::Told;
 }
 
 impl<'d> layer::Secure<'d, dope_tls::Server<'d>> for Echo {

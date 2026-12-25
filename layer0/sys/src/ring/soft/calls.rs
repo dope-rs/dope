@@ -9,20 +9,21 @@ pub(super) fn disk<P: soft::Posix>(
     own: os::fd::BorrowedFd<'_>,
     call: soft::Disk<'_>,
 ) -> Result<u32, kernel::Error> {
-    use crate::{fd::Offset, file::Base};
-    let place = |offset| Offset::new(offset).map_err(|_beyond| kernel::Error::EINVAL);
+    use crate::file::Base;
     match call {
         soft::Disk::Read(room, offset) => {
             use crate::fd::Read;
-            return Ok(Read::read(own, room, Some(place(offset)?))?.len() as u32);
+            return Ok(Read::read(own, room, offset)?.len() as u32);
         }
         soft::Disk::Write(mut bytes, offset) => {
-            return Ok(crate::fd::Write::at(own, &mut bytes, place(offset)?)?.len() as u32);
+            return Ok(crate::fd::Write::at(own, &mut bytes, offset)?.len() as u32);
         }
         soft::Disk::Open(name, how) => {
             use std::os::fd::IntoRawFd as _;
             return Ok(P::open(own, name, how)?.into_raw_fd().cast_unsigned());
         }
+        soft::Disk::Connect(to) => connect(own, to)?,
+        soft::Disk::Facts(name, room) => *room = Base::Dir(own).stat(name)?,
         soft::Disk::Folder(name, mode) => {
             Base::Dir(own).mkdir(name, mode)?;
         }

@@ -1,18 +1,27 @@
 use crate::kernel;
 
+mod kind;
+mod near;
 mod rename;
 mod sealed;
 mod sync;
 pub mod watch;
 
+pub use kind::Kind;
+pub use near::Near;
 pub use rename::Rename;
-pub use sealed::base::Base;
+pub use sealed::{
+    base::Base,
+    facts::{Facts, Identity},
+    names::Names,
+};
 pub use sync::Sync;
 
 pub const READ: libc::c_int = libc::O_RDONLY;
 pub const WRITE: libc::c_int = libc::O_WRONLY;
 pub const RDWR: libc::c_int = libc::O_RDWR;
 pub const DIR: libc::c_int = libc::O_RDONLY | libc::O_DIRECTORY;
+pub const APPEND: libc::c_int = libc::O_APPEND;
 pub const CREATE: libc::c_int = libc::O_CREAT;
 pub const EXCL: libc::c_int = libc::O_EXCL;
 pub const NOFOLLOW: libc::c_int = libc::O_NOFOLLOW;

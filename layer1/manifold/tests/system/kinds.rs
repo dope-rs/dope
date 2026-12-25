@@ -82,7 +82,7 @@ impl<'d> post::Courier<'d> for Mail {
         _: &mut post::Wire<'d, M>,
     ) -> Option<post::Way> {
         while peers.count() < 4 {
-            peers.open(host).expect("peer");
+            peers.open(host, timer::Due::NONE).expect("peer");
         }
         let [id, a, b, ..] = *packet.bytes() else {
             panic!("short")

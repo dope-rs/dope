@@ -45,6 +45,16 @@ impl Unix<Nanos> {
     }
 }
 
+impl From<(i64, u32)> for Unix<Nanos> {
+    /// of seconds and nanoseconds; what was before 1970 is 1970
+    fn from((second, nanos): (i64, u32)) -> Self {
+        match u64::try_from(second) {
+            Ok(second) => Self::new(second.saturating_mul(Timespec::SECOND) + u64::from(nanos)),
+            Err(_before) => Self::new(0),
+        }
+    }
+}
+
 /// why the watchdog could not start
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Watchdog {

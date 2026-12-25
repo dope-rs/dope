@@ -1,5 +1,5 @@
 use crate::{file::pipe, notify};
-use std::{cell, task};
+use std::{cell, rc, task};
 
 /// how far the peer's half is
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
@@ -63,7 +63,7 @@ pub(super) struct Line {
 }
 
 impl Line {
-    pub(super) fn cut(&self) -> Result<(), pipe::Cut> {
+    fn cut(&self) -> Result<(), pipe::Cut> {
         match self.stage.get() {
             Stage::Cut(cut) => Err(cut),
             Stage::On | Stage::Over => Ok(()),
@@ -101,5 +101,39 @@ impl Line {
         self.go.message.replace(Some((bytes, 0)));
         self.go.has_said.set(true);
         self.wire.wake();
+    }
+
+    pub(super) fn end(&self, fin: Fin) {
+        if self.go.fin.get() == Fin::Open {
+            self.go.fin.set(fin);
+            self.wire.wake();
+        }
+    }
+}
+
+/// the half that is heard; dropped, the peer is told to stop
+pub(super) struct Hears(pub(super) rc::Rc<Line>);
+
+impl Drop for Hears {
+    fn drop(&mut self) {
+        let Line { come, wire, .. } = &*self.0;
+        if come.heard.get() == Heard::Open {
+            come.heard.set(Heard::Quit);
+            wire.wake();
+        }
+    }
+}
+
+/// the half that is spoken; dropped without its end behind a message, it is taken back
+pub(super) struct Speaks(pub(super) rc::Rc<Line>);
+
+impl Drop for Speaks {
+    fn drop(&mut self) {
+        // a stream that was never answered is refused with an empty end
+        self.0.end(if self.0.go.has_said.get() {
+            Fin::Lost
+        } else {
+            Fin::Asked
+        });
     }
 }

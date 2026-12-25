@@ -1,4 +1,5 @@
 use crate::{common, lane};
+use dope::timer;
 use dope_manifold::{desk, io, keep, post};
 
 pub(super) type Host<'d> = common::Host<'d, 1>;
@@ -60,19 +61,19 @@ impl<'d> Check<'d> for Places {
         use std::ptr::from_ref;
         let mut slots = [0; 4];
         for (at, address) in slots.iter_mut().enumerate() {
-            let member = work.open(host).expect("room");
+            let member = work.open(host, timer::Due::NONE).expect("room");
             assert_eq!(member.row(), at as u32);
             *address = from_ref(member.own).addr();
             member.own.1.0 = 42;
         }
-        assert!(work.open(host).is_none());
+        assert!(work.open(host, timer::Due::NONE).is_none());
         for row in [1, 2] {
             work.at(row).expect("open").close(host);
             assert!(work.at(row).is_none());
         }
         assert_eq!(work.count(), 2);
         for row in [2, 1] {
-            let member = work.open(host).expect("returned");
+            let member = work.open(host, timer::Due::NONE).expect("returned");
             assert_eq!(member.row(), row);
             assert_eq!(from_ref(member.own).addr(), slots[row as usize]);
             assert_eq!(member.own.1.0, 0);
@@ -109,7 +110,7 @@ impl<'d> Check<'d> for Woken {
         let rows: &[u32] = match host.turns {
             0 => {
                 for _ in 0..4 {
-                    work.open(host).expect("peer");
+                    work.open(host, timer::Due::NONE).expect("peer");
                 }
                 work.at(0).expect("open").close(host);
                 wake.part(1).wake();
@@ -119,7 +120,7 @@ impl<'d> Check<'d> for Woken {
             2 => &[3],
             3 => {
                 work.at(2).expect("open").close(host);
-                assert_eq!(work.open(host).expect("reuse").row(), 2);
+                assert_eq!(work.open(host, timer::Due::NONE).expect("reuse").row(), 2);
                 for row in [3, 1] {
                     assert_eq!(work.ready().expect("woken").row(), row);
                 }
@@ -128,7 +129,10 @@ impl<'d> Check<'d> for Woken {
             }
             4 => {
                 work.at(2).expect("open").close(host);
-                work.open(host).expect("reopen").wake(wake).wake();
+                work.open(host, timer::Due::NONE)
+                    .expect("reopen")
+                    .wake(wake)
+                    .wake();
                 &[]
             }
             _ => {
@@ -159,7 +163,7 @@ impl<'d, const READ: bool> Check<'d> for Wait<READ> {
         let turn = host.turns;
         if turn == 0 {
             for query in *b"12" {
-                let member = work.open(host).expect("peer");
+                let member = work.open(host, timer::Due::NONE).expect("peer");
                 let wake = member.wake(seen.wake());
                 let (wait, value) = member.own;
                 value.0 = u32::from(query);
@@ -243,7 +247,7 @@ impl<'d> Check<'d> for Wide {
     fn check(&self, work: &mut Self::Work, host: &mut Host<'d>, seen: &io::Seen<'_, 'd>) {
         if work.count() == 0 {
             for _ in 0..10 {
-                work.open(host).expect("peer");
+                work.open(host, timer::Due::NONE).expect("peer");
             }
             work.at(9).expect("nine").wake(seen.wake()).wake();
         } else {
@@ -279,11 +283,11 @@ impl<'d> Check<'d> for Late {
         use dope::timer::Span;
         let start = seen.now;
         for ms in [20, 10, 30] {
-            work.open(host).expect("row").set(start.after(Span::ms(ms)));
+            work.open(host, start.after(Span::ms(ms))).expect("row");
         }
         work.at(1).expect("open").set(start.after(Span::ms(40)));
         work.at(2).expect("open").close(host);
-        assert_eq!(work.open(host).expect("reuse").row(), 2);
+        assert_eq!(work.open(host, timer::Due::NONE).expect("reuse").row(), 2);
         for (ms, row) in [(21, 0), (41, 1)] {
             use dope_test::Clock;
             let now = Clock::end(start, Span::ms(ms));

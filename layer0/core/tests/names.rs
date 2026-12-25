@@ -32,10 +32,13 @@ impl<K: ring::raw::Kernel> queue::Start<K> for Names<'_> {
     {
         use crate::common::End;
         use dope::{
-            file::{How, Link, Read, Unlink, Write},
+            file::{How, Link, Look, Read, Unlink, With, Write},
             queue::One,
         };
-        use dope_sys::file::Lookup;
+        use dope_sys::{
+            file::{Facts, Kind, Lookup},
+            ring::raw::Stat,
+        };
         use std::{
             fs::{File, metadata, remove_dir, remove_file, write},
             os::unix::fs::{PermissionsExt as _, symlink},
@@ -69,7 +72,7 @@ impl<K: ring::raw::Kernel> queue::Start<K> for Names<'_> {
         let mode = metadata(&path).expect("folder").permissions().mode();
         assert_eq!(mode & 0o777, 0o700);
         remove_dir(path).expect("empty");
-        row.how = How::stage(0o600);
+        row.with = With::How(How::stage(0o600));
         row.names[0] = None;
         let (sent, _) = row.submit::<dope::file::Open, _>(common::Setup::slots::<One>(ring), ());
         let (mut row, stage, _) = lane.settle(End::done(sent, End::wait(ring).once()));
@@ -94,6 +97,7 @@ impl<K: ring::raw::Kernel> queue::Start<K> for Names<'_> {
         assert!(matches!(link, Err(dope_sys::file::Open::Exists(_))));
         write(self.0.join("b"), b"kept").expect("taken");
         row.names[1] = Some(own("b"));
+        row.file = row.dir.clone();
         for kind in [dope_sys::file::Rename::New, dope_sys::file::Rename::Replace] {
             let (sent, _) =
                 row.submit::<dope::file::Rename, _>(common::Setup::slots::<One>(ring), kind);
@@ -111,8 +115,16 @@ impl<K: ring::raw::Kernel> queue::Start<K> for Names<'_> {
 
         let link = self.0.join("c");
         symlink("b", &link).expect("symlink");
-        row.how = How::READ.beneath();
         row.names[0] = Some(own("c"));
+        row.with = With::Facts(Stat::BLANK);
+        let (sent, _) = row.submit::<Look, _>(common::Setup::slots::<One>(ring), ());
+        let (mut row, look, _) = lane.settle(End::done(sent, End::wait(ring).once()));
+        look.expect("facts of the link itself");
+        let With::Facts(facts) = &row.with else {
+            panic!("no facts")
+        };
+        assert_eq!(Facts::from(facts).kind, Kind::Link);
+        row.with = With::How(How::READ.beneath());
         let (sent, _) = row.submit::<dope::file::Open, _>(common::Setup::slots::<One>(ring), ());
         let (mut row, open, _) = lane.settle(End::done(sent, End::wait(ring).once()));
         assert!(
@@ -137,7 +149,7 @@ impl<K: ring::raw::Kernel> queue::Start<K> for Names<'_> {
         let (mut row, unlink, _) = lane.settle(End::done(sent, End::wait(ring).once()));
         assert!(matches!(unlink, Err(Lookup::Missing(_))));
 
-        row.how = How::stage(0o600);
+        row.with = With::How(How::stage(0o600));
         row.names[0] = None;
         let (sent, _) = row.submit::<dope::file::Open, _>(common::Setup::slots::<One>(ring), ());
         let (mut row, stage, _) = lane.settle(End::done(sent, End::wait(ring).once()));
@@ -162,7 +174,7 @@ fn native() {
 
 #[test]
 fn posix() {
-    use sealed::Engine;
+    use crate::sealed::Engine;
     check::<Engine>();
 }
 

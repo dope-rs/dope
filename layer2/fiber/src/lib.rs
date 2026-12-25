@@ -125,19 +125,21 @@ pub use dope_gen::fiber;
 ///
 /// ```
 /// use dope::native::Engine;
-/// use dope_fiber::{Exit, Service as _, file::Files, resource::signal::Stop};
+/// use dope_fiber::{Exit, Service as _, file::Dir, resource::signal::Stop};
+/// use std::path::Path;
 ///
 /// struct Pair;
 ///
 /// #[dope_fiber::service]
 /// impl Pair {
-///     async fn serve(&mut self, stop: Stop, _large: Files<8, 65536>, _small: Files<1, 4096>) -> bool {
+///     async fn serve(&mut self, stop: Stop, _site: Dir, _home: Dir) -> bool {
 ///         stop.told().now_or_never().await.is_some()
 ///     }
 /// }
 ///
 /// fn main() -> Result<(), Exit> {
-///     assert!(!Pair.run::<Engine, (), 1>(((), ((), ())))?);
+///     let here = Path::new(".");
+///     assert!(!Pair.run::<Engine, (), 1>(((), (here, here)))?);
 ///     Ok(())
 /// }
 /// ```

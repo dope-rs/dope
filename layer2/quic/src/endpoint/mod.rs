@@ -182,6 +182,27 @@ impl<'d, A: app::App<'d>, const N: usize, const ROWS: u32> Endpoint<'d, A, N, RO
         })
     }
 
+    /// the same for another application over these paths
+    pub(crate) fn of<B: app::App<'d, Path = A::Path>>(self) -> Endpoint<'d, B, N, ROWS> {
+        const { assert!(A::TX == B::TX) }
+        let Self {
+            door,
+            dials,
+            all,
+            window,
+            now,
+            cut,
+        } = self;
+        Endpoint {
+            door,
+            dials,
+            all,
+            window,
+            now,
+            cut,
+        }
+    }
+
     /// calls a target in the next turn, once or by `retry` for as long as it is lost; its number is `Hold::dial`
     pub fn dial(
         &mut self,

@@ -66,11 +66,10 @@ impl Trace {
             ring::raw::Until::Commit => "go".into(),
             ring::raw::Until::Event => "sleep".into(),
             ring::raw::Until::At(at) => {
-                use crate::Clock;
-                const START: u64 = Clock::tick(0).ns();
+                use crate::play::hour::Hour;
                 format!(
                     "sleep until {}",
-                    at.nanos().saturating_sub(START) / 1_000_000
+                    at.nanos().saturating_sub(Hour::START) / 1_000_000
                 )
             }
         };

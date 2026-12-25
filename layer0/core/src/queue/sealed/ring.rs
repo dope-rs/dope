@@ -175,8 +175,7 @@ impl<'d, K: ring::raw::Kernel> Ring<'d, K> {
     }
 
     pub fn now(&mut self) -> timer::Tick {
-        use dope_sys::System;
-        self.last = System::mono().max(self.last + 1);
+        self.last = self.port.mono().max(self.last + 1);
         timer::Tick::new(self.last)
     }
 

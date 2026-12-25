@@ -230,3 +230,93 @@ fn told() {
     row.tls.end(&mut host, io::Cause::Spare);
     assert_eq!(host.ends, [io::Cause::Spare]);
 }
+
+/// how a guest behaves
+#[derive(Clone, Copy, Debug)]
+enum Guest {
+    Plain,
+    Refuses,
+    Slow,
+    Leaves,
+    Silent,
+    Comes,
+}
+
+/// the log hears of who has begun a handshake and does not get in, and of nobody else
+#[test]
+fn missed() {
+    use dope_manifold::io::Origin;
+    use std::net::SocketAddr;
+    let bell = wake::Bell::new().expect("bell");
+    let from: SocketAddr = "192.0.2.7:4433".parse().expect("an address");
+    let from = Origin {
+        door: 0,
+        peer: Some((&from).into()),
+        alpn: None,
+        leaf: None,
+    };
+    for (guest, why) in [
+        (Guest::Plain, Some("the peer does not speak TLS here")),
+        (
+            Guest::Refuses,
+            Some("the peer does not trust who signed our certificate"),
+        ),
+        (Guest::Slow, Some("its handshake did not end in time")),
+        (Guest::Leaves, None),
+        (Guest::Silent, None),
+        (Guest::Comes, None),
+    ] {
+        use dope_test::Told;
+        use dope_tls::Wire;
+        let line = dope_tls::Line::new();
+        let mut pair = peer::Pair::aes();
+        if let Guest::Refuses = guest {
+            let roots = dope_tls::Trust::roots(None).expect("roots");
+            pair.client = dope_tls::Client::config(roots, &[], None).expect("client");
+        }
+        let mut host = pair.host(Some(&line));
+        let mut row = crate::Accept::new(&mut host, bell.wake(0), 65536, crate::Plan::new(0));
+        row.tls = Wire::open(&mut host, &mut row.plan, from);
+        let mut conn = pair.peer(false);
+        let cause = match guest {
+            Guest::Plain => {
+                row.wire.input.land(b"GET / HTTP/1.1");
+                assert_eq!(row.step(&mut host), io::Step::Close);
+                io::Cause::Done
+            }
+            Guest::Refuses => {
+                row.wire.input.land(&peer::send(&mut conn));
+                assert_eq!(row.step(&mut host), io::Step::Read);
+                let bytes = row.wire.output.send(65536);
+                conn.read_tls(&mut &bytes[..]).expect("wire");
+                assert!(conn.process_new_packets().is_err());
+                row.wire.input.land(&peer::send(&mut conn));
+                let Err(error) = row.run(&mut host) else {
+                    panic!("trusted")
+                };
+                io::Cause::Protocol(error)
+            }
+            Guest::Slow | Guest::Leaves => {
+                row.wire.input.land(&peer::send(&mut conn)[..90]);
+                assert_eq!(row.step(&mut host), io::Step::Read);
+                if let Guest::Slow = guest {
+                    assert!(row.tls.late(None).is_break());
+                    io::Cause::Late
+                } else {
+                    io::Cause::Peer
+                }
+            }
+            Guest::Silent => {
+                assert_eq!(row.step(&mut host), io::Step::Rest);
+                io::Cause::Late
+            }
+            Guest::Comes => {
+                row.shake(&mut host, &mut conn);
+                io::Cause::Done
+            }
+        };
+        row.tls.end(&mut host, cause);
+        let line = |why| format!("warn TLS: a guest did not get in, from 192.0.2.7: {why}");
+        assert_eq!(Told::said(), Vec::from_iter(why.map(line)), "{guest:?}");
+    }
+}

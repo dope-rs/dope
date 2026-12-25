@@ -5,11 +5,13 @@ use std::{fmt, net, num, os::fd};
 pub use door::Door;
 pub use doors::Doors;
 pub(crate) use patience::Patience;
+pub use peer::Peer;
 pub use unix::Unix;
 
 mod door;
 mod doors;
 mod patience;
+mod peer;
 mod unix;
 
 pub mod install;

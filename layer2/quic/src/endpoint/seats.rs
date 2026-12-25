@@ -2,7 +2,7 @@ use crate::endpoint::line;
 
 /// places for connections, as many as the worker's purse has paid, and who came in last
 pub(super) struct Seats {
-    most: u32,
+    pub(super) most: u32,
     /// the last eighth that came in and is still here, the oldest first
     young: line::Line<2>,
     count: u32,

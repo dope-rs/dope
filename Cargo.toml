@@ -28,7 +28,7 @@ default-members = [
 ]
 
 [workspace.package]
-version = "0.83.0"
+version = "0.84.0"
 edition = "2024"
 rust-version = "1.100"
 repository = "https://github.com/dope-rs/dope"
@@ -38,17 +38,17 @@ readme = "README.md"
 exclude = ["tests"]
 
 [workspace.dependencies]
-dope = { path = "layer0/core", version = "0.83.0" }
-dope-dns = { path = "layer2/dns", version = "0.83.0" }
-dope-fiber = { path = "layer2/fiber", version = "0.83.0" }
-dope-gen = { path = "layer1/gen", version = "0.83.0" }
-dope-kqueue = { path = "layer0/kqueue", version = "0.83.0" }
-dope-manifold = { path = "layer1/manifold", version = "0.83.0" }
-dope-runtime = { path = "layer1/runtime", version = "0.83.0" }
-dope-sys = { path = "layer0/sys", version = "0.83.0" }
-dope-test = { path = "layer2/test", version = "0.83.0" }
-dope-tls = { path = "layer2/tls", version = "0.83.0" }
-dope-uring = { path = "layer0/uring", version = "0.83.0" }
+dope = { path = "layer0/core", version = "0.84.0" }
+dope-dns = { path = "layer2/dns", version = "0.84.0" }
+dope-fiber = { path = "layer2/fiber", version = "0.84.0" }
+dope-gen = { path = "layer1/gen", version = "0.84.0" }
+dope-kqueue = { path = "layer0/kqueue", version = "0.84.0" }
+dope-manifold = { path = "layer1/manifold", version = "0.84.0" }
+dope-runtime = { path = "layer1/runtime", version = "0.84.0" }
+dope-sys = { path = "layer0/sys", version = "0.84.0" }
+dope-test = { path = "layer2/test", version = "0.84.0" }
+dope-tls = { path = "layer2/tls", version = "0.84.0" }
+dope-uring = { path = "layer0/uring", version = "0.84.0" }
 o3 = { path = "../o3", version = "0.70.0" }
 
 aws-lc-rs = { version = "1.20.0", default-features = false, features = ["aws-lc-sys"] }

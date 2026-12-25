@@ -5,7 +5,7 @@ use crate::{
 };
 use dope::timer;
 use dope_fiber::file::pipe;
-use dope_manifold::{io, keep, post, worker};
+use dope_manifold::{io, keep, log, post, worker};
 use dope_sys::socket::addr;
 use std::{cell, convert, marker, ops, rc};
 
@@ -13,21 +13,22 @@ use std::{cell, convert, marker, ops, rc};
 pub(super) type Work = keep::Plain<Option<pipe::End>>;
 type Slot = keep::Slot<Work, stream::Flow>;
 
-/// the host of the endpoint, which is not that of the program
-pub(super) struct Host {
+/// the host of the endpoint, which is not that of the program; `L` is the program's log
+pub(super) struct Host<L> {
     pub(super) stock: keep::Stock<Slot>,
     /// places for streams in a connection
     pub(super) places: usize,
     /// datagrams of all connections that wait for a packet
     pub(super) waits: rc::Rc<cell::Cell<usize>>,
     pub(super) board: rc::Rc<board::Board>,
+    pub(super) log: marker::PhantomData<L>,
 }
 
-impl worker::Host for Host {
-    type Log = ();
+impl<L: log::Log> worker::Host for Host<L> {
+    type Log = L;
 }
 
-impl keep::Lent<Slot> for Host {
+impl<L> keep::Lent<Slot> for Host<L> {
     fn stock(&mut self) -> &mut keep::Stock<Slot> {
         &mut self.stock
     }
@@ -35,22 +36,7 @@ impl keep::Lent<Slot> for Host {
 
 pub(super) struct Pace<I, O>(marker::PhantomData<(I, O)>);
 
-impl<I: fiber::Terms, O: fiber::Terms> io::Pace for Pace<I, O> {
-    const IDLE: timer::Span = Talk::<I, O>::GUEST.idle;
-    const WAIT: timer::Span = timer::Span::NEVER;
-}
-
-/// a connection whose streams are pipes
-pub(super) struct Talk<I, O> {
-    link: rc::Rc<fiber::conn::Link>,
-    /// streams of ours before their first turn
-    fresh: Vec<(stream::Id, pipe::End)>,
-    /// the code with which the peer has just given up a stream
-    code: Option<u64>,
-    terms: marker::PhantomData<(I, O)>,
-}
-
-impl<I: fiber::Terms, O: fiber::Terms> Talk<I, O> {
+impl<I: fiber::Terms, O: fiber::Terms> Pace<I, O> {
     const GUEST: app::Limits = Self::pick(I::LIMITS, O::LIMITS);
     const PEER: app::Limits = Self::pick(O::LIMITS, I::LIMITS);
 
@@ -60,8 +46,23 @@ impl<I: fiber::Terms, O: fiber::Terms> Talk<I, O> {
     }
 }
 
-impl<'d, I: fiber::Terms, O: fiber::Terms> io::Protocol<'d> for Talk<I, O> {
-    type Host = Host;
+impl<I: fiber::Terms, O: fiber::Terms> io::Pace for Pace<I, O> {
+    const IDLE: timer::Span = Self::GUEST.idle;
+    const WAIT: timer::Span = timer::Span::NEVER;
+}
+
+/// a connection whose streams are pipes
+pub(super) struct Talk<I, O, L> {
+    link: rc::Rc<fiber::conn::Link>,
+    /// streams of ours before their first turn
+    fresh: Vec<(stream::Id, pipe::End)>,
+    /// the code with which the peer has just given up a stream
+    code: Option<u64>,
+    terms: marker::PhantomData<(I, O, L)>,
+}
+
+impl<'d, I: fiber::Terms, O: fiber::Terms, L: log::Log> io::Protocol<'d> for Talk<I, O, L> {
+    type Host = Host<L>;
     type Hold = app::Hold;
     type Work = Work;
     type Load = &'d [u8];
@@ -71,7 +72,7 @@ impl<'d, I: fiber::Terms, O: fiber::Terms> io::Protocol<'d> for Talk<I, O> {
     const DUPLEX: bool = true;
     const FIRST: bool = false;
 
-    fn open(host: &mut Host, hold: &mut app::Hold, from: io::Origin<'_>) -> Self {
+    fn open(host: &mut Host<L>, hold: &mut app::Hold, from: io::Origin<'_>) -> Self {
         use crate::fiber::{
             Conn,
             conn::{Mails, Streams},
@@ -131,15 +132,21 @@ impl<'d, I: fiber::Terms, O: fiber::Terms> io::Protocol<'d> for Talk<I, O> {
         Ok(step.into())
     }
 
-    fn lost(&mut self, _: &mut app::Hold, work: &mut Work, _: &mut Host) -> ops::ControlFlow<()> {
+    fn lost(
+        &mut self,
+        _: &mut app::Hold,
+        work: &mut Work,
+        _: &mut Host<L>,
+    ) -> ops::ControlFlow<()> {
         if let Some(end) = work.0.take() {
-            end.cut(self.code.take());
+            use dope_fiber::file::pipe::Cut;
+            end.cut(self.code.take().map_or(Cut::Lost, Cut::Code));
         }
         ops::ControlFlow::Break(())
     }
 }
 
-impl<'d, I: fiber::Terms, O: fiber::Terms> app::App<'d> for Talk<I, O> {
+impl<'d, I: fiber::Terms, O: fiber::Terms, L: log::Log> app::App<'d> for Talk<I, O, L> {
     type Path = addr::Internet;
     type Pace = Pace<I, O>;
     const STREAMS: [u16; 2] = {
@@ -147,18 +154,18 @@ impl<'d, I: fiber::Terms, O: fiber::Terms> app::App<'d> for Talk<I, O> {
             I::LIMITS.streams[1] == 0 && O::LIMITS.streams[1] == 0,
             "a pipe goes both ways: no unidirectional streams"
         );
-        Self::GUEST.streams
+        Self::Pace::GUEST.streams
     };
-    const DATA: [u32; 2] = Self::GUEST.data;
-    const DATAGRAM: u16 = Self::GUEST.datagram;
+    const DATA: [u32; 2] = Self::Pace::GUEST.data;
+    const DATAGRAM: u16 = Self::Pace::GUEST.datagram;
     /// a packet of Ethernet over IPv4
     const MTU: u16 = 1472;
     const HELD: bool = true;
-    const DIAL: app::Limits = Self::PEER;
+    const DIAL: app::Limits = Self::Pace::PEER;
 
     fn run<M: post::Post<'d>>(
         &mut self,
-        host: &mut Host,
+        host: &mut Host<L>,
         conn: &mut app::Conn<'_, 'd, Self, M>,
     ) -> Result<timer::Due, io::Step> {
         let fiber::conn::Link { streams, mails, .. } = &*self.link;
@@ -194,7 +201,7 @@ impl<'d, I: fiber::Terms, O: fiber::Terms> app::App<'d> for Talk<I, O> {
 
     fn datagram(
         &mut self,
-        _: &mut Host,
+        _: &mut Host<L>,
         _: timer::Tick,
         bytes: &mut [u8],
     ) -> Result<(), Self::Error> {
@@ -209,7 +216,7 @@ impl<'d, I: fiber::Terms, O: fiber::Terms> app::App<'d> for Talk<I, O> {
 
     fn reset(
         &mut self,
-        _: &mut Host,
+        _: &mut Host<L>,
         _: timer::Tick,
         _: stream::Id,
         code: codec::Varint,
@@ -220,7 +227,7 @@ impl<'d, I: fiber::Terms, O: fiber::Terms> app::App<'d> for Talk<I, O> {
 
     fn stop(
         &mut self,
-        _: &mut Host,
+        _: &mut Host<L>,
         _: timer::Tick,
         _: stream::Id,
         code: codec::Varint,
@@ -235,7 +242,7 @@ impl<'d, I: fiber::Terms, O: fiber::Terms> app::App<'d> for Talk<I, O> {
 
     fn closed(
         app: Option<Self>,
-        host: &mut Host,
+        host: &mut Host<L>,
         hold: &app::Hold,
         how: app::Closed<Self::Error>,
     ) -> ops::ControlFlow<()> {

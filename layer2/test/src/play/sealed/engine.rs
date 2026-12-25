@@ -31,6 +31,10 @@ unsafe impl<T: play::Taker> ring::raw::Kernel for Engine<T> {
         Ok((engine, queues))
     }
 
+    fn mono(&self) -> u64 {
+        self.net.0.borrow().order.hour.0
+    }
+
     fn enter(&mut self, count: u32, until: ring::raw::Until) -> Result<u32, kernel::Error> {
         let rows = self.rows.as_mut().expect("rows until the end");
         let mut state = self.net.0.borrow_mut();

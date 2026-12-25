@@ -88,7 +88,7 @@ impl<'d> chore::Chore<'d> for Crowd {
     ) -> ops::ControlFlow<(), timer::Due> {
         use dope_manifold::desk::Look;
         if host.wake.replace(wake).is_none() {
-            while let Some(row) = rows.open(host) {
+            while let Some(row) = rows.open(host, timer::Due::NONE) {
                 let (at, wake) = (row.row(), row.wake(wake));
                 let (value, wait) = row.own;
                 value.0 = 2 * at;

@@ -1,7 +1,7 @@
 use crate::{notify, resource};
 use dope::{queue, timer, wake};
 use dope_manifold::{conn, worker};
-use dope_sys::ring;
+use dope_sys::{ring, thread};
 use std::{cell, io, marker, num, os::fd, pin, rc, task};
 
 #[derive(Default)]
@@ -38,7 +38,7 @@ impl crate::Op for Told<'_> {
 impl resource::Resource for Stop {
     type Config<'a> = ();
     type Error = io::Error;
-    type Store = Option<io::PipeReader>;
+    type Store = Option<thread::Stop>;
     type Bed<'d> = ();
     type Part<'d> = ();
     type Door<'d, I> = (fd::BorrowedFd<'d>, Self);
@@ -54,9 +54,8 @@ impl resource::Resource for Stop {
         store: &'d mut Self::Store,
         (): &'d mut (),
     ) -> Result<resource::Opened<'d, Self, I>, io::Error> {
-        use dope_sys::thread;
         use std::os::fd::AsFd;
-        let reader = AsFd::as_fd(store.insert(thread::Stop::listen()?));
+        let reader = AsFd::as_fd(&store.insert(thread::Stop::listen()?).end);
         let stop = Self(rc::Rc::default());
         Ok(resource::Opened {
             handle: stop.clone(),

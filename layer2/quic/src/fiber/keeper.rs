@@ -4,23 +4,32 @@ use dope_manifold::{post, worker};
 use dope_sys::ring;
 use std::marker;
 
-pub(super) type Posts<'d, I, O, N, const S: usize, const ROWS: u32> =
-    post::Posts<'d, mux::Mux<'d, I, O, S, ROWS>, N, { door::LANDS }>;
+type Log<H> = <H as worker::Host>::Log;
+pub(super) type Posts<'d, I, O, N, H, const S: usize, const ROWS: u32> =
+    post::Posts<'d, mux::Mux<'d, I, O, Log<H>, S, ROWS>, N, { door::LANDS }>;
 
 /// the socket in the ring, with a host of its own
-pub struct Keeper<'d, I: fiber::Terms, O: fiber::Terms, N, H, const S: usize, const ROWS: u32> {
-    pub(super) posts: Posts<'d, I, O, N, S, ROWS>,
-    pub(super) host: talk::Host,
+pub struct Keeper<
+    'd,
+    I: fiber::Terms,
+    O: fiber::Terms,
+    N,
+    H: worker::Host,
+    const S: usize,
+    const ROWS: u32,
+> {
+    pub(super) posts: Posts<'d, I, O, N, H, S, ROWS>,
+    pub(super) host: talk::Host<Log<H>>,
     pub(super) program: marker::PhantomData<fn(&mut H)>,
 }
 
-impl<'d, I: fiber::Terms, O: fiber::Terms, N, H, const S: usize, const ROWS: u32> worker::Wide
-    for Keeper<'d, I, O, N, H, S, ROWS>
+impl<'d, I: fiber::Terms, O: fiber::Terms, N, H: worker::Host, const S: usize, const ROWS: u32>
+    worker::Wide for Keeper<'d, I, O, N, H, S, ROWS>
 {
     type Own = Keeper<'d, I, O, worker::Zero, H, S, ROWS>;
-    const WIDTH: u8 = Posts::<'d, I, O, N, S, ROWS>::WIDTH;
-    const BELLS: wake::Size = Posts::<'d, I, O, N, S, ROWS>::BELLS;
-    const NEED: u32 = Posts::<'d, I, O, N, S, ROWS>::NEED;
+    const WIDTH: u8 = Posts::<'d, I, O, N, H, S, ROWS>::WIDTH;
+    const BELLS: wake::Size = Posts::<'d, I, O, N, H, S, ROWS>::BELLS;
+    const NEED: u32 = Posts::<'d, I, O, N, H, S, ROWS>::NEED;
 }
 
 impl<'d, I, O, N, H, const S: usize, const ROWS: u32> worker::Kinds<'d, N>
@@ -29,6 +38,7 @@ where
     I: fiber::Terms,
     O: fiber::Terms,
     N: worker::Nat,
+    H: worker::Host,
 {
     type Host = H;
 

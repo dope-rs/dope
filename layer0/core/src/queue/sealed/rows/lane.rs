@@ -61,6 +61,17 @@ impl<'d, F: queue::Field, T> Lane<'d, F, T> {
         (queue::Loan { row, field }, reply, receipt.opened)
     }
 
+    /// ends the `K` that holds this row, if it still waits: it comes back with that for a reason
+    pub fn cancel<'q, K: rows::Kind, C: queue::More>(
+        &self,
+        index: u32,
+        slots: queue::Slots<'q, 'd, C>,
+    ) -> queue::Slots<'q, 'd, C::Less> {
+        use crate::queue::sealed::rows::word;
+        let row = self.at(index as usize);
+        slots.cancel(word::<F>(K::OP, row.addr().get() as u64))
+    }
+
     pub fn index(&self, loan: &queue::Loan<'d, F, T>) -> u32 {
         self.check::<false>(loan) as u32
     }

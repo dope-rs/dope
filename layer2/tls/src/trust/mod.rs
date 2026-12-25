@@ -35,43 +35,26 @@ impl TryFrom<&peer::Trust<'_>> for Trust {
     type Error = crate::Invalid;
 
     fn try_from(trust: &peer::Trust<'_>) -> Result<Self, crate::Invalid> {
-        let (peer::Trust::Full(roots) | peer::Trust::Chain(roots)) = trust else {
-            return Ok(Self::Any);
-        };
-        use dope_manifold::io::layer::peer::Roots;
-        let roots = match *roots {
-            Roots::Public(more) => Self::public(more)?,
-            Roots::Own(file) => Self::roots(Some(file))?,
-        };
-        Ok(match trust {
-            peer::Trust::Full(_) => Self::Full(roots),
-            _ => Self::Chain(roots),
+        Ok(match *trust {
+            peer::Trust::Full(ca) => Self::Full(Self::roots(ca)?),
+            peer::Trust::Chain(ca) => Self::Chain(Self::roots(ca)?),
+            peer::Trust::Any => Self::Any,
         })
     }
 }
 
 impl Trust {
-    /// the public roots, plus those in `ca`
-    pub fn public(
-        ca: Option<&path::Path>,
-    ) -> Result<sync::Arc<rustls::RootCertStore>, crate::Invalid> {
-        use webpki_roots::TLS_SERVER_ROOTS;
-        let mut store = TLS_SERVER_ROOTS.iter().cloned().collect();
-        if let Some(file) = ca {
-            roots::add(&mut store, file)?;
-        }
-        Ok(store.into())
-    }
-
-    /// only the roots in `ca`, or the public ones without it
+    /// the roots in `ca` alone, or without it those that browsers know
     pub fn roots(
         ca: Option<&path::Path>,
     ) -> Result<sync::Arc<rustls::RootCertStore>, crate::Invalid> {
-        let Some(file) = ca else {
-            return Self::public(None);
+        let store = if let Some(file) = ca {
+            use crate::trust::roots::read;
+            read(file)?
+        } else {
+            use webpki_roots::TLS_SERVER_ROOTS;
+            TLS_SERVER_ROOTS.iter().cloned().collect()
         };
-        let mut store = rustls::RootCertStore::empty();
-        roots::add(&mut store, file)?;
         Ok(store.into())
     }
 

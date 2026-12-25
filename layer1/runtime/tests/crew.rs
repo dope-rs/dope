@@ -74,6 +74,7 @@ impl dope_runtime::Job for Work {
 
     fn run(self, seat: dope_runtime::Seat<'_>) -> Result<(), Cause> {
         let (index, _) = seat.share.into();
+        assert!(!is_alone(), "the first thread waits for its workers");
         if let Case::Where = self.case {
             println!("{} CPUs", cpus());
             return Ok(());
@@ -113,8 +114,15 @@ fn cpus() -> usize {
     Host::current().expect("CPUs").len()
 }
 
+fn is_alone() -> bool {
+    use dope::native::Host;
+    use dope_sys::thread::Thread as _;
+    Host::is_alone()
+}
+
 fn child(args: Args, case: Case) -> std::process::ExitCode {
     use dope_runtime::{Marker, Process};
+    assert!(is_alone(), "a program begins with one thread");
     let notify = args.marker.map(|path| Marker::new(path).expect("marker"));
     let process = if args.loose {
         Process::loose()

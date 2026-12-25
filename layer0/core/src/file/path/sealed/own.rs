@@ -10,7 +10,7 @@ const HERE: usize = 61;
 /// use dope::file::path::{Own, Relative};
 /// let name = Own::from(Relative::parse(b"css/site.css").expect("a path"));
 /// let packed = name.lend().ended(b".br").expect("still one name");
-/// assert_eq!(packed.as_c_str(), c"css/site.css.br");
+/// assert_eq!(packed.lend().as_bytes(), b"css/site.css.br");
 /// ```
 #[derive(Clone, Debug)]
 pub struct Own(Letters);

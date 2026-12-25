@@ -17,14 +17,15 @@ const _: () = {
     use dope_sys::ring::{
         WORDS,
         raw::{
-            ACCEPT, ASYNC, BENEATH, BUFFER, CLOSE, CONNECT, Cell, Entry, FIRST, FOLDER, FSYNC,
-            LENT, LINK, MANY, MORE, NEW, OPEN, POLL, READ, RECV, RECVMSG, RENAME, Return, SELECT,
-            SELF, SEND, SENDMSG, SHUTDOWN, SILENT, TABLE, UNLINK, WITHIN, WRITE,
+            ACCEPT, ASYNC, BASIC, BENEATH, BUFFER, CANCEL, CLOSE, CONNECT, Cell, Entry, FACTS,
+            FIRST, FOLDER, FSYNC, LENT, LINK, LINKS, MANY, MORE, NEW, OPEN, POLL, READ, RECV,
+            RECVMSG, RENAME, Return, SELECT, SELF, SEND, SENDMSG, SHUTDOWN, SILENT, Stat, TABLE,
+            UNLINK, WITHIN, WRITE,
         },
     };
     use libc::{
-        AT_EMPTY_PATH, RENAME_NOREPLACE, RESOLVE_BENEATH, RESOLVE_NO_MAGICLINKS,
-        RESOLVE_NO_SYMLINKS,
+        AT_EMPTY_PATH, AT_SYMLINK_NOFOLLOW, RENAME_NOREPLACE, RESOLVE_BENEATH,
+        RESOLVE_NO_MAGICLINKS, RESOLVE_NO_SYMLINKS, STATX_BASIC_STATS, statx,
     };
     use linux_raw_sys::io_uring::{
         IORING_CQE_BUFFER_SHIFT, IORING_CQE_F_BUFFER, IORING_CQE_F_MORE, IORING_RECV_MULTISHOT,
@@ -46,14 +47,26 @@ const _: () = {
     assert!(offset_of!(ring::raw::Buf, id) == offset_of!(io_uring_buf, bid));
     assert!(offset_of!(ring::raw::Buf, tail) == offset_of!(io_uring_buf, resv));
     assert!(WORDS == size_of::<io_uring_recvmsg_out>());
+    assert!(size_of::<Stat>() == size_of::<statx>());
+    assert!(offset_of!(Stat, links) == offset_of!(statx, stx_nlink));
+    assert!(offset_of!(Stat, uid) == offset_of!(statx, stx_uid));
+    assert!(offset_of!(Stat, gid) == offset_of!(statx, stx_gid));
+    assert!(offset_of!(Stat, mode) == offset_of!(statx, stx_mode));
+    assert!(offset_of!(Stat, inode) == offset_of!(statx, stx_ino));
+    assert!(offset_of!(Stat, size) == offset_of!(statx, stx_size));
+    assert!(offset_of!(Stat, second) == offset_of!(statx, stx_mtime));
+    assert!(offset_of!(Stat, nanos) == offset_of!(statx, stx_mtime.tv_nsec));
+    assert!(offset_of!(Stat, device) == offset_of!(statx, stx_dev_major));
 
     assert!(FSYNC as u32 == io_uring_op::IORING_OP_FSYNC as u32);
     assert!(POLL as u32 == io_uring_op::IORING_OP_POLL_ADD as u32);
     assert!(SENDMSG as u32 == io_uring_op::IORING_OP_SENDMSG as u32);
     assert!(RECVMSG as u32 == io_uring_op::IORING_OP_RECVMSG as u32);
     assert!(ACCEPT as u32 == io_uring_op::IORING_OP_ACCEPT as u32);
+    assert!(CANCEL as u32 == io_uring_op::IORING_OP_ASYNC_CANCEL as u32);
     assert!(CONNECT as u32 == io_uring_op::IORING_OP_CONNECT as u32);
     assert!(CLOSE as u32 == io_uring_op::IORING_OP_CLOSE as u32);
+    assert!(FACTS as u32 == io_uring_op::IORING_OP_STATX as u32);
     assert!(READ as u32 == io_uring_op::IORING_OP_READ as u32);
     assert!(WRITE as u32 == io_uring_op::IORING_OP_WRITE as u32);
     assert!(SEND as u32 == io_uring_op::IORING_OP_SEND as u32);
@@ -73,6 +86,7 @@ const _: () = {
     assert!(MANY as u32 == IORING_RECV_MULTISHOT);
     assert!(SELF == AT_EMPTY_PATH.cast_unsigned());
     assert!(NEW == RENAME_NOREPLACE);
+    assert!(BASIC == STATX_BASIC_STATS && LINKS == AT_SYMLINK_NOFOLLOW.cast_unsigned());
     assert!(BENEATH == RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH);
     assert!(WITHIN == RESOLVE_NO_MAGICLINKS | RESOLVE_BENEATH);
     assert!(BUFFER == IORING_CQE_F_BUFFER);

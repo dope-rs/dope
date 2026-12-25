@@ -1,14 +1,11 @@
 use crate::kernel;
 
-mod kind;
 pub mod poll;
 mod sealed;
 
-pub use kind::Kind;
 pub use sealed::{
     offset::{Offset, Overflow},
     output::{Output, Print},
-    status::{Identity, Status},
     streams::{Read, Write},
 };
 

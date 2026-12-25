@@ -89,7 +89,7 @@ fn target(path: net::SocketAddr, alpn: &[u8]) -> fiber::Target {
 async fn all(come: &mut pipe::Come) -> Result<Vec<u8>, file::pipe::Cut> {
     let mut all = Vec::new();
     while let Some(bytes) = come.read().await? {
-        all.extend(bytes);
+        all.extend_from_slice(&bytes);
     }
     Ok(all)
 }
@@ -112,11 +112,11 @@ async fn echo(conn: &fiber::Conn) -> fiber::Over {
 #[dope_fiber::fiber]
 async fn back(pipe::Pipe { mut come, mut out }: pipe::Pipe) {
     while let Ok(Some(bytes)) = come.read().await {
-        if out.send(&bytes).await.is_err() {
+        if out.send(bytes).await.is_err() {
             return;
         }
     }
-    out.finish();
+    let _ = out.finish();
 }
 
 /// a question on a stream of its own, and the answer
@@ -145,25 +145,34 @@ impl Roles {
         first.out.send(b"one").await.expect("sent");
         second.out.send(b"two").await.expect("sent");
         let mut heard = other.accept().await.expect("a stream");
-        assert_eq!(heard.come.read().await, Ok(Some(b"one".to_vec())));
+        assert_eq!(
+            heard.come.read().into_owned().await,
+            Ok(Some(b"one".to_vec()))
+        );
         assert_eq!(one.room(), 1150 - 3, "what the node takes of a guest");
         let next = other.accept().timeout(SHORT).await;
         assert!(
             matches!(next, Err(fiber::Over::Late)),
             "one stream at a time"
         );
-        first.out.finish();
-        heard.out.finish();
+        let _ = first.out.finish();
+        let _ = heard.out.finish();
         assert_eq!(all(&mut heard.come).await, Ok(Vec::new()));
         assert_eq!(all(&mut first.come).await, Ok(Vec::new()));
         let mut heard = other.accept().await.expect("the other stream");
-        assert_eq!(heard.come.read().await, Ok(Some(b"two".to_vec())));
+        assert_eq!(
+            heard.come.read().into_owned().await,
+            Ok(Some(b"two".to_vec()))
+        );
 
         // it has two places: one for the guest's stream, and one of its own
         let mut own = other.open();
         own.out.send(b"own").await.expect("sent");
         let mut heard = one.accept().await.expect("a stream of the node");
-        assert_eq!(heard.come.read().await, Ok(Some(b"own".to_vec())));
+        assert_eq!(
+            heard.come.read().into_owned().await,
+            Ok(Some(b"own".to_vec()))
+        );
 
         // whom the node dials may do two, and send larger datagrams
         let to = target(far.local(), b"test");
@@ -174,12 +183,15 @@ impl Roles {
         second.out.send(b"four").await.expect("sent");
         for text in [&b"three"[..], b"four"] {
             let mut heard = hub.accept().await.expect("a stream");
-            assert_eq!(heard.come.read().await, Ok(Some(text.to_vec())));
+            assert_eq!(
+                heard.come.read().into_owned().await,
+                Ok(Some(text.to_vec()))
+            );
         }
         assert!(guest.room() > 1150, "{}", guest.room());
         assert_eq!(
             all(&mut hub.open().come).await,
-            Err(file::pipe::Cut(None)),
+            Err(file::pipe::Cut::Lost),
             "both places are his"
         );
 
@@ -235,6 +247,13 @@ impl Calls {
             "{:?}",
             end.err()
         );
+        // and the program of that side hears it in its log
+        assert_eq!(
+            dope_test::Told::said(),
+            [
+                "warn QUIC: a guest did not get in, from 127.0.0.1: no application protocol in common"
+            ]
+        );
     }
 }
 
@@ -243,10 +262,13 @@ async fn speak(conn: &fiber::Conn, guest: &fiber::Conn) {
     let mut pipe = conn.open();
     pipe.out.send(b"half").await.expect("sent");
     let mut heard = guest.accept().await.expect("a stream");
-    assert_eq!(heard.come.read().await, Ok(Some(b"half".to_vec())));
+    assert_eq!(
+        heard.come.read().into_owned().await,
+        Ok(Some(b"half".to_vec()))
+    );
     drop(pipe.out);
-    assert_eq!(heard.come.read().await, Err(file::pipe::Cut(Some(0))));
-    assert_eq!(heard.out.send(b"late").await, Err(file::pipe::Cut(Some(0))));
+    assert_eq!(heard.come.read().await, Err(file::pipe::Cut::Code(0)));
+    assert_eq!(heard.out.send(b"late").await, Err(file::pipe::Cut::Code(0)));
 
     // a megabyte each way, on four streams at once
     let text: Vec<u8> = (0..1 << 20).map(|at: u32| (at % 251) as u8).collect();
@@ -276,7 +298,32 @@ fn calls() {
         serve: None,
         ..config.clone()
     };
-    let end = Calls.run::<native::Engine, (), 1>((&dials, &config));
+    let end = Calls.run::<native::Engine, dope_test::Told, 1>((&dials, &config));
+    end.expect("a service");
+}
+
+struct Only;
+
+#[dope_fiber::service]
+impl Only {
+    async fn serve(&mut self, near: Peer, far: fiber::Socket<Far, (), 8, 1>) {
+        let to = target(far.local(), b"test");
+        let (conn, guest) = (near.dial(&to), far.accept()).join().await;
+        let conn = conn.expect("a connection");
+        let end = near.dial(&to).timeout(SHORT).await;
+        assert!(matches!(end, Err(fiber::Over::Late)), "it hears nothing");
+        assert_eq!(
+            dope_test::Told::said(),
+            ["warn QUIC: a guest did not get in, from 127.0.0.1: the only connection is taken"]
+        );
+        drop((conn, guest));
+    }
+}
+
+#[test]
+fn only() {
+    let config = config();
+    let end = Only.run::<native::Engine, dope_test::Told, 1>((&config, &config));
     end.expect("a service");
 }
 
@@ -316,7 +363,7 @@ impl Roads {
 
         // datagrams within the connection
         conn.send(vec![b'd'; 1000]).expect("room");
-        assert_eq!(guest.datagram().await, Ok(vec![b'd'; 1000]));
+        assert_eq!(guest.recv().await, Ok(vec![b'd'; 1000]));
     }
 }
 

@@ -8,6 +8,8 @@ pub(crate) struct Crews<'d, U: desk::Pool> {
     pub(crate) stands: line::Rows<lanes::Stand<'d, U>, 1>,
     pub(crate) slots: lanes::Slots<'d, U>,
     pub(crate) call: Option<line::Key<lanes::Crew<'d, U>>>,
+    /// whether an asker has left a running order since a disk looked
+    pub(crate) is_left: bool,
 }
 
 fn add<T, const K: usize>(rows: &mut line::Rows<T, K>, own: T) -> line::Key<T> {
@@ -23,6 +25,7 @@ impl<'d, U: desk::Pool> Crews<'d, U> {
         stands: line::Rows::BLANK,
         slots: lanes::Slots::BLANK,
         call: None,
+        is_left: false,
     };
 
     /// the line of the first group

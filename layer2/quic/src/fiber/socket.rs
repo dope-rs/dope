@@ -31,9 +31,9 @@ use std::{marker, net, num, rc};
 ///             let guest = quic.accept().await;
 ///             while let Ok(Pipe { mut come, mut out }) = guest.accept().await {
 ///                 while let Ok(Some(bytes)) = come.read().await {
-///                     let _ = out.send(&bytes).await;
+///                     let _ = out.send(bytes).await;
 ///                 }
-///                 out.finish();
+///                 let _ = out.finish();
 ///             }
 ///         }
 ///     }
@@ -171,6 +171,7 @@ impl<'d, N, H, X, I, O, const S: usize, const ROWS: u32> resource::Mount<'d, N, 
     for Socket<I, O, S, ROWS>
 where
     N: worker::Nat + 'd,
+    H: worker::Host,
     I: fiber::Terms,
     O: fiber::Terms,
 {
@@ -193,16 +194,17 @@ where
         use std::os::fd::AsFd as _;
         let slot = ring.files(1).ok_or(conn::Miss::Files)?.at(0);
         ring.install(slot, file.as_fd()).map_err(conn::Miss::Pool)?;
-        let pages = post::Rooms::new::<Mux<'_, I, O, S, ROWS>>(Self::PAGES, Self::SENDS);
+        let pages = post::Rooms::new::<Mux<'_, I, O, H::Log, S, ROWS>>(Self::PAGES, Self::SENDS);
         let mut host = Host {
             stock: Stock::new(S * ROWS as usize),
             places: S,
             waits: rc::Rc::default(),
             board,
+            log: marker::PhantomData,
         };
         let rooms = rooms.insert(pages.map_err(conn::Miss::Pool)?);
         let mux = Mux {
-            point,
+            point: point.of(),
             is_heard: false,
         };
         let posts = rooms.mount(place, ring, slot, mux, &mut host)?;

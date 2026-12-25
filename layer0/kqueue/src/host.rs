@@ -11,9 +11,10 @@ pub enum Host {}
 impl Host {
     /// removes the name of a stage file that was never linked
     pub fn abandon(file: os::fd::BorrowedFd<'_>) {
-        use crate::{sealed::calls::Path, stage::is_own};
+        use crate::sealed::calls::Path;
+        use dope_sys::file::Near;
         if let Ok(path) = Path::of(file)
-            && is_own(path.as_ref())
+            && Near::ends(path.as_ref())
         {
             use dope_sys::file::Base;
             let _ = Base::Cwd.unlink(path.as_ref());
@@ -52,6 +53,11 @@ impl thread::Thread for Host {
 
     fn bind(_: affinity::Cpu) -> Result<(), affinity::Error> {
         Ok(())
+    }
+
+    fn is_alone() -> bool {
+        use crate::sealed::calls::threads;
+        threads() == Some(1)
     }
 }
 

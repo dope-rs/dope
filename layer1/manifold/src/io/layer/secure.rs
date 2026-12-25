@@ -1,7 +1,10 @@
-use crate::io::{self, layer};
+use crate::{
+    io::{self, layer},
+    worker,
+};
 
 /// a protocol that may be kept secret
-pub trait Secure<'d, S>: io::Protocol<'d> {
+pub trait Secure<'d, S>: io::Protocol<'d, Host: worker::Host> {
     /// the most that it has to see at once; a layer's window holds as much and a record
     const PIECE: usize = Self::RX;
 

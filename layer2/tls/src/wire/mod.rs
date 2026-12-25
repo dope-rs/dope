@@ -2,13 +2,13 @@ use dope::timer;
 use dope_manifold::{
     desk,
     io::{self, layer},
-    keep,
+    keep, log,
 };
 use dope_sys::socket::addr;
 use std::{mem, ops};
 
 pub(crate) mod error;
-mod fault;
+pub(crate) mod fault;
 mod hello;
 mod link;
 pub(crate) mod record;
@@ -26,32 +26,45 @@ const fn most(one: usize, two: usize) -> usize {
 /// the protocol `P` over TLS, or in the clear where `Secure::tls` is `None`
 pub struct Wire<'d, S: crate::Side<'d>, P>(State<'d, S, P>);
 
-/// origin of a connection before its handshake
+/// origin of a connection before its handshake, and where a server's handshakes stand
 #[derive(Clone, Copy)]
-struct Guest {
+struct Guest<'d> {
     door: u8,
     peer: Option<addr::Internet>,
+    line: Option<&'d crate::Line<'d>>,
 }
 
 enum State<'d, S: crate::Side<'d>, P> {
     Plain(P),
-    Idle(S, Guest),
-    Asked(S, Guest, timer::Due),
-    Hello(Box<Hello<'d, S>>, Guest),
+    Idle(S, Guest<'d>),
+    Asked(S, Guest<'d>, timer::Due),
+    Hello(Box<Hello<'d, S>>, Guest<'d>),
     Open(Box<Link<'d, S>>, P),
     /// the handshake failed
-    Broken(Box<rustls::Error>),
+    Broken(Box<rustls::Error>, Guest<'d>),
     Gone,
 }
 
-impl Guest {
+impl Guest<'_> {
     fn origin<'a>(self, alpn: Option<&'a [u8]>, leaf: Option<&'a [u8]>) -> io::Origin<'a> {
-        let Self { door, peer } = self;
+        let Self { door, peer, .. } = self;
         io::Origin {
             door,
             peer,
             alpn,
             leaf,
+        }
+    }
+
+    /// its handshake has failed, or run out of time without a `why`
+    #[cold]
+    fn missed<L: log::Log>(self, why: Option<layer::Fault>) {
+        if let Some(line) = self.line {
+            use dope::timer::Tick;
+            use dope_manifold::io::layer::Why;
+            let mut missed = line.missed.borrow_mut();
+            let why = why.map_or(Why::Late, Why::Fault);
+            missed.add::<L>(self.peer, why, Tick::now());
         }
     }
 }
@@ -78,13 +91,14 @@ where
 
     fn open(host: &mut P::Host, hold: &mut P::Hold, from: io::Origin<'_>) -> Self {
         Self(match P::tls(host, hold, from.door) {
-            Some(side) => State::Idle(
-                side,
-                Guest {
+            Some(side) => {
+                let guest = Guest {
                     door: from.door,
                     peer: from.peer,
-                },
-            ),
+                    line: side.line(),
+                };
+                State::Idle(side, guest)
+            }
             None => State::Plain(P::open(host, hold, from)),
         })
     }
@@ -159,15 +173,22 @@ where
         let kept = match &self.0 {
             State::Hello(hello, _) => hello.fault(),
             State::Open(link, _) => link.fault(),
-            State::Broken(cause) => Some(&**cause),
+            State::Broken(cause, _) => Some(&**cause),
             _ => None,
         };
-        if let Some(error) = told.or(kept) {
-            P::broken(host, fault::fault(error));
+        let why = told.or(kept).map(crate::Server::fault);
+        if let Some(why) = why {
+            P::broken(host, why);
         }
         match self.0 {
             State::Plain(inner) => inner.end(host, error::Error::above(cause)),
             State::Open(link, inner) => inner.end(host, link.above(cause)),
+            State::Hello(_, guest) | State::Broken(_, guest)
+                if why.is_some() || matches!(cause, io::Cause::Late) =>
+            {
+                use dope_manifold::worker::Host;
+                guest.missed::<<P::Host as Host>::Log>(why);
+            }
             _ => {}
         }
     }
@@ -176,9 +197,16 @@ where
 impl<'d, S: crate::Side<'d>, P: layer::Secure<'d, S>> Wire<'d, S, P> {
     /// the handshake failed
     #[cold]
-    fn broken(&mut self, cause: rustls::Error) -> error::Error<P::Error, S::Cause> {
+    fn broken(
+        &mut self,
+        cause: rustls::Error,
+        from: Option<Guest<'d>>,
+    ) -> error::Error<P::Error, S::Cause> {
         let (told, kept) = S::part(cause);
-        self.0 = kept.map_or(State::Gone, |cause| State::Broken(cause.into()));
+        self.0 = match (kept, from) {
+            (Some(cause), Some(from)) => State::Broken(cause.into(), from),
+            _ => State::Gone,
+        };
         error::Error::Tls(told)
     }
 
@@ -213,13 +241,17 @@ impl<'d, S: crate::Side<'d>, P: layer::Secure<'d, S>> Wire<'d, S, P> {
             host,
             io: wire,
         };
+        let from = match &self.0 {
+            State::Idle(_, from) | State::Asked(_, from, _) | State::Hello(_, from) => Some(*from),
+            _ => None,
+        };
         match self.greet(&mut turn) {
             Ok(None) => {
                 use dope_manifold::io::Protocol as _;
                 self.turn(turn)
             }
             Ok(Some(pause)) => Ok(pause),
-            Err(cause) => Err(self.broken(cause)),
+            Err(cause) => Err(self.broken(cause, from)),
         }
     }
 
@@ -319,7 +351,7 @@ where
 {
     fn blame(cause: io::Cause<&Self::Error>) -> U::Fault {
         match cause {
-            io::Cause::Protocol(error::Error::Tls(error)) => fault::fault(error).into(),
+            io::Cause::Protocol(error::Error::Tls(error)) => crate::Server::fault(error).into(),
             io::Cause::Protocol(error::Error::Protocol(error)) => {
                 P::blame(io::Cause::Protocol(error))
             }

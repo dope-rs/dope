@@ -4,7 +4,7 @@ use crate::{
     stream,
 };
 use dope::{queue, timer, wake};
-use dope_manifold::{io, keep, post};
+use dope_manifold::{io, keep, post, worker};
 use dope_sys::socket::addr;
 use std::{ops, time};
 
@@ -90,7 +90,7 @@ pub trait App<'d>:
     io::Protocol<
         'd,
         Hold = Hold,
-        Host: keep::Lent<keep::Slot<<Self as io::Protocol<'d>>::Work, stream::Flow>>,
+        Host: worker::Host + keep::Lent<keep::Slot<<Self as io::Protocol<'d>>::Work, stream::Flow>>,
     >
 {
     type Path: Path;

@@ -5,6 +5,7 @@ use dope_sys::{
 use std::{cell, collections, ptr};
 
 mod flight;
+mod hour;
 mod kept;
 mod kernel;
 mod lab;
@@ -128,6 +129,7 @@ struct Order {
     lies: bool,
     /// entries reported as taken but held back
     owed: u32,
+    hour: hour::Hour,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -440,15 +442,22 @@ impl State {
                 self.ready.make_contiguous().reverse();
             }
         }
+        let mut is_quiet = now == all;
         while !(taken && self.spilt)
             && let Some(&row) = self.ready.front()
             && rows.answer(row).is_ok()
         {
             self.ready.pop_front();
+            is_quiet = false;
         }
         self.spilt = !self.ready.is_empty();
         later.append(&mut self.ready);
         self.ready = later;
+        if is_quiet && self.ready.is_empty() {
+            self.order.hour.wait(until);
+        } else {
+            self.order.hour.step();
+        }
         told
     }
 

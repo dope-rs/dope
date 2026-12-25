@@ -1,4 +1,4 @@
-use crate::suite::stream;
+use crate::suite::{device, stream};
 use dope_sys::ring;
 
 pub mod common;
@@ -36,6 +36,11 @@ fn buffers() {
 }
 
 #[test]
+fn devices() {
+    device::check::<sealed::Engine>();
+}
+
+#[test]
 fn files() {
     suite::files::check::<sealed::Engine>();
 }
@@ -68,5 +73,6 @@ fn all<K: ring::raw::Kernel>() {
     stream::full::<K>();
     suite::accept::check::<K>();
     suite::buffers::check::<K>();
+    device::check::<K>();
     suite::files::check::<K>();
 }

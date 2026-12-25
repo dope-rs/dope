@@ -1,5 +1,5 @@
 use crate::{common, lane, rows};
-use dope::queue;
+use dope::{queue, timer};
 use dope_manifold::{desk, io, keep, post};
 use dope_sys::socket::addr;
 use dope_test::play;
@@ -62,7 +62,7 @@ impl<'d> rows::Check<'d> for Parts {
         if host.turns == 0 {
             let mut pipe = play::Wire::new(seen.wake(), 32);
             for row in 0..2 {
-                let member = work.open(host).expect("peer");
+                let member = work.open(host, timer::Due::NONE).expect("peer");
                 for at in 0..2 {
                     let flow = common::Flow::default();
                     let stream = member.own.1.open(flow, host, seen).expect("stream");
@@ -122,7 +122,7 @@ impl<'d> post::Courier<'d> for Cable {
         let member = match *known {
             Some(row) => work.at(row).expect("known"),
             None => {
-                let peer = work.open(host).expect("new");
+                let peer = work.open(host, timer::Due::NONE).expect("new");
                 *known = Some(peer.row());
                 peer.own.0 = Some((name, from));
                 peer

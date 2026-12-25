@@ -1,13 +1,15 @@
-use dope_sys::file;
-use std::{fs, io, os::fd};
+use dope_sys::{file, kernel};
+use std::{fs, os::fd};
 
 pub mod path;
 mod sealed;
+mod with;
 
 pub use sealed::{
-    job::{Append, Job, Read, Sync, Write},
-    name::{Folder, Link, Open, Rename, Unlink},
+    job::{Append, Dial, Job, Read, Sync, Write},
+    name::{Folder, Link, Look, Open, Rename, Unlink},
 };
+pub use with::With;
 
 /// how a file is opened, laid out as `openat2` reads it
 #[derive(Clone, Copy)]
@@ -59,17 +61,26 @@ impl How {
 pub struct File(fs::File);
 
 impl File {
-    /// the metadata of the open file
+    /// what the system knows of it now, whatever its name is
     ///
     /// ```
     /// # fn main() -> std::io::Result<()> {
+    /// use dope_sys::file::Kind;
+    ///
     /// let file = dope::file::File::from(std::fs::File::open("Cargo.toml")?);
-    /// assert!(file.facts()?.is_file());
+    /// assert_eq!(file.facts()?.kind, Kind::File);
     /// # Ok(())
     /// # }
     /// ```
-    pub fn facts(&self) -> io::Result<fs::Metadata> {
-        self.0.metadata()
+    pub fn facts(&self) -> Result<file::Facts, kernel::Error> {
+        use std::os::fd::AsFd as _;
+        file::Facts::read(self.0.as_fd())
+    }
+
+    /// who may do what with it from now on
+    pub fn mode(&self, mode: u32) -> Result<(), kernel::Error> {
+        use std::{fs::Permissions, os::unix::fs::PermissionsExt as _};
+        Ok(self.0.set_permissions(Permissions::from_mode(mode))?)
     }
 }
 

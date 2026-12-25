@@ -19,7 +19,7 @@ pub struct Slots<'q, 'd, C> {
 
 /// the words of requests nobody waits for; they return only on failure
 const OURS: u64 = !ring::raw::LENT;
-/// of those that may fail, on a socket that its peer has ended
+/// of those that may fail, for what they are about has ended
 const LOOSE: u64 = OURS - 1;
 
 pub(super) struct Ask<'d, K>(ring::raw::Entry, marker::PhantomData<(&'d mut (), K)>);
@@ -32,8 +32,10 @@ impl<'d, K: rows::Kind> Ask<'d, K> {
 
 impl<'d> Ask<'d, queue::Now> {
     pub(super) fn haul(head: &'d libc::msghdr, slot: queue::Slot<'d>) -> Self {
-        use crate::queue::{Haul, sealed::wave::whole};
-        use rows::Kind;
+        use crate::queue::{
+            Haul,
+            sealed::{rows::Kind, wave::whole},
+        };
         let entry = whole(Haul::entry(head, slot));
         Self(entry, marker::PhantomData)
     }
@@ -87,6 +89,16 @@ impl<'q, 'd, C: queue::More> Slots<'q, 'd, C> {
             ..ring::raw::Entry::new(CLOSE, 0)
         };
         self.silent(Ask::<()>(entry, marker::PhantomData), OURS)
+    }
+
+    /// ends the request of this word, which comes back by itself; it may just have done so
+    pub(super) fn cancel(self, word: u64) -> Slots<'q, 'd, C::Less> {
+        use dope_sys::ring::raw::CANCEL;
+        let entry = ring::raw::Entry {
+            address: word,
+            ..ring::raw::Entry::new(CANCEL, -1)
+        };
+        self.silent(Ask::<()>(entry, marker::PhantomData), LOOSE)
     }
 
     /// bounds what the kernel holds of a connection

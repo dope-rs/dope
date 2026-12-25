@@ -1,23 +1,19 @@
 use crate::{ask, file};
 use dope::queue;
 use dope_manifold::desk::{self, disk};
-use std::{ops, rc};
 
-/// a part of a message that nobody has to hold while it is written
-pub struct Whole {
-    pub(super) bytes: rc::Rc<Vec<u8>>,
-    pub(super) part: ops::Range<usize>,
-}
+/// a question that brings the bytes of one page at most
+pub struct Text<B>(pub(in crate::file) B);
 
-impl<E: From<desk::Miss>> ask::Note<E> for Whole {
+impl<B: AsRef<[u8]>, E: From<desk::Miss>> ask::Note<E> for Text<B> {
     fn note(&self, _: usize, sheet: &mut queue::Space<'_>) -> Result<Option<usize>, E> {
-        let part = &self.bytes[self.part.clone()];
-        sheet.put(part).map_err(|_full| desk::Miss::Long)?;
+        let done = sheet.put(self.0.as_ref());
+        done.map_err(|_full| desk::Miss::Long)?;
         Ok(None)
     }
 }
 
-impl<const JOBS: usize, const PAGE: usize> ask::Shape<file::Jobs<JOBS, PAGE>> for Whole {
+impl<B: AsRef<[u8]>> ask::Shape<file::Pool> for Text<B> {
     type Up = ask::Noted;
     type View<'l> = ();
     type Owned = ();

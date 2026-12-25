@@ -113,13 +113,12 @@ impl<K: ring::raw::Kernel> queue::Start<K> for Clock {
     }
 }
 
+/// the hour of a real ring is the system's
 #[test]
 fn clock() {
+    use native::Engine;
     use std::{thread::sleep, time::Duration};
-    let read = || {
-        let _net = play::Net::new();
-        queue::Ring::<play::Engine>::mount(&PLAN, &mut (), Clock).expect("mount played ring")
-    };
+    let read = || queue::Ring::<Engine>::mount(&PLAN, &mut (), Clock).expect("mount a ring");
     let first = read();
     sleep(Duration::from_millis(20));
     assert!(read().since(first).get() >= 20);
@@ -127,6 +126,7 @@ fn clock() {
 
 #[test]
 fn rights() {
+    use dope_test::play::Engine;
     let run = Rights(play::Net::new());
-    queue::Ring::<play::Engine>::mount(&PLAN, &mut (), run).expect("mount played ring");
+    queue::Ring::<Engine>::mount(&PLAN, &mut (), run).expect("mount played ring");
 }

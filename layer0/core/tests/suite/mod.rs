@@ -4,6 +4,7 @@ use std::os::fd;
 
 pub mod accept;
 pub mod buffers;
+pub mod device;
 pub mod files;
 pub mod stream;
 

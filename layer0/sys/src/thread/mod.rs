@@ -33,10 +33,13 @@ impl Worker {
     }
 }
 
-/// which CPUs this thread can use and how to bind it to one
+/// which CPUs this thread can use, how to bind it to one, and whether others run beside it
 pub trait Thread {
     type Cpus: DoubleEndedIterator<Item = affinity::Cpu> + ExactSizeIterator + iter::FusedIterator;
 
     fn current() -> Result<Self::Cpus, affinity::Error>;
     fn bind(cpu: affinity::Cpu) -> Result<(), affinity::Error>;
+
+    /// the process has this thread alone, until it starts another; `false` where the system does not say
+    fn is_alone() -> bool;
 }

@@ -12,22 +12,14 @@ pub struct Peer<'a> {
     pub ask: Option<Ask>,
 }
 
-/// what has to be right in its certificate
+/// what has to be right in its certificate; signed by whom browsers know, or by those in the file alone
 pub enum Trust<'a> {
     /// who signed it, and the name
-    Full(Roots<'a>),
+    Full(Option<&'a path::Path>),
     /// who signed it
-    Chain(Roots<'a>),
+    Chain(Option<&'a path::Path>),
     /// nothing
     Any,
-}
-
-/// whose signatures count
-pub enum Roots<'a> {
-    /// those that browsers know, and those in this file
-    Public(Option<&'a path::Path>),
-    /// those in this file alone
-    Own(&'a path::Path),
 }
 
 /// words in the clear in front of TLS, as in PostgreSQL's SSLRequest

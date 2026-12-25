@@ -5,13 +5,14 @@ use std::{
 };
 
 const HEAD: usize = size_of::<libc::inotify_event>();
-const NAMES: u32 = libc::IN_MOVED_TO
+const DIR: u32 = libc::IN_MOVED_TO
     | libc::IN_CREATE
     | libc::IN_DELETE
     | libc::IN_MOVED_FROM
-    | libc::IN_MODIFY
-    | libc::IN_CLOSE_WRITE
-    | libc::IN_ATTRIB;
+    | libc::IN_ATTRIB
+    | libc::IN_ONLYDIR;
+/// once; whoever writes through a mapping is heard when he closes the file
+const FILE: u32 = libc::IN_MODIFY | libc::IN_ATTRIB | libc::IN_CLOSE_WRITE | libc::IN_ONESHOT;
 
 /// filesystems that only this machine changes: ext4, xfs, btrfs, tmpfs, overlay, f2fs, zfs, bcachefs
 const OURS: [u32; 8] = [
@@ -25,7 +26,7 @@ const OURS: [u32; 8] = [
     0xca45_1a4e,
 ];
 
-/// an inotify watcher for many directories; closing it is slow, so it lives as long as its worker
+/// an inotify watcher for many folders and files; closing it is slow, so it lives as long as its worker
 pub struct Watch(fd::OwnedFd);
 
 /// the changes in the order the kernel reported them
@@ -41,22 +42,29 @@ impl Watch {
         Ok(Self(file))
     }
 
-    /// starts watching the names in this directory
-    pub fn dir(&self, dir: fd::BorrowedFd<'_>) -> Result<watch::Dir, watch::Error> {
+    /// tells of this folder or file from now on
+    pub fn mark(
+        &self,
+        at: fd::BorrowedFd<'_>,
+        kind: watch::Kind,
+    ) -> Result<watch::Mark, watch::Error> {
         use std::io::Write as _;
-        let kind = kind(dir)?;
-        if !OURS.contains(&kind) {
-            return Err(watch::Error::Foreign(kind));
+        let system = system(at)?;
+        if !OURS.contains(&system) {
+            return Err(watch::Error::Foreign(system));
         }
         let mut path = [0; 32];
-        if let Err(cause) = write!(path.as_mut_slice(), "/proc/self/fd/{}", dir.as_raw_fd()) {
+        if let Err(cause) = write!(path.as_mut_slice(), "/proc/self/fd/{}", at.as_raw_fd()) {
             kernel::raw::Native::invalid(format_args!("watch path {cause}"));
         }
+        let words = match kind {
+            watch::Kind::Dir => DIR,
+            watch::Kind::File => FILE,
+        };
         // SAFETY: a NUL-terminated path that lives through the call
         let number = unsafe {
-            use libc::{IN_ONLYDIR, inotify_add_watch};
-            let path = path.as_ptr().cast();
-            inotify_add_watch(self.0.as_raw_fd(), path, NAMES | IN_ONLYDIR)
+            use libc::inotify_add_watch;
+            inotify_add_watch(self.0.as_raw_fd(), path.as_ptr().cast(), words)
         };
         match num::NonZeroU32::new(number.max(0).cast_unsigned()) {
             Some(number) => Ok(number.into()),
@@ -64,9 +72,9 @@ impl Watch {
         }
     }
 
-    /// stops watching; a directory already gone is no error
-    pub fn leave(&self, dir: watch::Dir) {
-        let number = num::NonZeroU32::from(dir).get().cast_signed();
+    /// tells of it no more; one that is gone already is no error
+    pub fn leave(&self, mark: watch::Mark) {
+        let number = num::NonZeroU32::from(mark).get().cast_signed();
         // SAFETY: it takes integers only
         let _ = unsafe {
             use libc::inotify_rm_watch;
@@ -97,14 +105,14 @@ impl fd::AsFd for Watch {
     }
 }
 
-/// the filesystem type of this directory
-fn kind(dir: fd::BorrowedFd<'_>) -> Result<u32, kernel::Error> {
+/// the number of the filesystem that it lies on
+fn system(at: fd::BorrowedFd<'_>) -> Result<u32, kernel::Error> {
     use libc::statfs;
     let mut facts = mem::MaybeUninit::<statfs>::uninit();
     // SAFETY: a record that the call fills when it succeeds
     unsafe {
         use libc::fstatfs;
-        kernel::raw::Native::zero(fstatfs(dir.as_raw_fd(), facts.as_mut_ptr()))?;
+        kernel::raw::Native::zero(fstatfs(at.as_raw_fd(), facts.as_mut_ptr()))?;
         Ok(facts.assume_init().f_type as u32)
     }
 }
@@ -118,7 +126,7 @@ impl<'a> Iterator for Changes<'a> {
     type Item = watch::Change<'a>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        use libc::{IN_IGNORED, IN_Q_OVERFLOW, IN_UNMOUNT};
+        use libc::IN_Q_OVERFLOW;
         let (head, rest) = self.0.split_first()?;
         let ([number, mask, _, len], []) = head.as_chunks::<4>() else {
             broken(head.len());
@@ -131,15 +139,14 @@ impl<'a> Iterator for Changes<'a> {
         if mask & IN_Q_OVERFLOW != 0 {
             return Some(watch::Change::Lost);
         }
-        let Some(dir) = num::NonZeroU32::new(number).map(watch::Dir::from) else {
+        let Some(mark) = num::NonZeroU32::new(number).map(watch::Mark::from) else {
             broken(HEAD);
         };
-        Some(if mask & (IN_IGNORED | IN_UNMOUNT) != 0 {
-            watch::Change::Gone(dir)
-        } else {
-            let name = name.as_flattened();
-            let end = name.iter().position(|&byte| byte == 0);
-            watch::Change::Name(dir, &name[..end.unwrap_or(name.len())])
+        let name = name.as_flattened();
+        let end = name.iter().position(|&byte| byte == 0);
+        Some(match &name[..end.unwrap_or(name.len())] {
+            [] => watch::Change::Own(mark),
+            name => watch::Change::Name(mark, name),
         })
     }
 }

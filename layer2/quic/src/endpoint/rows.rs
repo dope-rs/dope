@@ -3,7 +3,8 @@ use crate::{
     endpoint::{self, dials, door, link},
     stream,
 };
-use dope_manifold::{keep, post};
+use dope::timer;
+use dope_manifold::{io::layer, keep, post, worker};
 
 /// an endpoint and its connections, for one turn
 pub(super) struct Rows<'a, 'd, A: app::App<'d>, I, const N: usize, const ROWS: u32> {
@@ -22,26 +23,32 @@ where
 {
     const LOOKS: u32 = 8;
 
-    fn place(&mut self) -> Option<u32> {
+    /// why there is no place for want of bytes
+    fn short() -> layer::Why {
+        layer::Why::Fault("the worker has no memory for it".into())
+    }
+
+    fn place(&mut self, due: timer::Due) -> Result<u32, layer::Why> {
+        let full = layer::Why::Full(self.own.all.seats.most);
         if self.own.all.seats.is_full(self.work.count())
             && self.spare(link::Lack::Row, &mut { Self::LOOKS }).is_none()
         {
-            let at = self.own.all.seats.first()?;
-            if endpoint::peer(self.work, at)?.is_held() {
-                return None;
+            let at = self.own.all.seats.first().ok_or(full)?;
+            if endpoint::peer(self.work, at).ok_or(full)?.is_held() {
+                return Err(full);
             }
             self.over(at, app::Closed::Spare);
             self.free(at);
         }
-        let member = self.work.open(self.host)?;
+        let member = self.work.open(self.host, due).ok_or(full)?;
         let at = member.row();
         let all = &mut self.own.all;
         if all.links.reach(at).is_err() {
             member.close(self.host);
-            return None;
+            return Err(Self::short());
         }
         all.seats.open(&mut all.links, at);
-        Some(at)
+        Ok(at)
     }
 
     pub(super) fn thin(&mut self) {
@@ -134,9 +141,24 @@ where
     }
 
     pub(super) fn accept(&mut self, guest: &door::Guest, path: A::Path) -> Option<u32> {
-        use crate::tls::Hand;
-        let at = self.place()?;
+        let why = match self.enter(guest, path) {
+            Ok(at) => return Some(at),
+            Err(why) => why,
+        };
         let now = self.wire.pass.now;
+        let endpoint::Endpoint { door, all, .. } = &mut *self.own;
+        let at = (&all.names, now);
+        door.as_mut()?
+            .away::<<A::Host as worker::Host>::Log>(guest, &path, why, at);
+        None
+    }
+
+    fn enter(&mut self, guest: &door::Guest, path: A::Path) -> Result<u32, layer::Why> {
+        use crate::tls::Hand;
+        use dope_manifold::io::Pace;
+        let now = self.wire.pass.now;
+        let due = now.after(<A::Pace as Pace>::READ);
+        let at = self.place(due)?;
         let purse = self.own.all.purse.at(at);
         let mut loan = purse.lend(0, Hand::COST, now);
         if loan.is_none() && self.oust(&path).is_some() {
@@ -146,17 +168,17 @@ where
         let mut peer = None;
         if let (Some(door), Some(loan)) = (&mut self.own.door, loan) {
             peer = door
-                .welcome(guest, path, (at, purse, loan), names, now)
+                .welcome(guest, path, (at, purse, loan), names, (now, due))
                 .ok();
         }
-        Some(self.put(at, peer)?.row())
+        Ok(self.put(at, peer).ok_or_else(Self::short)?.row())
     }
 
     pub(super) fn dial(&mut self, attempt: dials::Attempt<'d, A::Path>) {
         use std::ops::ControlFlow;
         let now = self.wire.pass.now;
         let (dial, is_once) = (attempt.dial, attempt.is_once);
-        if let Some(at) = self.place() {
+        if let Ok(at) = self.place(attempt.due) {
             let begun = attempt.begin(at, &mut self.own.all.names, now).ok();
             let (peer, begun) = begun.unzip();
             self.own.dials.begun(dial, at);
@@ -225,6 +247,14 @@ where
             _ => None,
         };
         let (side, dial) = (peer.own.hold.side, peer.own.hold.dial);
+        if opened.is_none()
+            && side == stream::Side::Server
+            && let Some(door) = &mut self.own.door
+        {
+            use crate::app::Path as _;
+            let from = peer.own.net.road.path.address();
+            door.lost::<<A::Host as worker::Host>::Log, _>(&why, from, now);
+        }
         let hands = link::Hands {
             link: peer,
             all: &mut self.own.all,

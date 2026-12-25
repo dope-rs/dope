@@ -1,3 +1,4 @@
+use dope_manifold::worker;
 use std::{cell, marker};
 
 thread_local! {
@@ -27,7 +28,7 @@ pub struct Gate<'d> {
     brand: marker::PhantomData<*mut &'d ()>,
 }
 
-pub trait Gated<'d> {
+pub trait Gated<'d>: worker::Host {
     fn gate(&mut self) -> &mut Gate<'d>;
 }
 

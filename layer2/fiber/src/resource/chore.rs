@@ -18,7 +18,7 @@ impl<W> Program<W> {
     ) -> Result<S::Output, worker::Stopped>
     where
         S: crate::Service,
-        T: worker::Kinds<'d, worker::Zero, Host: crate::Gated<'d> + worker::Host>,
+        T: worker::Kinds<'d, worker::Zero, Host: crate::Gated<'d>>,
         W: keep::Keep<'d, T::Host> + ask::Asks<'d, T::Host>,
         K: ring::raw::Kernel,
     {

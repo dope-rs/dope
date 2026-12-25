@@ -5,8 +5,12 @@ pub fn check<K: ring::raw::Kernel>() {
         common::Setup,
         suite::{Rig, fixed},
     };
-    use dope_sys::ring::raw::{
-        ASYNC, Entry, FSYNC, LINK, NEW, OPEN, POLL, READ, SELF, UNLINK, WRITE,
+    use dope_sys::{
+        file::Kind,
+        ring::raw::{
+            ASYNC, BENEATH, Entry, FSYNC, LINK, NEW, OPEN, POLL, READ, SELF, Stat, UNLINK, WITHIN,
+            WRITE,
+        },
     };
     use libc::{EEXIST, ELOOP, ENOENT, EXDEV, O_RDONLY, POLLIN};
     use std::{
@@ -107,6 +111,51 @@ pub fn check<K: ring::raw::Kernel>() {
     assert!([-EXDEV, -ELOOP].contains(&rig.next().1), "it stays beneath");
     rig.push(open(c"none", &beneath, 9));
     assert_eq!(rig.next().1, -ENOENT);
+    let [alone, within] = [BENEATH, WITHIN].map(|resolve| [O_RDONLY as u64, 0, resolve]);
+    symlink("b", dir.join("near")).expect("link inside directory");
+    for (name, how, code) in [
+        (c"near", &alone, -ELOOP),
+        (c"out/passwd", &within, -EXDEV),
+        (c"..", &within, -EXDEV),
+    ] {
+        rig.push(open(name, how, 14));
+        assert_eq!(rig.next().1, code, "{name:?}");
+    }
+    rig.push(open(c"near", &within, 15));
+    let near = rig.next().1;
+    assert!(near > 0, "{near}");
+    let mut room = Stat::BLANK;
+    for (name, code, kind) in [
+        (c"near", 0, Kind::Link),
+        (c"b", 0, Kind::File),
+        (c"none", -ENOENT, Kind::File),
+        (c".", 0, Kind::Folder),
+    ] {
+        use dope_sys::{
+            file::Facts,
+            ring::raw::{BASIC, FACTS, LINKS},
+        };
+        rig.push(Entry {
+            code: FACTS,
+            flags: ASYNC,
+            file: root.as_raw_fd(),
+            address: name.as_ptr() as u64,
+            length: BASIC,
+            offset: (&raw mut room) as u64,
+            options: LINKS,
+            word: 16,
+            ..Entry::new(0, 0)
+        });
+        assert_eq!(rig.next().1, code, "{name:?}");
+        assert!(code != 0 || Facts::from(&room).kind == kind, "{name:?}");
+        if kind == Kind::File && code == 0 {
+            use std::os::fd::AsFd as _;
+            let open = File::open(dir.join("b")).expect("open");
+            let (named, open) = (Facts::from(&room), Facts::read(open.as_fd()).expect("open"));
+            assert_eq!((named.size, named.identity), (5, open.identity));
+            assert_eq!((named.changed, named.mode), (open.changed, open.mode));
+        }
+    }
     rig.push(Entry {
         code: UNLINK,
         file: root.as_raw_fd(),
@@ -150,9 +199,10 @@ pub fn check<K: ring::raw::Kernel>() {
     let mut got = vec![0; r.1 as usize];
     rx.read_exact(&mut got).expect("read partial pipe write");
     assert_eq!(got, long[..got.len()]);
-    // SAFETY: the successful open returned this descriptor and all its requests have completed
+    // SAFETY: the successful opens returned these descriptors and all their requests have completed
     unsafe {
         use libc::close;
-        close(fd)
+        close(fd);
+        close(near)
     };
 }

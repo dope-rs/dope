@@ -1,4 +1,7 @@
-use dope_sys::{file, kernel, ring::soft};
+use dope_sys::{
+    file, kernel,
+    ring::{self, soft},
+};
 use std::{
     net,
     os::fd::{self, AsRawFd as _, FromRawFd as _},
@@ -20,7 +23,7 @@ impl soft::Posix for Poll {
     const STAGE: i32 = libc::O_TMPFILE | libc::O_RDWR | libc::O_CLOEXEC;
     type Host = native::Host;
 
-    fn new() -> Result<Self, kernel::Error> {
+    fn new() -> Result<Self, ring::Refuse> {
         Ok(Self(Vec::new()))
     }
 

@@ -54,11 +54,11 @@ fn own() {
             assert_eq!(own.lend().split().1.as_bytes(), text);
         }
         assert_eq!(CString::from(way).as_bytes(), text);
-        assert_eq!(way.ended(b"").expect("the same").as_bytes(), text);
+        assert_eq!(way.ended(b"").expect("the same").lend().as_bytes(), text);
     }
     let way = path::Relative::parse(b"css/site.css").expect("path");
     let packed = way.ended(b".br").expect("one name");
-    assert_eq!(packed.as_c_str(), c"css/site.css.br");
+    assert_eq!(packed.lend().split().1.as_bytes(), b"site.css.br");
     for end in [&b"/x"[..], b".\0", &long] {
         assert!(way.ended(end).is_none());
     }

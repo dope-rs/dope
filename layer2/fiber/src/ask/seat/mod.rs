@@ -2,7 +2,7 @@ use crate::{
     ask,
     sealed::{number, pile},
 };
-use dope_manifold::desk;
+use dope_manifold::{desk, worker};
 
 pub(crate) mod here;
 pub(crate) mod owner;
@@ -11,12 +11,20 @@ thread_local! {
     static LEFT: pile::Pile<Left> = const { pile::Pile::new() };
 }
 
-/// what a drop leaves for the end of the poll
+/// what is left for the end of the poll
 #[derive(PartialEq)]
-enum Left {
+pub(crate) enum Left {
     Seat(number::Number),
     /// the lane of a hold has something to look at
     Wake(number::Number),
+    /// a warning for the log
+    Line(String),
+}
+
+impl Left {
+    pub(crate) fn push(self) {
+        LEFT.with(|left| left.push(self));
+    }
 }
 
 pub struct Seat<U> {
@@ -71,6 +79,20 @@ impl<U: desk::Pool> Seat<U> {
         }
     }
 
+    /// how many bytes its answer has
+    pub(crate) fn count(&self, turn: &mut crate::Turn<'_>) -> usize {
+        let Some(near) = ask::Here::new(turn, self.to) else {
+            return 0;
+        };
+        let Some((wait, _owner)) = self.find(near.places) else {
+            return 0;
+        };
+        match wait.look(near.desk) {
+            desk::Look::Done(_, busy) => busy.bytes().len(),
+            _ => 0,
+        }
+    }
+
     /// its answer, or the seat again
     pub(crate) fn take<'l>(
         self,
@@ -111,13 +133,13 @@ impl<U: desk::Pool> Seat<U> {
 impl<U> Seat<U> {
     /// wakes the lane of its hold after this poll
     pub(crate) fn wake(&self) {
-        LEFT.with(|left| left.push(Left::Wake(self.id)));
+        Left::Wake(self.id).push();
     }
 }
 
 impl<U> Drop for Seat<U> {
     fn drop(&mut self) {
-        LEFT.with(|left| left.push(Left::Seat(self.id)));
+        Left::Seat(self.id).push();
     }
 }
 
@@ -125,16 +147,24 @@ pub(crate) fn is_left() -> bool {
     LEFT.with(|left| !left.is_empty())
 }
 
-pub(crate) fn back<'d, H, W: ask::Asks<'d, H>>(work: &mut W, host: &mut H) {
+pub(crate) fn back<'d, H: worker::Host, W: ask::Asks<'d, H>>(work: &mut W, host: &mut H) {
     if is_left() {
         late(work, host);
     }
 }
 
 #[cold]
-fn late<'d, H, W: ask::Asks<'d, H>>(work: &mut W, host: &mut H) {
+fn late<'d, H: worker::Host, W: ask::Asks<'d, H>>(work: &mut W, host: &mut H) {
     work.clear(host);
-    LEFT.with(pile::Pile::clear);
+    LEFT.with(|left| {
+        for left in &**left.all.borrow() {
+            if let Left::Line(line) = left {
+                use dope_manifold::log::Log as _;
+                H::Log::warn(format_args!("{line}"));
+            }
+        }
+        left.clear();
+    });
 }
 
 #[cold]

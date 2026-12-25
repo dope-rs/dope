@@ -1,14 +1,11 @@
 use crate::{file::sealed::job, queue};
-use dope_sys::ring;
+use dope_sys::{kernel, ring};
 use std::os::fd;
 
 pub(super) fn known(name: &Option<std::ffi::CString>) -> &std::ffi::CStr {
     match name {
         Some(name) => name,
-        None => {
-            use dope_sys::kernel::raw::Native;
-            Native::invalid(format_args!("job without its name"))
-        }
+        None => kernel::raw::Native::invalid(format_args!("job without its name")),
     }
 }
 
@@ -28,7 +25,10 @@ pub enum Open {}
 impl<M> queue::Lend<Open> for job::Job<M> {
     fn lend(&mut self) -> <Open as queue::Kind>::Args<'_> {
         let name = self.names[0].as_deref().unwrap_or(c".");
-        (job::handle(&self.dir), name, &self.how)
+        let crate::file::With::How(how) = &self.with else {
+            kernel::raw::Native::invalid(format_args!("job that does not say how to open"))
+        };
+        (job::handle(&self.dir), name, how)
     }
 }
 
@@ -90,33 +90,72 @@ impl queue::Kind for Link {
     }
 }
 
-/// renames the first name in `dir` to the second
+/// asks what lies under the name in `dir`, a link not followed
+pub enum Look {}
+
+impl<M> queue::Lend<Look> for job::Job<M> {
+    fn lend(&mut self) -> <Look as queue::Kind>::Args<'_> {
+        let name = known(&self.names[0]);
+        let crate::file::With::Facts(room) = &mut self.with else {
+            kernel::raw::Native::invalid(format_args!("job without room for facts"))
+        };
+        (job::handle(&self.dir), name, room)
+    }
+}
+
+impl queue::Kind for Look {
+    const OP: u8 = queue::Row::LENT | ring::raw::FACTS;
+    type Args<'a> = (
+        fd::BorrowedFd<'a>,
+        &'a std::ffi::CStr,
+        &'a mut ring::raw::Stat,
+    );
+    type To<'d> = ();
+    type Reply = Result<(), dope_sys::file::Lookup>;
+
+    fn entry((dir, name, room): Self::Args<'_>, (): ()) -> ring::raw::Entry {
+        use dope_sys::ring::raw::{BASIC, LINKS};
+        ring::raw::Entry {
+            offset: (&raw mut *room).expose_provenance() as u64,
+            length: BASIC,
+            options: LINKS,
+            ..at(ring::raw::FACTS, dir, name)
+        }
+    }
+
+    fn reply(row: queue::Row) -> Self::Reply {
+        Ok(row.0.unit()?)
+    }
+}
+
+/// renames the first name in the folder `file` to the second in `dir`
 pub enum Rename {}
 
 impl<M> queue::Lend<Rename> for job::Job<M> {
     fn lend(&mut self) -> <Rename as queue::Kind>::Args<'_> {
         let [old, new] = &self.names;
-        (job::handle(&self.dir), known(old), known(new))
+        let folders = [job::handle(&self.file), job::handle(&self.dir)];
+        (folders, [known(old), known(new)])
     }
 }
 
 impl queue::Kind for Rename {
     const OP: u8 = ring::raw::RENAME;
-    type Args<'a> = (fd::BorrowedFd<'a>, &'a std::ffi::CStr, &'a std::ffi::CStr);
+    type Args<'a> = ([fd::BorrowedFd<'a>; 2], [&'a std::ffi::CStr; 2]);
     type To<'d> = dope_sys::file::Rename;
     type Reply = Result<(), dope_sys::file::Open>;
 
-    fn entry((dir, old, new): Self::Args<'_>, kind: Self::To<'_>) -> ring::raw::Entry {
+    fn entry(([from, to], [old, new]): Self::Args<'_>, kind: Self::To<'_>) -> ring::raw::Entry {
         use dope_sys::ring::raw::NEW;
         use std::os::fd::AsRawFd;
         ring::raw::Entry {
             offset: new.as_ptr().expose_provenance() as u64,
-            length: dir.as_raw_fd().cast_unsigned(),
+            length: to.as_raw_fd().cast_unsigned(),
             options: match kind {
                 dope_sys::file::Rename::New => NEW,
                 dope_sys::file::Rename::Replace => 0,
             },
-            ..at(Self::OP, dir, old)
+            ..at(Self::OP, from, old)
         }
     }
 

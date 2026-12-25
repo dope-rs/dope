@@ -10,6 +10,12 @@ pub struct Asked<Q> {
     limit: Option<time::Limit>,
 }
 
+impl<Q> Asked<Q> {
+    pub(crate) const fn new(all: Q) -> Self {
+        Self { all, limit: None }
+    }
+}
+
 impl<Q: part::Try> Asked<Q> {
     pub fn timeout(self, limit: impl Into<timer::Span>) -> Self {
         Self {
@@ -36,7 +42,7 @@ impl<Q: part::Try> Asked<Q> {
 
 impl<Q: part::Try> From<Q> for Asked<Q> {
     fn from(all: Q) -> Self {
-        Self { all, limit: None }
+        Self::new(all)
     }
 }
 

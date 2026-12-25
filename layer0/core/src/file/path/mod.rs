@@ -25,17 +25,12 @@ impl From<Relative<'_>> for Own {
 
 impl From<Relative<'_>> for std::ffi::CString {
     fn from(path: Relative<'_>) -> Self {
-        spell(path.bytes, (&[][..]).into())
+        let part = path.bytes.part();
+        // and one for the NUL
+        let mut letters = Vec::with_capacity(part.len() + 1);
+        letters.extend_from_slice(part);
+        letters.into()
     }
-}
-
-/// adds the NUL to letters that are known to have none
-fn spell(head: text::Clean<&[u8]>, end: text::Clean<&[u8]>) -> std::ffi::CString {
-    let (head, end) = (head.part(), end.part());
-    let mut letters = Vec::with_capacity(head.len() + end.len() + 1);
-    letters.extend_from_slice(head);
-    letters.extend_from_slice(end);
-    letters.into()
 }
 
 /// why a path cannot be passed to the kernel
@@ -106,11 +101,12 @@ impl<'a> Relative<'a> {
     }
 
     /// the path with `end` appended to its last name, if that still fits a name
-    pub fn ended(self, end: &[u8]) -> Option<std::ffi::CString> {
+    pub fn ended(self, end: &[u8]) -> Option<Own> {
         let end = text::Clean::apart(end, b'/').ok()?;
         let more = u8::try_from(end.bytes().len()).ok()?;
-        self.width.checked_add(more)?;
-        Some(spell(self.bytes, end))
+        let width = self.width.checked_add(more)?;
+        let letters = [self.bytes.part(), end.part()].concat();
+        Some(Own::new((&letters[..]).into(), width))
     }
 
     /// the directory and the last name

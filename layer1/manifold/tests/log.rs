@@ -169,8 +169,9 @@ fn held() {
 fn holds() {
     use dope_manifold::log::Log;
     let size = || {
-        use dope_sys::fd::Output;
-        Output::Stderr.status().expect("stderr").size
+        use dope_sys::{fd::Output, file::Facts};
+        use std::os::fd::AsFd as _;
+        Facts::read(Output::Stderr.as_fd()).expect("stderr").size
     };
     thread::Worker(1).begin();
     log::info!("before any pass");
@@ -184,7 +185,7 @@ fn holds() {
     let _ = Logger::flush();
     assert_eq!(
         size() - begin,
-        3 * "2026-12-22T14:20:05.123Z  INFO [1] in a pass\n".len() as i64
+        3 * "2026-12-22T14:20:05.123Z  INFO [1] in a pass\n".len() as u64
     );
 }
 

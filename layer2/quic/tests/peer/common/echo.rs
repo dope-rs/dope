@@ -102,7 +102,7 @@ pub(crate) struct Notes {
 }
 
 impl worker::Host for Host<'_> {
-    type Log = ();
+    type Log = dope_test::Told;
 }
 
 impl Host<'_> {
@@ -321,6 +321,8 @@ impl<'d, const WIDE: bool> app::App<'d> for Echo<WIDE> {
     };
     const DATAGRAM: u16 = 1200;
     const MTU: u16 = if WIDE { 8952 } else { 1452 };
+    /// the wide one lets nobody go for a newcomer
+    const HELD: bool = WIDE;
 
     fn tally<'h>(host: &'h mut Host<'d>) -> Option<&'h mut endpoint::Tally>
     where

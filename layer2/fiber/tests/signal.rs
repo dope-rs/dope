@@ -67,19 +67,17 @@ impl dope_fiber::Service for Late {
 struct Behind;
 
 impl dope_fiber::Service for Behind {
-    type Input = (signal::Stop, file::Files<8, 65536>);
+    type Input = (signal::Stop, file::Dir);
     type Output = Result<usize, file::Fault>;
 
     async fn serve(
         &mut self,
-        (_stop, files): Self::Input,
+        (_stop, home): Self::Input,
         fiber: &mut dope_fiber::Frame,
     ) -> Self::Output {
         use dope_fiber::Await;
-        use std::{env::current_exe, fs::File, rc::Rc};
-        let this = current_exe().expect("this test");
-        let this = Rc::new(File::open(this).expect("file").into());
-        let start = files.read(&this, 0, 64).wait(fiber).await?;
+        let this = home.open("Cargo.toml").wait(fiber).await?;
+        let start = this.read(0, 64).wait(fiber).await?;
         Ok(start.len())
     }
 }
@@ -93,6 +91,15 @@ impl dope_fiber::Service for Second {
     async fn serve(&mut self, _: Self::Input, _: &mut dope_fiber::Frame) {
         panic!("duplicate listener started");
     }
+}
+
+struct Short;
+
+impl dope_fiber::Service for Short {
+    type Input = signal::Stop;
+    type Output = ();
+
+    async fn serve(&mut self, _: signal::Stop, _: &mut dope_fiber::Frame) {}
 }
 
 struct Plain;
@@ -135,7 +142,9 @@ fn late() {
 #[test]
 #[ignore = "child"]
 fn behind() {
-    let count = Behind.run::<native::Engine, (), 1>(((), ()));
+    use std::path::Path;
+    let home = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let count = Behind.run::<native::Engine, (), 1>(((), home));
     assert_eq!(count.expect("worker").expect("file"), 64);
 }
 
@@ -152,6 +161,16 @@ fn second() {
     ));
 }
 
+/// one service behind the other in one process
+#[test]
+#[ignore = "child"]
+fn again() {
+    for _ in 0..3 {
+        Short.run::<native::Engine, (), 1>(()).expect("worker");
+    }
+    wait("-TERM");
+}
+
 #[test]
 #[ignore = "child"]
 fn plain() {
@@ -160,7 +179,14 @@ fn plain() {
 
 #[test]
 fn heard() {
-    for name in ["terminate", "interrupt", "late", "behind", "second"] {
+    for name in [
+        "terminate",
+        "interrupt",
+        "late",
+        "behind",
+        "second",
+        "again",
+    ] {
         dope_test::Child::new(name).lives();
     }
 }

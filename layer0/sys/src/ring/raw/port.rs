@@ -34,6 +34,10 @@ impl<K: ring::raw::Kernel> Port<K> {
         Ok(port)
     }
 
+    pub fn mono(&self) -> u64 {
+        self.kernel.mono()
+    }
+
     pub const fn room(&self) -> u32 {
         self.queues.entries.room()
     }
@@ -159,7 +163,7 @@ impl<K: ring::raw::Kernel> Drop for Port<K> {
                 Recall::Over => return,
                 Recall::Rest if self.queues.lent == 0 => return,
                 Recall::Taken => ring::raw::Until::Commit,
-                Recall::Runs | Recall::Rest => ring::raw::Until::At(soon()),
+                Recall::Runs | Recall::Rest => ring::raw::Until::At(soon(self.mono())),
             };
             self.commit(until);
         }
@@ -167,8 +171,7 @@ impl<K: ring::raw::Kernel> Drop for Port<K> {
 }
 
 /// the next multiple of ten milliseconds
-fn soon() -> time::Timespec {
-    use crate::System;
+const fn soon(now: u64) -> time::Timespec {
     const SPAN: u64 = 10_000_000;
-    time::Timespec::new((System::mono() / SPAN + 1) * SPAN)
+    time::Timespec::new((now / SPAN + 1) * SPAN)
 }

@@ -18,6 +18,8 @@ pub struct Engine<P> {
     rows: soft::Rows,
     late: collections::VecDeque<ring::raw::Return>,
     files: Box<[Option<file::File>]>,
+    /// who waits on descriptors that are not in `files`
+    plain: collections::BTreeMap<u32, file::Waits>,
     tables: Box<[Option<soft::Reader>]>,
     space: Box<[u8]>,
     posix: P,
@@ -26,10 +28,7 @@ pub struct Engine<P> {
 fn quiet(file: fd::BorrowedFd<'_>) -> Result<(), kernel::Error> {
     use libc::{SO_TYPE, SOL_SOCKET};
     match option::Kind::read(file, SOL_SOCKET, SO_TYPE) {
-        Ok(_) => {
-            use crate::Nonblock;
-            Nonblock::join(file)
-        }
+        Ok(_) => crate::Nonblock::join(file),
         Err(kernel::Error::ENOTSOCK) => Ok(()),
         Err(cause) => Err(cause),
     }
@@ -40,15 +39,21 @@ unsafe impl<P: soft::Posix> ring::raw::Kernel for Engine<P> {
     const STAGE: i32 = P::STAGE;
     const AWAY: bool = false;
 
+    fn unblock(file: fd::BorrowedFd<'_>) {
+        // no pipe, socket or tun refuses it
+        let _ = crate::Nonblock::join(file);
+    }
+
     fn open(plan: &ring::Plan) -> Result<(Self, ring::raw::Queues), crate::ring::Refuse> {
         let (rows, queues) = soft::Rows::open(plan).map_err(crate::ring::Refuse::Memory)?;
         let ring = Self {
             rows,
             late: collections::VecDeque::new(),
             files: (0..plan.files.get()).map(|_place| None).collect(),
+            plain: collections::BTreeMap::new(),
             tables: (0..=u8::MAX).map(|_group| None).collect(),
             space: vec![0; SPACE].into(),
-            posix: P::new().map_err(crate::ring::Refuse::Failed)?,
+            posix: P::new()?,
         };
         Ok((ring, queues))
     }
@@ -139,8 +144,8 @@ impl<P: soft::Posix> Engine<P> {
             }
         };
         let mut found = [(0, soft::Way::In); MOST];
-        for &(slot, way) in self.posix.wait(limit, &mut found)? {
-            self.resume(slot, way);
+        for &(word, way) in self.posix.wait(limit, &mut found)? {
+            self.resume(word, way);
         }
         self.flush();
         Ok(())
@@ -161,23 +166,21 @@ impl<P: soft::Posix> Engine<P> {
         }
     }
 
-    fn hold(&mut self, task: task::Task, again: bool) {
-        use std::os::fd::AsFd as _;
-        let slot = ring::raw::Entry::from(&task.taken).file.cast_unsigned();
-        let place = self.files.get_mut(slot as usize).and_then(Option::as_mut);
-        let (
-            Some(way),
-            Some(file::File {
-                own: Some(own),
-                waits,
-            }),
-        ) = (task.way(), place)
-        else {
-            kernel::raw::Native::invalid(format_args!("ring entry of {slot} cannot wait"));
+    fn hold(&mut self, mut task: task::Task, again: bool) {
+        let (word, way) = (task.word(), task.way());
+        let place = match task.taken.call() {
+            Ok(soft::Call::Disk(own, _)) => Some((own, self.plain.entry(word).or_default())),
+            _ => match self.files.get_mut(word as usize) {
+                Some(Some(file)) => file.line(),
+                _ => None,
+            },
+        };
+        let (Some(way), Some((own, waits))) = (way, place) else {
+            kernel::raw::Native::invalid(format_args!("ring entry of {word:#x} cannot wait"));
         };
         let waits = &mut waits[way as usize];
         if again || waits.is_empty() {
-            self.posix.arm(own.as_fd(), way, slot);
+            self.posix.arm(own, way, word);
         }
         if again {
             waits.push_front(task);
@@ -186,15 +189,22 @@ impl<P: soft::Posix> Engine<P> {
         }
     }
 
-    fn resume(&mut self, slot: u32, way: soft::Way) {
-        while let Some(Some(file)) = self.files.get_mut(slot as usize)
-            && let Some(task) = file.waits[way as usize].pop_front()
-        {
+    fn resume(&mut self, word: u32, way: soft::Way) {
+        while let Some(task) = self.first(word, way) {
             if let Some(task) = self.step(task) {
                 self.hold(task, true);
                 return;
             }
         }
+    }
+
+    /// whoever has waited there longest
+    fn first(&mut self, word: u32, way: soft::Way) -> Option<task::Task> {
+        let waits = match self.files.get_mut(word as usize) {
+            Some(file) => &mut file.as_mut()?.waits,
+            None => self.plain.get_mut(&word)?,
+        };
+        waits[way as usize].pop_front()
     }
 
     fn end(&mut self, slot: u32, cause: kernel::Error) {
@@ -204,6 +214,20 @@ impl<P: soft::Posix> Engine<P> {
                 self.tell(task.answer(Err(cause)).0);
             }
         }
+    }
+
+    /// ends the request of this word if it waits on a descriptor that no table holds
+    fn cancel(&mut self, word: u64) -> Result<(u32, u32), kernel::Error> {
+        for waits in self.plain.values_mut().flatten() {
+            if let Some(at) = waits.iter().position(|task| task.asks() == word)
+                && let Some(task) = waits.remove(at)
+            {
+                let (row, _) = task.answer(Err(kernel::Error::ECANCELED));
+                self.tell(row);
+                return Ok((0, 0));
+            }
+        }
+        Err(kernel::Error::ENOENT)
     }
 
     fn close(&mut self, slot: u32) -> Result<(u32, u32), kernel::Error> {
@@ -218,17 +242,18 @@ impl<P: soft::Posix> Engine<P> {
 
     fn run(&mut self, task: &mut task::Task) -> Result<(u32, u32), kernel::Error> {
         use crate::ring::{
-            raw::FIRST,
+            raw::{Entry, FIRST},
             soft::{
-                Call, Flow,
+                Flow,
                 calls::{append, disk, ready, receive, send},
             },
         };
-        let entry = ring::raw::Entry::from(&task.taken);
+        let entry = Entry::from(&task.taken);
         let (slot, flow) = match task.taken.call()? {
-            Call::Close(slot) => return self.close(slot),
-            Call::Disk(own, call) => return Ok((disk::<P>(own, call)?, 0)),
-            Call::Flow(slot, flow) => (slot, flow),
+            soft::Call::Cancel(word) => return self.cancel(word),
+            soft::Call::Close(slot) => return self.close(slot),
+            soft::Call::Disk(own, call) => return Ok((disk::<P>(own, call)?, 0)),
+            soft::Call::Flow(slot, flow) => (slot, flow),
         };
         let own = file::File::find(&self.files, slot)?;
         if entry.priority & FIRST != 0 {

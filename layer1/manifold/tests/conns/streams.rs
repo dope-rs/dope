@@ -1,5 +1,5 @@
 use crate::{common, wrap::ask};
-use dope::{queue, wake};
+use dope::{queue, timer, wake};
 use dope_manifold::{conn, io, keep};
 use dope_test::play;
 use std::ptr;
@@ -271,7 +271,7 @@ fn lazy() {
     let seen = (&pass).into();
     let mut host = ask::Host::new(3);
     let (mut old, mut last): (Lazy<ask::Many<100>>, Bells<1>) = common::make(&mut host);
-    let row = last.open(&mut host).expect("row");
+    let row = last.open(&mut host, timer::Due::NONE).expect("row");
     row.wake(bell.wake(10)).wake();
     let rows = wake::At::from(10).rows(101);
     assert!(bell.heard(rows, 0).eq([Some(100)]), "all that it may have");
@@ -311,7 +311,7 @@ fn many() {
     let mut host = ask::Host::new(100);
     type Work<'d> = (Bells<3>, (ask::Many<'d, 100>, Bells<1>));
     let (_, (mut work, mut last)): Work = common::make(&mut host);
-    let row = last.open(&mut host).expect("row");
+    let row = last.open(&mut host, timer::Due::NONE).expect("row");
     row.wake(wire.wake).wake();
     assert!(bell.heard(rows, 0).eq([Some(103)]));
     for at in 0..100 {

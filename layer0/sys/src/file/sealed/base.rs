@@ -1,4 +1,4 @@
-use crate::{file, kernel};
+use crate::{file, kernel, ring};
 use std::os::fd::{self, AsRawFd as _};
 
 /// the directory that a path is relative to
@@ -23,6 +23,22 @@ impl<'a> Base<'a> {
             Self::Cwd => CWD,
             Self::Dir(dir) => dir,
         }
+    }
+
+    /// what lies under a name, a link not followed
+    pub(crate) fn stat(self, name: &std::ffi::CStr) -> Result<ring::raw::Stat, kernel::Error> {
+        use libc::stat;
+        use std::mem::MaybeUninit;
+        let mut room = MaybeUninit::<stat>::uninit();
+        // SAFETY: the name lives through the call, and a successful one fills the record
+        let facts = unsafe {
+            use libc::{AT_SYMLINK_NOFOLLOW, fstatat};
+            let (dir, record) = (self.own().as_raw_fd(), room.as_mut_ptr());
+            let done = fstatat(dir, name.as_ptr(), record, AT_SYMLINK_NOFOLLOW);
+            kernel::raw::Native::zero(done)?;
+            room.assume_init_ref()
+        };
+        Ok(facts.into())
     }
 
     pub fn unlink(self, path: &std::ffi::CStr) -> Result<(), file::Lookup> {

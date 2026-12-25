@@ -17,11 +17,15 @@ impl Watch {
         Err(watch::Error::Platform)
     }
 
-    pub const fn dir(&self, _: fd::BorrowedFd<'_>) -> Result<watch::Dir, watch::Error> {
+    pub const fn mark(
+        &self,
+        _: fd::BorrowedFd<'_>,
+        _: watch::Kind,
+    ) -> Result<watch::Mark, watch::Error> {
         match *self {}
     }
 
-    pub const fn leave(&self, _: watch::Dir) {
+    pub const fn leave(&self, _: watch::Mark) {
         match *self {}
     }
 

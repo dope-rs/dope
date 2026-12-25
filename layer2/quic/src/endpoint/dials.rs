@@ -33,7 +33,8 @@ pub(super) struct Attempt<'d, P> {
     path: P,
     name: pki_types::ServerName<'d>,
     worker: Option<endpoint::Worker>,
-    limit: timer::Span,
+    /// its handshake is over by then
+    pub(super) due: timer::Due,
 }
 
 impl<'d, P: app::Path> Attempt<'d, P> {
@@ -70,7 +71,7 @@ impl<'d, P: app::Path> Attempt<'d, P> {
         let hand = Hand::dial(&self.caller.0, self.name, &first, &said, loan);
         let begun = hand.map(|hand| net.crypto.hand = Some(hand));
         let hold = Hold::new(Side::Client, self.dial);
-        let link = endpoint::Link::new(hold, net, now.after(self.limit), purse);
+        let link = endpoint::Link::new(hold, net, self.due, purse);
         Ok((link, begun))
     }
 }
@@ -130,7 +131,7 @@ impl<'d, P: app::Path> Dials<'d, P> {
             path: aim.target.path,
             name: aim.target.name.clone(),
             worker: aim.target.worker,
-            limit,
+            due: now.after(limit),
         };
         aim.due = timer::Due::NONE;
         self.settle();

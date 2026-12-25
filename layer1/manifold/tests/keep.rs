@@ -44,13 +44,13 @@ type Rows<const N: u32> = keep::Table<keep::Plain<()>, N>;
 /// opens all rows and rings number `rung`, counted across tables
 fn open<const N: u32>(rows: &mut Rows<N>, count: &mut u32, rung: u32, wake: wake::Wake<'_>) {
     for _ in 0..N {
-        let row = rows.open(&mut ()).expect("row");
+        let row = rows.open(&mut (), timer::Due::NONE).expect("row");
         if *count == rung {
             row.wake(wake).wake();
         }
         *count += 1;
     }
-    assert!(rows.open(&mut ()).is_none());
+    assert!(rows.open(&mut (), timer::Due::NONE).is_none());
 }
 
 #[test]
@@ -129,7 +129,10 @@ fn dues<const N: u32>(test: impl FnOnce(&mut Rows<N>)) {
     let mut test = Some(test);
     turn::<Rows<N>>(&bell, 1, |rows, _| {
         for row in 0..N {
-            assert_eq!(rows.open(&mut ()).map(|row| row.row()), Some(row));
+            assert_eq!(
+                rows.open(&mut (), timer::Due::NONE).map(|row| row.row()),
+                Some(row)
+            );
         }
         test.take().expect("one turn")(rows);
         ops::ControlFlow::Break(())

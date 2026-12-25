@@ -58,8 +58,8 @@ pub trait Resource: 'static + Sized {
 
     fn hear<'d>(_: &Self::Part<'d>, _: u32, _: &mut crate::Gate<'d>, _: dope_dns::News<'_, 'd>) {}
 
-    /// the `Files` of the worker, if there are any
-    fn disk(&self) -> Option<file::Files<{ file::JOBS }, { file::PAGE }>> {
+    /// who reads the files of the worker, if there is anybody
+    fn disk(&self) -> Option<file::Disk> {
         None
     }
 }
@@ -108,7 +108,7 @@ impl<A: Resource, B: Resource> Resource for (A, B) {
         Ok(A::rows(one, workers)?.saturating_add(B::rows(two, workers)?))
     }
 
-    fn disk(&self) -> Option<file::Files<{ file::JOBS }, { file::PAGE }>> {
+    fn disk(&self) -> Option<file::Disk> {
         self.0.disk().or_else(|| self.1.disk())
     }
 

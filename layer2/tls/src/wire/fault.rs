@@ -1,8 +1,6 @@
-use dope_manifold::io::layer;
-
-/// why TLS has ended a connection, for logs
-pub(crate) fn fault(cause: &rustls::Error) -> layer::Fault {
-    layer::Fault::from(match cause {
+/// why TLS has ended a connection
+pub(crate) fn words(cause: &rustls::Error) -> &'static str {
+    match cause {
         rustls::Error::InvalidCertificate(cause) => certificate(cause),
         rustls::Error::AlertReceived(alert) => refusal(*alert),
         rustls::Error::PeerIncompatible(_) => "no version, cipher or signature in common",
@@ -12,7 +10,7 @@ pub(crate) fn fault(cause: &rustls::Error) -> layer::Fault {
         rustls::Error::InvalidMessage(_) => "the peer does not speak TLS here",
         rustls::Error::General(_) | rustls::Error::EncryptError => "TLS has failed on our side",
         _ => "the peer has broken the rules of TLS",
-    })
+    }
 }
 
 fn certificate(cause: &rustls::CertificateError) -> &'static str {

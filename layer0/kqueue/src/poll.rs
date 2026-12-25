@@ -1,8 +1,8 @@
-use crate::{
-    sealed::{calls, queue},
-    stage,
+use crate::sealed::{calls, queue};
+use dope_sys::{
+    file, kernel,
+    ring::{self, soft},
 };
-use dope_sys::{file, kernel, ring::soft};
 use std::{
     net,
     os::fd::{self, AsFd as _},
@@ -22,13 +22,34 @@ fn settle(child: fd::BorrowedFd<'_>) -> Result<(), kernel::Error> {
     crate::Host::sigpipe(child)
 }
 
+/// of an open: a file without a name, which only this system's ring understands
+const STAGE: libc::c_int = libc::O_EXEC | libc::O_RDWR | libc::O_CLOEXEC;
+/// of an open: a path must not lead out of its folder
+const O_RESOLVE_BENEATH: libc::c_int = 0x1000;
+
+/// an older system passes over that flag in silence
+fn stays() -> Result<(), ring::Refuse> {
+    use dope_sys::file::{CLOEXEC, DIR};
+    let within = dope_sys::file::Base::Cwd
+        .open(c"/dev", DIR | CLOEXEC, 0)
+        .and_then(|dir| {
+            let flags = DIR | CLOEXEC | O_RESOLVE_BENEATH;
+            dope_sys::file::Base::Dir(dir.as_fd()).open(c"..", flags, 0)
+        });
+    match within {
+        Ok(_out) => Err(ring::Refuse::Bare("macOS 15.4 or newer is needed")),
+        Err(_kept) => Ok(()),
+    }
+}
+
 impl soft::Posix for Poll {
-    const STAGE: i32 = stage::FLAGS;
+    const STAGE: i32 = STAGE;
     type Host = crate::Host;
 
-    fn new() -> Result<Self, kernel::Error> {
+    fn new() -> Result<Self, ring::Refuse> {
+        stays()?;
         Ok(Self {
-            queue: queue::Queue::open()?,
+            queue: queue::Queue::open().map_err(ring::Refuse::Failed)?,
             asked: Vec::with_capacity(soft::MOST),
         })
     }
@@ -82,29 +103,44 @@ impl soft::Posix for Poll {
         name: &std::ffi::CStr,
         [flags, mode, resolve]: [u64; 3],
     ) -> Result<fd::OwnedFd, kernel::Error> {
-        use libc::{O_NOFOLLOW, c_int};
-        let mut flags = flags as c_int;
+        use dope_sys::ring::raw::BENEATH;
+        use libc::O_NOFOLLOW;
+        let mut flags = flags as libc::c_int;
         let (dir, mode) = (dope_sys::file::Base::Dir(dir), mode as u32);
-        if flags == stage::FLAGS {
-            use libc::{O_CREAT, O_EXCL, O_EXEC};
-            flags = flags & !O_EXEC | O_CREAT | O_EXCL | O_NOFOLLOW;
-            return Ok(dir.open(&stage::name()?, flags, mode)?);
+        if flags == STAGE {
+            use libc::{O_CREAT, O_EXCL};
+            use std::ffi::CString;
+            flags = flags & !libc::O_EXEC | O_CREAT | O_EXCL | O_NOFOLLOW;
+            return Ok(dir.open(&CString::from(dope_sys::file::Near::new()?), flags, mode)?);
         }
         if resolve != 0 {
+            flags |= O_RESOLVE_BENEATH;
+        }
+        if resolve == BENEATH {
             use libc::O_NOFOLLOW_ANY;
             flags = flags & !O_NOFOLLOW | O_NOFOLLOW_ANY;
         }
-        Ok(dir.open(name, flags, mode)?)
+        dir.open(name, flags, mode).map_err(|cause| {
+            use libc::ENOTCAPABLE;
+            use std::num::NonZeroI32;
+            let cause = kernel::Error::from(cause);
+            // Linux says it so
+            if NonZeroI32::from(cause).get() == ENOTCAPABLE {
+                kernel::Error::EXDEV
+            } else {
+                cause
+            }
+        })
     }
 
     fn link(
         [file, dir]: [fd::BorrowedFd<'_>; 2],
         name: &std::ffi::CStr,
     ) -> Result<(), kernel::Error> {
-        use crate::{sealed::calls::Path, stage::is_own};
+        use crate::sealed::calls::Path;
         let path = Path::of(file)?;
         let path = path.as_ref();
-        if is_own(path) {
+        if dope_sys::file::Near::ends(path) {
             calls::claim(None, path, dir, name)
         } else {
             Ok(dope_sys::file::Base::Cwd.link(path, dope_sys::file::Base::Dir(dir), name)?)

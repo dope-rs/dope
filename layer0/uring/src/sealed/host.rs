@@ -185,4 +185,10 @@ impl thread::Thread for Host {
             Err(fault) => Err(affinity::Error::Bind { cpu, fault }),
         }
     }
+
+    fn is_alone() -> bool {
+        use std::fs::read_dir;
+        let mut threads = read_dir("/proc/self/task").into_iter().flatten();
+        threads.next().is_some() && threads.next().is_none()
+    }
 }

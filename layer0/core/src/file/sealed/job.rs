@@ -7,15 +7,16 @@ pub struct Job<M> {
     pub memory: M,
     pub file: Option<rc::Rc<crate::file::File>>,
     pub dir: Option<rc::Rc<crate::file::File>>,
-    /// a name in `dir`, and its new name in a rename
+    /// a name in `dir`; in a rename the old one in `file`, and the new one in `dir`
     pub names: [Option<std::ffi::CString>; 2],
     pub offset: u64,
     pub done: usize,
-    pub how: crate::file::How,
+    pub with: crate::file::With,
 }
 
 impl<M> Job<M> {
     pub const fn new(memory: M) -> Self {
+        use crate::file::How;
         Self {
             memory,
             file: None,
@@ -23,7 +24,7 @@ impl<M> Job<M> {
             names: [None, None],
             offset: 0,
             done: 0,
-            how: crate::file::How::READ,
+            with: crate::file::With::How(How::READ),
         }
     }
 }
@@ -101,9 +102,8 @@ pub enum Write {}
 
 impl<M: AsRef<[u8]>> queue::Lend<Write> for Job<M> {
     fn lend(&mut self) -> (fd::BorrowedFd<'_>, (&[u8], u64)) {
-        let Some(offset) = self.offset.checked_add(self.done as u64) else {
-            kernel::raw::Native::invalid(format_args!("write offset"));
-        };
+        // `NOWHERE` stays what it is
+        let offset = self.offset.saturating_add(self.done as u64);
         (handle(&self.file), (self.rest(), offset))
     }
 }
@@ -131,7 +131,8 @@ pub enum Append {}
 
 impl<M: AsRef<[u8]>> queue::Lend<Append> for Job<M> {
     fn lend(&mut self) -> (&[u8], u64) {
-        (self.rest(), u64::MAX)
+        use dope_sys::ring::raw::NOWHERE;
+        (self.rest(), NOWHERE)
     }
 }
 
@@ -147,6 +148,38 @@ impl queue::Kind for Append {
 
     fn reply(row: queue::Row) -> Self::Reply {
         row.0.count()
+    }
+}
+
+/// connects the socket to `peer`, and waits for a place in his line
+pub enum Dial {}
+
+impl<M> queue::Lend<Dial> for Job<M> {
+    fn lend(&mut self) -> (fd::BorrowedFd<'_>, &[u8]) {
+        let crate::file::With::Peer(peer) = &self.with else {
+            kernel::raw::Native::invalid(format_args!("job without its peer"))
+        };
+        (handle(&self.file), peer.as_addr().as_bytes())
+    }
+}
+
+impl queue::Kind for Dial {
+    const OP: u8 = ring::raw::CONNECT;
+    type Args<'a> = (fd::BorrowedFd<'a>, &'a [u8]);
+    type To<'d> = ();
+    type Reply = Result<(), kernel::Error>;
+
+    fn entry((file, peer): Self::Args<'_>, (): ()) -> ring::raw::Entry {
+        use std::os::fd::AsRawFd;
+        ring::raw::Entry {
+            address: peer.as_ptr().expose_provenance() as u64,
+            offset: peer.len() as u64,
+            ..ring::raw::Entry::new(Self::OP, file.as_raw_fd())
+        }
+    }
+
+    fn reply(row: queue::Row) -> Self::Reply {
+        row.0.unit()
     }
 }
 

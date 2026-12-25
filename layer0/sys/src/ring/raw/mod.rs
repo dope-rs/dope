@@ -12,6 +12,7 @@ mod open;
 mod plane;
 mod port;
 mod queues;
+mod stat;
 
 pub use batch::Batch;
 pub use entries::Entries;
@@ -22,6 +23,7 @@ pub use open::Open;
 pub use plane::Plane;
 pub use port::Port;
 pub use queues::Queues;
+pub use stat::Stat;
 
 /// an index shared with the kernel, which one side writes
 #[derive(Clone, Copy)]
@@ -40,6 +42,9 @@ impl Index {
         unsafe { self.0.as_ref() }
     }
 }
+
+/// the offset that names no place: the file's own position, and all that a pipe, a socket or a tun has
+pub const NOWHERE: u64 = u64::MAX;
 
 /// when io_uring_enter may return, with an absolute monotonic deadline for `At`
 #[derive(Clone, Copy)]
@@ -127,7 +132,7 @@ pub struct Buf {
 const _: () = {
     use std::mem::offset_of;
     assert!(size_of::<Entry>() == 48 && size_of::<Cell>() == 64);
-    assert!(size_of::<Return>() == 16 && size_of::<Buf>() == 16);
+    assert!(size_of::<Return>() == 16 && size_of::<Buf>() == 16 && size_of::<Stat>() == 256);
     assert!(offset_of!(Entry, word) == 32 && offset_of!(Buf, tail) == 14);
 };
 
@@ -136,8 +141,11 @@ pub const POLL: u8 = 6;
 pub const SENDMSG: u8 = 9;
 pub const RECVMSG: u8 = 10;
 pub const ACCEPT: u8 = 13;
+/// ends the request whose word is the address
+pub const CANCEL: u8 = 14;
 pub const CONNECT: u8 = 16;
 pub const CLOSE: u8 = 19;
+pub const FACTS: u8 = 21;
 pub const READ: u8 = 22;
 pub const WRITE: u8 = 23;
 pub const SEND: u8 = 26;
@@ -160,6 +168,9 @@ pub const FIRST: u16 = 1;
 pub const MANY: u16 = 1 << 1;
 pub const SELF: u32 = 0x1000;
 pub const NEW: u32 = 1;
+/// the facts that every disk knows, and of a link its own
+pub const BASIC: u32 = 0x7ff;
+pub const LINKS: u32 = 0x100;
 pub const BENEATH: u64 = 0x04 | 0x08;
 pub const WITHIN: u64 = 0x02 | 0x08;
 pub const BUFFER: u32 = 1;

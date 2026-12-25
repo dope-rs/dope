@@ -97,8 +97,9 @@ impl Conn {
         pipe
     }
 
+    /// the next datagram of the peer
     #[dope_fiber::fiber]
-    pub async fn datagram(&self) -> Result<Vec<u8>, fiber::Over> {
+    pub async fn recv(&self) -> Result<Vec<u8>, fiber::Over> {
         loop {
             let next = self.0.mails.come.borrow_mut().pop_front();
             if let Some(bytes) = next {

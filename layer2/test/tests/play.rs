@@ -51,6 +51,25 @@ fn talk() {
     });
 }
 
+/// a day that a worker waits for is there at once, but it sleeps over no answer
+#[test]
+fn hour() {
+    common::run(|ring, net, test| {
+        use dope::timer::Span;
+        const DAY: Span = Span::ms(86_400_000);
+        let first = ring.now();
+        ring.enter(first, first.after(DAY));
+        let next = ring.now();
+        assert!(next.since(first) >= DAY);
+        let _ = test.tail.submit(room(ring), test.slot);
+        common::enter(ring);
+        net.at(1).bytes(b"x");
+        ring.enter(next, next.after(DAY));
+        assert!(ring.now().since(next) < Span::ms(1), "an answer lay there");
+        assert!(ring.batch::<queue::Zero>().front().is_some());
+    });
+}
+
 #[test]
 fn peers() {
     common::run(|ring, net, test| {

@@ -3,7 +3,6 @@
 mod host;
 mod poll;
 mod sealed;
-mod stage;
 mod watch;
 mod watchdog;
 

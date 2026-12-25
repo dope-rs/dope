@@ -47,15 +47,21 @@ impl Write {
         file: os::fd::BorrowedFd<'_>,
         input: &mut &'a [u8],
     ) -> Result<&'a [u8], crate::fd::Transfer> {
-        write(file, input, None)
+        Self::at(file, input, None)
     }
 
     pub(crate) fn at<'a>(
         file: os::fd::BorrowedFd<'_>,
         input: &mut &'a [u8],
-        offset: crate::fd::Offset,
+        offset: Option<crate::fd::Offset>,
     ) -> Result<&'a [u8], crate::fd::Transfer> {
-        write(file, input, Some(offset))
+        loop {
+            use crate::kernel::sealed::written;
+            let raw = send(file, input, offset);
+            if let task::Poll::Ready(done) = kernel::pending(written(raw, input)) {
+                return Ok(done?);
+            }
+        }
     }
 }
 
@@ -88,24 +94,10 @@ pub(super) fn send(
     let (file, len) = (file.as_raw_fd(), input.len());
     // SAFETY: borrowed bytes with their length
     unsafe {
-        use libc::pwrite;
+        use libc::{pwrite, write};
         match offset {
             Some(at) => pwrite(file, input.as_ptr().cast(), len, at.raw()),
-            None => libc::write(file, input.as_ptr().cast(), len),
-        }
-    }
-}
-
-fn write<'a>(
-    file: os::fd::BorrowedFd<'_>,
-    input: &mut &'a [u8],
-    offset: Option<crate::fd::Offset>,
-) -> Result<&'a [u8], crate::fd::Transfer> {
-    loop {
-        use crate::kernel::sealed::written;
-        let raw = send(file, input, offset);
-        if let task::Poll::Ready(done) = kernel::pending(written(raw, input)) {
-            return Ok(done?);
+            None => write(file, input.as_ptr().cast(), len),
         }
     }
 }

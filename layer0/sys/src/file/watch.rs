@@ -1,7 +1,7 @@
 use crate::kernel;
 use std::{error, fmt, num};
 
-/// why a directory cannot be watched
+/// why nobody tells of a folder or file
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     Platform,
@@ -34,29 +34,38 @@ impl fmt::Display for Error {
 
 impl error::Error for Error {}
 
-/// the number of a watched directory, never reused
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct Dir(num::NonZeroU32);
+/// what the kernel is asked to tell of
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// a folder: each name in it that leads elsewhere now, and who may open it
+    Dir,
+    /// a file: one word when its bytes or facts change, through whatever name
+    File,
+}
 
-/// what happened to a name in a directory, or to the directory itself
+/// the number of a folder or file that is told of, never reused
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct Mark(num::NonZeroU32);
+
+/// what happened to a name in a folder, or to the one itself that has the mark
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Change<'a> {
-    Name(Dir, &'a [u8]),
-    /// no longer watched
-    Gone(Dir),
+    Name(Mark, &'a [u8]),
+    /// it is not what it was, or nobody tells of it any more
+    Own(Mark),
     /// the queue overflowed, some changes are lost
     Lost,
 }
 
-impl From<num::NonZeroU32> for Dir {
+impl From<num::NonZeroU32> for Mark {
     fn from(number: num::NonZeroU32) -> Self {
         Self(number)
     }
 }
 
-impl From<Dir> for num::NonZeroU32 {
-    fn from(dir: Dir) -> Self {
-        dir.0
+impl From<Mark> for num::NonZeroU32 {
+    fn from(mark: Mark) -> Self {
+        mark.0
     }
 }
 

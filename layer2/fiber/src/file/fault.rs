@@ -1,11 +1,16 @@
 use crate::{ask, time};
+use dope::file::path;
 use dope_manifold::desk;
-use dope_sys::file;
+use dope_sys::{file, kernel};
 use std::{error, fmt};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fault {
     File(file::Open),
+    /// the text is no path below a folder
+    Name(path::Error),
+    /// there is more of it than was allowed
+    Long,
     Miss(desk::Miss),
     Full(ask::Full),
     Late(time::Elapsed),
@@ -14,6 +19,18 @@ pub enum Fault {
 impl From<file::Open> for Fault {
     fn from(cause: file::Open) -> Self {
         Self::File(cause)
+    }
+}
+
+impl From<kernel::Error> for Fault {
+    fn from(cause: kernel::Error) -> Self {
+        Self::File(cause.into())
+    }
+}
+
+impl From<path::Error> for Fault {
+    fn from(cause: path::Error) -> Self {
+        Self::Name(cause)
     }
 }
 
@@ -38,10 +55,9 @@ impl From<time::Elapsed> for Fault {
 impl fmt::Display for Fault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::File(cause) => {
-                use dope_sys::kernel::Error;
-                Error::from(*cause).fmt(f)
-            }
+            Self::File(cause) => kernel::Error::from(*cause).fmt(f),
+            Self::Name(cause) => cause.fmt(f),
+            Self::Long => f.write_str("there is more of it than was allowed"),
             Self::Miss(cause) => write!(f, "the disk does not answer: {cause}"),
             Self::Full(cause) => cause.fmt(f),
             Self::Late(cause) => cause.fmt(f),
@@ -52,7 +68,7 @@ impl fmt::Display for Fault {
 impl error::Error for Fault {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
-            Self::File(_) => None,
+            Self::File(_) | Self::Name(_) | Self::Long => None,
             Self::Miss(cause) => cause.source(),
             Self::Full(cause) => cause.source(),
             Self::Late(cause) => cause.source(),

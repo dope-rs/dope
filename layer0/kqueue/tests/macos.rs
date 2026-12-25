@@ -129,8 +129,11 @@ fn names(dir: &path::Path) -> Vec<String> {
 
 #[test]
 fn links() {
-    use dope_sys::file::Rename;
-    use libc::{EEXIST, ELOOP};
+    use dope_sys::{
+        file::Rename,
+        ring::raw::{BENEATH, WITHIN},
+    };
+    use libc::{EEXIST, ELOOP, EXDEV};
     use std::{
         fs::{File, create_dir_all, remove_dir_all, write},
         os::unix::fs::symlink,
@@ -166,7 +169,15 @@ fn links() {
     native::Host::abandon(open().as_fd());
     assert_eq!(names(&dir), ["three", "two"], "only a stage leaves");
     symlink("/etc", dir.join("out")).expect("link");
-    let out = native::Poll::open(root.as_fd(), c"out/passwd", [0, 0, 8]);
-    assert_eq!(code(out), ELOOP);
+    symlink("three", dir.join("near")).expect("link");
+    for (name, resolve, want) in [
+        (c"near", BENEATH, ELOOP),
+        (c"near", WITHIN, 0),
+        (c"out/passwd", WITHIN, EXDEV),
+        (c"..", WITHIN, EXDEV),
+    ] {
+        let end = native::Poll::open(root.as_fd(), name, [0, 0, resolve]);
+        assert_eq!(code(end), want, "{name:?}");
+    }
     remove_dir_all(&dir).expect("clean");
 }

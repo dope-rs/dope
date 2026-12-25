@@ -1,4 +1,5 @@
 use crate::ask;
+use dope_manifold::worker;
 use std::marker;
 
 pub(crate) mod asks;
@@ -9,7 +10,7 @@ pub(crate) mod slots;
 pub struct Table<W: ask::Places>(pub(in crate::ask) W::Slots, marker::PhantomData<fn(W) -> W>);
 
 impl<W: ask::Places> Table<W> {
-    pub(crate) fn new<'d, H>(host: &H) -> Self
+    pub(crate) fn new<'d, H: worker::Host>(host: &H) -> Self
     where
         W: ask::Asks<'d, H>,
     {

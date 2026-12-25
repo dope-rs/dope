@@ -43,7 +43,7 @@ impl<R: resource::Resource, L: log::Log> worker::Host for Host<'_, R, L> {
     type Log = L;
 }
 
-impl<'d, R: resource::Resource, L> crate::Gated<'d> for Host<'d, R, L> {
+impl<'d, R: resource::Resource, L: log::Log> crate::Gated<'d> for Host<'d, R, L> {
     fn gate(&mut self) -> &mut crate::Gate<'d> {
         &mut self.gate
     }
@@ -68,7 +68,7 @@ where
     U: desk::Pool + 'd,
 {
     fn desk(&mut self) -> &mut desk::Desk<'d, U> {
-        use resource::{Gives as _, Part as _};
+        use crate::resource::{Gives as _, Part as _};
         self.parts.part().give().desk(&mut self.gate)
     }
 }
@@ -81,7 +81,7 @@ where
     T: layer::Client,
 {
     fn side(&self) -> Option<T::Side> {
-        use resource::Part as _;
+        use crate::resource::Part as _;
         self.parts.part().side.clone()
     }
 }
@@ -91,7 +91,7 @@ where
     R: resource::Resource<Part<'d>: resource::Part<I, Out: resource::Gives<'d, P>>>,
 {
     fn port(&self) -> &'d P {
-        use resource::{Gives as _, Part as _};
+        use crate::resource::{Gives as _, Part as _};
         self.parts.part().give()
     }
 }

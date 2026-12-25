@@ -56,10 +56,6 @@ impl Output {
             Poll::Pending => Ok(0),
         }
     }
-
-    pub fn status(self) -> Result<crate::fd::Status, kernel::Error> {
-        crate::fd::Status::read(self.as_fd())
-    }
 }
 
 /// why a write to one stopped short

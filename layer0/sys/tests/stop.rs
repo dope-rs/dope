@@ -20,19 +20,26 @@ fn twice() {
 }
 
 #[test]
+fn place() {
+    assert_eq!(child("after").code(), Some(0));
+    assert_eq!(child("gone").code(), Some(128 + libc::SIGTERM));
+    assert_eq!(child("stale").code(), Some(0));
+}
+
+#[test]
 #[ignore = "a child"]
 fn once() {
-    let mut end = thread::Stop::listen().expect("listen");
+    let mut stop = thread::Stop::listen().expect("listen");
     assert!(thread::Stop::listen().is_err());
     // SAFETY: a signal to this thread
     unsafe { libc::raise(libc::SIGTERM) };
-    assert_eq!(end.read(&mut [0]).expect("read"), 0);
+    assert_eq!(stop.end.read(&mut [0]).expect("read"), 0);
 }
 
 #[test]
 #[ignore = "a child"]
 fn stuck() {
-    let _end = thread::Stop::listen().expect("listen");
+    let _stop = thread::Stop::listen().expect("listen");
     // SAFETY: two signals to this thread
     unsafe {
         libc::raise(libc::SIGTERM);
@@ -43,7 +50,7 @@ fn stuck() {
 #[test]
 #[ignore = "a child"]
 fn same() {
-    let _end = thread::Stop::listen().expect("listen");
+    let _stop = thread::Stop::listen().expect("listen");
     // SAFETY: two signals to this thread
     unsafe {
         libc::raise(libc::SIGTERM);
@@ -55,20 +62,20 @@ fn same() {
 #[ignore = "a child"]
 fn held() {
     let _hold = thread::Stop::hold();
-    let mut end = thread::Stop::listen().expect("listen");
+    let mut stop = thread::Stop::listen().expect("listen");
     // SAFETY: three signals to this thread
     unsafe {
         libc::raise(libc::SIGTERM);
         libc::raise(libc::SIGINT);
         libc::raise(libc::SIGTERM)
     };
-    assert_eq!(end.read(&mut [0]).expect("read"), 0);
+    assert_eq!(stop.end.read(&mut [0]).expect("read"), 0);
 }
 
 #[test]
 #[ignore = "a child"]
 fn loose() {
-    let _end = thread::Stop::listen().expect("listen");
+    let _stop = thread::Stop::listen().expect("listen");
     let [first, second] = [thread::Stop::hold(), thread::Stop::hold()];
     // SAFETY: signals to this thread: one, one under each hold, one after the last
     unsafe {
@@ -79,4 +86,40 @@ fn loose() {
         drop(second);
         libc::raise(libc::SIGINT)
     };
+}
+
+#[test]
+#[ignore = "a child"]
+fn after() {
+    drop(thread::Stop::listen().expect("listen"));
+    let mut stop = thread::Stop::listen().expect("the first one is gone");
+    // SAFETY: a signal to this thread
+    unsafe { libc::raise(libc::SIGTERM) };
+    assert_eq!(stop.end.read(&mut [0]).expect("read"), 0);
+}
+
+#[test]
+#[ignore = "a child"]
+fn gone() {
+    drop(thread::Stop::listen().expect("listen"));
+    // SAFETY: a signal to this thread, for which nobody listens
+    unsafe { libc::raise(libc::SIGTERM) };
+}
+
+#[test]
+#[ignore = "a child"]
+fn stale() {
+    use std::io::pipe;
+    let spare = pipe().expect("pipe");
+    let told = thread::Stop::listen().expect("listen");
+    // SAFETY: a signal to this thread
+    unsafe { libc::raise(libc::SIGTERM) };
+    // the next pipe has the number that was closed for the first listener
+    drop(spare.0);
+    let mut stop = thread::Stop::listen().expect("the first one is told");
+    drop(told);
+    assert!(thread::Stop::listen().is_err(), "it takes no other's place");
+    // SAFETY: a signal to this thread
+    unsafe { libc::raise(libc::SIGTERM) };
+    assert_eq!(stop.end.read(&mut [0]).expect("read"), 0);
 }
