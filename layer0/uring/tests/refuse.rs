@@ -59,7 +59,7 @@ fn words() {
         (
             ENOMEM,
             ring::Refuse::Locked,
-            "this user has reached the limit on locked memory",
+            "the kernel gives no memory for a ring",
         ),
         (
             ENOSYS,

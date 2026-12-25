@@ -1,6 +1,6 @@
 //! rings over io_uring and kqueue, with the files, sockets and timers of one worker
 
-use std::{error, fmt, io, net};
+use std::{error, fmt, io};
 
 pub mod datagram;
 pub mod file;
@@ -30,14 +30,6 @@ impl fmt::Display for Parse {
 }
 
 impl error::Error for Parse {}
-
-impl Parse {
-    pub fn resolve(host: (&str, u16)) -> Result<net::SocketAddr, Self> {
-        use std::net::ToSocketAddrs as _;
-        let mut found = host.to_socket_addrs().map_err(Self::Resolve)?;
-        found.next().ok_or(Self::Empty)
-    }
-}
 
 /// the source of an error: nothing was done, try again later
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

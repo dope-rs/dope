@@ -75,13 +75,13 @@ many room 12 00 tight stops ---- 5630 c8ce36ea627e0557
 many room 12 11 stops ---- 13392 e2468f6197cb5458
 many room 12 00 fine stops ---- 2980983 5479d7aecac8d734
 desk Again 30200 again ---- 5724 dc8ac8dbbb541f41
-desk All 01400 leave late empty ---- 297490 63aef67f70efedaf
-desk All 01400 leave late empty upload ---- 298516 c0e9de1c5023f64f
+desk All 01400 leave late empty ---- 297490 fd5dde62f56c712d
+desk All 01400 leave late empty upload ---- 298516 81aaeb4cc3a8501d
 many room 12 11 silent fine ---- 116 b0002df35718952d
 many room 12 11 silent fine stops ---- 116 b0002df35718952d
-desk Plain 31211 ---- 2131984 379f97c7b2e439ea
-desk Plain 41012 ---- 5097849 6c773b46325cb5eb
-desk Plain 42010 ---- 3280392 7292dc37fabfdb34
+desk Plain 31211 ---- 2047388 381203511c4323f9
+desk Plain 41012 ---- 4339798 11d65a1831681b3d
+desk Plain 42010 ---- 2732679 b7a5931ae77d3f34
 desk Again 30202 ---- 10890 9ae00926d20170a3
 rows e1a2 a3 1111 ---s 66599 c6579aadac54359c
 rows f1a2 a3 1111 ---s 89887 2539894334258008

@@ -224,11 +224,17 @@ impl State {
         events
     }
 
+    /// the peer where the lanes of a group are
+    pub(super) fn site(&self, group: u8) -> Option<u8> {
+        let mut peers = self.far.iter().filter_map(|far| far.peer);
+        peers.find(|&peer| u8::from(peer == 2) == group)
+    }
+
     pub(super) fn allows(&self, group: u8) -> bool {
-        if group == 0 {
-            !self.is_late(0) || !self.is_late(1)
-        } else {
-            !self.is_late(2)
+        match (self.site(group), group) {
+            (Some(peer), _) => !self.is_late(peer.into()),
+            (None, 0) => !self.is_late(0) || !self.is_late(1),
+            (None, _) => !self.is_late(2),
         }
     }
 

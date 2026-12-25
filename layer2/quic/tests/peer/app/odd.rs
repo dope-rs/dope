@@ -84,3 +84,33 @@ impl wire::Play for Early {
 fn early() {
     wire::run(Early, Some(stream::Side::Client));
 }
+
+/// a page that its own ring has called says all of it, though its peer says nothing more
+struct Alone;
+impl wire::Play for Alone {
+    fn play(self, net: &mut wire::Wire<'_, '_, '_>) {
+        use crate::common::{echo::answer, far::reply};
+        use dope::timer::Span;
+        let mut peer = far::dial(net, 0);
+        // until the way to him takes three of our windows at once
+        peer.send(net, &[far::part(0, 0, b"L64", true)]);
+        for _ in 0..8 {
+            peer.ack(net);
+        }
+        peer.heard.clear();
+        peer.send(net, &[far::part(1, 0, b"D12", true)]);
+        for ring in &net.drive.work.host.odd.rings {
+            ring.wake();
+        }
+        net.rest = Span::ZERO;
+        while net.rest == Span::ZERO {
+            peer.pass(net);
+        }
+        reply(&peer, Some(4), &answer(b"D12"), 0, true);
+    }
+}
+
+#[test]
+fn alone() {
+    wire::run(Alone, Some(stream::Side::Client));
+}

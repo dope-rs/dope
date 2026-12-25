@@ -204,10 +204,15 @@ fn settle<'d, A: app::App<'d>, I: post::Post<'d>>(
         return Ok(said);
     }
     let waits = matches!(told.step, io::Step::Room) && !told.is_ended;
-    if waits && told.block.is_none() && told.is_short {
-        // the packets are open, only memory is missing: it hears so at once
-        let spare = A::code(io::Cause::Spare);
-        (cut, code) = (cut.or(Some(spare)), code.or(Some(spare)));
+    if waits && told.block.is_none() {
+        if told.is_short {
+            // the packets are open, only memory is missing: it hears so at once
+            let spare = A::code(io::Cause::Spare);
+            (cut, code) = (cut.or(Some(spare)), code.or(Some(spare)));
+        } else {
+            // only our window was full, so nobody else will call it: it goes on with the next pass
+            said.is_spent = true;
+        }
     }
     let holds = flow.go.is_behind() || flow.go.end() == stream::End::Last;
     if (waits || holds) && cut.is_none() {

@@ -38,7 +38,7 @@ impl desk::Pool for Users {
     }
 }
 
-/// one order at a time, on warm lanes
+/// one order at a time, on warm lanes, to peers that serve alike
 pub(super) enum Posts {}
 
 impl desk::Pool for Posts {
@@ -53,6 +53,7 @@ impl desk::Pool for Posts {
     const UP: usize = 16;
     const RETRY: desk::Retry = RETRY;
     const WARM: bool = true;
+    const SPREAD: bool = true;
 }
 
 /// one endless order, without credit

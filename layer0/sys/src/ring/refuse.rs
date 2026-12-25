@@ -7,7 +7,7 @@ pub enum Refuse {
     Memory(kernel::Error),
     /// a filter or a setting forbids io_uring, or the kernel has none
     Barred,
-    /// the user's limit on locked memory is reached
+    /// the kernel gives no memory for it, or the user's limit on locked memory is reached
     Locked,
     /// the kernel does not know every operation
     Old,
@@ -26,8 +26,9 @@ impl fmt::Display for Refuse {
                  (--security-opt seccomp=), kernel.io_uring_disabled is set, or the kernel has none",
             ),
             Self::Locked => f.write_str(
-                "this user has reached the limit on locked memory, which all its processes share \
-                 (ulimit -l, LimitMEMLOCK=, --ulimit memlock=)",
+                "the kernel gives no memory for a ring; an older one counts it against the limit on \
+                 locked memory, which all processes of a user share (ulimit -l, LimitMEMLOCK=, \
+                 --ulimit memlock=)",
             ),
             Self::Old => write!(f, "Linux 6.17 or newer is needed, this is {}", release()),
             Self::Bare(what) => f.write_str(what),

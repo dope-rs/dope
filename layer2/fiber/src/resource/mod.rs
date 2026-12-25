@@ -186,16 +186,23 @@ impl<X: Reach> Resource for X {
         use dope_dns::Target;
         use dope_manifold::desk;
         let Address { peer, tls, own } = <X::Pool as Remote>::open::<X::Tls>(config)?;
-        let peer = match (peer, &site.names) {
-            (Target::Peer(peer), _) => Some(peer),
+        let peers = match (peer, &site.names) {
+            (Target::Peer(peer), _) => vec![peer],
             (name, Some(names)) => {
                 names.follow(site.at, name);
-                None
+                Vec::new()
             }
             (Target::Name(name, port), None) => {
                 use dope::Parse;
-                let peer = Parse::resolve((name.as_str(), port.get()))?;
-                Some((&peer).into())
+                use std::net::ToSocketAddrs as _;
+                let found = (name.as_str(), port.get()).to_socket_addrs();
+                let found = found.map_err(Parse::Resolve)?;
+                // each of them: a server may listen at the last alone
+                let peers: Vec<_> = found.map(|peer| (&peer).into()).collect();
+                if peers.is_empty() {
+                    return Err(Parse::Empty.into());
+                }
+                peers
             }
         };
         let first = remote::first::<X::Pool>(config, site.share);
@@ -204,7 +211,7 @@ impl<X: Reach> Resource for X {
         let (mut pool, dial) = desk::Desk::open(site.region, groups, salt, own);
         let mut at = 0;
         while let Some(group) = pool.group(at) {
-            group.aim(&mut pool, peer.as_slice(), None);
+            group.aim(&mut pool, &peers, None);
             if groups > 1 {
                 use std::num::NonZeroU32;
                 let one = NonZeroU32::MIN;

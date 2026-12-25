@@ -6,12 +6,16 @@ use dope::{random, timer, wake};
 use dope_sys::socket::addr;
 use o3::data::line;
 
+/// how long a peer may take to connect while another one is left to ask
+const LATE: timer::Span = timer::Span::ms(2_000);
+
 /// the peers of one line, their health and the count of lanes
 pub(crate) struct Crowd<'d, U: desk::Pool> {
     pub(crate) stand: line::Key<lanes::Stand<'d, U>>,
     targets: Vec<Target>,
     /// rung when a peer fails, to look up its name again
     hint: Option<wake::Wake<'d>>,
+    /// the peer to dial: the one where the lanes are, or the next in turn
     pub(crate) next: u32,
     pub(crate) lanes: lanes::Count,
     pub(crate) quota: Quota,
@@ -77,15 +81,29 @@ impl<'d, U: desk::Pool> Crowd<'d, U> {
         }
     }
 
+    /// whom a lane may dial, the first choice first: nobody else while one lane is at a peer
+    fn choice(&self) -> impl Iterator<Item = u32> {
+        let count = self.targets.len() as u32;
+        let all = (self.next..count).chain(0..self.next);
+        let is_free = U::SPREAD || self.lanes.sum() == 0;
+        all.take(if is_free { desk::PEERS } else { 1 })
+    }
+
+    fn after(&self, target: u32) -> u32 {
+        if target + 1 == self.targets.len() as u32 {
+            0
+        } else {
+            target + 1
+        }
+    }
+
     /// the next peer to dial
     pub(crate) fn eligible(&self, now: timer::Tick) -> Option<u32> {
         if U::WHOLE {
             return (!self.targets.is_empty() && self.delay.until.is_past(now))
                 .then_some(self.next);
         }
-        let count = self.targets.len() as u32;
-        (self.next..count)
-            .chain(0..self.next)
+        self.choice()
             .find(|&i| self.targets[i as usize].delay.until.is_past(now))
     }
 
@@ -143,9 +161,8 @@ impl<'d, U: desk::Pool> Crowd<'d, U> {
         if U::WHOLE {
             wait(&self.delay)
         } else {
-            self.targets
-                .iter()
-                .map(|peer| wait(&peer.delay))
+            self.choice()
+                .map(|i| wait(&self.targets[i as usize].delay))
                 .fold(timer::Due::NONE, timer::Due::min)
         }
     }
@@ -199,19 +216,19 @@ impl<'d, U: desk::Pool> Crowd<'d, U> {
                 }
             });
         }
-        if self.next as usize >= self.targets.len() {
-            self.next = 0;
-        }
+        self.next = moves[self.next as usize].unwrap_or(0);
         (moves, change)
     }
 
     /// dials a peer: its address and the time limit of the connect
     pub(crate) fn dial(&mut self, target: u32, now: timer::Tick) -> (addr::Internet, timer::Span) {
-        self.next = if target + 1 == self.targets.len() as u32 {
-            0
+        self.next = if U::SPREAD {
+            self.after(target)
         } else {
-            target + 1
+            target
         };
+        let is_only = U::SPREAD || self.targets.len() == 1 || self.lanes.live.sum() != 0;
+        let late = if is_only { timer::Span::NEVER } else { LATE };
         let (address, delay) = self.peer(target);
         if !U::WHOLE {
             delay.heal(U::RETRY, now);
@@ -221,7 +238,7 @@ impl<'d, U: desk::Pool> Crowd<'d, U> {
             Some(outage) => outage.limit(U::RETRY),
             None => U::RETRY.limit,
         };
-        (address, limit)
+        (address, limit.min(late))
     }
 
     /// a lane to this peer is up: its address if it was down
@@ -254,6 +271,11 @@ impl<'d, U: desk::Pool> Crowd<'d, U> {
         } else {
             lane.begun.unwrap_or(now)
         };
+        let is_dial = life == lanes::Life::Dial && loss != lanes::Loss::Given;
+        if !U::SPREAD && is_dial && self.lanes.sum() == 0 {
+            // it did not come up, and nobody else is at it
+            self.next = self.after(lane.target);
+        }
         let hint = self.hint;
         let (address, delay) = self.peer(lane.target);
         if !U::WHOLE {

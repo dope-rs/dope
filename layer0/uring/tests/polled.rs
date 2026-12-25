@@ -27,15 +27,9 @@ const fn thread(cpu: affinity::Cpu) -> native::Thread {
     }
 }
 
-/// the allowed CPUs of each polling thread started by this thread
+/// the allowed CPUs of each polling thread of this process
 fn threads() -> Vec<String> {
     use std::fs::read_dir;
-    // SAFETY: it takes no argument
-    let number = unsafe {
-        use libc::gettid;
-        gettid()
-    };
-    let name = format!("Name:\tiou-sqp-{number}\n");
     let mut found = Vec::new();
     for task in read_dir("/proc/self/task").expect("threads") {
         use std::fs::read_to_string;
@@ -43,7 +37,8 @@ fn threads() -> Vec<String> {
         let Ok(text) = read_to_string(path) else {
             continue;
         };
-        if text.starts_with(&name) {
+        // behind it stands the number of its maker, as it is outside of a container
+        if text.starts_with("Name:\tiou-sqp-") {
             let mut lines = text.lines();
             let line = lines.find_map(|line| line.strip_prefix("Cpus_allowed_list:"));
             found.push(line.expect("its CPUs").trim().to_owned());
@@ -84,11 +79,22 @@ where
     assert_eq!(threads(), [u64::from(cpu).to_string()]);
 }
 
+/// started by `asleep`, for it counts the threads of its process
 #[test]
-fn asleep() {
+#[ignore = "a child"]
+fn alone() {
     rounds::<native::Polled<native::Sleep>>();
     rounds::<Looks>();
     assert!(threads().is_empty(), "a thread outlives its ring");
+}
+
+#[test]
+fn asleep() {
+    use std::{env::current_exe, process::Command};
+    let mut child = Command::new(current_exe().expect("this program"));
+    let done = child.args(["--exact", "alone", "--ignored"]).output();
+    let done = done.expect("a child");
+    assert!(done.status.success(), "{done:?}");
 }
 
 /// more entries than the queue holds: none is lost or reordered

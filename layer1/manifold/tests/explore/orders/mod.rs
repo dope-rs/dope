@@ -714,6 +714,8 @@ impl<'a> Run<'a> {
                     let p = f.peer.expect("address").port() as usize - 1;
                     if peer.far[i as usize].peer.is_none() {
                         assert!(!peer.is_late(p), "early dial");
+                        let site = peer.site(u8::from(p == 2));
+                        assert!(site.is_none_or(|at| at == p as u8), "two peers of a group");
                         if let Some(outage) = &peer.outage[p] {
                             use crate::desk::Pool;
                             peer.pause[p] = outage.next(Users::RETRY, peer.now);

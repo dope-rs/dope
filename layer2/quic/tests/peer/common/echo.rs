@@ -139,7 +139,7 @@ impl keep::Lent<Slot> for Host<'_> {
     }
 }
 
-/// L pours KiB, S writes KiB through space, SS puts twice, SP puts then pours, E fails; `WIDE` is for 8,952 bytes
+/// L pours KiB, S writes KiB through space, D likewise once rung, SS puts twice, SP puts then pours, E fails
 pub(crate) struct Echo<const WIDE: bool> {
     asked: Vec<(stream::Id, Vec<u8>)>,
 }
@@ -156,9 +156,11 @@ impl io::Pace for Pace {
 }
 
 pub(crate) fn answer(ask: &[u8]) -> Vec<u8> {
-    use std::str::from_utf8;
     let count = match ask {
-        [b'L' | b'S', digits @ ..] => from_utf8(digits).ok().and_then(|n| n.parse::<usize>().ok()),
+        [b'L' | b'S' | b'D', digits @ ..] => {
+            use std::str::from_utf8;
+            from_utf8(digits).ok().and_then(|n| n.parse::<usize>().ok())
+        }
         _ => None,
     };
     match count {
@@ -276,11 +278,15 @@ impl<'d, const WIDE: bool> io::Protocol<'d> for Echo<WIDE> {
                 task.say = at.map(|at| self.asked.swap_remove(at).1);
             } else if pipe.seen.ended {
                 task.say = Some(answer(&task.got));
+                if let [b'D', b'0'..=b'9', b'0'..=b'9'] = task.got[..] {
+                    host.odd.rings.push(pipe.seen.wake());
+                    return Ok(io::Step::Wait.into());
+                }
             }
         }
         if let Some(say) = &task.say {
             while task.said < say.len() {
-                let said = if !client && task.got.first() == Some(&b'S') {
+                let said = if !client && let Some(b'S' | b'D') = task.got.first() {
                     let rest = &say[task.said..];
                     let part = &rest[..rest.len().min(<Self as io::Protocol>::TX)];
                     let count = put(&mut pipe.out, host.mode.near, part);

@@ -54,6 +54,8 @@ pub trait Pool {
     const WARM: bool;
     const WHOLE: bool = false;
     const LEAN: bool = false;
+    /// whether its peers serve alike, and each lane goes to the next; else all go to the first that comes up
+    const SPREAD: bool = false;
 
     fn most(_: &Self::Query) -> u32 {
         Self::MOST

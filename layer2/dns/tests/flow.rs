@@ -459,7 +459,11 @@ fn moved() {
             "then the lane leaves"
         );
         t.ask();
-        assert_eq!(t.turns.peer(SITE), "10.0.0.3:443", "the turn goes on");
+        assert_eq!(
+            t.turns.peer(SITE),
+            "10.0.0.2:443",
+            "the first of the new ones"
+        );
     });
 }
 

@@ -282,16 +282,16 @@ fn whole() {
         assert_eq!(dial::calls(t), [], "as long as it has said nothing");
         t.say(0, &[far::hello()]);
         assert_eq!(t.lab.calm(), timer::Span::ms(2000), "all is forgotten");
-        assert_eq!(dial::calls(t), [(1, 2)]);
+        assert_eq!(dial::calls(t), [(1, 1)], "where the other one is");
         dial::come(t, 1);
         t.say(1, &[far::hello(), far::quit()]);
         t.lab.calm();
-        assert_eq!(dial::calls(t), [(1, 3)], "one that may go is no loss");
+        assert_eq!(dial::calls(t), [(1, 1)], "one that may go is no loss");
         dial::come(t, 1);
         t.say(1, &[far::hello()]);
         t.lab.calm();
         dial::end(t, 1);
-        assert_eq!(dial::calls(t), [(1, 4)], "nor one that ends");
+        assert_eq!(dial::calls(t), [(1, 1)], "nor one that ends");
         dial::come(t, 1);
         t.say(1, &[far::hello()]);
         t.lab.calm();
@@ -315,7 +315,7 @@ fn both() {
         t.aim(0, &[1, 2]);
         t.lab.calm();
         t.up(0);
-        assert_eq!(dial::calls(t), [(1, 2)]);
+        assert_eq!(dial::calls(t), [(1, 1)]);
         let now = dope_test::Clock::tick(1500);
         t.lab.now = now;
         t.say(0, &[far::bad()]);
@@ -347,7 +347,7 @@ fn denied() {
     });
 }
 
-/// warm lanes are spread over the peers
+/// lanes are spread over peers that serve alike
 #[test]
 fn round() {
     world::run::<pools::Posts>(1, 8, |t| {

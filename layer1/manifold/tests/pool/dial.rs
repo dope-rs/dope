@@ -90,20 +90,19 @@ fn ends<'a, U: pools::Bytes>(
 #[test]
 fn aim() {
     world::run::<pools::Users>(1, 1, |t| {
-        use dope_manifold::desk::Change;
         t.ask(0, 1);
         assert_eq!(t.lab.calm(), timer::Span::NEVER);
         assert_eq!(calls(t), [], "there is nobody to dial");
-        let two = Change {
+        let two = desk::Change {
             added: 2,
-            ..Change::default()
+            ..desk::Change::default()
         };
         assert_eq!(t.aim(0, &[1, 2]), two);
         t.lab.calm();
         assert_eq!(calls(t), [(0, 1)]);
-        let same = Change {
+        let same = desk::Change {
             kept: 2,
-            ..Change::default()
+            ..desk::Change::default()
         };
         assert_eq!(t.aim(0, &[2, 1]), same);
         refuse(t, 0);
@@ -115,7 +114,7 @@ fn aim() {
         t.lab.calm();
         assert_eq!(calls(t), [], "both have said no");
         let peers: Vec<_> = (2..19).collect();
-        let most = Change {
+        let most = desk::Change {
             added: 15,
             kept: 1,
             retired: 1,
@@ -517,6 +516,66 @@ fn turns() {
         t.ask(9, other);
         t.lab.calm();
         assert_eq!(calls(t), [(0, 1), (1, 2), (2, 1), (3, 1)]);
+    });
+}
+
+/// all lanes go to one peer: the next is asked when nobody is left at it, and who is found stays
+#[test]
+fn first() {
+    let to = |t: &world::World<'_, '_, pools::Users>| {
+        let ports = calls(t).into_iter().map(|call| call.1);
+        ports.collect::<Vec<_>>()
+    };
+    world::run::<pools::Users>(1, 3, |t| {
+        t.aim(0, &[1, 2, 3]);
+        for who in 0..9 {
+            t.ask(who, 1);
+        }
+        t.lab.calm();
+        assert_eq!(to(t), [1, 1, 1]);
+        refuse(t, 1);
+        refuse(t, 0);
+        assert_eq!(calls(t), [(2, 1)], "it may still say yes");
+        refuse(t, 2);
+        assert_eq!(to(t), [2, 2, 2], "at once");
+        t.up(0);
+        refuse(t, 1);
+        refuse(t, 2);
+        assert_eq!(to(t), [], "one is there");
+        let turned = desk::Change {
+            kept: 3,
+            ..desk::Change::default()
+        };
+        assert_eq!(t.aim(0, &[3, 1, 2]), turned);
+        assert_ne!(wait(t), NOW);
+        assert_eq!(to(t), [2], "and it stays, in whatever order they come");
+        t.aim(0, &[3, 1]);
+        t.lab.calm();
+        assert_eq!(to(t), [3, 3], "until it is taken from the list");
+    });
+}
+
+/// a peer that says nothing is left soon for another one, and not so soon where there is none
+#[test]
+fn silent() {
+    world::run::<pools::Users>(1, 2, |t| {
+        let soon = timer::Span::ms(2_000);
+        t.aim(0, &[1, 2]);
+        t.ask(0, 1);
+        assert_eq!(t.lab.calm(), soon);
+        assert_eq!(calls(t), [(0, 1)]);
+        t.lab.now = dope_test::Clock::end(NOW, soon);
+        t.lab.calm();
+        assert_eq!(calls(t), [(1, 2)]);
+        t.up(1);
+        for who in 1..6 {
+            t.ask(who, 1);
+        }
+        t.lab.calm();
+        assert_eq!(calls(t), [(0, 2)]);
+        t.lab.now = dope_test::Clock::end(t.lab.now, soon);
+        t.lab.calm();
+        assert_eq!(calls(t), [(0, 2)], "there is nobody else to ask");
     });
 }
 
